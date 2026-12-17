@@ -15,6 +15,7 @@ from app.config import Settings
 from app.db.models import (
     CardRecord,
     DirectorTier,
+    DreamConfig,
     HeartbeatConfig,
     TriggerConfig,
     TurnRecord,
@@ -319,7 +320,20 @@ class TurnOrchestrator:
                         except Exception as exc:
                             logger.warning("卡片 %s heartbeat_config 校验失败，使用默认值: %s", card_id, exc)
 
-                    compact_ratio = 0.90
+                    dream_cfg = DreamConfig()
+                    if isinstance(meta.get("dream_config"), dict):
+                        try:
+                            dream_cfg = DreamConfig.model_validate(meta["dream_config"])
+                        except Exception as exc:
+                            logger.warning("卡片 %s dream_config 校验失败，使用默认值: %s", card_id, exc)
+
+                    default_ratio_raw = await self.repo.get_app_setting("default_compact_ratio", 0.90)
+                    compact_ratio = (
+                        float(default_ratio_raw)
+                        if isinstance(default_ratio_raw, (int, float))
+                        and 0.0 < float(default_ratio_raw) <= 1.0
+                        else 0.90
+                    )
                     if isinstance(meta.get("compact_ratio"), (int, float)):
                         val = float(meta["compact_ratio"])
                         if 0.0 < val <= 1.0:
@@ -338,6 +352,7 @@ class TurnOrchestrator:
                             name=card_name,
                             trigger_config=trigger_cfg,
                             heartbeat_config=hb_cfg,
+                            dream_config=dream_cfg,
                             compact_ratio=compact_ratio,
                             compact_max_tokens=compact_max_tokens,
                             retain_director_notes=retain_notes,
@@ -579,6 +594,7 @@ class TurnOrchestrator:
                 max_recall_tokens=self.settings.fts_recall_max_tokens,
                 force_rebuild_prefix=force_rebuild_prefix,
                 exclude_turn_id=turn.id,
+                media_dir=self.settings.media_dir,
             )
 
             base_trace: list[dict[str, Any]] = []
@@ -834,6 +850,7 @@ class TurnOrchestrator:
                 max_recall_tokens=self.settings.fts_recall_max_tokens,
                 force_rebuild_prefix=force_rebuild_prefix,
                 exclude_turn_id=turn.id,
+                media_dir=self.settings.media_dir,
             )
 
             main_result = await self.main_agent.run_turn(
@@ -1029,6 +1046,7 @@ class TurnOrchestrator:
                 max_recall_tokens=self.settings.fts_recall_max_tokens,
                 force_rebuild_prefix=force_rebuild_prefix,
                 exclude_turn_id=last_turn.id,
+                media_dir=self.settings.media_dir,
             )
 
             main_result = await self.main_agent.run_turn(

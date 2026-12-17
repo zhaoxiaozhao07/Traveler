@@ -264,14 +264,20 @@ class GoogleGenAIDriver(BaseDriver):
                         "thinkingBudget": budget,
                     }
 
-        # Structured Output：原生 responseMimeType + responseSchema
+        # Structured Output：按模型能力模式优先使用原生 responseMimeType + responseSchema
         if options.json_schema is not None:
-            _name, schema_body, _strict = normalize_json_schema_spec(
-                options.json_schema,
-                default_name=options.json_schema_name,
-            )
-            gen_config["responseMimeType"] = "application/json"
-            gen_config["responseSchema"] = clean_gemini_response_schema(schema_body)
+            json_mode = options.json_output_mode_override or model.json_output_mode
+            if json_mode == "prompt":
+                pass
+            elif json_mode in ("json_object", "tool_forcing"):
+                gen_config["responseMimeType"] = "application/json"
+            else:
+                _name, schema_body, _strict = normalize_json_schema_spec(
+                    options.json_schema,
+                    default_name=options.json_schema_name,
+                )
+                gen_config["responseMimeType"] = "application/json"
+                gen_config["responseSchema"] = clean_gemini_response_schema(schema_body)
 
         body: dict[str, Any] = {
             "contents": contents,

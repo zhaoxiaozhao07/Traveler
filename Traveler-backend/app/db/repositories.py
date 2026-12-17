@@ -12,6 +12,7 @@ from app.db.database import Database
 from app.db.models import (
     CardRecord,
     CompactionRecord,
+    DreamConfig,
     FtsDocHit,
     FtsScope,
     HeartbeatConfig,
@@ -162,6 +163,8 @@ class Repository:
 
     @staticmethod
     def _row_to_model(row: aiosqlite.Row) -> ModelRecord:
+        keys = row.keys()
+        raw_json_mode = row["json_output_mode"] if "json_output_mode" in keys and row["json_output_mode"] else "auto"
         return ModelRecord(
             id=row["id"],
             provider_id=row["provider_id"],
@@ -172,6 +175,7 @@ class Repository:
             supports_reasoning=bool(row["supports_reasoning"]),
             default_thinking_level=row["default_thinking_level"],
             cache_retention=row["cache_retention"],
+            json_output_mode=raw_json_mode,
             input_price_per_m=row["input_price_per_m"],
             output_price_per_m=row["output_price_per_m"],
         )
@@ -199,8 +203,8 @@ class Repository:
             INSERT INTO models (
                 id, provider_id, model_name, context_window, max_output_tokens,
                 supports_vision, supports_reasoning, default_thinking_level,
-                cache_retention, input_price_per_m, output_price_per_m
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                cache_retention, json_output_mode, input_price_per_m, output_price_per_m
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 provider_id = excluded.provider_id,
                 model_name = excluded.model_name,
@@ -210,6 +214,7 @@ class Repository:
                 supports_reasoning = excluded.supports_reasoning,
                 default_thinking_level = excluded.default_thinking_level,
                 cache_retention = excluded.cache_retention,
+                json_output_mode = excluded.json_output_mode,
                 input_price_per_m = excluded.input_price_per_m,
                 output_price_per_m = excluded.output_price_per_m
             """,
@@ -223,6 +228,7 @@ class Repository:
                 1 if model.supports_reasoning else 0,
                 model.default_thinking_level,
                 model.cache_retention,
+                model.json_output_mode,
                 model.input_price_per_m,
                 model.output_price_per_m,
             ),
@@ -317,12 +323,14 @@ class Repository:
 
     @staticmethod
     def _row_to_card(row: aiosqlite.Row) -> CardRecord:
+        dream_raw = row["dream_config_json"] if "dream_config_json" in row.keys() else None
         return CardRecord(
             id=row["id"],
             name=row["name"],
             avatar_media_id=row["avatar_media_id"],
             trigger_config=TriggerConfig.model_validate(_json_loads(row["trigger_config_json"], {})),
             heartbeat_config=HeartbeatConfig.model_validate(_json_loads(row["heartbeat_config_json"], {})),
+            dream_config=DreamConfig.model_validate(_json_loads(dream_raw, {})),
             compact_ratio=row["compact_ratio"],
             compact_max_tokens=row["compact_max_tokens"],
             retain_director_notes=bool(row["retain_director_notes"]),
@@ -355,16 +363,17 @@ class Repository:
             """
             INSERT INTO cards (
                 id, name, avatar_media_id, trigger_config_json, heartbeat_config_json,
-                compact_ratio, compact_max_tokens, retain_director_notes,
+                dream_config_json, compact_ratio, compact_max_tokens, retain_director_notes,
                 turns_since_back, next_back_threshold, unread_proactive_count,
                 last_user_activity_at, frozen_system_prompt, frozen_prompt_version,
                 prefix_dirty, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 avatar_media_id = excluded.avatar_media_id,
                 trigger_config_json = excluded.trigger_config_json,
                 heartbeat_config_json = excluded.heartbeat_config_json,
+                dream_config_json = excluded.dream_config_json,
                 compact_ratio = excluded.compact_ratio,
                 compact_max_tokens = excluded.compact_max_tokens,
                 retain_director_notes = excluded.retain_director_notes,
@@ -383,6 +392,7 @@ class Repository:
                 updated.avatar_media_id,
                 _json_dumps(updated.trigger_config.model_dump()),
                 _json_dumps(updated.heartbeat_config.model_dump()),
+                _json_dumps(updated.dream_config.model_dump()),
                 updated.compact_ratio,
                 updated.compact_max_tokens,
                 1 if updated.retain_director_notes else 0,
@@ -409,6 +419,7 @@ class Repository:
             "avatar_media_id": "avatar_media_id",
             "trigger_config": "trigger_config_json",
             "heartbeat_config": "heartbeat_config_json",
+            "dream_config": "dream_config_json",
             "compact_ratio": "compact_ratio",
             "compact_max_tokens": "compact_max_tokens",
             "retain_director_notes": "retain_director_notes",
@@ -426,7 +437,7 @@ class Repository:
             if key not in column_map:
                 raise ValueError(f"不支持的 cards 更新字段: {key}")
             col = column_map[key]
-            if key in ("trigger_config", "heartbeat_config"):
+            if key in ("trigger_config", "heartbeat_config", "dream_config"):
                 dumped = val.model_dump() if hasattr(val, "model_dump") else val
                 values.append(_json_dumps(dumped))
             elif key in ("retain_director_notes", "prefix_dirty"):
@@ -1002,6 +1013,31 @@ class Repository:
         row = await self.db.fetchone("SELECT * FROM media_assets WHERE id = ?", (media_id,))
         return self._row_to_media(row) if row else None
 
+    async def list_media_assets(
+        self,
+        *,
+        card_id: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[MediaAssetRecord]:
+        """按条件查询多媒体资产列表（按 created_at DESC 倒序）。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if card_id is not None:
+            clauses.append("card_id = ?")
+            params.append(card_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        safe_limit = max(1, min(500, int(limit)))
+        params.append(safe_limit)
+        rows = await self.db.fetchall(
+            f"SELECT * FROM media_assets {where} ORDER BY created_at DESC, id DESC LIMIT ?",
+            params,
+        )
+        return [self._row_to_media(r) for r in rows]
+
     async def update_media_asset(
         self,
         media_id: str,
@@ -1244,3 +1280,35 @@ class Repository:
             )
             for row in rows
         ]
+
+    # =========================================================================
+    # 11. App Settings
+    # =========================================================================
+
+    async def get_app_setting(self, key: str, default: Any = None) -> Any:
+        """按 key 读取持久化全局运行策略配置，不存在时返回 default。"""
+        row = await self.db.fetchone(
+            "SELECT value_json FROM app_settings WHERE key = ?",
+            (key,),
+        )
+        if row is None:
+            return default
+        try:
+            return json.loads(row["value_json"])
+        except (TypeError, json.JSONDecodeError):
+            return default
+
+    async def set_app_setting(self, key: str, value: Any) -> Any:
+        """新增或覆盖保存单条全局运行策略配置。"""
+        ts = now_ts()
+        await self.db.execute_write(
+            """
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at
+            """,
+            (key, _json_dumps(value), ts),
+        )
+        return value

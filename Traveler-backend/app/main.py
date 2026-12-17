@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 
-from fastapi import FastAPI
+from croniter import croniter
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 
 from app.config import Settings
 from app.db.database import Database
@@ -68,6 +72,15 @@ def create_app(
         db = Database(cfg.db_path)
         await db.connect()
         repo = Repository(db)
+
+        # 启动时从 app_settings 恢复持久化全局运行策略（如 default_dream_cron）
+        saved_dream_cron = await repo.get_app_setting("default_dream_cron")
+        if isinstance(saved_dream_cron, str) and saved_dream_cron.strip():
+            candidate_cron = saved_dream_cron.strip()
+            if croniter.is_valid(candidate_cron):
+                cfg.default_dream_cron = candidate_cron
+            else:
+                logger.warning("忽略 app_settings 中非法的 default_dream_cron: %r", candidate_cron)
 
         # 2. 初始化多供应商 LLM 注册表并从数据库热加载
         registry = llm_registry or LLMRegistry(fernet=cfg.get_fernet())
@@ -189,7 +202,65 @@ def create_app(
 
     app.include_router(build_api_router())
     register_ws_route(app)
+    _register_spa_static_routes(app, _resolve_web_dist_dir())
     return app
+
+
+def _resolve_web_dist_dir() -> Path:
+    """解析前端静态产物目录：优先 WEB_DIST_DIR / RP_WEB_DIST_DIR，默认同级 Traveler-web/dist。"""
+    env_dir = (os.environ.get("WEB_DIST_DIR") or os.environ.get("RP_WEB_DIST_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path(__file__).resolve().parents[2] / "Traveler-web" / "dist").resolve()
+
+
+def _register_spa_static_routes(app: FastAPI, web_dist_dir: Path) -> None:
+    """挂载同机前端静态产物托管与 SPA 回退路由（严禁拦截 /api 与 /ws 命名空间）。"""
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa_or_static(full_path: str) -> FileResponse:
+        normalized_req = full_path.lstrip("/")
+        if (
+            normalized_req == "api"
+            or normalized_req.startswith("api/")
+            or normalized_req == "ws"
+            or normalized_req.startswith("ws/")
+        ):
+            raise HTTPException(status_code=404, detail="接口路由不存在")
+
+        dist_root = web_dist_dir.resolve()
+        index_file = dist_root / "index.html"
+        if not dist_root.is_dir() or not index_file.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="前端静态产物尚未构建，请先在 Traveler-web 目录构建静态资源",
+            )
+
+        if normalized_req:
+            if "\\" in normalized_req or "\x00" in normalized_req:
+                raise HTTPException(status_code=403, detail="非法的静态资源路径")
+            if ".." in PurePosixPath(normalized_req).parts:
+                raise HTTPException(status_code=403, detail="非法的静态资源路径")
+
+            candidate = (dist_root / normalized_req).resolve()
+            try:
+                candidate.relative_to(dist_root)
+            except ValueError as exc:
+                raise HTTPException(status_code=403, detail="非法的静态资源路径") from exc
+
+            if candidate.is_file():
+                headers = (
+                    {"Cache-Control": "public, max-age=31536000, immutable"}
+                    if normalized_req.startswith("assets/")
+                    else None
+                )
+                return FileResponse(path=candidate, headers=headers)
+
+        return FileResponse(
+            path=index_file,
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
 
 
 app = create_app()

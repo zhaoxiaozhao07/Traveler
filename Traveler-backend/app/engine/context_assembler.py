@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import math
+import mimetypes
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.db.models import CardRecord, CompactionRecord, TurnRecord
+from app.db.models import CardRecord, CompactionRecord, MediaAssetRecord, TurnRecord
 from app.db.repositories import Repository
 from app.llm.types import (
     ApiType,
@@ -348,13 +350,94 @@ def format_user_turn_xml(
     return "\n".join(parts)
 
 
+_EXT_MIME_MAP: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _resolve_media_ref_to_image_block(
+    raw: dict[str, Any],
+    *,
+    media_dir: Path,
+    media_assets_map: dict[str, MediaAssetRecord] | None = None,
+) -> ImageBlock | None:
+    """将 media_ref 块解析为多模态 ImageBlock；文件不存在或路径非法时安全返回 None。"""
+    media_id = str(raw.get("media_id") or "").strip()
+    if not media_id or "/" in media_id or "\\" in media_id or ".." in media_id or "\x00" in media_id:
+        return None
+
+    media_root = media_dir.resolve()
+    if not media_root.is_dir():
+        return None
+
+    target: Path | None = None
+    mime_type = str(raw.get("mime_type") or "").strip()
+
+    asset = media_assets_map.get(media_id) if media_assets_map else None
+    if asset is not None and asset.rel_path:
+        target = (media_root / asset.rel_path).resolve()
+        if asset.mime_type:
+            mime_type = asset.mime_type.strip()
+    elif raw.get("rel_path"):
+        rel = str(raw["rel_path"]).strip()
+        if rel and "\\" not in rel and "\x00" not in rel:
+            target = (media_root / rel).resolve()
+    else:
+        direct = (media_root / media_id).resolve()
+        if direct.is_file():
+            target = direct
+        else:
+            for candidate in media_root.glob(f"{media_id}.*"):
+                if candidate.is_file():
+                    target = candidate.resolve()
+                    break
+            if target is None:
+                for candidate in media_root.rglob(f"{media_id}.*"):
+                    if candidate.is_file():
+                        target = candidate.resolve()
+                        break
+
+    if target is None:
+        return None
+
+    try:
+        target.relative_to(media_root)
+    except ValueError:
+        return None
+
+    if not target.is_file():
+        return None
+
+    if not mime_type:
+        guessed = _EXT_MIME_MAP.get(target.suffix.lower()) or mimetypes.guess_type(target.name)[0]
+        mime_type = guessed or "image/png"
+
+    if not mime_type.lower().startswith("image/"):
+        return None
+
+    raw_bytes = target.read_bytes()
+    if not raw_bytes:
+        return None
+
+    return ImageBlock(
+        data=base64.b64encode(raw_bytes).decode("ascii"),
+        mime_type=mime_type,
+    )
+
+
 def build_user_message_from_blocks(
     user_blocks: list[dict[str, Any]],
     *,
     world_recall: str | None = None,
     director_note: str | None = None,
+    media_dir: Path | None = None,
+    media_assets_map: dict[str, MediaAssetRecord] | None = None,
 ) -> UserMessage:
-    """将用户原话块列表（含可选图片）与内部 XML 拼装为 LLM UserMessage。"""
+    """将用户原话块列表（含可选图片或 media_ref）与内部 XML 拼装为 LLM UserMessage。"""
     text_parts: list[str] = []
     images: list[ImageBlock] = []
     for raw in user_blocks:
@@ -365,6 +448,14 @@ def build_user_message_from_blocks(
             text_parts.append(str(raw.get("text", "")))
         elif btype == "image" and raw.get("data") and raw.get("mime_type"):
             images.append(ImageBlock(data=str(raw["data"]), mime_type=str(raw["mime_type"])))
+        elif btype == "media_ref" and media_dir is not None:
+            resolved_img = _resolve_media_ref_to_image_block(
+                raw,
+                media_dir=media_dir,
+                media_assets_map=media_assets_map,
+            )
+            if resolved_img is not None:
+                images.append(resolved_img)
 
     combined_text = "\n".join(text_parts)
     xml_text = format_user_turn_xml(
@@ -505,6 +596,7 @@ async def assemble_main_context(
     force_rebuild_prefix: bool = False,
     precomputed_world_recall: str | None = None,
     exclude_turn_id: str | None = None,
+    media_dir: Path | None = None,
 ) -> AssembledMainContext:
     """装配 MainAgent 完整 LLMContext：Frozen Prefix + 压缩摘要 + 活跃历史 + 尾部 XML。"""
     frozen_prompt, updated_card = await ensure_frozen_system_prompt(
@@ -520,6 +612,21 @@ async def assemble_main_context(
     active_turns = await repo.list_active_turns(card.id)
     if exclude_turn_id is not None:
         active_turns = [t for t in active_turns if t.id != exclude_turn_id]
+
+    # 预加载所有用户消息中引用的 media_ref 元数据，供构造多模态 ImageBlock 使用
+    media_assets_map: dict[str, MediaAssetRecord] = {}
+    if media_dir is not None:
+        referenced_ids: set[str] = set()
+        for blocks in (*(t.user_content for t in active_turns), current_user_blocks):
+            for raw in blocks:
+                if isinstance(raw, dict) and raw.get("type") == "media_ref":
+                    mid = str(raw.get("media_id") or "").strip()
+                    if mid:
+                        referenced_ids.add(mid)
+        for mid in referenced_ids:
+            asset = await repo.get_media_asset(mid)
+            if asset is not None and asset.status == "ready":
+                media_assets_map[mid] = asset
 
     messages: list[Message] = []
 
@@ -547,6 +654,8 @@ async def assemble_main_context(
                 turn.user_content,
                 world_recall=hist_recall,
                 director_note=hist_note,
+                media_dir=media_dir,
+                media_assets_map=media_assets_map,
             )
         )
         asst_msg = _turn_to_assistant_message(turn, provider_api_map=provider_api_map)
@@ -570,6 +679,8 @@ async def assemble_main_context(
             current_user_blocks,
             world_recall=world_recall_text,
             director_note=director_note,
+            media_dir=media_dir,
+            media_assets_map=media_assets_map,
         )
     )
 

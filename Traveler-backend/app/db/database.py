@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS models (
     supports_reasoning      INTEGER DEFAULT 0,
     default_thinking_level  TEXT DEFAULT 'off',
     cache_retention         TEXT DEFAULT 'auto',
+    json_output_mode        TEXT NOT NULL DEFAULT 'auto',
     input_price_per_m       REAL DEFAULT 0.0,
     output_price_per_m      REAL DEFAULT 0.0
 );
@@ -57,6 +58,7 @@ CREATE TABLE IF NOT EXISTS cards (
     avatar_media_id             TEXT,
     trigger_config_json         TEXT NOT NULL,
     heartbeat_config_json       TEXT NOT NULL,
+    dream_config_json           TEXT NOT NULL DEFAULT '{"enabled":true,"cron_expr":null}',
     compact_ratio               REAL DEFAULT 0.90,
     compact_max_tokens          INTEGER,
     retain_director_notes       INTEGER DEFAULT 1,
@@ -151,6 +153,13 @@ CREATE TABLE IF NOT EXISTS sync_events (
     payload_json        TEXT NOT NULL,
     created_at          INTEGER NOT NULL
 );
+
+-- 11. 全局运行时策略配置表
+CREATE TABLE IF NOT EXISTS app_settings (
+    key                 TEXT PRIMARY KEY,
+    value_json          TEXT NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
 """
 
 
@@ -181,7 +190,34 @@ class Database:
         await conn.execute("PRAGMA foreign_keys=ON;")
         await conn.execute("PRAGMA busy_timeout=5000;")
         await conn.executescript(SCHEMA_SQL)
+        await self._run_migrations(conn)
         self._conn = conn
+
+    async def _run_migrations(self, conn: aiosqlite.Connection) -> None:
+        """执行增量表结构幂等迁移，确保已有旧数据库平滑升级。"""
+        async with conn.execute("PRAGMA table_info(cards)") as cursor:
+            rows = await cursor.fetchall()
+        existing_cols = {str(row["name"]) for row in rows}
+        if "dream_config_json" not in existing_cols:
+            await conn.execute(
+                """
+                ALTER TABLE cards
+                ADD COLUMN dream_config_json TEXT NOT NULL
+                DEFAULT '{"enabled":true,"cron_expr":null}'
+                """
+            )
+
+        async with conn.execute("PRAGMA table_info(models)") as cursor:
+            model_rows = await cursor.fetchall()
+        model_cols = {str(row["name"]) for row in model_rows}
+        if "json_output_mode" not in model_cols:
+            await conn.execute(
+                """
+                ALTER TABLE models
+                ADD COLUMN json_output_mode TEXT NOT NULL
+                DEFAULT 'auto'
+                """
+            )
 
     async def close(self) -> None:
         """关闭数据库连接。"""

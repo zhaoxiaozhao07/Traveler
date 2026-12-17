@@ -22,6 +22,20 @@ from pydantic import BaseModel, Field
 logger = logging.getLogger(__name__)
 
 
+def _format_exception_detail(exc: BaseException) -> str:
+    """递归解包 ExceptionGroup / TaskGroup 异常，提取人类可读的底层错误原因。"""
+    if isinstance(exc, BaseExceptionGroup):
+        parts: list[str] = []
+        for sub in exc.exceptions:
+            sub_msg = _format_exception_detail(sub)
+            if sub_msg and sub_msg not in parts:
+                parts.append(sub_msg)
+        if parts:
+            return "; ".join(parts)
+    msg = str(exc).strip()
+    return f"{exc.__class__.__name__}: {msg}" if msg else exc.__class__.__name__
+
+
 class MCPServerConfig(BaseModel):
     """单个外部 MCP Server 配置（读取自 MainWorkSpace/mcp_servers.json）。"""
 
@@ -202,9 +216,10 @@ class _ServerConnectionActor:
                 raise
             except Exception as exc:
                 self._client = None
-                self.last_error = str(exc)
+                detail = _format_exception_detail(exc)
+                self.last_error = detail
                 self.status = "failed" if attempt >= len(backoff_steps) else "degraded"
-                logger.warning("MCP Server %s 连接异常: %s", self.server_id, exc)
+                logger.warning("MCP Server %s 连接异常: %s", self.server_id, detail)
                 self._initial_attempt_done.set()
             finally:
                 self._client = None
@@ -350,10 +365,53 @@ class MCPHub:
     def __init__(self, config_path: Path) -> None:
         self.config_path = config_path
         self._actors: dict[str, _ServerConnectionActor] = {}
+        self._configs: dict[str, MCPServerConfig] = {}
         self._lock = asyncio.Lock()
 
-    def _load_configs(self) -> dict[str, MCPServerConfig]:
-        """读取并校验 MainWorkSpace/mcp_servers.json。"""
+    @staticmethod
+    def _validate_server_id(server_id: str) -> str:
+        """校验 MCP Server ID 合法性（禁止空串、双下划线与路径分隔符）。"""
+        cleaned = (server_id or "").strip()
+        if not cleaned or len(cleaned) > 64:
+            raise ValueError("MCP Server ID 长度须为 1-64 个字符")
+        if "__" in cleaned or "/" in cleaned or "\\" in cleaned or any(ch.isspace() for ch in cleaned):
+            raise ValueError("MCP Server ID 不能包含空白字符、路径分隔符或 '__'")
+        return cleaned
+
+    @staticmethod
+    def _validate_server_config(server_id: str, cfg: MCPServerConfig) -> None:
+        """校验单台 MCP Server 的传输协议与必填连接参数。"""
+        if cfg.transport == "stdio":
+            if not (cfg.command or "").strip():
+                raise ValueError(f"MCP Server '{server_id}' 使用 stdio 协议时必须填写启动命令 command")
+        elif cfg.transport == "streamable_http":
+            url = (cfg.url or "").strip()
+            if not url or not (url.startswith("http://") or url.startswith("https://")):
+                raise ValueError(
+                    f"MCP Server '{server_id}' 使用 streamable_http 协议时必须填写以 http:// 或 https:// 开头的 url"
+                )
+
+    @staticmethod
+    def _resolve_runtime_config(cfg: MCPServerConfig) -> MCPServerConfig:
+        """解析运行态环境变量/请求头占位符（env:VAR_NAME），不改写原始持久化配置。"""
+        resolved_env: dict[str, str] = {}
+        for k, v in cfg.env.items():
+            if isinstance(v, str) and v.startswith("env:"):
+                resolved_env[k] = os.environ.get(v[4:], "")
+            else:
+                resolved_env[k] = str(v)
+
+        resolved_headers: dict[str, str] = {}
+        for k, v in cfg.headers.items():
+            if isinstance(v, str) and v.startswith("env:"):
+                resolved_headers[k] = os.environ.get(v[4:], "")
+            else:
+                resolved_headers[k] = str(v)
+
+        return cfg.model_copy(update={"env": resolved_env, "headers": resolved_headers})
+
+    def _load_raw_configs(self) -> dict[str, MCPServerConfig]:
+        """读取并校验 MainWorkSpace/mcp_servers.json 中的原始配置（保留 env: 占位）。"""
         if not self.config_path.exists():
             return {}
         try:
@@ -369,28 +427,41 @@ class MCPHub:
                 continue
             try:
                 cfg = MCPServerConfig.model_validate(cfg_dict)
-                # 支持环境变量占位解析（如 env 中的 ${VAR}）
-                resolved_env: dict[str, str] = {}
-                for k, v in cfg.env.items():
-                    if isinstance(v, str) and v.startswith("env:"):
-                        resolved_env[k] = os.environ.get(v[4:], "")
-                    else:
-                        resolved_env[k] = str(v)
-                cfg.env = resolved_env
                 parsed[str(server_id)] = cfg
             except Exception as exc:
                 logger.warning("忽略非法 MCP Server 配置 %s: %s", server_id, exc)
         return parsed
 
+    def _load_configs(self) -> dict[str, MCPServerConfig]:
+        """读取配置并解析运行态 env: 环境变量占位。"""
+        raw_configs = self._load_raw_configs()
+        return {sid: self._resolve_runtime_config(cfg) for sid, cfg in raw_configs.items()}
+
+    def _save_raw_configs(self, configs: dict[str, MCPServerConfig]) -> None:
+        """将全部 MCP Server 配置原子写回 mcp_servers.json。"""
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "mcpServers": {
+                sid: configs[sid].model_dump(mode="json")
+                for sid in sorted(configs.keys())
+            }
+        }
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        tmp_path = self.config_path.with_suffix(self.config_path.suffix + ".tmp")
+        tmp_path.write_text(serialized, encoding="utf-8")
+        tmp_path.replace(self.config_path)
+
     async def start(self, *, wait_ready_timeout: float = 10.0) -> None:
         """读取配置并启动全部已启用 MCP Server 的常驻 Owner Task。"""
         async with self._lock:
-            configs = self._load_configs()
+            raw_configs = self._load_raw_configs()
+            self._configs = dict(raw_configs)
             actors_to_wait: list[_ServerConnectionActor] = []
-            for server_id, cfg in configs.items():
-                if not cfg.enabled:
+            for server_id, raw_cfg in raw_configs.items():
+                if not raw_cfg.enabled:
                     continue
-                actor = _ServerConnectionActor(server_id, cfg)
+                runtime_cfg = self._resolve_runtime_config(raw_cfg)
+                actor = _ServerConnectionActor(server_id, runtime_cfg)
                 actor.start()
                 self._actors[server_id] = actor
                 actors_to_wait.append(actor)
@@ -415,30 +486,133 @@ class MCPHub:
         await self.start(wait_ready_timeout=wait_ready_timeout)
         return self.list_servers()
 
-    def list_servers(self) -> list[dict[str, Any]]:
-        """返回所有受管 MCP Server 的实时状态与工具摘要（供 GET /mcp/servers）。"""
-        items: list[dict[str, Any]] = []
-        for server_id in sorted(self._actors.keys()):
-            actor = self._actors[server_id]
-            items.append(
+    async def upsert_server(
+        self,
+        server_id: str,
+        config: MCPServerConfig,
+        *,
+        wait_ready_timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """新增或修改单台 MCP Server 配置，写入 mcp_servers.json 并立即热连接/停用。"""
+        sid = self._validate_server_id(server_id)
+        self._validate_server_config(sid, config)
+
+        old_actor: _ServerConnectionActor | None = None
+        new_actor: _ServerConnectionActor | None = None
+
+        async with self._lock:
+            raw_configs = self._load_raw_configs()
+            raw_configs[sid] = config
+            self._save_raw_configs(raw_configs)
+            self._configs = dict(raw_configs)
+            old_actor = self._actors.pop(sid, None)
+
+        if old_actor is not None:
+            await old_actor.stop()
+
+        if config.enabled:
+            runtime_cfg = self._resolve_runtime_config(config)
+            new_actor = _ServerConnectionActor(sid, runtime_cfg)
+            async with self._lock:
+                self._actors[sid] = new_actor
+            new_actor.start()
+            await new_actor.wait_initial_ready(timeout=wait_ready_timeout)
+
+        return self._serialize_server(sid)
+
+    async def delete_server(self, server_id: str) -> bool:
+        """删除指定 MCP Server 配置并优雅关闭其后台连接。"""
+        sid = self._validate_server_id(server_id)
+        old_actor: _ServerConnectionActor | None = None
+
+        async with self._lock:
+            raw_configs = self._load_raw_configs()
+            existed = sid in raw_configs or sid in self._actors
+            if not existed:
+                return False
+            raw_configs.pop(sid, None)
+            self._save_raw_configs(raw_configs)
+            self._configs = dict(raw_configs)
+            old_actor = self._actors.pop(sid, None)
+
+        if old_actor is not None:
+            await old_actor.stop()
+        return True
+
+    async def reconnect_server(
+        self,
+        server_id: str,
+        *,
+        wait_ready_timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """单独重建并重新连接指定 MCP Server。"""
+        sid = self._validate_server_id(server_id)
+        async with self._lock:
+            raw_configs = self._load_raw_configs()
+            self._configs = dict(raw_configs)
+            cfg = raw_configs.get(sid)
+            if cfg is None:
+                raise KeyError(f"MCP Server 不存在: {sid}")
+            old_actor = self._actors.pop(sid, None)
+
+        if old_actor is not None:
+            await old_actor.stop()
+
+        if cfg.enabled:
+            runtime_cfg = self._resolve_runtime_config(cfg)
+            actor = _ServerConnectionActor(sid, runtime_cfg)
+            async with self._lock:
+                self._actors[sid] = actor
+            actor.start()
+            await actor.wait_initial_ready(timeout=wait_ready_timeout)
+
+        return self._serialize_server(sid)
+
+    def _serialize_server(self, server_id: str) -> dict[str, Any]:
+        """将单台受管 MCP Server 的配置与运行态序列化为前端展示字典。"""
+        actor = self._actors.get(server_id)
+        cfg = self._configs.get(server_id) or (actor.config if actor is not None else None)
+        if cfg is None:
+            raise KeyError(f"MCP Server 不存在: {server_id}")
+
+        return {
+            "id": server_id,
+            "transport": cfg.transport,
+            "enabled": cfg.enabled,
+            "status": actor.status if actor is not None else "stopped",
+            "last_error": actor.last_error if actor is not None else None,
+            "expose_to": list(cfg.expose_to),
+            "config": {
+                "transport": cfg.transport,
+                "enabled": cfg.enabled,
+                "mode": cfg.mode,
+                "command": cfg.command,
+                "args": list(cfg.args),
+                "env": dict(cfg.env),
+                "cwd": cfg.cwd,
+                "url": cfg.url,
+                "headers": dict(cfg.headers),
+                "timeout": cfg.timeout,
+                "sse_read_timeout": cfg.sse_read_timeout,
+                "expose_to": list(cfg.expose_to),
+                "image_tools": list(cfg.image_tools),
+                "read_timeout_seconds": cfg.read_timeout_seconds,
+            },
+            "tools": [
                 {
-                    "id": server_id,
-                    "transport": actor.config.transport,
-                    "status": actor.status,
-                    "last_error": actor.last_error,
-                    "expose_to": list(actor.config.expose_to),
-                    "tools": [
-                        {
-                            "exposed_name": t.exposed_name,
-                            "raw_name": t.raw_name,
-                            "description": t.description,
-                            "is_image_tool": t.is_image_tool,
-                        }
-                        for t in actor.tools
-                    ],
+                    "exposed_name": t.exposed_name,
+                    "raw_name": t.raw_name,
+                    "description": t.description,
+                    "is_image_tool": t.is_image_tool,
                 }
-            )
-        return items
+                for t in (actor.tools if actor is not None else [])
+            ],
+        }
+
+    def list_servers(self) -> list[dict[str, Any]]:
+        """返回所有受管 MCP Server 的配置、实时状态与工具摘要（供 GET /mcp/servers）。"""
+        all_ids = sorted(set(self._configs.keys()) | set(self._actors.keys()))
+        return [self._serialize_server(server_id) for server_id in all_ids]
 
     def list_tools_for_agent(self, agent_role: str) -> list[MCPExposedTool]:
         """列出允许暴露给指定角色（如 'main' / 'back' / 'media_worker'）的全部 MCP 工具。"""

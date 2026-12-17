@@ -414,20 +414,26 @@ class OpenAICompletionsDriver(BaseDriver):
         if model.supports_reasoning:
             self._apply_thinking_params(body, thinking_level, max_tokens, options, compat)
 
-        # 原生 JSON Schema Structured Output
+        # 原生 JSON Schema / JSON Object Structured Output（按模型检测到的能力模式优先选择）
         if options.json_schema is not None:
-            schema_name, schema_body, strict = normalize_json_schema_spec(
-                options.json_schema,
-                default_name=options.json_schema_name,
-            )
-            body["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": schema_name,
-                    "schema": schema_body,
-                    "strict": strict,
-                },
-            }
+            json_mode = options.json_output_mode_override or model.json_output_mode
+            if json_mode == "prompt":
+                pass
+            elif json_mode in ("json_object", "tool_forcing"):
+                body["response_format"] = {"type": "json_object"}
+            else:
+                schema_name, schema_body, strict = normalize_json_schema_spec(
+                    options.json_schema,
+                    default_name=options.json_schema_name,
+                )
+                body["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": schema_name,
+                        "schema": schema_body,
+                        "strict": strict,
+                    },
+                }
 
         # 路由与调度器参数
         if compat.openrouter_routing:

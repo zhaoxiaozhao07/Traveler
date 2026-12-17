@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import json
 import logging
 from typing import Any, Literal
 
+from croniter import croniter
 from fastapi import (
     APIRouter,
     Depends,
@@ -25,7 +29,11 @@ from pydantic import BaseModel, Field
 from app.db.models import (
     ApiType,
     CacheRetention,
+    DreamConfig,
     HeartbeatConfig,
+    JobStatus,
+    JobType,
+    JsonOutputMode,
     ModelRecord,
     ModelSlotRecord,
     ProviderRecord,
@@ -35,8 +43,20 @@ from app.db.models import (
     now_ts,
 )
 from app.engine.orchestrator import CardNotFoundError, OrchestratorError, TurnNotFoundError
-from app.llm.registry import encrypt_api_key
-from app.sandbox.skill_loader import discover_skills, validate_skill_dir
+from app.llm.registry import (
+    ApiKeyResolutionError,
+    LLMRegistryError,
+    SlotResolutionError,
+    encrypt_api_key,
+)
+from app.sandbox.mcp_hub import MCPServerConfig
+from app.sandbox.skill_loader import (
+    SkillPathViolationError,
+    discover_skills,
+    import_skill_files,
+    sync_shared_symlinks,
+    validate_skill_dir,
+)
 from app.sandbox.vfs import (
     AgentRole,
     VFSPathViolationError,
@@ -60,9 +80,17 @@ class CardConfigPatchRequest(BaseModel):
     avatar_media_id: str | None = None
     trigger_config: TriggerConfig | None = None
     heartbeat_config: HeartbeatConfig | None = None
+    dream_config: DreamConfig | None = None
     compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     compact_max_tokens: int | None = Field(default=None, ge=1000)
     retain_director_notes: bool | None = None
+
+
+class RuntimeSettingsPatchRequest(BaseModel):
+    """局部更新全局运行策略配置的请求体。"""
+
+    default_dream_cron: str | None = None
+    default_compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
 
 
 class FileWriteRequest(BaseModel):
@@ -131,6 +159,7 @@ class ModelCreateRequest(BaseModel):
     supports_reasoning: bool = False
     default_thinking_level: ThinkingLevel = "off"
     cache_retention: CacheRetention = "auto"
+    json_output_mode: JsonOutputMode = "auto"
     input_price_per_m: float = 0.0
     output_price_per_m: float = 0.0
 
@@ -144,8 +173,21 @@ class ModelPatchRequest(BaseModel):
     supports_reasoning: bool | None = None
     default_thinking_level: ThinkingLevel | None = None
     cache_retention: CacheRetention | None = None
+    json_output_mode: JsonOutputMode | None = None
     input_price_per_m: float | None = None
     output_price_per_m: float | None = None
+
+
+class ProbeJsonRequest(BaseModel):
+    """配置模型前预检强化 JSON 输出能力的请求体。"""
+
+    model_name: str = Field(min_length=1)
+
+
+class ModelBatchCreateRequest(BaseModel):
+    """批量注册上游拉取模型的请求体。"""
+
+    models: list[ModelCreateRequest] = Field(min_length=1)
 
 
 class ModelSlotItemRequest(BaseModel):
@@ -238,11 +280,11 @@ def _serialize_provider_safe(provider: ProviderRecord) -> dict[str, Any]:
 
 def _map_domain_error(exc: Exception) -> HTTPException:
     """将领域与沙箱异常统一映射为清晰的 HTTP 状态码。"""
-    if isinstance(exc, (CardNotFoundError, TurnNotFoundError, FileNotFoundError)):
+    if isinstance(exc, (CardNotFoundError, TurnNotFoundError, FileNotFoundError, LookupError)):
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, (VFSPathViolationError, VFSReadOnlyError)):
         return HTTPException(status_code=403, detail=str(exc))
-    if isinstance(exc, (VFSThreatDetectedError, ValueError)):
+    if isinstance(exc, (VFSThreatDetectedError, ValueError, SlotResolutionError)):
         return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, OrchestratorError):
         return HTTPException(status_code=409, detail=str(exc))
@@ -295,12 +337,18 @@ def build_api_router() -> APIRouter:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
 
         updates = body.model_dump(exclude_unset=True)
+        for non_null_key in ("trigger_config", "heartbeat_config", "dream_config"):
+            if non_null_key in updates and updates[non_null_key] is None:
+                updates.pop(non_null_key)
+
         updated = await rt.repo.update_card_fields(card_id, **updates)
         if updated is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
 
         if "heartbeat_config" in updates:
             await rt.scheduler.ensure_heartbeat_job(updated)
+        if "dream_config" in updates:
+            await rt.scheduler.ensure_dream_job(card_id)
 
         await rt.ws_manager.emit_sync_event(
             rt.repo,
@@ -400,8 +448,12 @@ def build_api_router() -> APIRouter:
     @router.post("/cards/{card_id}/turns/abort")
     async def abort_turn(card_id: str, request: Request) -> dict[str, Any]:
         rt = _get_runtime(request)
-        aborted = await rt.orchestrator.abort_turn(card_id)
-        return {"card_id": card_id, "aborted": aborted}
+        try:
+            res = rt.orchestrator.abort_turn(card_id)
+            aborted = await res if inspect.isawaitable(res) else bool(res)
+            return {"card_id": card_id, "aborted": bool(aborted)}
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
 
     @router.post("/cards/{card_id}/turns/regenerate")
     async def regenerate_turn(
@@ -491,6 +543,48 @@ def build_api_router() -> APIRouter:
         await rt.llm_registry.reload_from_db(rt.db)
         return {"deleted": True, "id": provider_id}
 
+    @router.post("/providers/{provider_id}/fetch-models")
+    async def fetch_provider_models(provider_id: str, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        if await rt.repo.get_provider(provider_id) is None:
+            raise HTTPException(status_code=404, detail=f"供应商不存在: {provider_id}")
+        await rt.llm_registry.reload_from_db(rt.db)
+        existing_models = await rt.repo.list_models(provider_id=provider_id)
+        existing_names = {m.model_name for m in existing_models}
+        try:
+            return await rt.llm_registry.fetch_remote_models(
+                provider_id,
+                existing_model_names=existing_names,
+            )
+        except ApiKeyResolutionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SlotResolutionError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except LLMRegistryError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @router.post("/providers/{provider_id}/probe-json")
+    async def probe_provider_model_json(
+        provider_id: str,
+        body: ProbeJsonRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        if await rt.repo.get_provider(provider_id) is None:
+            raise HTTPException(status_code=404, detail=f"供应商不存在: {provider_id}")
+        await rt.llm_registry.reload_from_db(rt.db)
+        try:
+            return await rt.llm_registry.probe_json_output_support(
+                provider_id,
+                body.model_name.strip(),
+            )
+        except ApiKeyResolutionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SlotResolutionError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except LLMRegistryError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     @router.get("/models")
     async def list_models(
         request: Request,
@@ -499,6 +593,72 @@ def build_api_router() -> APIRouter:
         rt = _get_runtime(request)
         models = await rt.repo.list_models(provider_id=provider_id)
         return [m.model_dump() for m in models]
+
+    @router.post("/models/batch", status_code=201)
+    async def batch_create_models(body: ModelBatchCreateRequest, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        checked_providers: set[str] = set()
+        saved_models: list[dict[str, Any]] = []
+        for item in body.models:
+            if item.provider_id not in checked_providers:
+                if await rt.repo.get_provider(item.provider_id) is None:
+                    raise HTTPException(status_code=400, detail=f"所属供应商不存在: {item.provider_id}")
+                checked_providers.add(item.provider_id)
+            model_id = item.id or f"{item.provider_id}/{item.model_name}"
+            saved = await rt.repo.upsert_model(
+                ModelRecord(
+                    id=model_id,
+                    provider_id=item.provider_id,
+                    model_name=item.model_name,
+                    context_window=item.context_window,
+                    max_output_tokens=item.max_output_tokens,
+                    supports_vision=item.supports_vision,
+                    supports_reasoning=item.supports_reasoning,
+                    default_thinking_level=item.default_thinking_level,
+                    cache_retention=item.cache_retention,
+                    json_output_mode=item.json_output_mode,
+                    input_price_per_m=item.input_price_per_m,
+                    output_price_per_m=item.output_price_per_m,
+                )
+            )
+            saved_models.append(saved.model_dump())
+        await rt.llm_registry.reload_from_db(rt.db)
+        return {"count": len(saved_models), "models": saved_models}
+
+    @router.post("/models/{model_id:path}/probe-json")
+    async def probe_registered_model_json(
+        model_id: str,
+        request: Request,
+        apply: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        existing = await rt.repo.get_model(model_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"模型不存在: {model_id}")
+        await rt.llm_registry.reload_from_db(rt.db)
+        try:
+            result = await rt.llm_registry.probe_json_output_support(
+                existing.provider_id,
+                existing.model_name,
+            )
+        except ApiKeyResolutionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SlotResolutionError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except LLMRegistryError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        updated_model = existing
+        if apply and result.get("ok") and result.get("recommended_mode"):
+            updated_model = await rt.repo.upsert_model(
+                existing.model_copy(update={"json_output_mode": result["recommended_mode"]})
+            )
+            await rt.llm_registry.reload_from_db(rt.db)
+        return {
+            **result,
+            "applied": bool(apply and result.get("ok") and result.get("recommended_mode")),
+            "model": updated_model.model_dump(),
+        }
 
     @router.post("/models", status_code=201)
     async def create_model(body: ModelCreateRequest, request: Request) -> dict[str, Any]:
@@ -517,6 +677,7 @@ def build_api_router() -> APIRouter:
                 supports_reasoning=body.supports_reasoning,
                 default_thinking_level=body.default_thinking_level,
                 cache_retention=body.cache_retention,
+                json_output_mode=body.json_output_mode,
                 input_price_per_m=body.input_price_per_m,
                 output_price_per_m=body.output_price_per_m,
             )
@@ -588,7 +749,22 @@ def build_api_router() -> APIRouter:
         rt = _get_runtime(request)
         if await rt.repo.get_card(card_id) is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
-        return await rt.dreamer.run_dream(card_id, manual=True)
+        try:
+            return await rt.dreamer.run_dream(card_id, manual=True)
+        except SlotResolutionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            recovery_job = await rt.scheduler.enqueue_recovery_job(
+                card_id,
+                "dream",
+                error_message=str(exc),
+                error_type=exc.__class__.__name__,
+                extra_payload={"manual": True},
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"做梦执行失败（{exc}），已自动创建补偿重试任务 {recovery_job.id}，将在后台自动重试以确保不漏执行",
+            ) from exc
 
     @router.post("/cards/{card_id}/compact")
     async def trigger_compact(
@@ -599,18 +775,138 @@ def build_api_router() -> APIRouter:
         rt = _get_runtime(request)
         if await rt.repo.get_card(card_id) is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
-        compaction = await rt.compactor.compact_card(card_id, force=force)
+        try:
+            compaction = await rt.compactor.compact_card(card_id, force=force)
+        except SlotResolutionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            recovery_job = await rt.scheduler.enqueue_recovery_job(
+                card_id,
+                "compact",
+                error_message=str(exc),
+                error_type=exc.__class__.__name__,
+                extra_payload={"force": force},
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"上下文压缩执行失败（{exc}），已自动创建补偿重试任务 {recovery_job.id}，将在后台自动重试以确保不断档",
+            ) from exc
         if compaction is None:
             return {"compacted": False, "compaction": None}
         return {"compacted": True, "compaction": compaction.model_dump()}
 
-    @router.get("/skills")
-    async def list_skills(
+    @router.post("/cards/{card_id}/heartbeat/trigger")
+    async def trigger_heartbeat(card_id: str, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        if await rt.repo.get_card(card_id) is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+        try:
+            return await rt.scheduler.trigger_heartbeat_now(card_id)
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.get("/jobs")
+    async def list_jobs(
         request: Request,
         card_id: str | None = Query(default=None),
-        agent: Literal["main", "back"] = Query(default="main"),
+        job_type: JobType | None = Query(default=None),
+        job_status: JobStatus | None = Query(default=None, alias="status"),
     ) -> list[dict[str, Any]]:
         rt = _get_runtime(request)
+        jobs = await rt.repo.list_jobs(
+            card_id=card_id,
+            job_type=job_type,
+            status=job_status,
+        )
+        return [j.model_dump() for j in jobs]
+
+    @router.post("/jobs/retry-failed")
+    async def retry_failed_jobs(
+        request: Request,
+        card_id: str | None = Query(default=None),
+        job_type: JobType | None = Query(default=None),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        retried = await rt.scheduler.retry_failed_jobs(card_id=card_id, job_type=job_type)
+        return {
+            "count": len(retried),
+            "jobs": [j.model_dump() for j in retried],
+        }
+
+    @router.post("/jobs/{job_id}/retry")
+    async def retry_single_job(
+        job_id: str,
+        request: Request,
+        run_now: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        try:
+            updated = await rt.scheduler.retry_job(job_id, run_now=run_now)
+            return updated.model_dump()
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.get("/settings/runtime")
+    async def get_runtime_settings(request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        saved_cron = await rt.repo.get_app_setting("default_dream_cron")
+        default_dream_cron = (
+            str(saved_cron).strip()
+            if isinstance(saved_cron, str) and saved_cron.strip()
+            else rt.settings.default_dream_cron
+        )
+        saved_ratio = await rt.repo.get_app_setting("default_compact_ratio")
+        default_compact_ratio = (
+            float(saved_ratio)
+            if isinstance(saved_ratio, (int, float)) and 0.0 < float(saved_ratio) <= 1.0
+            else 0.90
+        )
+        return {
+            "default_dream_cron": default_dream_cron,
+            "default_compact_ratio": default_compact_ratio,
+        }
+
+    @router.patch("/settings/runtime")
+    async def patch_runtime_settings(
+        body: RuntimeSettingsPatchRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        updates = body.model_dump(exclude_unset=True)
+
+        if "default_dream_cron" in updates:
+            raw_cron = updates["default_dream_cron"]
+            if not isinstance(raw_cron, str) or not raw_cron.strip():
+                raise HTTPException(status_code=400, detail="default_dream_cron 不能为空")
+            cleaned_cron = raw_cron.strip()
+            if not croniter.is_valid(cleaned_cron):
+                raise HTTPException(status_code=400, detail=f"非法的 Cron 表达式: {raw_cron!r}")
+            await rt.repo.set_app_setting("default_dream_cron", cleaned_cron)
+            rt.settings.default_dream_cron = cleaned_cron
+
+            # 同步刷新所有未单卡覆写 cron_expr 的角色卡做梦调度任务
+            cards = await rt.repo.list_cards()
+            for card in cards:
+                if not (card.dream_config.cron_expr or "").strip():
+                    await rt.scheduler.ensure_dream_job(card.id)
+
+        if "default_compact_ratio" in updates:
+            raw_ratio = updates["default_compact_ratio"]
+            if raw_ratio is None:
+                raise HTTPException(status_code=400, detail="default_compact_ratio 不能为空")
+            await rt.repo.set_app_setting("default_compact_ratio", float(raw_ratio))
+
+        return await get_runtime_settings(request)
+
+    def _scan_skills_payload(
+        rt: Any,
+        card_id: str | None,
+        agent: Literal["main", "back"],
+    ) -> list[dict[str, Any]]:
         if card_id:
             ws_sub = "MainAgentWorkSpace" if agent == "main" else "BackAgentWorkSpace"
             target_dir = rt.settings.cards_dir / card_id / ws_sub / "Skills"
@@ -636,10 +932,228 @@ def build_api_router() -> APIRouter:
             )
         return result
 
+    @router.get("/skills")
+    async def list_skills(
+        request: Request,
+        card_id: str | None = Query(default=None),
+        agent: Literal["main", "back"] = Query(default="main"),
+    ) -> list[dict[str, Any]]:
+        rt = _get_runtime(request)
+        return _scan_skills_payload(rt, card_id, agent)
+
+    @router.post("/skills/refresh")
+    async def refresh_skills(
+        request: Request,
+        card_id: str | None = Query(default=None),
+        agent: Literal["main", "back"] = Query(default="main"),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        rt.settings.ensure_workspace_layout()
+
+        if card_id:
+            card = await rt.repo.get_card(card_id)
+            if card is None:
+                raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+            target_cards = [card]
+        else:
+            target_cards = await rt.repo.list_cards()
+
+        synced_cards = 0
+        for card in target_cards:
+            card_dir = rt.settings.cards_dir / card.id
+            if not card_dir.is_dir():
+                continue
+            await asyncio.to_thread(
+                sync_shared_symlinks,
+                rt.settings.global_skills_dir,
+                card_dir / "BackAgentWorkSpace" / "Skills",
+            )
+            await asyncio.to_thread(
+                sync_shared_symlinks,
+                rt.settings.global_skills_dir,
+                card_dir / "MainAgentWorkSpace" / "Skills",
+            )
+            await rt.repo.mark_prefix_dirty(card.id)
+            synced_cards += 1
+
+        skills = _scan_skills_payload(rt, card_id, agent)
+        return {
+            "synced_cards": synced_cards,
+            "count": len(skills),
+            "skills": skills,
+        }
+
+    @router.post("/skills/import", status_code=201)
+    async def import_skills_folder(
+        request: Request,
+        target_scope: Literal["global", "card"] = Form(default="global"),
+        card_id: str | None = Form(default=None),
+        agent: Literal["main", "back", "both"] = Form(default="main"),
+        overwrite: bool = Form(default=False),
+        relative_paths: str | None = Form(default=None),
+        files: list[UploadFile] = File(...),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        rt.settings.ensure_workspace_layout()
+
+        if not files:
+            raise HTTPException(status_code=400, detail="请至少选择一个 Skill 文件夹内的文件")
+        if len(files) > 500:
+            raise HTTPException(status_code=400, detail="单次最多导入 500 个文件，请精简文件夹后重试")
+
+        parsed_paths: list[str] | None = None
+        if relative_paths:
+            try:
+                raw_list = json.loads(relative_paths)
+                if not isinstance(raw_list, list) or not all(isinstance(p, str) for p in raw_list):
+                    raise ValueError("relative_paths 必须为字符串数组")
+                if len(raw_list) != len(files):
+                    raise ValueError("relative_paths 数量与上传文件数量不一致")
+                parsed_paths = raw_list
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"relative_paths 参数无效: {exc}") from exc
+
+        # 确定目标落盘根目录列表
+        target_roots: list[Any] = []
+        cleaned_card_id = (card_id or "").strip() or None
+        if target_scope == "global":
+            target_roots = [rt.settings.global_skills_dir]
+        else:
+            if not cleaned_card_id:
+                raise HTTPException(status_code=400, detail="导入至角色卡时必须指定 card_id")
+            if await rt.repo.get_card(cleaned_card_id) is None:
+                raise HTTPException(status_code=404, detail=f"角色卡不存在: {cleaned_card_id}")
+            card_dir = rt.settings.cards_dir / cleaned_card_id
+            if agent in ("main", "both"):
+                target_roots.append(card_dir / "MainAgentWorkSpace" / "Skills")
+            if agent in ("back", "both"):
+                target_roots.append(card_dir / "BackAgentWorkSpace" / "Skills")
+
+        # 读取全部上传文件内容（限制单文件 20MB / 总大小 50MB）
+        max_single_bytes = 20 * 1024 * 1024
+        max_total_bytes = 50 * 1024 * 1024
+        total_bytes = 0
+        uploaded_pairs: list[tuple[str, bytes]] = []
+        for idx, upload in enumerate(files):
+            rel = parsed_paths[idx] if parsed_paths is not None else (upload.filename or "")
+            raw = await upload.read()
+            if len(raw) > max_single_bytes:
+                raise HTTPException(status_code=400, detail=f"文件超过单文件 20MB 上限: {rel}")
+            total_bytes += len(raw)
+            if total_bytes > max_total_bytes:
+                raise HTTPException(status_code=400, detail="单次导入文件夹总大小超过 50MB 上限")
+            uploaded_pairs.append((rel, raw))
+
+        try:
+            if target_scope == "card" and cleaned_card_id:
+                async with rt.orchestrator.get_card_lock(cleaned_card_id):
+                    imported = await asyncio.to_thread(
+                        import_skill_files,
+                        target_skills_roots=target_roots,
+                        uploaded_files=uploaded_pairs,
+                        overwrite=overwrite,
+                    )
+                    tracker = rt.orchestrator.get_git_tracker(cleaned_card_id)
+                    names_joined = ", ".join(item["dir_name"] for item in imported)
+                    await tracker.commit_snapshot(f"chore(skills): 导入角色专属技能 {names_joined}")
+                    await rt.repo.mark_prefix_dirty(cleaned_card_id)
+                synced_cards = 1
+                list_agent: Literal["main", "back"] = "back" if agent == "back" else "main"
+                skills = _scan_skills_payload(rt, cleaned_card_id, list_agent)
+            else:
+                imported = await asyncio.to_thread(
+                    import_skill_files,
+                    target_skills_roots=target_roots,
+                    uploaded_files=uploaded_pairs,
+                    overwrite=overwrite,
+                )
+                # 自动同步共享软链接至所有角色卡
+                cards = await rt.repo.list_cards()
+                synced_cards = 0
+                for card in cards:
+                    cdir = rt.settings.cards_dir / card.id
+                    if not cdir.is_dir():
+                        continue
+                    await asyncio.to_thread(
+                        sync_shared_symlinks,
+                        rt.settings.global_skills_dir,
+                        cdir / "BackAgentWorkSpace" / "Skills",
+                    )
+                    await asyncio.to_thread(
+                        sync_shared_symlinks,
+                        rt.settings.global_skills_dir,
+                        cdir / "MainAgentWorkSpace" / "Skills",
+                    )
+                    await rt.repo.mark_prefix_dirty(card.id)
+                    synced_cards += 1
+                skills = _scan_skills_payload(rt, None, "main")
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except SkillPathViolationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return {
+            "target_scope": target_scope,
+            "card_id": cleaned_card_id if target_scope == "card" else None,
+            "agent": agent if target_scope == "card" else None,
+            "imported_count": len(imported),
+            "total_files": sum(int(item["file_count"]) for item in imported),
+            "synced_cards": synced_cards,
+            "imported_skills": imported,
+            "skills": skills,
+        }
+
     @router.get("/mcp/servers")
     async def list_mcp_servers(request: Request) -> list[dict[str, Any]]:
         rt = _get_runtime(request)
         return rt.mcp_hub.list_servers()
+
+    @router.put("/mcp/servers/{server_id}")
+    async def upsert_mcp_server(
+        server_id: str,
+        body: MCPServerConfig,
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        try:
+            server = await rt.mcp_hub.upsert_server(server_id, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "server": server,
+            "servers": rt.mcp_hub.list_servers(),
+        }
+
+    @router.delete("/mcp/servers/{server_id}")
+    async def delete_mcp_server(server_id: str, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        try:
+            deleted = await rt.mcp_hub.delete_server(server_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"MCP Server 不存在: {server_id}")
+        return {
+            "deleted": True,
+            "id": server_id,
+            "servers": rt.mcp_hub.list_servers(),
+        }
+
+    @router.post("/mcp/servers/{server_id}/reconnect")
+    async def reconnect_mcp_server(server_id: str, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        try:
+            server = await rt.mcp_hub.reconnect_server(server_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "server": server,
+            "servers": rt.mcp_hub.list_servers(),
+        }
 
     @router.post("/mcp/reload")
     async def reload_mcp_servers(request: Request) -> list[dict[str, Any]]:
@@ -666,6 +1180,27 @@ def build_api_router() -> APIRouter:
             "next_seq": next_seq,
             "has_more": has_more,
         }
+
+    @router.get("/media")
+    async def list_media_assets(
+        request: Request,
+        card_id: str | None = Query(default=None),
+        media_status: str | None = Query(default=None, alias="status"),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> list[dict[str, Any]]:
+        rt = _get_runtime(request)
+        assets = await rt.repo.list_media_assets(
+            card_id=card_id,
+            status=media_status,
+            limit=limit,
+        )
+        return [
+            {
+                **a.model_dump(),
+                "url": f"/api/v1/media/{a.id}",
+            }
+            for a in assets
+        ]
 
     @router.get("/media/{media_id}")
     async def get_media_file(media_id: str, request: Request) -> FileResponse:

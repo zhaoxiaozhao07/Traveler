@@ -1,0 +1,339 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+/* 基于根元素 .dark 类的深色主题变体 */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ============================================================================
+ * 内置双主题语义色彩令牌（浅色默认 · 仿 Gemini 暖白 / 深色 · 深灰护眼）
+ * ============================================================================ */
+:root {
+  color-scheme: light;
+
+  --bg-sidebar: #F0F4F9;
+  --bg-canvas: #FFFFFF;
+  --bg-surface: #FFFFFF;
+  --bg-surface-subtle: #F8FAFD;
+  --bg-user-bubble: #F0F4F9;
+  --bg-card: #F8FAFD;
+  --border-subtle: #E3E7ED;
+  --text-primary: #1F1F1F;
+  --text-secondary: #5F6368;
+  --accent: #1A73E8;
+  --accent-soft: #D3E3FD;
+  --director-warn: #B45309;
+  --director-warn-bg: #FEF3C7;
+
+  /* 语义状态与层次辅助色 */
+  --bg-hover: #E7EDF6;
+  --bg-active: #D3E3FD;
+  --danger: #D93025;
+  --danger-bg: #FCE8E6;
+  --success: #188038;
+  --success-bg: #E6F4EA;
+  --warning: #B45309;
+  --warning-bg: #FEF3C7;
+  --shadow-composer: 0 2px 12px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --shadow-floating: 0 10px 30px rgba(15, 23, 42, 0.12), 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+
+.dark {
+  color-scheme: dark;
+
+  --bg-sidebar: #1E1F20;
+  --bg-canvas: #131314;
+  --bg-surface: #1E1F20;
+  --bg-surface-subtle: #282A2C;
+  --bg-user-bubble: #282A2C;
+  --bg-card: #1B1C1E;
+  --border-subtle: #333537;
+  --text-primary: #E3E3E3;
+  --text-secondary: #9AA0A6;
+  --accent: #8AB4F8;
+  --accent-soft: #004A77;
+  --director-warn: #FBBF24;
+  --director-warn-bg: #451A03;
+
+  /* 语义状态与层次辅助色 */
+  --bg-hover: #2A2B2D;
+  --bg-active: #004A77;
+  --danger: #F28B82;
+  --danger-bg: #442220;
+  --success: #81C995;
+  --success-bg: #1B3A26;
+  --warning: #FBBF24;
+  --warning-bg: #451A03;
+  --shadow-composer: 0 4px 18px rgba(0, 0, 0, 0.35), 0 1px 4px rgba(0, 0, 0, 0.28);
+  --shadow-floating: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+/* 将语义变量映射为 Tailwind CSS v4 主题色工具类 */
+@theme inline {
+  --color-sidebar: var(--bg-sidebar);
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-surface-subtle: var(--bg-surface-subtle);
+  --color-user-bubble: var(--bg-user-bubble);
+  --color-card: var(--bg-card);
+  --color-border-subtle: var(--border-subtle);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-director-warn: var(--director-warn);
+  --color-director-warn-bg: var(--director-warn-bg);
+}
+
+/* ============================================================================
+ * 基础全局排版与视口约束
+ * ============================================================================ */
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family:
+    "Inter",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+/* 优雅的文本选中态 */
+::selection {
+  background-color: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+/* ============================================================================
+ * 自定义细滚动条
+ * ============================================================================ */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+*:hover {
+  scrollbar-color: color-mix(in srgb, var(--text-secondary) 32%, transparent) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 9999px;
+}
+
+*:hover::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--text-secondary) 28%, transparent);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--text-secondary) 48%, transparent);
+}
+
+/* ============================================================================
+ * 触控设备消息操作栏可见性规则（移动端/平板无 hover）
+ * ============================================================================ */
+.message-action-bar {
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+.group:hover .message-action-bar,
+.group:focus-within .message-action-bar,
+.message-action-bar[data-visible="true"] {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .message-action-bar {
+    opacity: 0.72;
+  }
+
+  .message-action-bar[data-visible="true"] {
+    opacity: 1;
+  }
+}
+
+/* ============================================================================
+ * Markdown 富文本与 KaTeX 排版增强
+ * ============================================================================ */
+.traveler-prose {
+  color: var(--text-primary);
+  font-size: 0.96875rem;
+  line-height: 1.75;
+  word-break: break-word;
+}
+
+.traveler-prose > *:first-child {
+  margin-top: 0;
+}
+
+.traveler-prose > *:last-child {
+  margin-bottom: 0;
+}
+
+.traveler-prose p {
+  margin-top: 0.65em;
+  margin-bottom: 0.65em;
+}
+
+.traveler-prose h1,
+.traveler-prose h2,
+.traveler-prose h3,
+.traveler-prose h4 {
+  color: var(--text-primary);
+  font-weight: 600;
+  line-height: 1.4;
+  margin-top: 1.25em;
+  margin-bottom: 0.5em;
+}
+
+.traveler-prose h1 {
+  font-size: 1.375rem;
+}
+
+.traveler-prose h2 {
+  font-size: 1.2rem;
+}
+
+.traveler-prose h3 {
+  font-size: 1.0625rem;
+}
+
+.traveler-prose ul,
+.traveler-prose ol {
+  margin-top: 0.5em;
+  margin-bottom: 0.75em;
+  padding-left: 1.5em;
+}
+
+.traveler-prose ul {
+  list-style-type: disc;
+}
+
+.traveler-prose ol {
+  list-style-type: decimal;
+}
+
+.traveler-prose li {
+  margin-top: 0.25em;
+  margin-bottom: 0.25em;
+}
+
+.traveler-prose blockquote {
+  margin: 0.85em 0;
+  padding: 0.35em 1em;
+  border-left: 3px solid var(--accent);
+  background-color: var(--bg-surface-subtle);
+  border-radius: 0 0.5rem 0.5rem 0;
+  color: var(--text-secondary);
+}
+
+.traveler-prose hr {
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  margin: 1.25em 0;
+}
+
+.traveler-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.traveler-prose code:not(pre code) {
+  font-family: "JetBrains Mono", "Fira Code", Consolas, ui-monospace, monospace;
+  font-size: 0.86em;
+  padding: 0.15em 0.4em;
+  border-radius: 0.375rem;
+  background-color: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.traveler-prose pre {
+  margin: 0.85em 0;
+  overflow-x: auto;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-card);
+}
+
+.traveler-prose pre code {
+  font-family: "JetBrains Mono", "Fira Code", Consolas, ui-monospace, monospace;
+  font-size: 0.84rem;
+  line-height: 1.6;
+}
+
+.traveler-prose .table-scroll-wrapper {
+  width: 100%;
+  overflow-x: auto;
+  margin: 0.85em 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.75rem;
+}
+
+.traveler-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+}
+
+.traveler-prose th,
+.traveler-prose td {
+  padding: 0.55rem 0.75rem;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+}
+
+.traveler-prose th {
+  font-weight: 600;
+  background-color: var(--bg-surface-subtle);
+}
+
+.traveler-prose tr:last-child td {
+  border-bottom: 0;
+}
+
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+}
+
+/* 阶段提示极轻呼吸动效 */
+@keyframes traveler-breathe {
+  0%,
+  100% {
+    opacity: 0.52;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.animate-breathe {
+  animation: traveler-breathe 2.2s ease-in-out infinite;
+}

@@ -1,0 +1,916 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
+import {
+  AlertCircle,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  Cpu,
+  Eye,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Settings,
+  Sparkles,
+  Square,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  getModelSlots,
+  listModels,
+  listProviders,
+  putModelSlots,
+  queryKeys,
+  uploadMedia,
+} from '@/api/endpoints';
+import {
+  GLOBAL_SCOPE_ID,
+  type ModelRecord,
+  type UserContentBlock,
+} from '@/api/types';
+import { toast } from '@/components/common/Toast';
+import { cn, formatTokenCount } from '@/lib/utils';
+import { useUIStore } from '@/stores/useUIStore';
+
+// =============================================================================
+// 附件与设备判断辅助函数
+// =============================================================================
+
+interface AttachmentItem {
+  localId: string;
+  file: File;
+  fileName: string;
+  previewUrl: string;
+  status: 'uploading' | 'ready' | 'error';
+  mediaId?: string;
+  mimeType?: string;
+  error?: string;
+}
+
+let attachmentSeq = 0;
+
+function isDesktopEnterSendEnv(): boolean {
+  if (typeof window === 'undefined') {
+    return true;
+  }
+  const isWideViewport = window.innerWidth >= 768;
+  const isCoarsePointer =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches;
+  return isWideViewport && !isCoarsePointer;
+}
+
+function getShortModelLabel(
+  modelId: string | null | undefined,
+  models: ModelRecord[],
+): string {
+  if (!modelId) {
+    return '未配置模型';
+  }
+  const matched = models.find((m) => m.id === modelId);
+  if (matched) {
+    return matched.model_name;
+  }
+  const slashIdx = modelId.indexOf('/');
+  return slashIdx >= 0 ? modelId.slice(slashIdx + 1) : modelId;
+}
+
+// =============================================================================
+// Composer 主组件
+// =============================================================================
+
+export interface ComposerProps {
+  /** 当前活跃角色卡 ID */
+  cardId: string;
+  /** 当前角色卡显示名 */
+  cardName?: string;
+  /** 当前角色卡是否正在流式生成中（决定发送钮切为停止钮） */
+  isStreaming: boolean;
+  /** 是否处于任意忙碌态（发送/重生成/回退中） */
+  isBusy: boolean;
+  /** 提交用户消息回调 */
+  onSubmit: (payload: {
+    content: UserContentBlock[];
+    forceDirector: boolean;
+  }) => Promise<boolean> | boolean;
+  /** 中断当前生成回调 */
+  onAbort: () => Promise<void> | void;
+  className?: string;
+}
+
+/**
+ * 仿 Gemini 底部悬浮大胶囊输入框：
+ * - 支持按钮选图、粘贴板贴图、拖拽上传，实时预览并组装 media_ref + text；
+ * - 内联「推进剧情」单轮开关、快捷 main 模型下拉覆写胶囊、发送/中断按钮；
+ * - 严格按桌面/移动端规范与中文输入法组合态控制回车行为。
+ */
+export function Composer({
+  cardId,
+  cardName,
+  isStreaming,
+  isBusy,
+  onSubmit,
+  onAbort,
+  className,
+}: ComposerProps) {
+  const queryClient = useQueryClient();
+  const openGlobalSettings = useUIStore((s) => s.openGlobalSettings);
+
+  const [text, setText] = useState('');
+  const [forceDirector, setForceDirector] = useState(false);
+  const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [isAborting, setIsAborting] = useState(false);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const isComposingRef = useRef(false);
+  const dragCounterRef = useRef(0);
+  const activeCardIdRef = useRef(cardId);
+  const attachmentsRef = useRef<AttachmentItem[]>(attachments);
+
+  activeCardIdRef.current = cardId;
+  attachmentsRef.current = attachments;
+
+  // 拉取模型列表、供应商及全局/单卡模型槽位，供快捷切换下拉实时展示
+  const { data: models = [] } = useQuery({
+    queryKey: queryKeys.models(),
+    queryFn: () => listModels(),
+    staleTime: 30_000,
+  });
+
+  const { data: providers = [] } = useQuery({
+    queryKey: queryKeys.providers,
+    queryFn: listProviders,
+    staleTime: 30_000,
+  });
+
+  const { data: globalSlots = [] } = useQuery({
+    queryKey: queryKeys.modelSlots(GLOBAL_SCOPE_ID),
+    queryFn: () => getModelSlots(GLOBAL_SCOPE_ID),
+    staleTime: 30_000,
+  });
+
+  const { data: cardSlots = [] } = useQuery({
+    queryKey: queryKeys.modelSlots(cardId),
+    queryFn: () => getModelSlots(cardId),
+    staleTime: 15_000,
+  });
+
+  const providerNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of providers) {
+      map.set(p.id, p.display_name || p.id);
+    }
+    return map;
+  }, [providers]);
+
+  const globalMainSlot = useMemo(
+    () => globalSlots.find((s) => s.slot_name === 'main') ?? null,
+    [globalSlots],
+  );
+  const cardMainSlot = useMemo(
+    () => cardSlots.find((s) => s.slot_name === 'main') ?? null,
+    [cardSlots],
+  );
+
+  const isMainOverridden = Boolean(cardMainSlot?.model_id);
+  const effectiveMainModelId =
+    cardMainSlot?.model_id ?? globalMainSlot?.model_id ?? null;
+
+  const effectiveModelLabel = useMemo(
+    () => getShortModelLabel(effectiveMainModelId, models),
+    [effectiveMainModelId, models],
+  );
+
+  const globalModelLabel = useMemo(
+    () =>
+      globalMainSlot?.model_id
+        ? getShortModelLabel(globalMainSlot.model_id, models)
+        : '未配置',
+    [globalMainSlot?.model_id, models],
+  );
+
+  // 按供应商分组展示全部已注册模型
+  const groupedModels = useMemo(() => {
+    const groups = new Map<string, ModelRecord[]>();
+    for (const model of models) {
+      const list = groups.get(model.provider_id) ?? [];
+      list.push(model);
+      groups.set(model.provider_id, list);
+    }
+    return Array.from(groups.entries()).map(([providerId, list]) => ({
+      providerId,
+      providerLabel: providerNameMap.get(providerId) ?? providerId,
+      models: list,
+    }));
+  }, [models, providerNameMap]);
+
+  // 快捷切换当前角色卡 main 模型槽位
+  const switchModelMutation = useMutation({
+    mutationFn: async (targetModelId: string | null) => {
+      if (targetModelId === null) {
+        return putModelSlots(cardId, [{ slot_name: 'main', model_id: null }]);
+      }
+      const existingSlot = cardMainSlot ?? globalMainSlot;
+      return putModelSlots(cardId, [
+        {
+          slot_name: 'main',
+          model_id: targetModelId,
+          temperature: existingSlot?.temperature ?? 1.0,
+          thinking_level: existingSlot?.thinking_level ?? null,
+        },
+      ]);
+    },
+    onSuccess: (updatedSlots, targetModelId) => {
+      queryClient.setQueryData(queryKeys.modelSlots(cardId), updatedSlots);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.modelSlots(cardId),
+      });
+      if (targetModelId === null) {
+        toast.success('已恢复跟随全局默认主模型');
+      } else {
+        const label = getShortModelLabel(targetModelId, models);
+        toast.success(`当前角色主模型已切换为 ${label}`);
+      }
+    },
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : '切换模型失败';
+      toast.error(msg, '模型切换失败');
+    },
+  });
+
+  // 切换角色卡时清理局部附件与输入状态并释放 ObjectURL
+  useEffect(() => {
+    return () => {
+      for (const att of attachmentsRef.current) {
+        URL.revokeObjectURL(att.previewUrl);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setAttachments((prev) => {
+      for (const att of prev) {
+        URL.revokeObjectURL(att.previewUrl);
+      }
+      return [];
+    });
+    setForceDirector(false);
+    setText('');
+    setIsDragOver(false);
+    dragCounterRef.current = 0;
+  }, [cardId]);
+
+  // 自动调整 textarea 高度
+  const adjustTextareaHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) {
+      return;
+    }
+    el.style.height = 'auto';
+    const nextHeight = Math.min(el.scrollHeight, 180);
+    el.style.height = `${Math.max(nextHeight, 24)}px`;
+  }, []);
+
+  useEffect(() => {
+    adjustTextareaHeight();
+  }, [text, adjustTextareaHeight]);
+
+  // 上传单张图片并更新附件状态
+  const uploadSingleAttachment = useCallback(
+    async (localId: string, file: File, targetCardId: string) => {
+      try {
+        const uploaded = await uploadMedia(targetCardId, file);
+        if (activeCardIdRef.current !== targetCardId) {
+          return;
+        }
+        setAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  status: 'ready',
+                  mediaId: uploaded.id,
+                  mimeType: uploaded.mime_type || file.type || 'image/png',
+                  error: undefined,
+                }
+              : item,
+          ),
+        );
+      } catch (err) {
+        if (activeCardIdRef.current !== targetCardId) {
+          return;
+        }
+        const message = err instanceof Error ? err.message : '图片上传失败';
+        setAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? { ...item, status: 'error', error: message }
+              : item,
+          ),
+        );
+        toast.error(message, '图片上传失败');
+      }
+    },
+    [],
+  );
+
+  // 批量加入图片并立即触发上传
+  const enqueueFiles = useCallback(
+    (files: File[]) => {
+      const imageFiles = files.filter((file) =>
+        file.type ? file.type.startsWith('image/') : true,
+      );
+      if (imageFiles.length === 0) {
+        toast.warning('当前仅支持上传图片格式文件');
+        return;
+      }
+
+      const targetCardId = cardId;
+      const created: AttachmentItem[] = imageFiles.map((file) => {
+        attachmentSeq += 1;
+        return {
+          localId: `att-${Date.now()}-${attachmentSeq}`,
+          file,
+          fileName: file.name || `image-${attachmentSeq}.png`,
+          previewUrl: URL.createObjectURL(file),
+          status: 'uploading',
+        };
+      });
+
+      setAttachments((prev) => [...prev, ...created]);
+      for (const item of created) {
+        void uploadSingleAttachment(item.localId, item.file, targetCardId);
+      }
+    },
+    [cardId, uploadSingleAttachment],
+  );
+
+  const handleFileInputChange = useCallback(
+    (e: ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(e.target.files ?? []);
+      if (files.length > 0) {
+        enqueueFiles(files);
+      }
+      e.target.value = '';
+    },
+    [enqueueFiles],
+  );
+
+  const handleRemoveAttachment = useCallback((localId: string) => {
+    setAttachments((prev) => {
+      const target = prev.find((item) => item.localId === localId);
+      if (target) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((item) => item.localId !== localId);
+    });
+  }, []);
+
+  const handleRetryAttachment = useCallback(
+    (item: AttachmentItem) => {
+      setAttachments((prev) =>
+        prev.map((att) =>
+          att.localId === item.localId
+            ? { ...att, status: 'uploading', error: undefined }
+            : att,
+        ),
+      );
+      void uploadSingleAttachment(item.localId, item.file, cardId);
+    },
+    [cardId, uploadSingleAttachment],
+  );
+
+  // 粘贴板直接贴图
+  const handlePaste = useCallback(
+    (e: ClipboardEvent<HTMLTextAreaElement>) => {
+      const items = Array.from(e.clipboardData?.items ?? []);
+      const imageFiles: File[] = [];
+      for (const item of items) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) {
+            imageFiles.push(file);
+          }
+        }
+      }
+      if (imageFiles.length > 0) {
+        e.preventDefault();
+        enqueueFiles(imageFiles);
+      }
+    },
+    [enqueueFiles],
+  );
+
+  // 拖拽图片上传
+  const handleDragEnter = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) {
+      return;
+    }
+    e.preventDefault();
+    dragCounterRef.current += 1;
+    setIsDragOver(true);
+  }, []);
+
+  const handleDragOver = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) {
+      return;
+    }
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  }, []);
+
+  const handleDragLeave = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) {
+      return;
+    }
+    e.preventDefault();
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) {
+      setIsDragOver(false);
+    }
+  }, []);
+
+  const handleDrop = useCallback(
+    (e: DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      dragCounterRef.current = 0;
+      setIsDragOver(false);
+      const files = Array.from(e.dataTransfer?.files ?? []).filter((f) =>
+        f.type.startsWith('image/'),
+      );
+      if (files.length > 0) {
+        enqueueFiles(files);
+      } else if (e.dataTransfer?.files?.length) {
+        toast.warning('请拖入图片文件');
+      }
+    },
+    [enqueueFiles],
+  );
+
+  const hasUploadingAttachment = attachments.some(
+    (item) => item.status === 'uploading',
+  );
+  const readyAttachments = attachments.filter(
+    (item) => item.status === 'ready' && Boolean(item.mediaId),
+  );
+  const canSubmit =
+    !isStreaming &&
+    !isBusy &&
+    !hasUploadingAttachment &&
+    (text.trim().length > 0 || readyAttachments.length > 0);
+
+  // 提交发送
+  const handleSubmit = useCallback(async () => {
+    if (isStreaming || isBusy) {
+      return;
+    }
+    if (hasUploadingAttachment) {
+      toast.info('图片仍在上传中，请稍候再发送');
+      return;
+    }
+
+    const trimmedText = text.trim();
+    const blocks: UserContentBlock[] = [];
+    for (const att of readyAttachments) {
+      if (att.mediaId) {
+        blocks.push({
+          type: 'media_ref',
+          media_id: att.mediaId,
+          mime_type: att.mimeType,
+          status: 'ready',
+        });
+      }
+    }
+    if (trimmedText) {
+      blocks.push({
+        type: 'text',
+        text: trimmedText,
+      });
+    }
+
+    if (blocks.length === 0) {
+      return;
+    }
+
+    const currentForceDirector = forceDirector;
+    const prevText = text;
+    const prevAttachments = attachments;
+
+    // 乐观清空输入区并单轮复位「推进剧情」开关
+    setText('');
+    setForceDirector(false);
+    setAttachments([]);
+
+    const accepted = await onSubmit({
+      content: blocks,
+      forceDirector: currentForceDirector,
+    });
+
+    if (accepted) {
+      for (const att of prevAttachments) {
+        URL.revokeObjectURL(att.previewUrl);
+      }
+    } else {
+      // 提交被拦截或立即失败时恢复草稿与附件，避免用户输入丢失
+      setText(prevText);
+      setForceDirector(currentForceDirector);
+      setAttachments(prevAttachments);
+    }
+  }, [
+    attachments,
+    forceDirector,
+    hasUploadingAttachment,
+    isBusy,
+    isStreaming,
+    onSubmit,
+    readyAttachments,
+    text,
+  ]);
+
+  const handleAbortClick = useCallback(async () => {
+    if (isAborting) {
+      return;
+    }
+    setIsAborting(true);
+    try {
+      await onAbort();
+    } finally {
+      setIsAborting(false);
+    }
+  }, [isAborting, onAbort]);
+
+  // 键盘事件严格遵守手册 3.2 节与中文 IME 保护
+  const handleKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLTextAreaElement>) => {
+      if (e.key !== 'Enter') {
+        return;
+      }
+
+      // 严禁在中文/日文输入法选词组合期间误触发发送
+      if (
+        isComposingRef.current ||
+        e.nativeEvent.isComposing ||
+        e.keyCode === 229
+      ) {
+        return;
+      }
+
+      // 移动端或粗指针触控设备：回车固定换行，仅按钮发送
+      if (!isDesktopEnterSendEnv()) {
+        return;
+      }
+
+      // 桌面端：Shift+Enter 换行；纯 Enter 发送
+      if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) {
+        return;
+      }
+
+      e.preventDefault();
+      if (canSubmit) {
+        void handleSubmit();
+      }
+    },
+    [canSubmit, handleSubmit],
+  );
+
+  return (
+    <div
+      className={cn(
+        'w-full shrink-0 bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)]/95 to-transparent px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6',
+        className,
+      )}
+    >
+      <div className="mx-auto w-full max-w-[820px]">
+        <div
+          onDragEnter={handleDragEnter}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+          className={cn(
+            'relative rounded-3xl border bg-[var(--bg-surface)] shadow-[var(--shadow-composer)] transition-all',
+            isDragOver
+              ? 'border-dashed border-[var(--accent)] bg-[var(--accent-soft)]/25'
+              : 'border-[var(--border-subtle)] focus-within:border-[var(--accent)]/60',
+          )}
+        >
+          {/* 拖拽上传覆盖提示 */}
+          {isDragOver && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-3xl bg-[var(--bg-surface)]/85 backdrop-blur-xs">
+              <div className="inline-flex items-center gap-2 rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)]/50 px-4 py-2 text-sm font-medium text-[var(--accent)]">
+                <Upload className="h-4 w-4" />
+                <span>松开鼠标以上传图片</span>
+              </div>
+            </div>
+          )}
+
+          {/* 隐藏文件选择器 */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            onChange={handleFileInputChange}
+            className="hidden"
+            aria-label="选择图片附件"
+          />
+
+          {/* 图片附件预览区 */}
+          {attachments.length > 0 && (
+            <div className="flex flex-wrap gap-2.5 px-4 pt-3.5">
+              {attachments.map((att) => (
+                <div
+                  key={att.localId}
+                  className={cn(
+                    'group/att relative h-16 w-16 overflow-hidden rounded-2xl border bg-[var(--bg-surface-subtle)]',
+                    att.status === 'error'
+                      ? 'border-[var(--danger)]'
+                      : 'border-[var(--border-subtle)]',
+                  )}
+                >
+                  <img
+                    src={att.previewUrl}
+                    alt={att.fileName}
+                    className={cn(
+                      'h-full w-full object-cover',
+                      att.status !== 'ready' && 'opacity-65',
+                    )}
+                  />
+
+                  {att.status === 'uploading' && (
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/35 text-white">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    </div>
+                  )}
+
+                  {att.status === 'error' && (
+                    <button
+                      type="button"
+                      onClick={() => handleRetryAttachment(att)}
+                      title={att.error ? `${att.error}（点击重试）` : '上传失败，点击重试'}
+                      className="absolute inset-0 flex flex-col items-center justify-center gap-0.5 bg-black/55 px-1 text-[10px] font-medium text-white"
+                    >
+                      <AlertCircle className="h-3.5 w-3.5 text-[var(--danger)]" />
+                      <span>重试</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveAttachment(att.localId)}
+                    aria-label="移除图片"
+                    className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/65 text-white transition-opacity hover:bg-black/85"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* 多行自适应输入区 */}
+          <div className="px-4 pt-3.5 pb-1.5">
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+              onCompositionStart={() => {
+                isComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                isComposingRef.current = false;
+              }}
+              placeholder={
+                cardName ? `向 ${cardName} 发送消息…` : '输入消息内容…'
+              }
+              aria-label="消息输入框"
+              className="max-h-[180px] min-h-[24px] w-full resize-none bg-transparent text-[0.95rem] leading-6 text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/75 focus:outline-none"
+            />
+          </div>
+
+          {/* 底部控制栏（移动端紧凑不溢出） */}
+          <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+            {/* 左侧：添加图片附件按钮 */}
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isStreaming}
+                title="上传图片附件（也支持直接粘贴或拖拽）"
+                aria-label="添加图片附件"
+                className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Plus className="h-5 w-5" />
+              </button>
+            </div>
+
+            {/* 右侧：推进剧情单轮开关 + 快捷模型下拉胶囊 + 发送/中断按钮 */}
+            <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+              {/* 「推进剧情」单轮切换开关 */}
+              <button
+                type="button"
+                onClick={() => setForceDirector((prev) => !prev)}
+                disabled={isStreaming}
+                aria-pressed={forceDirector}
+                title="开启后本轮将强制唤醒幕后导演推进剧情（发送后自动复位）"
+                className={cn(
+                  'inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-45',
+                  forceDirector
+                    ? 'border-[var(--accent)]/45 bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span className="whitespace-nowrap">推进剧情</span>
+              </button>
+
+              {/* 快捷模型下拉胶囊 */}
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger asChild>
+                  <button
+                    type="button"
+                    disabled={switchModelMutation.isPending}
+                    title={
+                      isMainOverridden
+                        ? `当前角色已覆写主模型：${effectiveModelLabel}`
+                        : `当前跟随全局默认主模型：${effectiveModelLabel}`
+                    }
+                    className={cn(
+                      'inline-flex max-w-[140px] items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-colors sm:max-w-[210px]',
+                      isMainOverridden
+                        ? 'border-[var(--accent)]/35 bg-[var(--bg-surface-subtle)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {switchModelMutation.isPending ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                    ) : (
+                      <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                    )}
+                    <span className="truncate">{effectiveModelLabel}</span>
+                    {isMainOverridden && (
+                      <span
+                        aria-label="已单卡覆写"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
+                      />
+                    )}
+                    <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                  </button>
+                </DropdownMenu.Trigger>
+
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    align="end"
+                    side="top"
+                    sideOffset={8}
+                    className="z-50 max-h-[360px] w-[280px] overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-floating)] sm:w-[310px]"
+                  >
+                    <div className="px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                      切换当前角色主对话模型（main 槽位）
+                    </div>
+
+                    {/* 跟随全局默认 */}
+                    <DropdownMenu.Item
+                      onSelect={() => {
+                        if (isMainOverridden) {
+                          switchModelMutation.mutate(null);
+                        }
+                      }}
+                      className="flex cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <RotateCcw className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-[var(--text-primary)]">
+                            跟随全局默认
+                          </div>
+                          <div className="truncate text-[11px] text-[var(--text-secondary)]">
+                            当前：{globalModelLabel}
+                          </div>
+                        </div>
+                      </div>
+                      {!isMainOverridden && (
+                        <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                      )}
+                    </DropdownMenu.Item>
+
+                    <DropdownMenu.Separator className="my-1.5 h-px bg-[var(--border-subtle)]" />
+
+                    {groupedModels.length === 0 ? (
+                      <DropdownMenu.Item
+                        onSelect={() => openGlobalSettings('providers')}
+                        className="flex cursor-pointer items-center gap-2 rounded-xl px-2.5 py-2.5 text-xs text-[var(--accent)] outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                      >
+                        <Settings className="h-3.5 w-3.5 shrink-0" />
+                        <span>暂无可用模型，前往全局设置添加</span>
+                      </DropdownMenu.Item>
+                    ) : (
+                      groupedModels.map((group) => (
+                        <DropdownMenu.Group key={group.providerId}>
+                          <DropdownMenu.Label className="px-2.5 pb-1 pt-2 text-[10px] font-semibold tracking-wide text-[var(--text-secondary)] uppercase">
+                            {group.providerLabel}
+                          </DropdownMenu.Label>
+                          {group.models.map((model) => {
+                            const isSelectedOverride =
+                              isMainOverridden &&
+                              cardMainSlot?.model_id === model.id;
+                            return (
+                              <DropdownMenu.Item
+                                key={model.id}
+                                onSelect={() => {
+                                  if (!isSelectedOverride) {
+                                    switchModelMutation.mutate(model.id);
+                                  }
+                                }}
+                                className="flex cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate font-medium text-[var(--text-primary)]">
+                                    {model.model_name}
+                                  </div>
+                                  <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-[var(--text-secondary)]">
+                                    <span>
+                                      {formatTokenCount(model.context_window)} 上下文
+                                    </span>
+                                    {model.supports_vision && (
+                                      <span className="inline-flex items-center gap-0.5 rounded bg-[var(--bg-surface-subtle)] px-1 py-0.2">
+                                        <Eye className="h-2.5 w-2.5" />
+                                        视觉
+                                      </span>
+                                    )}
+                                    {model.supports_reasoning && (
+                                      <span className="rounded bg-[var(--bg-surface-subtle)] px-1 py-0.2">
+                                        推理
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                {isSelectedOverride && (
+                                  <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                                )}
+                              </DropdownMenu.Item>
+                            );
+                          })}
+                        </DropdownMenu.Group>
+                      ))
+                    )}
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
+
+              {/* 发送 / 中断按钮 */}
+              {isStreaming ? (
+                <button
+                  type="button"
+                  onClick={() => void handleAbortClick()}
+                  disabled={isAborting}
+                  title="停止当前生成"
+                  aria-label="停止生成"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--danger)] text-white transition-opacity hover:opacity-90 disabled:opacity-60 dark:text-[#131314]"
+                >
+                  {isAborting ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleSubmit()}
+                  disabled={!canSubmit}
+                  title="发送消息"
+                  aria-label="发送消息"
+                  className={cn(
+                    'flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-all',
+                    canSubmit
+                      ? 'bg-[var(--accent)] text-white hover:opacity-92 dark:text-[#131314]'
+                      : 'cursor-not-allowed bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]/55',
+                  )}
+                >
+                  <ArrowUp className="h-4.5 w-4.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

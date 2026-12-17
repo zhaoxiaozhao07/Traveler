@@ -169,23 +169,29 @@ class AnthropicMessagesDriver(BaseDriver):
         effective_tool_choice = options.tool_choice
 
         if options.json_schema is not None:
-            schema_name, schema_body, _strict = normalize_json_schema_spec(
-                options.json_schema,
-                default_name=options.json_schema_name,
-            )
-            if compat.supports_native_json_schema:
-                native_json_schema = schema_body
-            else:
-                structured_tool_name = schema_name
-                structured_tool = ToolDef(
-                    name=schema_name,
-                    description="Submit the final structured JSON response matching the required schema.",
-                    parameters=schema_body,
-                    strict=True,
+            json_mode = options.json_output_mode_override or model.json_output_mode
+            if json_mode != "prompt":
+                schema_name, schema_body, _strict = normalize_json_schema_spec(
+                    options.json_schema,
+                    default_name=options.json_schema_name,
                 )
-                # 避免工具名重复
-                tools_to_send = [t for t in tools_to_send if t.name != schema_name] + [structured_tool]
-                effective_tool_choice = {"type": "tool", "name": schema_name}
+                use_native = (
+                    json_mode == "json_schema"
+                    or (json_mode == "auto" and compat.supports_native_json_schema)
+                )
+                if use_native:
+                    native_json_schema = schema_body
+                else:
+                    structured_tool_name = schema_name
+                    structured_tool = ToolDef(
+                        name=schema_name,
+                        description="Submit the final structured JSON response matching the required schema.",
+                        parameters=schema_body,
+                        strict=True,
+                    )
+                    # 避免工具名重复
+                    tools_to_send = [t for t in tools_to_send if t.name != schema_name] + [structured_tool]
+                    effective_tool_choice = {"type": "tool", "name": schema_name}
 
         thinking_level = self.resolve_thinking_level(model, options)
         # Anthropic 协议禁止强制 tool_choice 与 thinking 同时开启

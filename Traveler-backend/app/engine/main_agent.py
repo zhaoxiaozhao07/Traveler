@@ -294,10 +294,73 @@ class MainAgentExecutor:
         tool_call: ToolCallBlock,
         mcp_map: dict[str, MCPExposedTool],
     ) -> tuple[ToolResultMessage, dict[str, Any], dict[str, Any] | None]:
-        """执行单个 MainAgent 工具调用，严格经 AgentRole.MAIN 路径监狱与生图异步拦截。
+        """执行单个 MainAgent 工具调用，并在执行前后广播 tool_start / tool_end 瞬态事件。
 
         返回：(ToolResultMessage, trace_entry, 可选 media_ref_dict)。
         """
+        await self.ws_manager.broadcast_transient(
+            "tool_start",
+            {
+                "turn_id": turn_id,
+                "tool_call_id": tool_call.id,
+                "tool_name": tool_call.name,
+                "arguments": tool_call.arguments,
+            },
+            card_id=card.id,
+        )
+        try:
+            tool_result, trace_entry, media_ref = await self._execute_tool_inner(
+                card=card,
+                vfs=vfs,
+                turn_id=turn_id,
+                tool_call=tool_call,
+                mcp_map=mcp_map,
+            )
+        except AbortError as exc:
+            await self.ws_manager.broadcast_transient(
+                "tool_end",
+                {
+                    "turn_id": turn_id,
+                    "tool_call_id": tool_call.id,
+                    "tool_name": tool_call.name,
+                    "arguments": tool_call.arguments,
+                    "is_error": True,
+                    "result_preview": str(exc) or "工具执行已被中断",
+                    "is_image_tool": False,
+                    "media_id": None,
+                    "media_status": None,
+                },
+                card_id=card.id,
+            )
+            raise
+
+        await self.ws_manager.broadcast_transient(
+            "tool_end",
+            {
+                "turn_id": turn_id,
+                "tool_call_id": tool_call.id,
+                "tool_name": tool_call.name,
+                "arguments": tool_call.arguments,
+                "is_error": bool(trace_entry.get("is_error", tool_result.is_error)),
+                "result_preview": str(trace_entry.get("result_preview", "")),
+                "is_image_tool": bool(trace_entry.get("is_image_tool", False)),
+                "media_id": trace_entry.get("media_id"),
+                "media_status": trace_entry.get("media_status"),
+            },
+            card_id=card.id,
+        )
+        return tool_result, trace_entry, media_ref
+
+    async def _execute_tool_inner(
+        self,
+        *,
+        card: CardRecord,
+        vfs: CardVFS,
+        turn_id: str,
+        tool_call: ToolCallBlock,
+        mcp_map: dict[str, MCPExposedTool],
+    ) -> tuple[ToolResultMessage, dict[str, Any], dict[str, Any] | None]:
+        """执行单个 MainAgent 工具核心逻辑，严格经 AgentRole.MAIN 路径监狱与生图异步拦截。"""
         name = tool_call.name
         args = tool_call.arguments
 

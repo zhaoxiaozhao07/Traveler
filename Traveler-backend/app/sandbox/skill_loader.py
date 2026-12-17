@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import unicodedata
 from collections.abc import Sequence
@@ -511,7 +512,7 @@ def discover_skills(
             continue
 
         is_shared = False
-        if global_root is not None and _is_link_or_junction(child):
+        if global_root is not None:
             try:
                 if _is_within(child.resolve(strict=True), global_root):
                     is_shared = True
@@ -662,3 +663,195 @@ def resolve_l3_script(skill: SkillMeta, script_rel_path: str) -> Path:
         raise IsADirectoryError(f"目标路径不是可执行脚本文件: {script_rel_path}")
 
     return resolved_script
+
+
+_IMPORT_IGNORED_SEGMENTS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        "node_modules",
+        "__MACOSX",
+        ".DS_Store",
+        "Thumbs.db",
+        "desktop.ini",
+    }
+)
+_SAFE_SKILL_DIR_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _normalize_import_rel_parts(raw_path: str) -> tuple[str, ...] | None:
+    """规范化上传文件的相对路径并阻断路径穿越；若属于系统忽略文件则返回 None。"""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise SkillPathViolationError("上传文件路径不能为空")
+    if _FORBIDDEN_PATH_CHAR_RE.search(raw_path):
+        raise SkillPathViolationError(f"上传文件路径包含非法控制字符: {raw_path!r}")
+
+    normalized = raw_path.strip().replace("\\", "/")
+    if normalized.startswith("/") or PureWindowsPath(raw_path.strip()).drive:
+        raise SkillPathViolationError(f"上传文件路径禁止包含绝对路径或盘符: {raw_path!r}")
+
+    parts: list[str] = []
+    for seg in normalized.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            raise SkillPathViolationError(f"上传文件路径禁止包含 '..' 目录穿越: {raw_path!r}")
+        if ":" in seg:
+            raise SkillPathViolationError(f"上传文件路径包含非法字符 ':': {raw_path!r}")
+        if seg in _IMPORT_IGNORED_SEGMENTS:
+            return None
+        parts.append(seg)
+
+    if not parts:
+        return None
+    return tuple(parts)
+
+
+def import_skill_files(
+    *,
+    target_skills_roots: Sequence[Path],
+    uploaded_files: Sequence[tuple[str, bytes]],
+    overwrite: bool = False,
+) -> list[dict[str, Any]]:
+    """将递归上传的 Skill 文件夹（单 Skill 或含多个子 Skill 的目录）安全落盘至一个或多个 Skills 根目录。
+
+    支持：
+    - 选中单个 Skill 文件夹（含 SKILL.md 与任意层级子文件夹如 scripts/、references/、assets/）；
+    - 选中包含多个 Skill 子目录的汇总文件夹，自动按 SKILL.md 根目录拆包并完整保留各 Skill 子目录树。
+    """
+    if not target_skills_roots:
+        raise ValueError("未指定目标 Skills 目录")
+    if not uploaded_files:
+        raise ValueError("上传文件列表不能为空")
+
+    cleaned_entries: list[tuple[tuple[str, ...], bytes]] = []
+    for rel_path, content in uploaded_files:
+        parts = _normalize_import_rel_parts(rel_path)
+        if parts is None:
+            continue
+        cleaned_entries.append((parts, content))
+
+    if not cleaned_entries:
+        raise ValueError("所选文件夹中没有可导入的有效文件")
+
+    # 定位全部 SKILL.md 所在父目录作为候选 Skill 根前缀（按层级由浅到深，去除嵌套子 SKILL.md）
+    candidate_roots: list[tuple[str, ...]] = []
+    for parts, _ in cleaned_entries:
+        if parts[-1].lower() == "skill.md":
+            candidate_roots.append(parts[:-1])
+
+    if not candidate_roots:
+        raise ValueError(
+            "所选文件夹中未找到 SKILL.md，请选择合法的 Skill 文件夹（或包含多个 Skill 子文件夹的目录）"
+        )
+
+    # 去重并过滤嵌套在另一 Skill 内部的次级 SKILL.md
+    unique_roots = sorted(set(candidate_roots), key=lambda p: (len(p), p))
+    skill_roots: list[tuple[str, ...]] = []
+    for root in unique_roots:
+        if any(len(existing) < len(root) and root[: len(existing)] == existing for existing in skill_roots):
+            continue
+        skill_roots.append(root)
+
+    # 按根前缀归组每个 Skill 的全部文件（保留全部任意深度子文件夹）
+    grouped_bundles: list[tuple[str, list[tuple[tuple[str, ...], bytes]]]] = []
+    seen_dir_names: set[str] = set()
+
+    for root_prefix in skill_roots:
+        bundle_files: list[tuple[tuple[str, ...], bytes]] = []
+        skill_md_bytes: bytes | None = None
+        for parts, data in cleaned_entries:
+            if len(parts) > len(root_prefix) and parts[: len(root_prefix)] == root_prefix:
+                inner_parts = parts[len(root_prefix) :]
+                # 统一规范根部 SKILL.md 文件名大小写
+                if len(inner_parts) == 1 and inner_parts[0].lower() == "skill.md":
+                    inner_parts = ("SKILL.md",)
+                    skill_md_bytes = data
+                bundle_files.append((inner_parts, data))
+
+        if not bundle_files:
+            continue
+
+        # 确定落盘目录名：优先使用选中文件夹原名；散文件无外层目录时从 SKILL.md Frontmatter name 提取
+        dir_name = root_prefix[-1] if root_prefix else ""
+        if not dir_name and skill_md_bytes is not None:
+            try:
+                frontmatter, _ = parse_frontmatter(skill_md_bytes.decode("utf-8", errors="replace"))
+                dir_name = str(frontmatter.get("name") or "").strip()
+            except Exception:
+                dir_name = ""
+
+        if not dir_name or not _SAFE_SKILL_DIR_NAME_RE.match(dir_name):
+            raise ValueError(
+                f"技能文件夹名称不合法: {dir_name!r}（仅允许字母/数字开头，包含字母、数字、连字符、下划线或点，且不超过 64 字符）"
+            )
+        if dir_name in seen_dir_names:
+            raise ValueError(f"上传文件夹中存在同名技能目录冲突: {dir_name}")
+        seen_dir_names.add(dir_name)
+        grouped_bundles.append((dir_name, bundle_files))
+
+    if not grouped_bundles:
+        raise ValueError("未能从所选文件夹中解析出可导入的 Skill 包")
+
+    # 预检所有目标根目录是否存在同名冲突（全部检查通过后再统一落盘，保证原子性）
+    resolved_roots = [r.resolve() for r in target_skills_roots]
+    if not overwrite:
+        for root_dir in resolved_roots:
+            for dir_name, _ in grouped_bundles:
+                dest_dir = root_dir / dir_name
+                if dest_dir.exists() or _is_link_or_junction(dest_dir):
+                    raise FileExistsError(
+                        f"目标位置已存在同名技能「{dir_name}」，如需替换请勾选“覆盖同名技能”后重试"
+                    )
+
+    # 落盘写入全部文件与子文件夹
+    imported_summary: list[dict[str, Any]] = []
+    first_root = resolved_roots[0]
+
+    for root_dir in resolved_roots:
+        root_dir.mkdir(parents=True, exist_ok=True)
+        for dir_name, bundle_files in grouped_bundles:
+            dest_dir = (root_dir / dir_name).resolve(strict=False)
+            if not _is_within(dest_dir, root_dir):
+                raise SkillPathViolationError(f"目标技能路径越界: {dir_name}")
+
+            if _is_link_or_junction(dest_dir):
+                _remove_link_or_junction(dest_dir)
+            elif dest_dir.exists():
+                shutil.rmtree(dest_dir)
+
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            subdirs: set[str] = set()
+            for inner_parts, data in bundle_files:
+                file_path = dest_dir.joinpath(*inner_parts)
+                resolved_file = file_path.resolve(strict=False)
+                if not _is_within(resolved_file, dest_dir):
+                    raise SkillPathViolationError(f"文件路径越出技能目录: {'/'.join(inner_parts)}")
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+                if len(inner_parts) > 1:
+                    subdirs.add("/".join(inner_parts[:-1]))
+                file_path.write_bytes(data)
+
+            # 仅以首个目标目录记录一次汇总（避免 agent='both' 时前端重复计数同一技能名）
+            if root_dir == first_root:
+                issues = validate_skill_dir(dest_dir)
+                parsed_name = dir_name
+                try:
+                    skill_md = dest_dir / "SKILL.md"
+                    if skill_md.is_file():
+                        fm, _ = parse_frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(fm.get("name"), str) and fm["name"].strip():
+                            parsed_name = fm["name"].strip()
+                except Exception:
+                    pass
+                imported_summary.append(
+                    {
+                        "name": parsed_name,
+                        "dir_name": dir_name,
+                        "file_count": len(bundle_files),
+                        "subdirs": sorted(subdirs),
+                        "issues": [{"level": i.level, "message": i.message} for i in issues],
+                    }
+                )
+
+    return imported_summary

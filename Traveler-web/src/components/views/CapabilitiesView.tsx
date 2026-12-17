@@ -1,0 +1,1931 @@
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import * as Switch from '@radix-ui/react-switch';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Blocks,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Edit3,
+  FolderInput,
+  FolderOpen,
+  Globe,
+  Image as ImageIcon,
+  Info,
+  KeyRound,
+  Loader2,
+  Plug,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  Save,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  Trash2,
+  Upload,
+  Wrench,
+  X,
+} from 'lucide-react';
+import {
+  deleteMcpServer,
+  importSkillsFolder,
+  listMcpServers,
+  listSkills,
+  queryKeys,
+  reconnectMcpServer,
+  refreshSkills,
+  reloadMcpServers,
+  upsertMcpServer,
+  type SkillUploadItem,
+} from '@/api/endpoints';
+import type {
+  CardRecord,
+  MCPServerConfigPayload,
+  MCPServerRecord,
+  MCPServerStatus,
+  SkillIssue,
+} from '@/api/types';
+import { ConfirmDialog } from '@/components/common/ConfirmDialog';
+import { toast } from '@/components/common/Toast';
+import { cn, safeJsonStringify } from '@/lib/utils';
+
+export interface CapabilitiesViewProps {
+  cards: CardRecord[];
+}
+
+type CapabilitiesTab = 'skills' | 'mcp';
+type SkillScopeMode = 'global' | 'card';
+
+const MCP_STATUS_META: Record<
+  MCPServerStatus,
+  { label: string; dotClass: string; badgeClass: string }
+> = {
+  connected: {
+    label: '已连接',
+    dotClass: 'bg-[var(--success)]',
+    badgeClass: 'bg-[var(--success-bg)] text-[var(--success)]',
+  },
+  connecting: {
+    label: '连接中',
+    dotClass: 'bg-[var(--accent)] animate-pulse',
+    badgeClass: 'bg-[var(--accent-soft)] text-[var(--accent)]',
+  },
+  degraded: {
+    label: '降级运行',
+    dotClass: 'bg-[var(--warning)]',
+    badgeClass: 'bg-[var(--warning-bg)] text-[var(--warning)]',
+  },
+  failed: {
+    label: '连接失败',
+    dotClass: 'bg-[var(--danger)]',
+    badgeClass: 'bg-[var(--danger-bg)] text-[var(--danger)]',
+  },
+  stopped: {
+    label: '已停止',
+    dotClass: 'bg-[var(--text-secondary)]/60',
+    badgeClass: 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]',
+  },
+};
+
+const EXPOSE_ROLE_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: 'main', label: '演员（main）' },
+  { id: 'back', label: '导演（back）' },
+  { id: 'media_worker', label: '生图（media_worker）' },
+];
+
+function formatExposeRole(role: string): string {
+  if (role === 'main') {
+    return '演员（main）';
+  }
+  if (role === 'back') {
+    return '导演（back）';
+  }
+  if (role === 'media_worker') {
+    return '生图（media_worker）';
+  }
+  return role;
+}
+
+function getIssueStyle(level: SkillIssue['level']) {
+  if (level === 'error') {
+    return {
+      icon: AlertCircle,
+      boxClass:
+        'border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/55 text-[var(--danger)]',
+      label: '错误',
+    };
+  }
+  if (level === 'warning') {
+    return {
+      icon: AlertTriangle,
+      boxClass:
+        'border-[color-mix(in_srgb,var(--warning)_35%,var(--border-subtle))] bg-[var(--warning-bg)]/60 text-[var(--warning)]',
+      label: '警告',
+    };
+  }
+  return {
+    icon: Info,
+    boxClass:
+      'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]',
+    label: '提示',
+  };
+}
+
+function parseStringRecordJson(
+  raw: string,
+): { ok: true; value: Record<string, string> } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: {} };
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        ok: false,
+        error: '必须为 JSON 对象（例如 {"Authorization": "Bearer ..."}）',
+      };
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (k.trim()) {
+        out[k.trim()] = v === null || v === undefined ? '' : String(v);
+      }
+    }
+    return { ok: true, value: out };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `JSON 格式错误：${err instanceof Error ? err.message : '请检查语法'}`,
+    };
+  }
+}
+
+// =============================================================================
+// 区域 1：Skills 技能中心（支持全量刷新同步软链接 + 文件夹递归导入）
+// =============================================================================
+
+interface FileSystemEntryLike {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  file?: (cb: (f: File) => void, err?: (e: unknown) => void) => void;
+  createReader?: () => {
+    readEntries: (
+      cb: (entries: FileSystemEntryLike[]) => void,
+      err?: (e: unknown) => void,
+    ) => void;
+  };
+}
+
+async function readAllDirectoryEntries(
+  dirEntry: FileSystemEntryLike,
+): Promise<FileSystemEntryLike[]> {
+  if (!dirEntry.createReader) {
+    return [];
+  }
+  const reader = dirEntry.createReader();
+  const all: FileSystemEntryLike[] = [];
+  while (true) {
+    const batch = await new Promise<FileSystemEntryLike[]>((resolve, reject) => {
+      reader.readEntries(resolve, reject);
+    });
+    if (!batch || batch.length === 0) {
+      break;
+    }
+    all.push(...batch);
+  }
+  return all;
+}
+
+async function collectEntriesRecursive(
+  entry: FileSystemEntryLike,
+  prefix = '',
+): Promise<SkillUploadItem[]> {
+  const currentPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+  if (entry.isFile && entry.file) {
+    const file = await new Promise<File>((resolve, reject) => {
+      entry.file?.(resolve, reject);
+    });
+    return [{ file, relativePath: currentPath }];
+  }
+  if (entry.isDirectory) {
+    const children = await readAllDirectoryEntries(entry);
+    const out: SkillUploadItem[] = [];
+    for (const child of children) {
+      const sub = await collectEntriesRecursive(child, currentPath);
+      out.push(...sub);
+    }
+    return out;
+  }
+  return [];
+}
+
+function summarizeSelectedSkills(items: SkillUploadItem[]): {
+  skillRoots: string[];
+  subdirs: string[];
+  hasSkillMd: boolean;
+} {
+  const roots = new Set<string>();
+  const subdirs = new Set<string>();
+  let hasSkillMd = false;
+  for (const item of items) {
+    const norm = item.relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const parts = norm.split('/').filter(Boolean);
+    if (parts.length === 0) {
+      continue;
+    }
+    if (parts[parts.length - 1].toLowerCase() === 'skill.md') {
+      hasSkillMd = true;
+      roots.add(parts.length >= 2 ? parts[parts.length - 2] : '(当前目录)');
+    }
+    if (parts.length > 2) {
+      subdirs.add(parts.slice(1, -1).join('/'));
+    }
+  }
+  return {
+    skillRoots: Array.from(roots).sort(),
+    subdirs: Array.from(subdirs).sort(),
+    hasSkillMd,
+  };
+}
+
+function SkillsSection({ cards }: { cards: CardRecord[] }) {
+  const queryClient = useQueryClient();
+  const [scopeMode, setScopeMode] = useState<SkillScopeMode>('global');
+  const [selectedCardId, setSelectedCardId] = useState<string>(
+    () => cards[0]?.id ?? '',
+  );
+  const [agentScope, setAgentScope] = useState<'main' | 'back'>('main');
+
+  // 文件夹导入面板状态
+  const [importOpen, setImportOpen] = useState(false);
+  const [importScope, setImportScope] = useState<SkillScopeMode>('global');
+  const [importCardId, setImportCardId] = useState<string>(
+    () => cards[0]?.id ?? '',
+  );
+  const [importAgent, setImportAgent] = useState<'main' | 'back' | 'both'>('main');
+  const [importOverwrite, setImportOverwrite] = useState(false);
+  const [selectedUploadItems, setSelectedUploadItems] = useState<SkillUploadItem[]>(
+    [],
+  );
+  const [isDraggingFolder, setIsDraggingFolder] = useState(false);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+
+  // 保证角色卡列表异步加载后有默认选中项
+  useEffect(() => {
+    if (!selectedCardId && cards.length > 0) {
+      setSelectedCardId(cards[0].id);
+    }
+    if (!importCardId && cards.length > 0) {
+      setImportCardId(cards[0].id);
+    }
+  }, [cards, selectedCardId, importCardId]);
+
+  const queryParams = useMemo(() => {
+    if (scopeMode === 'global') {
+      return undefined;
+    }
+    return {
+      card_id: selectedCardId || undefined,
+      agent: agentScope,
+    };
+  }, [scopeMode, selectedCardId, agentScope]);
+
+  const {
+    data: skills = [],
+    isLoading,
+    isFetching,
+    error,
+  } = useQuery({
+    queryKey: queryKeys.skills(queryParams),
+    queryFn: () => listSkills(queryParams),
+    enabled: scopeMode === 'global' || Boolean(selectedCardId),
+    staleTime: 20_000,
+  });
+
+  const refreshMutation = useMutation({
+    mutationFn: () => refreshSkills(queryParams),
+    onSuccess: (res) => {
+      queryClient.setQueryData(queryKeys.skills(queryParams), res.skills);
+      void queryClient.invalidateQueries({ queryKey: ['skills'] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(
+        `已刷新 Skills（同步 ${res.synced_cards} 张角色卡，共发现 ${res.count} 个技能）`,
+      );
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '刷新 Skills 失败');
+    },
+  });
+
+  const importMutation = useMutation({
+    mutationFn: () =>
+      importSkillsFolder({
+        target_scope: importScope,
+        card_id: importScope === 'card' ? importCardId : undefined,
+        agent: importScope === 'card' ? importAgent : undefined,
+        overwrite: importOverwrite,
+        items: selectedUploadItems,
+      }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ['skills'] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      // 自动切到刚导入的目标作用域便于立刻查看
+      if (res.target_scope === 'global') {
+        setScopeMode('global');
+      } else if (res.card_id) {
+        setScopeMode('card');
+        setSelectedCardId(res.card_id);
+        setAgentScope(res.agent === 'back' ? 'back' : 'main');
+      }
+      const names = res.imported_skills.map((s) => s.name).join('、');
+      toast.success(
+        `成功导入 ${res.imported_count} 个技能（${names}，共 ${res.total_files} 个文件）`,
+      );
+      setSelectedUploadItems([]);
+      setImportOpen(false);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '导入 Skill 文件夹失败');
+    },
+  });
+
+  const uploadPreview = useMemo(
+    () => summarizeSelectedSkills(selectedUploadItems),
+    [selectedUploadItems],
+  );
+
+  const handleFolderInputChange = (files: FileList | null) => {
+    if (!files || files.length === 0) {
+      return;
+    }
+    const items: SkillUploadItem[] = [];
+    for (const file of Array.from(files)) {
+      const rel =
+        (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+        file.name;
+      items.push({ file, relativePath: rel });
+    }
+    setSelectedUploadItems(items);
+  };
+
+  const handleFolderDrop = async (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingFolder(false);
+    const dtItems = Array.from(e.dataTransfer.items ?? []);
+    const collected: SkillUploadItem[] = [];
+
+    for (const dtItem of dtItems) {
+      const getEntry = (
+        dtItem as DataTransferItem & {
+          webkitGetAsEntry?: () => FileSystemEntryLike | null;
+        }
+      ).webkitGetAsEntry;
+      if (typeof getEntry === 'function') {
+        const entry = getEntry.call(dtItem);
+        if (entry) {
+          const sub = await collectEntriesRecursive(entry);
+          collected.push(...sub);
+          continue;
+        }
+      }
+      const f = dtItem.getAsFile();
+      if (f) {
+        collected.push({ file: f, relativePath: f.name });
+      }
+    }
+
+    if (collected.length > 0) {
+      setSelectedUploadItems(collected);
+    } else {
+      toast.warning('未能读取拖入的文件夹内容，请改用“选择文件夹”按钮');
+    }
+  };
+
+  const isBusy =
+    isFetching || refreshMutation.isPending || importMutation.isPending;
+
+  return (
+    <div className="space-y-4">
+      {/* 作用域切换与刷新控制栏 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-3.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+            <button
+              type="button"
+              onClick={() => setScopeMode('global')}
+              className={cn(
+                'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
+                scopeMode === 'global'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              全局共享 Skills
+            </button>
+            <button
+              type="button"
+              disabled={cards.length === 0}
+              onClick={() => setScopeMode('card')}
+              className={cn(
+                'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-45',
+                scopeMode === 'card'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              角色卡工作区 Skills
+            </button>
+          </div>
+
+          {scopeMode === 'card' && cards.length > 0 && (
+            <>
+              <select
+                aria-label="选择角色卡"
+                value={selectedCardId}
+                onChange={(e) => setSelectedCardId(e.target.value)}
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              >
+                {cards.map((card) => (
+                  <option key={card.id} value={card.id}>
+                    {card.name}
+                  </option>
+                ))}
+              </select>
+
+              <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setAgentScope('main')}
+                  className={cn(
+                    'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+                    agentScope === 'main'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  演员工作区（main）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAgentScope('back')}
+                  className={cn(
+                    'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+                    agentScope === 'back'
+                      ? 'bg-[var(--director-warn-bg)] text-[var(--director-warn)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  导演工作区（back）
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              if (!importOpen) {
+                setImportScope(scopeMode);
+                if (selectedCardId) {
+                  setImportCardId(selectedCardId);
+                }
+                setImportAgent(agentScope);
+              }
+              setImportOpen((v) => !v);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+          >
+            <FolderInput className="h-3.5 w-3.5 text-[var(--accent)]" />
+            导入 Skill 文件夹
+          </button>
+
+          <button
+            type="button"
+            onClick={() => refreshMutation.mutate()}
+            disabled={isBusy}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-92 disabled:opacity-50 dark:text-[#131314]"
+          >
+            <RefreshCw className={cn('h-3.5 w-3.5', isBusy && 'animate-spin')} />
+            刷新 Skills
+          </button>
+        </div>
+      </div>
+
+      {/* Skill 文件夹递归导入面板 */}
+      {importOpen && (
+        <div className="rounded-2xl border border-[color-mix(in_srgb,var(--accent)_35%,var(--border-subtle))] bg-[var(--bg-card)] p-4 sm:p-5">
+          <div className="mb-3.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <FolderInput className="h-4 w-4 text-[var(--accent)]" />
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  导入本地 Skill 文件夹
+                </h3>
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  选中单个 Skill 文件夹或包含多个 Skill 的汇总目录，自动递归保留全部子文件夹（如 scripts/、references/、assets/）
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setImportOpen(false)}
+              aria-label="关闭导入面板"
+              className="rounded-lg p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {/* 导入目标作用域 */}
+            <div className="sm:col-span-2">
+              <div className="mb-1.5 text-xs font-medium text-[var(--text-secondary)]">
+                导入目标位置
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setImportScope('global')}
+                    className={cn(
+                      'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
+                      importScope === 'global'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    全局共享（所有角色卡可用）
+                  </button>
+                  <button
+                    type="button"
+                    disabled={cards.length === 0}
+                    onClick={() => setImportScope('card')}
+                    className={cn(
+                      'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-45',
+                      importScope === 'card'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    角色卡专属
+                  </button>
+                </div>
+
+                {importScope === 'card' && cards.length > 0 && (
+                  <>
+                    <select
+                      aria-label="选择目标角色卡"
+                      value={importCardId}
+                      onChange={(e) => setImportCardId(e.target.value)}
+                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    >
+                      {cards.map((card) => (
+                        <option key={card.id} value={card.id}>
+                          {card.name}
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
+                      aria-label="选择目标工作区"
+                      value={importAgent}
+                      onChange={(e) =>
+                        setImportAgent(e.target.value as 'main' | 'back' | 'both')
+                      }
+                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    >
+                      <option value="main">演员工作区（main）</option>
+                      <option value="back">导演工作区（back）</option>
+                      <option value="both">演员与导演双侧同时导入</option>
+                    </select>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* 拖拽 / 选择文件夹区 */}
+            <div className="sm:col-span-2">
+              <input
+                ref={folderInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                onChange={(e) => {
+                  handleFolderInputChange(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDraggingFolder(true);
+                }}
+                onDragLeave={() => setIsDraggingFolder(false)}
+                onDrop={(e) => void handleFolderDrop(e)}
+                className={cn(
+                  'flex flex-col items-center justify-center rounded-2xl border border-dashed px-4 py-6 text-center transition-colors',
+                  isDraggingFolder
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)]/35'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]',
+                )}
+              >
+                <FolderOpen className="h-7 w-7 text-[var(--accent)]" />
+                <div className="mt-2 text-xs font-medium text-[var(--text-primary)]">
+                  将 Skill 文件夹拖拽至此，或点击下方按钮选择文件夹
+                </div>
+                <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                  支持导入整个文件夹及任意深度子目录，自动过滤 .git / __pycache__ / node_modules
+                </p>
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => folderInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    选择文件夹
+                  </button>
+                  {selectedUploadItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedUploadItems([])}
+                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--danger)]"
+                    >
+                      清空已选
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* 选中预览摘要 */}
+            {selectedUploadItems.length > 0 && (
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-xs sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-[var(--text-primary)]">
+                    已扫描 {selectedUploadItems.length} 个文件
+                    {uploadPreview.skillRoots.length > 0
+                      ? ` · 识别到 ${uploadPreview.skillRoots.length} 个技能：${uploadPreview.skillRoots.join('、')}`
+                      : ''}
+                  </span>
+                  {uploadPreview.hasSkillMd ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--success-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--success)]">
+                      <CheckCircle2 className="h-3 w-3" />
+                      已检测到 SKILL.md
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--danger-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--danger)]">
+                      <AlertCircle className="h-3 w-3" />
+                      未检测到 SKILL.md
+                    </span>
+                  )}
+                </div>
+                {uploadPreview.subdirs.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+                    <span>包含子目录：</span>
+                    {uploadPreview.subdirs.slice(0, 8).map((sd) => (
+                      <span
+                        key={sd}
+                        className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px]"
+                      >
+                        {sd}/
+                      </span>
+                    ))}
+                    {uploadPreview.subdirs.length > 8 && (
+                      <span>等 {uploadPreview.subdirs.length} 个目录</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 覆盖选项与提交按钮 */}
+            <div className="flex flex-wrap items-center justify-between gap-3 sm:col-span-2">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={importOverwrite}
+                  onChange={(e) => setImportOverwrite(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
+                />
+                <span>覆盖已存在的同名技能</span>
+              </label>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setImportOpen(false)}
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    importMutation.isPending ||
+                    selectedUploadItems.length === 0 ||
+                    !uploadPreview.hasSkillMd ||
+                    (importScope === 'card' && !importCardId)
+                  }
+                  onClick={() => importMutation.mutate()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-92 disabled:opacity-50 dark:text-[#131314]"
+                >
+                  {importMutation.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="h-3.5 w-3.5" />
+                  )}
+                  确认导入
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Skill 卡片列表 */}
+      {error ? (
+        <div className="rounded-2xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/50 p-4 text-xs text-[var(--danger)]">
+          获取技能列表失败：{error instanceof Error ? error.message : '未知错误'}
+        </div>
+      ) : isLoading ? (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {[1, 2, 3, 4].map((i) => (
+            <div
+              key={i}
+              className="h-44 animate-pulse rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]"
+            />
+          ))}
+        </div>
+      ) : skills.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/40 px-6 py-14 text-center">
+          <Sparkles className="h-7 w-7 text-[var(--text-secondary)]/65" />
+          <div className="mt-2.5 text-sm font-semibold text-[var(--text-primary)]">
+            当前作用域暂无已发现的 Skill
+          </div>
+          <p className="mt-1 max-w-md text-xs leading-relaxed text-[var(--text-secondary)]">
+            将包含合法 <code className="font-mono">SKILL.md</code> 的技能目录放入全局{' '}
+            <code className="font-mono">MainWorkSpace/Skills/</code> 或角色工作区{' '}
+            <code className="font-mono">Skills/</code> 子目录后，点击右上角「刷新 Skills」同步生效。
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {skills.map((skill) => {
+            const extraMetaEntries = Object.entries(skill.metadata ?? {});
+            const hasErrors = skill.issues.some((i) => i.level === 'error');
+            const hasWarnings = skill.issues.some((i) => i.level === 'warning');
+
+            return (
+              <article
+                key={`${skill.name}-${skill.is_shared ? 'shared' : 'local'}`}
+                className="flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4"
+              >
+                {/* 头部名称与徽标 */}
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-sm font-semibold text-[var(--text-primary)]">
+                        {skill.name}
+                      </span>
+                      <span
+                        className={cn(
+                          'rounded-full px-2 py-0.5 text-[10px] font-medium',
+                          skill.is_shared
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'bg-[var(--success-bg)] text-[var(--success)]',
+                        )}
+                      >
+                        {skill.is_shared ? '全局共享' : '角色专属'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {skill.issues.length === 0 ? (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--success-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--success)]">
+                      <CheckCircle2 className="h-3 w-3" />
+                      校验通过
+                    </span>
+                  ) : (
+                    <span
+                      className={cn(
+                        'inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium',
+                        hasErrors
+                          ? 'bg-[var(--danger-bg)] text-[var(--danger)]'
+                          : hasWarnings
+                            ? 'bg-[var(--warning-bg)] text-[var(--warning)]'
+                            : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]',
+                      )}
+                    >
+                      <AlertTriangle className="h-3 w-3" />
+                      {skill.issues.length} 项提示
+                    </span>
+                  )}
+                </div>
+
+                {/* L1 描述 */}
+                <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+                  {skill.description || '未提供技能描述'}
+                </p>
+
+                {/* L1 结构化元数据 */}
+                <div className="mt-3 space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-[11px]">
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    <div>
+                      <span className="text-[var(--text-secondary)]">许可证：</span>
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {skill.license || '-'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[var(--text-secondary)]">兼容性：</span>
+                      <span className="text-[var(--text-primary)]">
+                        {skill.compatibility || '-'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {skill.allowed_tools && (
+                    <div className="flex items-start gap-1.5 border-t border-[var(--border-subtle)]/60 pt-2">
+                      <Wrench className="mt-0.5 h-3 w-3 shrink-0 text-[var(--accent)]" />
+                      <div className="min-w-0 flex-1">
+                        <span className="text-[var(--text-secondary)]">
+                          允许工具：
+                        </span>
+                        <span className="break-all font-mono text-[var(--text-primary)]">
+                          {skill.allowed_tools}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {skill.allowed_env.length > 0 && (
+                    <div className="flex items-start gap-1.5 border-t border-[var(--border-subtle)]/60 pt-2">
+                      <KeyRound className="mt-0.5 h-3 w-3 shrink-0 text-[var(--accent)]" />
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-[var(--text-secondary)]">
+                          环境变量白名单：
+                        </span>
+                        {skill.allowed_env.map((envKey) => (
+                          <span
+                            key={envKey}
+                            className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-primary)]"
+                          >
+                            {envKey}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {extraMetaEntries.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 border-t border-[var(--border-subtle)]/60 pt-2">
+                      {extraMetaEntries.map(([k, v]) => (
+                        <span
+                          key={k}
+                          className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
+                        >
+                          {k}: {v}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* 校验问题列表 */}
+                {skill.issues.length > 0 && (
+                  <div className="mt-3 space-y-1.5">
+                    {skill.issues.map((issue, idx) => {
+                      const style = getIssueStyle(issue.level);
+                      const IssueIcon = style.icon;
+                      return (
+                        <div
+                          key={idx}
+                          className={cn(
+                            'flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px]',
+                            style.boxClass,
+                          )}
+                        >
+                          <IssueIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span className="break-words leading-relaxed">
+                            <strong className="mr-1">[{style.label}]</strong>
+                            {issue.message}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// =============================================================================
+// 区域 2：MCP Server 在线配置编辑器（新增 / 编辑并即时热连接）
+// =============================================================================
+
+function McpServerEditorCard({
+  editingServer,
+  onClose,
+  onSaved,
+}: {
+  editingServer: MCPServerRecord | null;
+  onClose: () => void;
+  onSaved: (servers: MCPServerRecord[]) => void;
+}) {
+  const isEdit = Boolean(editingServer);
+  const existingCfg = editingServer?.config;
+
+  const [serverId, setServerId] = useState(editingServer?.id ?? '');
+  const [transport, setTransport] = useState<'stdio' | 'streamable_http'>(
+    existingCfg?.transport ?? editingServer?.transport ?? 'streamable_http',
+  );
+  const [enabled, setEnabled] = useState<boolean>(
+    existingCfg?.enabled ?? editingServer?.enabled ?? true,
+  );
+  const [url, setUrl] = useState(existingCfg?.url ?? '');
+  const [headersText, setHeadersText] = useState(
+    existingCfg?.headers && Object.keys(existingCfg.headers).length > 0
+      ? safeJsonStringify(existingCfg.headers, 2)
+      : '{}',
+  );
+  const [command, setCommand] = useState(existingCfg?.command ?? '');
+  const [argsText, setArgsText] = useState(
+    (existingCfg?.args ?? []).join('\n'),
+  );
+  const [envText, setEnvText] = useState(
+    existingCfg?.env && Object.keys(existingCfg.env).length > 0
+      ? safeJsonStringify(existingCfg.env, 2)
+      : '{}',
+  );
+  const [cwd, setCwd] = useState(existingCfg?.cwd ?? '');
+  const [exposeTo, setExposeTo] = useState<string[]>(
+    existingCfg?.expose_to ?? editingServer?.expose_to ?? ['main', 'back'],
+  );
+  const [imageToolsText, setImageToolsText] = useState(
+    (existingCfg?.image_tools ?? []).join(', '),
+  );
+  const [readTimeout, setReadTimeout] = useState<number>(
+    existingCfg?.read_timeout_seconds ?? 60,
+  );
+  const [formError, setFormError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const toggleRole = (roleId: string) => {
+    setExposeTo((prev) =>
+      prev.includes(roleId)
+        ? prev.filter((r) => r !== roleId)
+        : [...prev, roleId],
+    );
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+
+    const cleanedId = serverId.trim();
+    if (!cleanedId) {
+      setFormError('请输入 MCP Server 标识 ID（例如 fetch、filesystem、draw-studio）');
+      return;
+    }
+    if (cleanedId.includes('__') || /[\s/\\]/.test(cleanedId)) {
+      setFormError('Server ID 不能包含空格、斜杠或双下划线（__）');
+      return;
+    }
+
+    if (transport === 'streamable_http') {
+      const cleanedUrl = url.trim();
+      if (!/^https?:\/\/.+/i.test(cleanedUrl)) {
+        setFormError('Streamable HTTP 协议必须填写以 http:// 或 https:// 开头的服务地址');
+        return;
+      }
+    } else if (!command.trim()) {
+      setFormError('Stdio 协议必须填写启动命令（例如 npx、uvx、python）');
+      return;
+    }
+
+    const headersParsed = parseStringRecordJson(headersText);
+    if (!headersParsed.ok) {
+      setFormError(`请求头 Headers 配置错误：${headersParsed.error}`);
+      return;
+    }
+    const envParsed = parseStringRecordJson(envText);
+    if (!envParsed.ok) {
+      setFormError(`环境变量 Env 配置错误：${envParsed.error}`);
+      return;
+    }
+
+    const argsList = argsText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const imageToolsList = imageToolsText
+      .split(/[,，\n]/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+
+    const payload: MCPServerConfigPayload = {
+      transport,
+      enabled,
+      mode: existingCfg?.mode ?? 'auto',
+      command: transport === 'stdio' ? command.trim() : null,
+      args: transport === 'stdio' ? argsList : [],
+      env: transport === 'stdio' ? envParsed.value : {},
+      cwd: transport === 'stdio' && cwd.trim() ? cwd.trim() : null,
+      url: transport === 'streamable_http' ? url.trim() : null,
+      headers: transport === 'streamable_http' ? headersParsed.value : {},
+      timeout: existingCfg?.timeout ?? 30,
+      sse_read_timeout: existingCfg?.sse_read_timeout ?? 300,
+      expose_to: exposeTo,
+      image_tools: imageToolsList,
+      read_timeout_seconds: Number.isFinite(readTimeout) && readTimeout > 0 ? readTimeout : 60,
+    };
+
+    setIsSubmitting(true);
+    try {
+      const res = await upsertMcpServer(cleanedId, payload);
+      onSaved(res.servers);
+      if (!enabled) {
+        toast.success(`已保存 MCP 配置「${cleanedId}」（当前为停用状态）`);
+      } else if (res.server.status === 'connected') {
+        toast.success(
+          `已连接 MCP「${cleanedId}」，发现 ${res.server.tools.length} 个可用工具`,
+        );
+      } else {
+        toast.warning(
+          `已保存 MCP「${cleanedId}」，当前状态为「${MCP_STATUS_META[res.server.status]?.label ?? res.server.status}」${res.server.last_error ? `：${res.server.last_error}` : ''}`,
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '保存并连接 MCP 失败';
+      setFormError(msg);
+      toast.error(msg);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <form
+      onSubmit={(e) => void handleSubmit(e)}
+      className="rounded-2xl border border-[color-mix(in_srgb,var(--accent)_40%,var(--border-subtle))] bg-[var(--bg-card)] p-4 sm:p-5"
+    >
+      <div className="mb-4 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
+        <div>
+          <h4 className="text-sm font-semibold text-[var(--text-primary)]">
+            {isEdit ? `编辑 MCP 连接：${editingServer?.id}` : '新增 MCP Server 连接'}
+          </h4>
+          <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+            保存后自动写入后端 <code className="font-mono">mcp_servers.json</code> 并立即尝试热连接。
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="关闭 MCP 表单"
+          className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div>
+          <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+            Server ID <span className="text-[var(--danger)]">*</span>
+          </label>
+          <input
+            type="text"
+            disabled={isEdit}
+            value={serverId}
+            onChange={(e) => setServerId(e.target.value)}
+            placeholder="例如 fetch / filesystem / draw-studio"
+            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+          />
+        </div>
+
+        <div>
+          <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+            传输协议（transport）
+          </label>
+          <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1">
+            <button
+              type="button"
+              onClick={() => setTransport('streamable_http')}
+              className={cn(
+                'inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition-colors',
+                transport === 'streamable_http'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              <Globe className="h-3.5 w-3.5" />
+              Streamable HTTP
+            </button>
+            <button
+              type="button"
+              onClick={() => setTransport('stdio')}
+              className={cn(
+                'inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition-colors',
+                transport === 'stdio'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              <Terminal className="h-3.5 w-3.5" />
+              Stdio 本地进程
+            </button>
+          </div>
+        </div>
+
+        {transport === 'streamable_http' ? (
+          <>
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                MCP 服务端地址（URL） <span className="text-[var(--danger)]">*</span>
+              </label>
+              <input
+                type="url"
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                placeholder="http://127.0.0.1:8080/mcp 或 https://example.com/mcp"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                自定义请求头（headers JSON，支持 env:VAR_NAME）
+              </label>
+              <textarea
+                rows={3}
+                spellCheck={false}
+                value={headersText}
+                onChange={(e) => setHeadersText(e.target.value)}
+                placeholder='{"Authorization": "Bearer your-token"}'
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              />
+            </div>
+          </>
+        ) : (
+          <>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                启动命令（command） <span className="text-[var(--danger)]">*</span>
+              </label>
+              <input
+                type="text"
+                value={command}
+                onChange={(e) => setCommand(e.target.value)}
+                placeholder="例如 npx / uvx / python"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                工作目录（cwd，可选）
+              </label>
+              <input
+                type="text"
+                value={cwd}
+                onChange={(e) => setCwd(e.target.value)}
+                placeholder="留空默认继承后端运行目录"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                命令行参数（args，每行一个参数）
+              </label>
+              <textarea
+                rows={4}
+                spellCheck={false}
+                value={argsText}
+                onChange={(e) => setArgsText(e.target.value)}
+                placeholder={'-y\n@modelcontextprotocol/server-filesystem\nD:/data'}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                进程环境变量（env JSON，支持 env:VAR_NAME）
+              </label>
+              <textarea
+                rows={4}
+                spellCheck={false}
+                value={envText}
+                onChange={(e) => setEnvText(e.target.value)}
+                placeholder='{"API_KEY": "env:MY_MCP_KEY"}'
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              />
+            </div>
+          </>
+        )}
+
+        <div>
+          <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
+            授权暴露给 Agent 角色（expose_to）
+          </label>
+          <div className="flex flex-wrap gap-2">
+            {EXPOSE_ROLE_OPTIONS.map((opt) => {
+              const active = exposeTo.includes(opt.id);
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => toggleRole(opt.id)}
+                  className={cn(
+                    'rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors',
+                    active
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+              异步生图工具名（逗号分隔，可选）
+            </label>
+            <input
+              type="text"
+              value={imageToolsText}
+              onChange={(e) => setImageToolsText(e.target.value)}
+              placeholder="例如 generate_image"
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+              调用超时（秒）
+            </label>
+            <input
+              type="number"
+              min={5}
+              max={600}
+              value={readTimeout}
+              onChange={(e) => setReadTimeout(Number(e.target.value) || 60)}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 sm:col-span-2">
+          <div>
+            <div className="text-xs font-medium text-[var(--text-primary)]">
+              启用并立即建立常驻连接
+            </div>
+            <div className="text-[11px] text-[var(--text-secondary)]">
+              关闭后仅保留配置文件记录，不拉起进程或网络连接。
+            </div>
+          </div>
+          <Switch.Root
+            checked={enabled}
+            onCheckedChange={setEnabled}
+            aria-label="启用并立即建立常驻连接"
+            className={cn(
+              'relative inline-flex h-5.5 w-10 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors focus:outline-none',
+              enabled ? 'bg-[var(--accent)]' : 'bg-[var(--border-subtle)]',
+            )}
+          >
+            <Switch.Thumb
+              className={cn(
+                'pointer-events-none block h-4 w-4 rounded-full bg-white shadow transition-transform',
+                enabled ? 'translate-x-5' : 'translate-x-0.5',
+              )}
+            />
+          </Switch.Root>
+        </div>
+      </div>
+
+      {formError && (
+        <div className="mt-3 flex items-start gap-2 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/55 px-3 py-2 text-xs text-[var(--danger)]">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>{formError}</span>
+        </div>
+      )}
+
+      <div className="mt-4 flex items-center justify-end gap-2">
+        <button
+          type="button"
+          disabled={isSubmitting}
+          onClick={onClose}
+          className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+        >
+          取消
+        </button>
+        <button
+          type="submit"
+          disabled={isSubmitting}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white transition-opacity hover:opacity-92 disabled:opacity-55 dark:text-[#131314]"
+        >
+          {isSubmitting ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Save className="h-3.5 w-3.5" />
+          )}
+          {enabled ? '保存并连接' : '仅保存配置'}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+// =============================================================================
+// 区域 3：MCP Server 连接中心
+// =============================================================================
+
+function McpServersSection() {
+  const queryClient = useQueryClient();
+  const [editorState, setEditorState] = useState<
+    { open: false } | { open: true; editing: MCPServerRecord | null }
+  >({ open: false });
+  const [deletingServer, setDeletingServer] = useState<MCPServerRecord | null>(
+    null,
+  );
+  const [reconnectingId, setReconnectingId] = useState<string | null>(null);
+  // 默认全部折叠，仅展示 MCP 名称与可用工具数量；点击卡片标题按需展开暴露详情
+  const [expandedServerIds, setExpandedServerIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+
+  const {
+    data: servers = [],
+    isLoading,
+    error,
+  } = useQuery({
+    queryKey: queryKeys.mcpServers,
+    queryFn: listMcpServers,
+    staleTime: 15_000,
+  });
+
+  const reloadMutation = useMutation({
+    mutationFn: reloadMcpServers,
+    onSuccess: (updated: MCPServerRecord[]) => {
+      queryClient.setQueryData(queryKeys.mcpServers, updated);
+      const connectedCount = updated.filter(
+        (s) => s.status === 'connected',
+      ).length;
+      const failedCount = updated.filter(
+        (s) => s.status === 'failed' || s.status === 'degraded',
+      ).length;
+      if (failedCount > 0) {
+        toast.warning(
+          `MCP 重载完成：${connectedCount} 个正常连接，${failedCount} 个异常/降级`,
+        );
+      } else {
+        toast.success(
+          `MCP 重载完成：共 ${updated.length} 个服务，${connectedCount} 个已就绪`,
+        );
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '重载 MCP 服务失败');
+    },
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (serverId: string) => deleteMcpServer(serverId),
+    onSuccess: (res) => {
+      queryClient.setQueryData(queryKeys.mcpServers, res.servers);
+      toast.success(`已删除 MCP 连接「${res.id}」`);
+      setDeletingServer(null);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '删除 MCP 连接失败');
+    },
+  });
+
+  const handleReconnectOne = async (serverId: string) => {
+    setReconnectingId(serverId);
+    try {
+      const res = await reconnectMcpServer(serverId);
+      queryClient.setQueryData(queryKeys.mcpServers, res.servers);
+      if (res.server.status === 'connected') {
+        toast.success(
+          `「${serverId}」已重新连接（${res.server.tools.length} 个工具）`,
+        );
+      } else if (res.server.enabled === false) {
+        toast.info(`「${serverId}」当前已停用，请在编辑中启用后连接`);
+      } else {
+        toast.warning(
+          `「${serverId}」重连未就绪：${res.server.last_error || res.server.status}`,
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '重连 MCP 服务失败');
+    } finally {
+      setReconnectingId(null);
+    }
+  };
+
+  const connectedCount = useMemo(
+    () => servers.filter((s) => s.status === 'connected').length,
+    [servers],
+  );
+  const totalToolsCount = useMemo(
+    () => servers.reduce((acc, s) => acc + s.tools.length, 0),
+    [servers],
+  );
+
+  const toggleServerExpanded = (serverId: string) => {
+    setExpandedServerIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(serverId)) {
+        next.delete(serverId);
+      } else {
+        next.add(serverId);
+      }
+      return next;
+    });
+  };
+
+  const allExpanded =
+    servers.length > 0 && servers.every((s) => expandedServerIds.has(s.id));
+
+  const handleToggleAllExpanded = () => {
+    if (allExpanded) {
+      setExpandedServerIds(new Set());
+    } else {
+      setExpandedServerIds(new Set(servers.map((s) => s.id)));
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* 顶部摘要、新增连接与重载按钮 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+        <div className="flex flex-wrap items-center gap-4 text-xs">
+          <div className="flex items-center gap-2">
+            <Plug className="h-4 w-4 text-[var(--accent)]" />
+            <span className="font-semibold text-[var(--text-primary)]">
+              受管 MCP 连接池
+            </span>
+          </div>
+          <span className="text-[var(--text-secondary)]">
+            已连接{' '}
+            <strong className="font-mono text-[var(--success)]">
+              {connectedCount}
+            </strong>{' '}
+            / {servers.length}
+          </span>
+          <span className="text-[var(--text-secondary)]">
+            暴露工具{' '}
+            <strong className="font-mono text-[var(--text-primary)]">
+              {totalToolsCount}
+            </strong>{' '}
+            个
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {servers.length > 0 && (
+            <button
+              type="button"
+              onClick={handleToggleAllExpanded}
+              className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              {allExpanded ? (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  全部折叠
+                </>
+              ) : (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                  全部展开
+                </>
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setEditorState({ open: true, editing: null })}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-92 dark:text-[#131314]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            新增 MCP 连接
+          </button>
+
+          <button
+            type="button"
+            disabled={reloadMutation.isPending}
+            onClick={() => reloadMutation.mutate()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            {reloadMutation.isPending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5" />
+            )}
+            重载 MCP
+          </button>
+        </div>
+      </div>
+
+      {/* 在线新增 / 编辑 MCP 表单 */}
+      {editorState.open && (
+        <McpServerEditorCard
+          key={editorState.editing?.id ?? 'new-mcp'}
+          editingServer={editorState.editing}
+          onClose={() => setEditorState({ open: false })}
+          onSaved={(updatedServers) => {
+            queryClient.setQueryData(queryKeys.mcpServers, updatedServers);
+            setEditorState({ open: false });
+          }}
+        />
+      )}
+
+      {error ? (
+        <div className="rounded-2xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/50 p-4 text-xs text-[var(--danger)]">
+          拉取 MCP Server 状态失败：{error instanceof Error ? error.message : '未知错误'}
+        </div>
+      ) : isLoading ? (
+        <div className="space-y-3">
+          {[1, 2].map((i) => (
+            <div
+              key={i}
+              className="h-40 animate-pulse rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]"
+            />
+          ))}
+        </div>
+      ) : servers.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/40 px-6 py-14 text-center">
+          <Plug className="h-7 w-7 text-[var(--text-secondary)]/65" />
+          <div className="mt-2.5 text-sm font-semibold text-[var(--text-primary)]">
+            暂未配置受管 MCP Server
+          </div>
+          <p className="mt-1 max-w-md text-xs leading-relaxed text-[var(--text-secondary)]">
+            可直接点击下方按钮在网页端添加 Streamable HTTP 或 Stdio 类型的 MCP 工具服务（自动写入{' '}
+            <code className="font-mono">MainWorkSpace/mcp_servers.json</code> 并热连接）。
+          </p>
+          <button
+            type="button"
+            onClick={() => setEditorState({ open: true, editing: null })}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white transition-opacity hover:opacity-92 dark:text-[#131314]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            立即新增 MCP 连接
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {servers.map((server) => {
+            const statusMeta =
+              MCP_STATUS_META[server.status] ?? MCP_STATUS_META.stopped;
+            const endpointSummary =
+              server.transport === 'streamable_http'
+                ? server.config?.url
+                : server.config?.command
+                  ? [server.config.command, ...(server.config.args ?? [])].join(
+                      ' ',
+                    )
+                  : null;
+            const isReconnecting = reconnectingId === server.id;
+            const isExpanded = expandedServerIds.has(server.id);
+            const imageToolCount = server.tools.filter((t) => t.is_image_tool).length;
+
+            return (
+              <div
+                key={server.id}
+                className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)]"
+              >
+                {/* Server 精简头部：默认折叠展示名称、状态与可用工具数量，点击展开暴露详情 */}
+                <div
+                  className={cn(
+                    'flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-surface)] px-4 py-3.5',
+                    (isExpanded || server.last_error) &&
+                      'border-b border-[var(--border-subtle)]/80',
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleServerExpanded(server.id)}
+                    aria-expanded={isExpanded}
+                    className="group flex min-w-0 flex-1 flex-wrap items-center gap-2 text-left focus:outline-none"
+                  >
+                    <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors group-hover:bg-[var(--bg-hover)] group-hover:text-[var(--text-primary)]">
+                      {isExpanded ? (
+                        <ChevronDown className="h-4 w-4" />
+                      ) : (
+                        <ChevronRight className="h-4 w-4" />
+                      )}
+                    </span>
+
+                    <span className="font-mono text-sm font-semibold text-[var(--text-primary)]">
+                      {server.id}
+                    </span>
+
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium',
+                        statusMeta.badgeClass,
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'h-1.5 w-1.5 rounded-full',
+                          statusMeta.dotClass,
+                        )}
+                      />
+                      {statusMeta.label}
+                    </span>
+
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+                      <Cpu className="h-3 w-3" />
+                      {server.tools.length} 个工具可用
+                      {imageToolCount > 0 ? `（含 ${imageToolCount} 生图）` : ''}
+                    </span>
+
+                    <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                      {server.transport === 'stdio' ? (
+                        <Terminal className="h-3 w-3" />
+                      ) : (
+                        <Globe className="h-3 w-3" />
+                      )}
+                      {server.transport}
+                    </span>
+
+                    <span className="ml-auto hidden pr-1 text-[11px] text-[var(--text-secondary)] sm:inline">
+                      {isExpanded ? '点击收起详情' : '点击展开工具'}
+                    </span>
+                  </button>
+
+                  {/* 单机操作：重连 / 编辑 / 删除 */}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isReconnecting}
+                      onClick={() => void handleReconnectOne(server.id)}
+                      title="重新连接此 MCP Server"
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    >
+                      <RotateCw
+                        className={cn(
+                          'h-3.5 w-3.5',
+                          isReconnecting && 'animate-spin',
+                        )}
+                      />
+                      重连
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditorState({ open: true, editing: server })
+                      }
+                      aria-label={`编辑 MCP ${server.id}`}
+                      className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <Edit3 className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeletingServer(server)}
+                      aria-label={`删除 MCP ${server.id}`}
+                      className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* 错误提示区（有错误时始终提示便于排障） */}
+                {server.last_error && (
+                  <div
+                    className={cn(
+                      'flex items-start gap-2 bg-[var(--danger-bg)]/55 px-4 py-2.5 text-xs text-[var(--danger)]',
+                      isExpanded && 'border-b border-[var(--border-subtle)]',
+                    )}
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span className="break-words leading-relaxed">
+                      {server.last_error}
+                    </span>
+                  </div>
+                )}
+
+                {/* 展开后的连接详情、授权角色与暴露工具清单 */}
+                {isExpanded && (
+                  <div className="space-y-3.5 p-4">
+                    {(endpointSummary || server.expose_to.length >= 0) && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[11px]">
+                        {endpointSummary && (
+                          <span
+                            title={endpointSummary}
+                            className="truncate font-mono text-[var(--text-secondary)]"
+                          >
+                            {endpointSummary}
+                          </span>
+                        )}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]">
+                            <ShieldCheck className="h-3.5 w-3.5" />
+                            授权角色：
+                          </span>
+                          {server.expose_to.length === 0 ? (
+                            <span className="text-[var(--text-secondary)]">无</span>
+                          ) : (
+                            server.expose_to.map((role) => (
+                              <span
+                                key={role}
+                                className={cn(
+                                  'rounded-full px-2 py-0.5 font-medium',
+                                  role === 'back'
+                                    ? 'bg-[var(--director-warn-bg)] text-[var(--director-warn)]'
+                                    : 'bg-[var(--accent-soft)] text-[var(--accent)]',
+                                )}
+                              >
+                                {formatExposeRole(role)}
+                              </span>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <div className="mb-2.5 flex items-center justify-between text-xs text-[var(--text-secondary)]">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                          <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
+                          暴露工具（{server.tools.length}）
+                        </span>
+                      </div>
+
+                      {server.tools.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-3 py-4 text-center text-xs text-[var(--text-secondary)]">
+                          当前未发现可用工具
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                          {server.tools.map((tool) => (
+                            <div
+                              key={tool.exposed_name}
+                              className={cn(
+                                'rounded-xl border bg-[var(--bg-surface)] p-3',
+                                tool.is_image_tool
+                                  ? 'border-[color-mix(in_srgb,var(--accent)_45%,var(--border-subtle))]'
+                                  : 'border-[var(--border-subtle)]',
+                              )}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <span className="break-all font-mono text-xs font-semibold text-[var(--text-primary)]">
+                                  {tool.exposed_name}
+                                </span>
+                                {tool.is_image_tool && (
+                                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                                    <ImageIcon className="h-3 w-3" />
+                                    生图工具
+                                  </span>
+                                )}
+                              </div>
+                              {tool.raw_name !== tool.exposed_name && (
+                                <div className="mt-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                                  原始名称：{tool.raw_name}
+                                </div>
+                              )}
+                              <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                                {tool.description || '无工具描述'}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={Boolean(deletingServer)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDeletingServer(null);
+          }
+        }}
+        variant="danger"
+        title="确认删除 MCP 连接"
+        description={
+          deletingServer
+            ? `确定要删除并断开 MCP Server「${deletingServer.id}」吗？配置将从 mcp_servers.json 中移除。`
+            : undefined
+        }
+        confirmText="确认删除"
+        loading={deleteMutation.isPending}
+        onConfirm={() => {
+          if (deletingServer) {
+            deleteMutation.mutate(deletingServer.id);
+          }
+        }}
+      />
+    </div>
+  );
+}
+
+// =============================================================================
+// 能力中心主视图
+// =============================================================================
+
+/**
+ * Skills 与 MCP 能力中心视图：
+ * - 统一检视并刷新同步全局共享及单卡工作区技能的 L1 元数据与规范校验状态；
+ * - 实时管理受管 MCP Server 连接（支持网页端新增、编辑、重连、删除与热重载）。
+ */
+export function CapabilitiesView({ cards }: CapabilitiesViewProps) {
+  const [activeTab, setActiveTab] = useState<CapabilitiesTab>('skills');
+
+  const { data: mcpServers = [] } = useQuery({
+    queryKey: queryKeys.mcpServers,
+    queryFn: listMcpServers,
+    staleTime: 15_000,
+  });
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {/* 顶部分区导航 */}
+      <div className="shrink-0 border-b border-[var(--border-subtle)]/80 px-4 py-3 sm:px-6">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
+          <div
+            role="tablist"
+            aria-label="能力中心分区"
+            className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'skills'}
+              onClick={() => setActiveTab('skills')}
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors',
+                activeTab === 'skills'
+                  ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              <Blocks className="h-3.5 w-3.5" />
+              Skills 技能中心
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'mcp'}
+              onClick={() => setActiveTab('mcp')}
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors',
+                activeTab === 'mcp'
+                  ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              <Plug className="h-3.5 w-3.5" />
+              MCP Server 连接中心
+              <span className="rounded-full bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                {mcpServers.length}
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* 内容滚动区 */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+        <div className="mx-auto max-w-7xl">
+          {activeTab === 'skills' ? (
+            <SkillsSection cards={cards} />
+          ) : (
+            <McpServersSection />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

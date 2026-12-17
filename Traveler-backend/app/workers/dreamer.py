@@ -372,14 +372,32 @@ class MemoryDreamer:
             json_schema=DREAM_OUTPUT_JSON_SCHEMA,
             json_schema_name="dream_consolidation",
         )
-        reply = await self.llm_registry.complete_for_slot(card_id, slot_name, ctx, opts)
-        if reply.stop_reason in ("error", "aborted"):
-            raise RuntimeError(
-                f"Dreamer ({workspace}) LLM 调用失败 ({slot_name}, {reply.stop_reason}): {reply.error_message}"
-            )
-
-        raw_text = extract_message_text(reply)
-        parsed = parse_dream_json(raw_text)
+        # 内置轻量即时重试：仅对非配置缺失的偶发 JSON 格式异常自动重试一次，降低单次抖动失败率
+        parsed: dict[str, str] | None = None
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            reply = await self.llm_registry.complete_for_slot(card_id, slot_name, ctx, opts)
+            if reply.stop_reason in ("error", "aborted"):
+                raise RuntimeError(
+                    f"Dreamer ({workspace}) LLM 调用失败 ({slot_name}, {reply.stop_reason}): {reply.error_message}"
+                )
+            raw_text = extract_message_text(reply)
+            try:
+                parsed = parse_dream_json(raw_text)
+                break
+            except ValueError as exc:
+                last_exc = exc
+                if attempt == 0:
+                    logger.warning(
+                        "Dreamer (%s) 首次输出 JSON 解析失败，立即自动重试 1 次: %s",
+                        workspace,
+                        exc,
+                    )
+                    continue
+                raise
+        assert parsed is not None or last_exc is not None
+        if parsed is None:
+            raise last_exc  # type: ignore[misc]
         plan.summary = parsed["summary"].strip()
 
         # 对 MEMORY.md 与 USER.md 分别应用主机侧安全护栏
@@ -419,6 +437,11 @@ class MemoryDreamer:
         card = await self.repo.get_card(card_id)
         if card is None:
             return {"status": "skipped", "card_id": card_id, "reason": "card_not_found"}
+
+        # 单卡自动做梦开关检查：仅跳过自动定时触发，手动触发（manual=True）不受限制
+        if not manual and not card.dream_config.enabled:
+            logger.info("角色卡 %s 已关闭自动做梦开关（dream_config.enabled=False），跳过定时执行", card_id)
+            return {"status": "skipped", "card_id": card_id, "reason": "dream_disabled"}
 
         # 自动触发 15 分钟活跃礼让（规格书 8.3 节）
         if (

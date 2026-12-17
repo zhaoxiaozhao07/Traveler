@@ -1,0 +1,486 @@
+import { useMemo, useState } from 'react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
+import {
+  Activity,
+  Blocks,
+  Compass,
+  Image as ImageIcon,
+  KeyRound,
+  Loader2,
+  Moon,
+  PanelLeftClose,
+  RefreshCw,
+  Search,
+  Settings,
+  Sun,
+  UserRound,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { queryKeys, rescanCards } from '@/api/endpoints';
+import type { CardRecord, WsConnectionStatus } from '@/api/types';
+import { wsManager } from '@/api/ws';
+import { AuthImage } from '@/components/common/AuthImage';
+import { toast } from '@/components/common/Toast';
+import { cn, getInitials } from '@/lib/utils';
+import { useStreamStore } from '@/stores/useStreamStore';
+import { useUIStore, type ActiveView } from '@/stores/useUIStore';
+
+export interface SidebarProps {
+  cards: CardRecord[];
+  isLoadingCards?: boolean;
+  isMobile?: boolean;
+  onManualSync?: () => void;
+}
+
+const SHORTCUT_ITEMS: Array<{
+  view: Exclude<ActiveView, 'chat'>;
+  label: string;
+  icon: typeof ImageIcon;
+}> = [
+  { view: 'media', label: '媒体库', icon: ImageIcon },
+  { view: 'scheduler', label: '任务与心跳', icon: Activity },
+  { view: 'capabilities', label: '能力中心', icon: Blocks },
+];
+
+function getConnectionMeta(status: WsConnectionStatus): {
+  label: string;
+  dotClass: string;
+  textClass: string;
+  spinning?: boolean;
+} {
+  switch (status) {
+    case 'connected':
+      return {
+        label: '直连已就绪',
+        dotClass: 'bg-[var(--success)]',
+        textClass: 'text-[var(--text-primary)]',
+      };
+    case 'connecting':
+    case 'reconnecting':
+      return {
+        label: '重连同步中',
+        dotClass: 'bg-[var(--warning)]',
+        textClass: 'text-[var(--warning)]',
+        spinning: true,
+      };
+    case 'disconnected':
+    default:
+      return {
+        label: '已断开',
+        dotClass: 'bg-[var(--danger)]',
+        textClass: 'text-[var(--danger)]',
+      };
+  }
+}
+
+/**
+ * 左侧导航边栏：顶部品牌与搜索、快捷功能入口、角色卡列表与底部连接/主题/设置栏。
+ */
+export function Sidebar({
+  cards,
+  isLoadingCards = false,
+  isMobile = false,
+  onManualSync,
+}: SidebarProps) {
+  const queryClient = useQueryClient();
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const activeView = useUIStore((s) => s.activeView);
+  const activeCardId = useUIStore((s) => s.activeCardId);
+  const resolvedTheme = useUIStore((s) => s.resolvedTheme);
+  const unreadCounts = useUIStore((s) => s.unreadCounts);
+  const setActiveView = useUIStore((s) => s.setActiveView);
+  const selectCard = useUIStore((s) => s.selectCard);
+  const toggleSidebar = useUIStore((s) => s.toggleSidebar);
+  const setMobileSidebarOpen = useUIStore((s) => s.setMobileSidebarOpen);
+  const toggleTheme = useUIStore((s) => s.toggleTheme);
+  const openGlobalSettings = useUIStore((s) => s.openGlobalSettings);
+  const openCardSettings = useUIStore((s) => s.openCardSettings);
+
+  const wsStatus = useStreamStore((s) => s.wsStatus);
+  const streamsByCard = useStreamStore((s) => s.streamsByCard);
+
+  const rescanMutation = useMutation({
+    mutationFn: rescanCards,
+    onSuccess: (res) => {
+      queryClient.setQueryData(queryKeys.cards, res.cards);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(`已完成扫描，当前共 ${res.count} 张角色卡`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '扫描角色卡失败');
+    },
+  });
+
+  const filteredCards = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) {
+      return cards;
+    }
+    return cards.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q),
+    );
+  }, [cards, searchQuery]);
+
+  const connMeta = getConnectionMeta(wsStatus);
+
+  const handleCloseSidebar = () => {
+    if (isMobile) {
+      setMobileSidebarOpen(false);
+    } else {
+      toggleSidebar();
+    }
+  };
+
+  const handleReconnectAndSync = () => {
+    wsManager.reconnectNow();
+    onManualSync?.();
+    toast.info('正在重新连接并同步离线事件…');
+  };
+
+  return (
+    <aside className="flex h-full w-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-primary)] select-none">
+      {/* 1. 顶部工具栏：应用标题 + 搜索切换 + 折叠钮 */}
+      <div className="flex h-14 shrink-0 items-center justify-between gap-2 px-3">
+        <button
+          type="button"
+          onClick={() => {
+            if (activeCardId) {
+              selectCard(activeCardId);
+            } else {
+              setActiveView('chat');
+            }
+          }}
+          className="flex min-w-0 items-center gap-2 rounded-xl px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+        >
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+            <Compass className="h-4 w-4" />
+          </span>
+          <span className="truncate text-[15px] font-semibold tracking-tight">
+            Traveler
+          </span>
+        </button>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              setSearchOpen((prev) => {
+                if (prev) {
+                  setSearchQuery('');
+                }
+                return !prev;
+              });
+            }}
+            aria-label={searchOpen ? '关闭角色搜索' : '搜索角色卡'}
+            title={searchOpen ? '关闭角色搜索' : '搜索角色卡'}
+            className={cn(
+              'rounded-lg p-2 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+              searchOpen && 'bg-[var(--bg-hover)] text-[var(--text-primary)]',
+            )}
+          >
+            <Search className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleCloseSidebar}
+            aria-label={isMobile ? '关闭侧边栏' : '折叠侧边栏'}
+            title={isMobile ? '关闭侧边栏' : '折叠侧边栏'}
+            className="rounded-lg p-2 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            {isMobile ? (
+              <X className="h-4 w-4" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* 可切换角色卡搜索输入框 */}
+      {searchOpen && (
+        <div className="px-3 pb-2">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-secondary)]" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="筛选角色名称或标识…"
+              autoFocus
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] outline-none transition-colors placeholder:text-[var(--text-secondary)]/75 focus:border-[var(--accent)]"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="清空搜索词"
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 2. 快捷功能入口 */}
+      <nav aria-label="快捷入口" className="shrink-0 space-y-0.5 px-2.5 pt-1">
+        {SHORTCUT_ITEMS.map(({ view, label, icon: Icon }) => {
+          const isActive = activeView === view;
+          return (
+            <button
+              key={view}
+              type="button"
+              onClick={() => setActiveView(view)}
+              className={cn(
+                'flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-medium transition-colors',
+                isActive
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'text-[var(--text-primary)]/90 hover:bg-[var(--bg-hover)]',
+              )}
+            >
+              <Icon className="h-4 w-4 shrink-0" />
+              <span className="truncate">{label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* 分隔线 */}
+      <div className="mx-3 my-2.5 border-t border-[var(--border-subtle)]" />
+
+      {/* 3. 角色卡列表头部与滚动区 */}
+      <div className="flex items-center justify-between px-4 pb-1.5">
+        <span className="text-[11px] font-medium tracking-wide text-[var(--text-secondary)]">
+          角色卡 ({cards.length})
+        </span>
+        <button
+          type="button"
+          onClick={() => rescanMutation.mutate()}
+          disabled={rescanMutation.isPending}
+          title="扫描新卡（POST /api/v1/cards/rescan）"
+          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-60"
+        >
+          <RefreshCw
+            className={cn(
+              'h-3 w-3',
+              rescanMutation.isPending && 'animate-spin',
+            )}
+          />
+          扫描新卡
+        </button>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-2">
+        {isLoadingCards && cards.length === 0 ? (
+          <div className="space-y-1.5 pt-1">
+            {[1, 2, 3].map((idx) => (
+              <div
+                key={idx}
+                className="flex items-center gap-2.5 rounded-xl px-2.5 py-2"
+              >
+                <div className="h-8 w-8 shrink-0 animate-pulse rounded-full bg-[var(--bg-hover)]" />
+                <div className="h-3.5 flex-1 animate-pulse rounded bg-[var(--bg-hover)]" />
+              </div>
+            ))}
+          </div>
+        ) : filteredCards.length === 0 ? (
+          <div className="flex flex-col items-center justify-center rounded-xl px-3 py-8 text-center text-xs text-[var(--text-secondary)]">
+            <UserRound className="mb-2 h-6 w-6 opacity-50" />
+            <p className="leading-relaxed">
+              {searchQuery.trim()
+                ? '没有匹配的角色卡'
+                : '暂未发现角色卡，请点击上方「扫描新卡」'}
+            </p>
+          </div>
+        ) : (
+          <ul className="space-y-0.5">
+            {filteredCards.map((card) => {
+              const isSelected =
+                activeView === 'chat' && activeCardId === card.id;
+              const unread = Math.max(
+                card.unread_proactive_count,
+                unreadCounts[card.id] ?? 0,
+              );
+              const isStreaming = Boolean(streamsByCard[card.id]?.isStreaming);
+
+              return (
+                <li key={card.id} className="group/card relative">
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => selectCard(card.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        selectCard(card.id);
+                      }
+                    }}
+                    className={cn(
+                      'flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 pr-9 text-left transition-colors',
+                      isSelected
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
+                    )}
+                  >
+                    {/* 圆形头像 */}
+                    <div className="relative h-8 w-8 shrink-0">
+                      {card.avatar_media_id ? (
+                        <AuthImage
+                          mediaId={card.avatar_media_id}
+                          alt={card.name}
+                          compact
+                          className="h-8 w-8 rounded-full border border-[var(--border-subtle)]"
+                        />
+                      ) : (
+                        <div
+                          className={cn(
+                            'flex h-8 w-8 items-center justify-center rounded-full text-xs font-semibold',
+                            isSelected
+                              ? 'bg-[var(--accent)] text-white dark:text-[#131314]'
+                              : 'bg-[var(--bg-surface)] text-[var(--text-primary)] ring-1 ring-[var(--border-subtle)]',
+                          )}
+                        >
+                          {getInitials(card.name)}
+                        </div>
+                      )}
+                      {isStreaming && (
+                        <span
+                          title="正在生成回复"
+                          className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--bg-sidebar)] bg-[var(--accent)] animate-pulse"
+                        />
+                      )}
+                    </div>
+
+                    {/* 角色名称 */}
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13.5px] font-medium leading-tight">
+                        {card.name}
+                      </div>
+                    </div>
+
+                    {/* 主动消息未读徽标 */}
+                    {unread > 0 && (
+                      <span
+                        title={`${unread} 条未读主动消息`}
+                        className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[10px] font-semibold text-white dark:text-[#131314]"
+                      >
+                        {unread > 99 ? '99+' : unread}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* 单卡设置按钮：独立点击，不强制切换当前对话 */}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openCardSettings(card.id);
+                    }}
+                    aria-label={`${card.name} 单卡设置`}
+                    title="单卡设置"
+                    className={cn(
+                      'message-action-bar absolute right-1.5 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]',
+                      isSelected && 'opacity-80',
+                    )}
+                  >
+                    <Settings className="h-3.5 w-3.5" />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      {/* 4. 底部固定栏：连接状态胶囊 + 深浅主题切换 + 全局设置 */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-3 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger asChild>
+            <button
+              type="button"
+              title="查看连接状态、手动重连或修改访问 Token"
+              className="flex min-w-0 items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium transition-colors hover:bg-[var(--bg-hover)] focus:outline-none"
+            >
+              {connMeta.spinning ? (
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--warning)]" />
+              ) : wsStatus === 'disconnected' ? (
+                <WifiOff className="h-3 w-3 shrink-0 text-[var(--danger)]" />
+              ) : (
+                <span
+                  className={cn(
+                    'h-2 w-2 shrink-0 rounded-full',
+                    connMeta.dotClass,
+                  )}
+                />
+              )}
+              <span className={cn('truncate', connMeta.textClass)}>
+                {connMeta.label}
+              </span>
+            </button>
+          </DropdownMenu.Trigger>
+
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content
+              side="top"
+              align="start"
+              sideOffset={6}
+              className="z-[60] min-w-[184px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-xs text-[var(--text-primary)] shadow-[var(--shadow-floating)]"
+            >
+              <DropdownMenu.Item
+                onSelect={handleReconnectAndSync}
+                className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 outline-none transition-colors hover:bg-[var(--bg-hover)]"
+              >
+                <RefreshCw className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>立即重连并同步</span>
+              </DropdownMenu.Item>
+              <DropdownMenu.Item
+                onSelect={() => openGlobalSettings('appearance')}
+                className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 outline-none transition-colors hover:bg-[var(--bg-hover)]"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                <span>修改访问 Token</span>
+              </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={
+              resolvedTheme === 'dark' ? '切换为浅色主题' : '切换为深色主题'
+            }
+            title={
+              resolvedTheme === 'dark' ? '切换为浅色主题' : '切换为深色主题'
+            }
+            className="rounded-lg p-2 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            {resolvedTheme === 'dark' ? (
+              <Sun className="h-4 w-4" />
+            ) : (
+              <Moon className="h-4 w-4" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openGlobalSettings()}
+            aria-label="全局设置"
+            title="全局设置"
+            className="rounded-lg p-2 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <Settings className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+}

@@ -20,6 +20,7 @@ ApiType = Literal[
 SlotName = Literal["main", "back", "memory", "compact", "heartbeat"]
 ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 CacheRetention = Literal["none", "short", "long", "auto"]
+JsonOutputMode = Literal["auto", "json_schema", "json_object", "tool_forcing", "prompt"]
 StopReason = Literal["pending", "stop", "length", "tool_use", "error", "aborted"]
 
 
@@ -298,6 +299,7 @@ class ModelConfig(BaseModel):
     supports_reasoning: bool = False
     default_thinking_level: ThinkingLevel = "off"
     cache_retention: CacheRetention = "auto"
+    json_output_mode: JsonOutputMode = "auto"
     input_price_per_m: float = 0.0
     output_price_per_m: float = 0.0
 
@@ -342,6 +344,7 @@ class StreamOptions(BaseModel):
     headers: dict[str, str | None] = Field(default_factory=dict)
     json_schema: dict[str, Any] | None = None
     json_schema_name: str = "structured_output"
+    json_output_mode_override: JsonOutputMode | None = None
     tool_choice: str | dict[str, Any] | None = None
     reasoning_summary: str | None = None
     abort_event: asyncio.Event | None = None

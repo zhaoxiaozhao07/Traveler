@@ -200,20 +200,26 @@ class OpenAIResponsesDriver(BaseDriver):
             if options.tool_choice is not None:
                 body["tool_choice"] = self._convert_tool_choice(options.tool_choice)
 
-        # Structured Output：通过 text.format 下发 json_schema
+        # Structured Output：按模型能力模式优先通过 text.format 下发 json_schema 或 json_object
         if options.json_schema is not None:
-            schema_name, schema_body, strict = normalize_json_schema_spec(
-                options.json_schema,
-                default_name=options.json_schema_name,
-            )
-            body["text"] = {
-                "format": {
-                    "type": "json_schema",
-                    "name": schema_name,
-                    "schema": schema_body,
-                    "strict": strict,
+            json_mode = options.json_output_mode_override or model.json_output_mode
+            if json_mode == "prompt":
+                pass
+            elif json_mode in ("json_object", "tool_forcing"):
+                body["text"] = {"format": {"type": "json_object"}}
+            else:
+                schema_name, schema_body, strict = normalize_json_schema_spec(
+                    options.json_schema,
+                    default_name=options.json_schema_name,
+                )
+                body["text"] = {
+                    "format": {
+                        "type": "json_schema",
+                        "name": schema_name,
+                        "schema": schema_body,
+                        "strict": strict,
+                    }
                 }
-            }
 
         if compat.extra_body:
             body.update(compat.extra_body)

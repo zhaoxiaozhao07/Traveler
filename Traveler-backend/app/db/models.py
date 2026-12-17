@@ -7,7 +7,8 @@ import time
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from croniter import croniter
+from pydantic import BaseModel, Field, field_validator
 
 ApiType = Literal[
     "openai-completions",
@@ -18,6 +19,7 @@ ApiType = Literal[
 SlotName = Literal["main", "back", "memory", "compact", "heartbeat"]
 ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 CacheRetention = Literal["none", "short", "long", "auto"]
+JsonOutputMode = Literal["auto", "json_schema", "json_object", "tool_forcing", "prompt"]
 TurnOrigin = Literal["user", "proactive"]
 DirectorTier = Literal["PASS", "VIBE", "NUDGE", "STATE_SHIFT"]
 TurnStatus = Literal["running", "completed", "aborted", "error"]
@@ -83,6 +85,26 @@ class HeartbeatConfig(BaseModel):
     allow_image: bool = False
 
 
+class DreamConfig(BaseModel):
+    """单卡离线做梦（MemoryDreamer）调度配置。"""
+
+    enabled: bool = True
+    cron_expr: str | None = Field(default=None, description="单卡自定义 Cron 表达式，留空沿用全局默认")
+
+    @field_validator("cron_expr")
+    @classmethod
+    def _validate_cron_expr(cls, value: str | None) -> str | None:
+        """校验单卡自定义 Cron 表达式合法性，空白字符串归一化为 None。"""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not croniter.is_valid(cleaned):
+            raise ValueError(f"非法的 Cron 表达式: {value!r}")
+        return cleaned
+
+
 # --- 数据库表对应领域模型 ---
 
 
@@ -112,6 +134,7 @@ class ModelRecord(BaseModel):
     supports_reasoning: bool = False
     default_thinking_level: ThinkingLevel = "off"
     cache_retention: CacheRetention = "auto"
+    json_output_mode: JsonOutputMode = "auto"
     input_price_per_m: float = 0.0
     output_price_per_m: float = 0.0
 
@@ -135,6 +158,7 @@ class CardRecord(BaseModel):
     avatar_media_id: str | None = None
     trigger_config: TriggerConfig = Field(default_factory=TriggerConfig)
     heartbeat_config: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
+    dream_config: DreamConfig = Field(default_factory=DreamConfig)
     compact_ratio: float = Field(default=0.90, gt=0.0, le=1.0)
     compact_max_tokens: int | None = None
     retain_director_notes: bool = True

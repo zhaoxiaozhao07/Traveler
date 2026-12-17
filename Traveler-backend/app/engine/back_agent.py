@@ -657,6 +657,15 @@ class BackAgentExecutor:
             opts = StreamOptions(
                 abort_event=abort_event,
                 session_id=f"{card.id}:{session_suffix}",
+                json_schema=(
+                    json_schema
+                    if (
+                        not tool_defs
+                        and resolved.model.json_output_mode in ("json_schema", "json_object", "tool_forcing")
+                    )
+                    else None
+                ),
+                json_schema_name=json_schema_name,
             )
             assistant_msg = await self.llm_registry.complete_for_slot(
                 card.id,

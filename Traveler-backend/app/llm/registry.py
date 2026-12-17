@@ -16,6 +16,7 @@ import base64
 import hashlib
 import json
 import os
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Protocol
 
@@ -26,6 +27,7 @@ from app.llm.providers import BaseDriver, create_default_drivers
 from app.llm.types import (
     ApiType,
     AssistantMessage,
+    JsonOutputMode,
     LLMContext,
     ModelConfig,
     ModelSlotConfig,
@@ -35,8 +37,11 @@ from app.llm.types import (
     StreamErrorEvent,
     StreamEvent,
     StreamOptions,
+    TextBlock,
     ThinkingLevel,
+    UserMessage,
 )
+from app.llm.utils import parse_json_with_repair
 
 GLOBAL_SCOPE_ID = "__global__"
 
@@ -172,6 +177,96 @@ def _coerce_slot(item: Any) -> ModelSlotConfig:
     if data.get("thinking_level") == "":
         data["thinking_level"] = None
     return ModelSlotConfig.model_validate(data)
+
+
+def _infer_model_metadata(
+    model_name: str,
+    raw_item: Mapping[str, Any],
+) -> dict[str, Any]:
+    """根据上游返回字段与模型名称启发式推断上下文窗口、最大输出及视觉/推理能力。"""
+    lower = model_name.lower()
+
+    # 1. 上下文窗口
+    context_window = 128000
+    for key in ("context_window", "context_length", "max_context_length", "input_token_limit", "inputTokenLimit"):
+        val = raw_item.get(key)
+        if isinstance(val, int) and val >= 1024:
+            context_window = val
+            break
+    else:
+        if "gemini-2" in lower or "gemini-1.5" in lower or "gemini-3" in lower:
+            context_window = 1000000
+        elif "claude-3" in lower or "claude-4" in lower or "claude-sonnet" in lower or "claude-opus" in lower:
+            context_window = 200000
+        elif "gpt-4.1" in lower or "gpt-5" in lower:
+            context_window = 200000
+        elif "deepseek" in lower or "qwen" in lower or "gpt-4" in lower or "o1" in lower or "o3" in lower or "o4" in lower:
+            context_window = 128000
+
+    # 2. 最大输出 Token
+    max_output_tokens = 8192
+    for key in ("max_output_tokens", "max_completion_tokens", "output_token_limit", "outputTokenLimit"):
+        val = raw_item.get(key)
+        if isinstance(val, int) and val >= 128:
+            max_output_tokens = val
+            break
+    else:
+        if "claude-4" in lower or "claude-sonnet-4" in lower or "claude-opus-4" in lower or "o1" in lower or "o3" in lower or "o4" in lower:
+            max_output_tokens = 16384
+
+    # 3. 视觉能力推断
+    vision_keywords = (
+        "vision",
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-4.5",
+        "gpt-5",
+        "claude-3",
+        "claude-4",
+        "claude-sonnet",
+        "claude-opus",
+        "gemini",
+        "-vl",
+        "pixtral",
+        "qvq",
+    )
+    supports_vision = bool(raw_item.get("supports_vision")) or any(kw in lower for kw in vision_keywords)
+
+    # 4. 推理思考能力推断
+    reasoning_keywords = (
+        "reasoner",
+        "thinking",
+        "deepseek-r1",
+        "qwq",
+        "o1",
+        "o3",
+        "o4",
+        "claude-3-7",
+        "claude-3.7",
+        "claude-4",
+        "claude-sonnet-4",
+        "claude-opus-4",
+        "gemini-2.5",
+        "gemini-3",
+        "gpt-5",
+    )
+    supports_reasoning = bool(raw_item.get("supports_reasoning")) or any(
+        kw in lower for kw in reasoning_keywords
+    )
+
+    display_name = raw_item.get("display_name") or raw_item.get("displayName") or raw_item.get("name")
+    owned_by = raw_item.get("owned_by") or raw_item.get("provider")
+
+    return {
+        "model_name": model_name,
+        "display_name": str(display_name) if isinstance(display_name, str) and display_name != model_name else None,
+        "owned_by": str(owned_by) if isinstance(owned_by, str) and owned_by else None,
+        "suggested_context_window": context_window,
+        "suggested_max_output_tokens": max_output_tokens,
+        "supports_vision": supports_vision,
+        "supports_reasoning": supports_reasoning,
+        "default_thinking_level": "medium" if supports_reasoning else "off",
+    }
 
 
 class LLMRegistry:
@@ -390,6 +485,142 @@ class LLMRegistry:
             environ=self._environ,
         )
 
+    async def fetch_remote_models(
+        self,
+        provider_id: str,
+        *,
+        existing_model_names: set[str] | None = None,
+        timeout_seconds: float = 20.0,
+    ) -> dict[str, Any]:
+        """通过上游供应商的 /models（或对应协议端点）拉取远端可用模型清单。"""
+        provider = self._providers.get(provider_id)
+        if provider is None:
+            raise SlotResolutionError(f"供应商不存在: {provider_id}")
+
+        api_key = self.resolve_provider_key(provider)
+        base = provider.base_url.strip().rstrip("/")
+        if not base:
+            raise LLMRegistryError(f"供应商 {provider_id} 未配置有效的 base_url")
+
+        headers: dict[str, str] = {"Accept": "application/json"}
+        for k, v in (provider.extra_headers or {}).items():
+            if isinstance(k, str) and v is not None:
+                headers[k] = str(v)
+
+        candidate_urls: list[str] = []
+        if provider.api_type in ("openai-completions", "openai-responses"):
+            headers.setdefault("Authorization", f"Bearer {api_key}")
+            candidate_urls.append(f"{base}/models")
+            if not base.endswith("/v1") and "/v1/" not in base:
+                candidate_urls.append(f"{base}/v1/models")
+        elif provider.api_type == "anthropic-messages":
+            headers.setdefault("x-api-key", api_key)
+            headers.setdefault("anthropic-version", "2023-06-01")
+            if base.endswith("/v1") or "/v1/" in base:
+                candidate_urls.append(f"{base}/models")
+            else:
+                candidate_urls.append(f"{base}/v1/models")
+                candidate_urls.append(f"{base}/models")
+        elif provider.api_type == "google-genai":
+            headers.setdefault("x-goog-api-key", api_key)
+            if base.endswith("/v1beta") or base.endswith("/v1") or "/v1beta/" in base:
+                candidate_urls.append(f"{base}/models")
+            else:
+                candidate_urls.append(f"{base}/v1beta/models")
+                candidate_urls.append(f"{base}/models")
+        else:
+            headers.setdefault("Authorization", f"Bearer {api_key}")
+            candidate_urls.append(f"{base}/models")
+
+        client = self._get_or_create_client()
+        last_error_detail = ""
+        used_url = candidate_urls[0]
+        payload: Any = None
+
+        for idx, url in enumerate(candidate_urls):
+            used_url = url
+            try:
+                resp = await client.get(url, headers=headers, timeout=timeout_seconds)
+            except httpx.TimeoutException as exc:
+                raise LLMRegistryError(f"请求上游模型列表超时（{url}）: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise LLMRegistryError(f"连接上游接口失败（{url}）: {exc}") from exc
+
+            if resp.status_code == 404 and idx + 1 < len(candidate_urls):
+                last_error_detail = f"HTTP 404 ({url})"
+                continue
+
+            if resp.status_code >= 400:
+                snippet = (resp.text or "").strip()[:240]
+                raise LLMRegistryError(
+                    f"上游模型列表接口返回 HTTP {resp.status_code}（{url}）: {snippet or '请求被拒绝'}"
+                )
+
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise LLMRegistryError(f"上游模型列表返回内容不是有效 JSON（{url}）") from exc
+            break
+
+        if payload is None:
+            raise LLMRegistryError(f"无法获取上游模型列表: {last_error_detail or used_url}")
+
+        # 统一提取列表项（兼容 OpenAI data / Gemini models / 顶层数组）
+        raw_items: list[Any] = []
+        if isinstance(payload, list):
+            raw_items = payload
+        elif isinstance(payload, dict):
+            if isinstance(payload.get("data"), list):
+                raw_items = payload["data"]
+            elif isinstance(payload.get("models"), list):
+                raw_items = payload["models"]
+            elif isinstance(payload.get("items"), list):
+                raw_items = payload["items"]
+
+        existing_names = existing_model_names
+        if existing_names is None:
+            existing_names = {
+                m.model_name for m in self._models.values() if m.provider_id == provider_id
+            }
+
+        seen: set[str] = set()
+        models_out: list[dict[str, Any]] = []
+        for item in raw_items:
+            if isinstance(item, str):
+                raw_name = item.strip()
+                item_map: Mapping[str, Any] = {}
+            elif isinstance(item, Mapping):
+                # Gemini 过滤非对话生成模型（如纯 embedding）
+                if provider.api_type == "google-genai":
+                    methods = item.get("supportedGenerationMethods")
+                    if isinstance(methods, list) and methods and "generateContent" not in methods:
+                        continue
+                raw_id = item.get("id") or item.get("name") or item.get("model")
+                raw_name = str(raw_id).strip() if raw_id else ""
+                item_map = item
+            else:
+                continue
+
+            if not raw_name:
+                continue
+            if provider.api_type == "google-genai" and raw_name.startswith("models/"):
+                raw_name = raw_name[len("models/") :]
+            if not raw_name or raw_name in seen:
+                continue
+            seen.add(raw_name)
+
+            meta = _infer_model_metadata(raw_name, item_map)
+            meta["already_added"] = raw_name in existing_names
+            models_out.append(meta)
+
+        models_out.sort(key=lambda m: str(m["model_name"]).lower())
+        return {
+            "provider_id": provider_id,
+            "endpoint": used_url,
+            "count": len(models_out),
+            "models": models_out,
+        }
+
     def is_cross_provider_switch(
         self,
         previous_model_id: str | None,
@@ -553,3 +784,219 @@ class LLMRegistry:
                 error_message="槽位流结束但未产出终态事件",
             )
         return final_message
+
+    async def probe_json_output_support(
+        self,
+        provider_id: str,
+        model_name: str,
+        *,
+        timeout_seconds: float = 35.0,
+    ) -> dict[str, Any]:
+        """分级实测模型在当前协议下对强化 JSON 输出（json_schema / tool_forcing / json_object / prompt）的真实支持度。"""
+        provider = self._providers.get(provider_id)
+        if provider is None:
+            raise SlotResolutionError(f"供应商不存在: {provider_id}")
+        if not provider.enabled:
+            raise SlotResolutionError(f"供应商已禁用: {provider_id}")
+
+        model_id = f"{provider_id}/{model_name}"
+        existing_model = self._models.get(model_id)
+        probe_model = (
+            existing_model.model_copy(deep=True)
+            if existing_model is not None
+            else ModelConfig(
+                id=model_id,
+                provider_id=provider_id,
+                model_name=model_name,
+                context_window=128000,
+                max_output_tokens=4096,
+                supports_vision=False,
+                supports_reasoning=False,
+                default_thinking_level="off",
+                cache_retention="none",
+            )
+        )
+
+        probe_schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "probe_status": {"type": "string", "enum": ["ok"]},
+                "sum_value": {"type": "integer"},
+                "verified": {"type": "boolean"},
+            },
+            "required": ["probe_status", "sum_value", "verified"],
+            "additionalProperties": False,
+        }
+
+        def _validate_probe_obj(obj: Any) -> bool:
+            if not isinstance(obj, dict):
+                return False
+            if set(obj.keys()) != {"probe_status", "sum_value", "verified"}:
+                return False
+            return (
+                obj.get("probe_status") == "ok"
+                and obj.get("sum_value") == 42
+                and obj.get("verified") is True
+            )
+
+        def _parse_json_output(raw_text: str, *, strict_pure: bool) -> tuple[bool, str | None]:
+            stripped = (raw_text or "").strip()
+            if not stripped:
+                return False, "模型返回空内容"
+            if strict_pure:
+                if stripped.startswith("```"):
+                    return False, "输出包含 Markdown 代码块，未严格遵守纯 JSON 返回"
+                try:
+                    parsed = json.loads(stripped)
+                except ValueError as exc:
+                    return False, f"非纯 JSON 文本: {exc}"
+                if not _validate_probe_obj(parsed):
+                    return False, f"JSON 字段未严格匹配 Schema: {stripped[:160]}"
+                return True, None
+            # 容错解析（用于 prompt 兜底）
+            candidate = stripped
+            if "```" in candidate:
+                parts = candidate.split("```")
+                for idx in range(1, len(parts), 2):
+                    seg = parts[idx].strip()
+                    if seg.lower().startswith("json"):
+                        seg = seg[4:].strip()
+                    if seg:
+                        candidate = seg
+                        break
+            try:
+                parsed = parse_json_with_repair(candidate)
+            except Exception as exc:
+                return False, f"无法解析 JSON: {exc}"
+            if not _validate_probe_obj(parsed):
+                return False, f"JSON 字段不匹配: {candidate[:160]}"
+            return True, None
+
+        # 按协议决定检测优先级梯队
+        if provider.api_type == "anthropic-messages":
+            ladder: list[tuple[JsonOutputMode, str, bool]] = [
+                (
+                    "json_schema",
+                    "请根据结构化输出 Schema 计算 17 + 25 并返回通过结果。",
+                    True,
+                ),
+                (
+                    "tool_forcing",
+                    "请根据结构化输出 Schema 计算 17 + 25 并返回通过结果。",
+                    True,
+                ),
+                (
+                    "prompt",
+                    '请仅返回一个 JSON 对象，精确包含三个字段：{"probe_status":"ok","sum_value":42,"verified":true}，不要输出任何额外文字。',
+                    False,
+                ),
+            ]
+        else:
+            ladder = [
+                (
+                    "json_schema",
+                    "请严格按照系统传入的结构化 JSON Schema，对 17 + 25 的计算结果返回通过状态。",
+                    True,
+                ),
+                (
+                    "json_object",
+                    '请仅输出严格 JSON 对象，精确包含三个键且无多余键：{"probe_status":"ok","sum_value":42,"verified":true}，严禁使用 Markdown 代码块。',
+                    True,
+                ),
+                (
+                    "prompt",
+                    '请仅输出 JSON 对象，精确包含三个键：{"probe_status":"ok","sum_value":42,"verified":true}，不要输出其他解释。',
+                    False,
+                ),
+            ]
+
+        attempts: list[dict[str, Any]] = []
+        recommended: JsonOutputMode | None = None
+        last_error: str | None = None
+
+        for mode, user_text, strict_pure in ladder:
+            t0 = time.monotonic()
+            ctx = LLMContext(
+                system_prompt="你是结构化 JSON 能力探针，只返回要求的 JSON 数据。",
+                messages=[UserMessage(content=user_text)],
+                tools=[],
+            )
+            opts = StreamOptions(
+                temperature=0.0,
+                max_tokens=512,
+                thinking_level="off",
+                cache_retention="none",
+                json_schema=probe_schema,
+                json_schema_name="json_capability_probe",
+                json_output_mode_override=mode,
+                timeout=timeout_seconds,
+                max_retries=0,
+            )
+            msg = await self.complete(provider, probe_model, ctx, opts)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+
+            if msg.stop_reason == "error":
+                err_text = msg.error_message or "上游调用失败"
+                last_error = err_text
+                attempts.append(
+                    {
+                        "mode": mode,
+                        "passed": False,
+                        "elapsed_ms": elapsed_ms,
+                        "error": err_text[:300],
+                        "raw_preview": "",
+                    }
+                )
+                # 明显属于鉴权/限额 429/401/403 或连接错误时直接中止后续无意义探测
+                lower_err = err_text.lower()
+                if any(tok in lower_err for tok in ("http 429", "http 401", "http 403", "rate_limit", "使用上限", "连接")):
+                    break
+                continue
+
+            raw_text = "".join(b.text for b in msg.content if isinstance(b, TextBlock)).strip()
+            ok, reason = _parse_json_output(raw_text, strict_pure=strict_pure)
+            attempts.append(
+                {
+                    "mode": mode,
+                    "passed": ok,
+                    "elapsed_ms": elapsed_ms,
+                    "error": reason,
+                    "raw_preview": raw_text[:180],
+                }
+            )
+            if ok:
+                recommended = mode
+                break
+            last_error = reason
+
+        mode_labels: dict[str, str] = {
+            "json_schema": "原生强化 JSON Schema（最高优先）",
+            "tool_forcing": "工具强制结构化 JSON Schema（高可靠）",
+            "json_object": "原生 JSON Object 模式",
+            "prompt": "仅提示词 JSON 引导（跳过原生约束防报错）",
+        }
+        if recommended is not None:
+            return {
+                "ok": True,
+                "provider_id": provider_id,
+                "model_id": model_id,
+                "model_name": model_name,
+                "api_type": provider.api_type,
+                "recommended_mode": recommended,
+                "supports_strict_json": recommended in ("json_schema", "tool_forcing"),
+                "supports_native_json": recommended in ("json_schema", "tool_forcing", "json_object"),
+                "summary": f"检测完成：支持 {mode_labels[recommended]}",
+                "attempts": attempts,
+            }
+        return {
+            "ok": False,
+            "provider_id": provider_id,
+            "model_id": model_id,
+            "model_name": model_name,
+            "api_type": provider.api_type,
+            "recommended_mode": None,
+            "supports_strict_json": False,
+            "supports_native_json": False,
+            "summary": f"检测未通过：{last_error or '未知错误'}",
+            "attempts": attempts,
+        }

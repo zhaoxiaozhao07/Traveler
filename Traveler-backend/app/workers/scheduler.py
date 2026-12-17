@@ -21,7 +21,7 @@ import json
 import logging
 import random
 from datetime import datetime, timedelta, tzinfo
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from croniter import croniter
 
@@ -40,6 +40,38 @@ logger = logging.getLogger(__name__)
 # 瞬态异常最多热重试次数与阶梯退避秒数（1 分钟 / 5 分钟 / 15 分钟）
 MAX_JOB_RETRIES = 3
 RETRY_BACKOFF_SECONDS: tuple[int, ...] = (60, 300, 900)
+MAX_ERROR_HISTORY_ENTRIES = 20
+
+
+def _append_error_history(
+    payload: dict[str, Any],
+    *,
+    attempt: int,
+    now: int,
+    error_type: str,
+    message: str,
+) -> dict[str, Any]:
+    """向任务 payload 追加结构化失败审计记录（保留最近 MAX_ERROR_HISTORY_ENTRIES 条）。"""
+    raw_hist = payload.get("error_history")
+    history = [dict(item) for item in raw_hist if isinstance(item, dict)] if isinstance(raw_hist, list) else []
+    history.append(
+        {
+            "attempt": attempt,
+            "at": now,
+            "error_type": error_type,
+            "message": message[:500],
+        }
+    )
+    if len(history) > MAX_ERROR_HISTORY_ENTRIES:
+        history = history[-MAX_ERROR_HISTORY_ENTRIES:]
+
+    total_failures = int(payload.get("total_failures", 0) or 0) + 1
+    return {
+        **payload,
+        "error_history": history,
+        "total_failures": total_failures,
+        "last_failed_at": now,
+    }
 
 
 class HeartbeatDeciderProtocol(Protocol):
@@ -198,8 +230,54 @@ class IdleScheduler:
             await self.ensure_dream_job(card.id)
             await self.ensure_heartbeat_job(card)
 
+        await self._recover_critical_gaps(cards)
+
         self._running = True
         self._loop_task = asyncio.create_task(self._poll_loop(), name="idle-scheduler-loop")
+
+    async def _recover_critical_gaps(self, cards: list[CardRecord]) -> None:
+        """启动时巡检关键任务（做梦 / 上下文压缩）是否存在遗漏或失败断档，自动安排续跑。"""
+        now = now_ts()
+        for card in cards:
+            # 1. 若卡片存在待补跑（needs_catchup）的定时做梦任务，提前 60 秒主动补跑避免当天漏梦
+            if card.dream_config.enabled:
+                dream_jobs = await self.repo.list_jobs(card_id=card.id, job_type="dream", status="pending")
+                for dj in dream_jobs:
+                    if dj.payload.get("needs_catchup") and dj.run_at > now + 60:
+                        await self._reschedule_with_payload(
+                            dj.id,
+                            now + 60,
+                            payload=dict(dj.payload),
+                            last_error=dj.last_error,
+                            cron_expr=dj.cron_expr,
+                        )
+                        logger.info("调度器启动巡检：检测到卡片 %s 有待补跑的做梦任务 %s，已提前至 60s 后补跑", card.id, dj.id)
+
+            # 2. 若卡片存在失败的上下文压缩任务且当前仍超阈值、且无在途/待执行压缩任务，自动补排新任务不断档
+            compact_jobs = await self.repo.list_jobs(card_id=card.id, job_type="compact")
+            has_active_compact = any(j.status in ("pending", "running") for j in compact_jobs)
+            has_failed_compact = any(j.status == "failed" for j in compact_jobs)
+            if has_failed_compact and not has_active_compact:
+                try:
+                    needs_compact, est_tokens, threshold = await self.compactor.should_compact(card.id)
+                except Exception:
+                    needs_compact, est_tokens, threshold = False, 0, 0
+                if needs_compact:
+                    await self.repo.create_job(
+                        ScheduledJobRecord(
+                            card_id=card.id,
+                            job_type="compact",
+                            run_at=now + 30,
+                            status="pending",
+                            payload={
+                                "auto_gap_recovery": True,
+                                "estimated_tokens": est_tokens,
+                                "threshold": threshold,
+                                "retry_count": 0,
+                            },
+                        )
+                    )
+                    logger.info("调度器启动巡检：检测到卡片 %s 上下文仍超阈值且此前压缩失败，已自动补排续跑任务", card.id)
 
     async def stop(self, *, timeout: float = 10.0) -> None:
         """优雅停机：置 draining 停止领新任务，等待在途任务收口，防止 WAL 损坏。"""
@@ -329,17 +407,35 @@ class IdleScheduler:
         cron_expr: str | None = None,
         *,
         now_epoch: int | None = None,
-    ) -> ScheduledJobRecord:
-        """确保角色卡存在按 croniter 排期的每日 Dreamer 任务（幂等）。"""
-        effective_cron = (cron_expr or self.settings.default_dream_cron or "0 2 * * *").strip()
+    ) -> ScheduledJobRecord | None:
+        """确保角色卡存在按 croniter 排期的每日 Dreamer 任务（关闭开关时自动取消 pending 任务）。"""
+        card = await self.repo.get_card(card_id)
+        if card is not None and not card.dream_config.enabled:
+            await self.repo.cancel_pending_jobs(card_id, job_types=["dream"])
+            return None
+
+        arg_cron = (cron_expr or "").strip() if cron_expr is not None else ""
+        card_cron = (card.dream_config.cron_expr or "").strip() if card is not None else ""
+        default_cron = (self.settings.default_dream_cron or "").strip()
+        effective_cron = arg_cron or card_cron or default_cron or "0 2 * * *"
+
         existing = await self.repo.list_jobs(card_id=card_id, job_type="dream")
         active = [j for j in existing if j.status in ("pending", "running")]
 
         if active:
-            current = active[0]
-            if cron_expr is None or current.cron_expr == effective_cron:
+            pending_active = [j for j in active if j.status == "pending"]
+            if pending_active:
+                current = pending_active[0]
+                if current.cron_expr == effective_cron:
+                    return current
+                await self.repo.cancel_pending_jobs(card_id, job_types=["dream"])
+            else:
+                # 仅有正在执行中的任务时，同步更新其 cron_expr，待其执行完毕按新周期重排
+                current = active[0]
+                if current.cron_expr != effective_cron:
+                    await self._update_job_cron_expr(current.id, effective_cron)
+                    current = current.model_copy(update={"cron_expr": effective_cron})
                 return current
-            await self.repo.cancel_pending_jobs(card_id, job_types=["dream"])
 
         base_now = now_epoch if now_epoch is not None else now_ts()
         next_run_at = _next_cron_timestamp(effective_cron, base_now, tz=self._tz)
@@ -405,6 +501,19 @@ class IdleScheduler:
             await self._execute_job(job, now)
         return len(due_jobs)
 
+    async def _update_job_cron_expr(self, job_id: str, cron_expr: str) -> None:
+        """原地更新任务的 cron_expr 字段。"""
+        db = getattr(self.repo, "db", None)
+        if db is not None and hasattr(db, "execute_write"):
+            await db.execute_write(
+                """
+                UPDATE scheduled_jobs
+                SET cron_expr = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (cron_expr, now_ts(), job_id),
+            )
+
     async def _reschedule_with_payload(
         self,
         job_id: str,
@@ -412,22 +521,76 @@ class IdleScheduler:
         *,
         payload: dict[str, Any],
         last_error: str | None = None,
+        cron_expr: str | None = None,
     ) -> None:
-        """更新任务的 run_at、payload_json 与 last_error 并重置为 pending。"""
+        """更新任务的 run_at、payload_json、可选 cron_expr 与 last_error 并重置为 pending。"""
+        db = getattr(self.repo, "db", None)
+        if db is not None and hasattr(db, "execute_write"):
+            if cron_expr is not None:
+                await db.execute_write(
+                    """
+                    UPDATE scheduled_jobs
+                    SET status = 'pending',
+                        run_at = ?,
+                        cron_expr = ?,
+                        payload_json = ?,
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        next_run_at,
+                        cron_expr,
+                        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                        last_error,
+                        now_ts(),
+                        job_id,
+                    ),
+                )
+            else:
+                await db.execute_write(
+                    """
+                    UPDATE scheduled_jobs
+                    SET status = 'pending',
+                        run_at = ?,
+                        payload_json = ?,
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        next_run_at,
+                        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                        last_error,
+                        now_ts(),
+                        job_id,
+                    ),
+                )
+        else:
+            await self.repo.reschedule_job(job_id, next_run_at, last_error=last_error)
+
+    async def _finish_with_payload(
+        self,
+        job_id: str,
+        *,
+        status: str = "done",
+        payload: dict[str, Any],
+        last_error: str | None = None,
+    ) -> None:
+        """将任务标记为终态（done / cancelled / failed）并保留完整 payload 审计记录。"""
         db = getattr(self.repo, "db", None)
         if db is not None and hasattr(db, "execute_write"):
             await db.execute_write(
                 """
                 UPDATE scheduled_jobs
-                SET status = 'pending',
-                    run_at = ?,
+                SET status = ?,
                     payload_json = ?,
                     last_error = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
                 (
-                    next_run_at,
+                    status,
                     json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
                     last_error,
                     now_ts(),
@@ -435,7 +598,7 @@ class IdleScheduler:
                 ),
             )
         else:
-            await self.repo.reschedule_job(job_id, next_run_at, last_error=last_error)
+            await self.repo.finish_job(job_id, status=status, last_error=last_error)  # type: ignore[arg-type]
 
     async def _fail_with_payload(
         self,
@@ -444,27 +607,155 @@ class IdleScheduler:
         payload: dict[str, Any],
         last_error: str,
     ) -> None:
-        """将重试超限任务标记为 failed 并落盘最新 payload_json（含 retry_count）。"""
-        db = getattr(self.repo, "db", None)
-        if db is not None and hasattr(db, "execute_write"):
-            await db.execute_write(
-                """
-                UPDATE scheduled_jobs
-                SET status = 'failed',
-                    payload_json = ?,
-                    last_error = ?,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-                    last_error,
-                    now_ts(),
-                    job_id,
-                ),
+        """将重试超限任务标记为 failed 并落盘最新 payload_json（含 retry_count 与 error_history）。"""
+        await self._finish_with_payload(
+            job_id,
+            status="failed",
+            payload=payload,
+            last_error=last_error,
+        )
+
+    async def enqueue_recovery_job(
+        self,
+        card_id: str,
+        job_type: Literal["dream", "compact", "memory_extract"],
+        *,
+        error_message: str,
+        error_type: str = "RuntimeError",
+        extra_payload: dict[str, Any] | None = None,
+        delay_seconds: int = 60,
+        now_epoch: int | None = None,
+    ) -> ScheduledJobRecord:
+        """手动或关键操作失败时自动入队持久化补偿重试任务，记录首次失败并保证后续不断不漏。"""
+        now = now_epoch if now_epoch is not None else now_ts()
+        run_at = now + max(10, int(delay_seconds))
+        err_line = f"{error_type}: {error_message}" if error_type and not error_message.startswith(f"{error_type}:") else error_message
+
+        # 若已存在同卡片同类型的待执行补偿任务，合并追加失败历史并提前执行时间
+        existing = await self.repo.list_jobs(card_id=card_id, job_type=job_type, status="pending")
+        recovery_candidates = [j for j in existing if j.payload.get("manual_recovery") or j.cron_expr is None]
+        if recovery_candidates:
+            target = recovery_candidates[0]
+            updated_payload = _append_error_history(
+                {**target.payload, **(extra_payload or {}), "manual_recovery": True, "retry_count": 0},
+                attempt=int(target.payload.get("total_failures", 0) or 0) + 1,
+                now=now,
+                error_type=error_type,
+                message=error_message,
             )
+            next_run = min(target.run_at, run_at)
+            await self._reschedule_with_payload(
+                target.id,
+                next_run,
+                payload=updated_payload,
+                last_error=err_line,
+            )
+            self._wakeup_event.set()
+            refreshed = await self.repo.get_job(target.id)
+            return refreshed or target
+
+        base_payload: dict[str, Any] = {
+            **(extra_payload or {}),
+            "manual_recovery": True,
+            "retry_count": 0,
+        }
+        audited_payload = _append_error_history(
+            base_payload,
+            attempt=1,
+            now=now,
+            error_type=error_type,
+            message=error_message,
+        )
+        created = await self.repo.create_job(
+            ScheduledJobRecord(
+                card_id=card_id,
+                job_type=job_type,
+                run_at=run_at,
+                cron_expr=None,
+                status="pending",
+                payload=audited_payload,
+                last_error=err_line,
+            )
+        )
+        self._wakeup_event.set()
+        logger.warning(
+            "关键任务 %s (card=%s) 执行失败，已自动创建持久化补偿重试任务 %s（%ds 后续跑）: %s",
+            job_type,
+            card_id,
+            created.id,
+            max(10, int(delay_seconds)),
+            err_line,
+        )
+        return created
+
+    async def retry_job(
+        self,
+        job_id: str,
+        *,
+        run_now: bool = False,
+        now_epoch: int | None = None,
+    ) -> ScheduledJobRecord:
+        """重置指定任务的重试计数并立即重新入队；若 run_now=True 则当场同步执行一次。"""
+        job = await self.repo.get_job(job_id)
+        if job is None:
+            raise LookupError(f"调度任务不存在: {job_id}")
+        if job.status == "running":
+            raise RuntimeError(f"任务 {job_id} 正在运行中，请稍候")
+
+        now = now_epoch if now_epoch is not None else now_ts()
+        reset_payload = {**job.payload, "retry_count": 0, "manual_retry_at": now}
+
+        if run_now:
+            # 立即同步执行时直接置为 running，避免唤醒后台循环导致双份并发执行
+            await self._finish_with_payload(
+                job.id,
+                status="running",
+                payload=reset_payload,
+                last_error=job.last_error,
+            )
+            refreshed = await self.repo.get_job(job.id)
+            if refreshed is not None:
+                await self._execute_job(refreshed, now)
         else:
-            await self.repo.finish_job(job_id, status="failed", last_error=last_error)
+            await self._reschedule_with_payload(
+                job.id,
+                now,
+                payload=reset_payload,
+                last_error=job.last_error,
+                cron_expr=job.cron_expr,
+            )
+            self._wakeup_event.set()
+
+        latest = await self.repo.get_job(job.id)
+        assert latest is not None
+        return latest
+
+    async def retry_failed_jobs(
+        self,
+        *,
+        card_id: str | None = None,
+        job_type: Any = None,
+        now_epoch: int | None = None,
+    ) -> list[ScheduledJobRecord]:
+        """批量唤醒并重置所有失败任务，确保关键任务不断档。"""
+        failed_jobs = await self.repo.list_jobs(card_id=card_id, job_type=job_type, status="failed")
+        now = now_epoch if now_epoch is not None else now_ts()
+        retried: list[ScheduledJobRecord] = []
+        for job in failed_jobs:
+            reset_payload = {**job.payload, "retry_count": 0, "manual_retry_at": now}
+            await self._reschedule_with_payload(
+                job.id,
+                now,
+                payload=reset_payload,
+                last_error=job.last_error,
+                cron_expr=job.cron_expr,
+            )
+            refreshed = await self.repo.get_job(job.id)
+            if refreshed is not None:
+                retried.append(refreshed)
+        if retried:
+            self._wakeup_event.set()
+        return retried
 
     async def _execute_job(self, job: ScheduledJobRecord, now: int) -> None:
         """分发单个已抢占任务，并统一处理瞬态错误退避重试。"""
@@ -487,13 +778,20 @@ class IdleScheduler:
             await self._handle_job_failure(job, now, exc)
 
     async def _handle_job_failure(self, job: ScheduledJobRecord, now: int, exc: Exception) -> None:
-        """瞬态异常阶梯退避重试（最多 3 次）；超限记 failed，Cron 周期任务推至下一周期。"""
+        """瞬态异常阶梯退避重试（最多 3 次）并记录完整失败审计历史；Cron 周期任务标待补跑后推至下一周期。"""
         err_msg = f"{exc.__class__.__name__}: {exc}"
         retry_count = int(job.payload.get("retry_count", 0))
+        audited_payload = _append_error_history(
+            dict(job.payload),
+            attempt=retry_count + 1,
+            now=now,
+            error_type=exc.__class__.__name__,
+            message=str(exc),
+        )
 
         if retry_count < MAX_JOB_RETRIES:
             backoff = RETRY_BACKOFF_SECONDS[min(retry_count, len(RETRY_BACKOFF_SECONDS) - 1)]
-            next_payload = {**job.payload, "retry_count": retry_count + 1}
+            next_payload = {**audited_payload, "retry_count": retry_count + 1}
             logger.warning(
                 "调度任务 %s (%s) 执行失败，第 %d/%d 次退避重试（%ds 后）: %s",
                 job.id,
@@ -511,14 +809,38 @@ class IdleScheduler:
             )
             return
 
-        # 超过最大重试次数：Cron 周期任务推至下一周期，其余任务记为 failed
+        # 超过最大重试次数：Cron 周期任务标记待补跑并推至下一周期，其余任务记为 failed（保留完整失败历史供一键续跑）
         if job.cron_expr:
-            next_run_at = _next_cron_timestamp(job.cron_expr, now, tz=self._tz)
-            reset_payload = {**job.payload, "retry_count": 0}
+            effective_cron = job.cron_expr
+            if job.job_type == "dream" and job.card_id:
+                card = await self.repo.get_card(job.card_id)
+                if card is None or not card.dream_config.enabled:
+                    await self._finish_with_payload(
+                        job.id,
+                        status="cancelled",
+                        payload=audited_payload,
+                        last_error=err_msg,
+                    )
+                    return
+                effective_cron = (
+                    (card.dream_config.cron_expr or "").strip()
+                    or (self.settings.default_dream_cron or "").strip()
+                    or job.cron_expr
+                    or "0 2 * * *"
+                )
+            next_run_at = _next_cron_timestamp(effective_cron, now, tz=self._tz)
+            missed_runs = int(audited_payload.get("missed_runs", 0) or 0) + 1
+            reset_payload = {
+                **audited_payload,
+                "retry_count": 0,
+                "needs_catchup": True,
+                "missed_runs": missed_runs,
+            }
             logger.error(
-                "Cron 任务 %s (%s) 连续失败已达重试上限，推至下一周期 %d: %s",
+                "Cron 任务 %s (%s) 连续失败已达重试上限（累计错失 %d 次），标记待补跑并推至下一周期 %d: %s",
                 job.id,
                 job.job_type,
+                missed_runs,
                 next_run_at,
                 err_msg,
             )
@@ -527,11 +849,12 @@ class IdleScheduler:
                 next_run_at,
                 payload=reset_payload,
                 last_error=err_msg,
+                cron_expr=effective_cron,
             )
             return
 
-        final_payload = {**job.payload, "retry_count": retry_count}
-        logger.error("调度任务 %s (%s) 达到最大重试上限，标记 failed: %s", job.id, job.job_type, err_msg)
+        final_payload = {**audited_payload, "retry_count": retry_count}
+        logger.error("调度任务 %s (%s) 达到最大重试上限，标记 failed（保留失败记录供重试）: %s", job.id, job.job_type, err_msg)
         await self._fail_with_payload(job.id, payload=final_payload, last_error=err_msg)
 
     async def _run_memory_extract_job(self, job: ScheduledJobRecord) -> None:
@@ -549,7 +872,8 @@ class IdleScheduler:
             turn_id,
             expected_generation=expected_gen,
         )
-        await self.repo.finish_job(job.id, status="done")
+        done_payload = {**job.payload, "retry_count": 0, "last_success_at": now_ts()}
+        await self._finish_with_payload(job.id, status="done", payload=done_payload, last_error=None)
 
     async def _run_compact_job(self, job: ScheduledJobRecord) -> None:
         if not job.card_id:
@@ -557,15 +881,28 @@ class IdleScheduler:
             return
         force = bool(job.payload.get("force", False))
         await self.compactor.compact_card(job.card_id, force=force)
-        await self.repo.finish_job(job.id, status="done")
+        done_payload = {**job.payload, "retry_count": 0, "last_success_at": now_ts()}
+        await self._finish_with_payload(job.id, status="done", payload=done_payload, last_error=None)
 
     async def _run_dream_job(self, job: ScheduledJobRecord, now: int) -> None:
         if not job.card_id:
             await self.repo.finish_job(job.id, status="done")
             return
 
-        result = await self.dreamer.run_dream(job.card_id, manual=False, now_epoch=now)
+        is_manual_recovery = bool(job.payload.get("manual_recovery", False)) and not job.cron_expr
+        card = await self.repo.get_card(job.card_id)
+        if card is None:
+            await self.repo.finish_job(job.id, status="cancelled")
+            return
+        if not is_manual_recovery and not card.dream_config.enabled:
+            await self.repo.finish_job(job.id, status="cancelled")
+            return
+
+        result = await self.dreamer.run_dream(job.card_id, manual=is_manual_recovery, now_epoch=now)
         reset_payload = {**job.payload, "retry_count": 0}
+        if not is_manual_recovery and result.get("status") == "skipped" and result.get("reason") == "dream_disabled":
+            await self.repo.finish_job(job.id, status="cancelled")
+            return
         if result.get("status") == "deferred":
             defer_until = int(result.get("defer_until") or (now + 900))
             await self._reschedule_with_payload(
@@ -576,13 +913,41 @@ class IdleScheduler:
             )
             return
 
-        cron_expr = job.cron_expr or self.settings.default_dream_cron or "0 2 * * *"
-        next_run_at = _next_cron_timestamp(cron_expr, now, tz=self._tz)
+        # 若为单次手动做梦失败后的补偿任务，补跑成功后直接结单 done
+        if is_manual_recovery:
+            done_payload = {
+                **reset_payload,
+                "needs_catchup": False,
+                "missed_runs": 0,
+                "last_success_at": now,
+            }
+            await self._finish_with_payload(job.id, status="done", payload=done_payload, last_error=None)
+            return
+
+        latest_card = await self.repo.get_card(job.card_id)
+        if latest_card is None or not latest_card.dream_config.enabled:
+            await self.repo.finish_job(job.id, status="cancelled")
+            return
+
+        effective_cron = (
+            (latest_card.dream_config.cron_expr or "").strip()
+            or (self.settings.default_dream_cron or "").strip()
+            or job.cron_expr
+            or "0 2 * * *"
+        )
+        next_run_at = _next_cron_timestamp(effective_cron, now, tz=self._tz)
+        success_payload = {
+            **reset_payload,
+            "needs_catchup": False,
+            "missed_runs": 0,
+            "last_success_at": now,
+        }
         await self._reschedule_with_payload(
             job.id,
             next_run_at,
-            payload=reset_payload,
+            payload=success_payload,
             last_error=None,
+            cron_expr=effective_cron,
         )
 
     def _find_image_tool_name(self) -> str | None:
@@ -753,6 +1118,100 @@ class IdleScheduler:
             payload=reset_payload,
             last_error=None,
         )
+
+    async def trigger_heartbeat_now(self, card_id: str) -> dict[str, Any]:
+        """手动立即执行一次 Heartbeat 主动消息决策与可选主动发送（跳过空闲/勿扰/未读门禁）。"""
+        card = await self.repo.get_card(card_id)
+        if card is None:
+            raise LookupError(f"角色卡不存在: {card_id}")
+        if self.heartbeat_decider is None:
+            raise RuntimeError("主动消息决策器（heartbeat_decider）尚未初始化")
+
+        card_lock = self.runtime.get_card_lock(card.id)
+        action = "SKIP"
+        director_note = ""
+        model_used_back: str | None = None
+        request_image = False
+        image_prompt = ""
+        media_id: str | None = None
+        proactive_turn: TurnRecord | None = None
+
+        async with card_lock:
+            latest_card = await self.repo.get_card(card.id)
+            if latest_card is None:
+                raise LookupError(f"角色卡不存在: {card_id}")
+
+            latest_cfg = latest_card.heartbeat_config
+            vfs = self.runtime.get_card_vfs(latest_card.id)
+            active_turns = await self.repo.list_active_turns(latest_card.id)
+            decision = await self.heartbeat_decider.run_heartbeat_decision(
+                latest_card,
+                vfs,
+                active_turns,
+                allow_image=latest_cfg.allow_image,
+            )
+
+            action = str(getattr(decision, "action", "SKIP") or "SKIP").upper()
+            director_note = str(getattr(decision, "note", "") or "").strip()
+            model_used_back = getattr(decision, "model_used", None) or None
+            request_image = bool(getattr(decision, "request_image", False))
+            image_prompt = str(getattr(decision, "image_prompt", "") or "").strip()
+
+            if action == "SEND":
+                if (
+                    request_image
+                    and latest_cfg.allow_image
+                    and image_prompt
+                    and self.media_worker is not None
+                ):
+                    img_tool_name = self._find_image_tool_name()
+                    if img_tool_name is not None:
+                        enqueue_res = await self.media_worker.enqueue_image_generation(
+                            card_id=latest_card.id,
+                            turn_id=None,
+                            exposed_tool_name=img_tool_name,
+                            arguments={"prompt": image_prompt},
+                            prompt_summary=image_prompt,
+                        )
+                        if enqueue_res.get("status") == "queued":
+                            media_id = str(enqueue_res.get("media_id") or "") or None
+                        else:
+                            logger.info(
+                                "手动 Heartbeat 配图未入队（card_id=%s, status=%s）: %s",
+                                latest_card.id,
+                                enqueue_res.get("status"),
+                                enqueue_res.get("message", ""),
+                            )
+
+                if self.proactive_runner is not None:
+                    proactive_turn = await self.proactive_runner.run_proactive_turn(
+                        latest_card.id,
+                        director_note=director_note,
+                        model_used_back=model_used_back,
+                        media_id=media_id,
+                        lock_held=True,
+                    )
+                else:
+                    logger.warning(
+                        "手动 Heartbeat 决策为 SEND 但未注入 proactive_runner，跳过消息发送（card_id=%s）",
+                        latest_card.id,
+                    )
+
+        refreshed_card = await self.repo.get_card(card.id)
+        if refreshed_card is not None and refreshed_card.heartbeat_config.enabled:
+            await self.ensure_heartbeat_job(refreshed_card, reset_existing=True)
+
+        return {
+            "card_id": card_id,
+            "action": action,
+            "note": director_note,
+            "request_image": request_image,
+            "image_prompt": image_prompt,
+            "media_id": media_id,
+            "turn_id": proactive_turn.id if proactive_turn is not None else None,
+            "turn_index": proactive_turn.turn_index if proactive_turn is not None else None,
+            "model_used_back": model_used_back,
+        }
 
 
 __all__ = [

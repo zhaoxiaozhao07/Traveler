@@ -209,13 +209,19 @@ class ContextCompactor:
             temperature=0.2,
             cache_retention="none",
         )
-        reply = await self.llm_registry.complete_for_slot(card_id, slot_name, ctx, opts)
-        if reply.stop_reason in ("error", "aborted"):
-            raise RuntimeError(
-                f"上下文压缩 LLM 调用失败 ({slot_name}, {reply.stop_reason}): {reply.error_message}"
-            )
-
-        summary_text = strip_internal_tags(extract_message_text(reply))
+        # 若偶发返回空摘要则自动即时重试 1 次，降低单次波动造成的压缩失败
+        summary_text = ""
+        for attempt in range(2):
+            reply = await self.llm_registry.complete_for_slot(card_id, slot_name, ctx, opts)
+            if reply.stop_reason in ("error", "aborted"):
+                raise RuntimeError(
+                    f"上下文压缩 LLM 调用失败 ({slot_name}, {reply.stop_reason}): {reply.error_message}"
+                )
+            summary_text = strip_internal_tags(extract_message_text(reply))
+            if summary_text:
+                break
+            if attempt == 0:
+                logger.warning("角色卡 %s 上下文压缩首次返回空摘要，立即自动重试 1 次", card_id)
         if not summary_text:
             raise RuntimeError(f"角色卡 {card_id} 上下文压缩摘要为空，拒绝提交")
 
