@@ -1,0 +1,233 @@
+"""数据库领域模型与配置 Schema 定义。"""
+
+from __future__ import annotations
+
+import os
+import time
+import uuid
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+ApiType = Literal[
+    "openai-completions",
+    "openai-responses",
+    "anthropic-messages",
+    "google-genai",
+]
+SlotName = Literal["main", "back", "memory", "compact", "heartbeat"]
+ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+CacheRetention = Literal["none", "short", "long", "auto"]
+TurnOrigin = Literal["user", "proactive"]
+DirectorTier = Literal["PASS", "VIBE", "NUDGE", "STATE_SHIFT"]
+TurnStatus = Literal["running", "completed", "aborted", "error"]
+JobType = Literal["heartbeat", "dream", "memory_extract", "compact"]
+JobStatus = Literal["pending", "running", "done", "cancelled", "failed"]
+MediaStatus = Literal["pending", "ready", "failed"]
+FtsScope = Literal["back_worldbook", "main_worldbook", "back_memory", "main_memory"]
+SyncEventType = Literal[
+    "turn_created",
+    "turn_updated",
+    "turn_completed",
+    "rewound",
+    "media_pending",
+    "media_ready",
+    "card_updated",
+]
+
+
+def now_ts() -> int:
+    """返回当前 Unix 时间戳（整数秒）。"""
+    return int(time.time())
+
+
+def new_uuid7() -> str:
+    """生成符合 RFC 9562 规范的 UUIDv7 字符串（按毫秒时间有序递增）。"""
+    unix_ts_ms = int(time.time() * 1000) & 0xFFFFFFFFFFFF
+    rand_bytes = os.urandom(10)
+    rand_a = int.from_bytes(rand_bytes[:2], "big") & 0x0FFF
+    rand_b = int.from_bytes(rand_bytes[2:], "big") & 0x3FFFFFFFFFFFFFFF
+
+    uuid_int = (
+        (unix_ts_ms << 80)
+        | (0x7 << 76)
+        | (rand_a << 64)
+        | (0b10 << 62)
+        | rand_b
+    )
+    return str(uuid.UUID(int=uuid_int))
+
+
+# --- 角色卡嵌套配置模型 ---
+
+
+class TriggerConfig(BaseModel):
+    """BackAgent 强确定性触发器配置。"""
+
+    mode: Literal["fixed", "random"] = "fixed"
+    min_turns: int = Field(default=3, ge=1)
+    max_turns: int = Field(default=5, ge=1)
+    keywords: list[str] = Field(default_factory=list)
+    regexes: list[str] = Field(default_factory=list)
+
+
+class HeartbeatConfig(BaseModel):
+    """Heartbeat 主动消息配置（含勿扰时段与连续未读熔断）。"""
+
+    enabled: bool = False
+    min_idle_min: int = Field(default=60, ge=1)
+    max_idle_min: int = Field(default=240, ge=1)
+    quiet_start: str = Field(default="23:00", description="勿扰开始时间 HH:MM")
+    quiet_end: str = Field(default="08:00", description="勿扰结束时间 HH:MM")
+    max_unread: int = Field(default=2, ge=1, description="连续未读主动消息熔断阈值")
+    allow_image: bool = False
+
+
+# --- 数据库表对应领域模型 ---
+
+
+class ProviderRecord(BaseModel):
+    """providers 表记录模型。"""
+
+    id: str
+    display_name: str
+    api_type: ApiType
+    base_url: str
+    api_key_enc: str
+    extra_headers: dict[str, Any] = Field(default_factory=dict)
+    compat_json: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+    updated_at: int = Field(default_factory=now_ts)
+
+
+class ModelRecord(BaseModel):
+    """models 表记录模型。"""
+
+    id: str  # 格式 "provider_id/model_name"
+    provider_id: str
+    model_name: str
+    context_window: int = Field(gt=0)
+    max_output_tokens: int = Field(default=8192, gt=0)
+    supports_vision: bool = False
+    supports_reasoning: bool = False
+    default_thinking_level: ThinkingLevel = "off"
+    cache_retention: CacheRetention = "auto"
+    input_price_per_m: float = 0.0
+    output_price_per_m: float = 0.0
+
+
+class ModelSlotRecord(BaseModel):
+    """model_slots 表记录模型。"""
+
+    scope_id: str  # "__global__" 或具体 card_id
+    slot_name: SlotName
+    model_id: str
+    temperature: float = 0.8
+    thinking_level: ThinkingLevel | None = None
+    updated_at: int = Field(default_factory=now_ts)
+
+
+class CardRecord(BaseModel):
+    """cards 表记录模型。"""
+
+    id: str
+    name: str
+    avatar_media_id: str | None = None
+    trigger_config: TriggerConfig = Field(default_factory=TriggerConfig)
+    heartbeat_config: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
+    compact_ratio: float = Field(default=0.90, gt=0.0, le=1.0)
+    compact_max_tokens: int | None = None
+    retain_director_notes: bool = True
+    turns_since_back: int = 0
+    next_back_threshold: int = 3
+    unread_proactive_count: int = 0
+    last_user_activity_at: int = 0
+    frozen_system_prompt: str | None = None
+    frozen_prompt_version: int = 0
+    prefix_dirty: bool = True
+    created_at: int = Field(default_factory=now_ts)
+    updated_at: int = Field(default_factory=now_ts)
+
+
+class TurnRecord(BaseModel):
+    """turns 表记录模型。"""
+
+    id: str = Field(default_factory=new_uuid7)
+    card_id: str
+    turn_index: int
+    origin: TurnOrigin = "user"
+    user_content: list[dict[str, Any]] = Field(default_factory=list)
+    director_tier: DirectorTier | None = None
+    director_note: str | None = None
+    assistant_content: list[dict[str, Any]] | None = None
+    tool_trace: list[dict[str, Any]] = Field(default_factory=list)
+    pre_turn_commit: str
+    post_back_commit: str
+    post_turn_commit: str
+    status: TurnStatus = "running"
+    is_compacted: bool = False
+    model_used_main: str | None = None
+    model_used_back: str | None = None
+    usage: dict[str, Any] = Field(default_factory=dict)
+    created_at: int = Field(default_factory=now_ts)
+
+
+class CompactionRecord(BaseModel):
+    """compactions 表记录模型。"""
+
+    id: str = Field(default_factory=new_uuid7)
+    card_id: str
+    from_turn_index: int
+    to_turn_index: int
+    summary_text: str
+    token_estimate: int
+    created_at: int = Field(default_factory=now_ts)
+
+
+class ScheduledJobRecord(BaseModel):
+    """scheduled_jobs 表记录模型。"""
+
+    id: str = Field(default_factory=new_uuid7)
+    card_id: str | None = None
+    job_type: JobType
+    run_at: int
+    cron_expr: str | None = None
+    status: JobStatus = "pending"
+    payload: dict[str, Any] = Field(default_factory=dict)
+    last_error: str | None = None
+    updated_at: int = Field(default_factory=now_ts)
+
+
+class MediaAssetRecord(BaseModel):
+    """media_assets 表记录模型。"""
+
+    id: str = Field(default_factory=new_uuid7)
+    card_id: str
+    turn_id: str | None = None
+    mime_type: str
+    rel_path: str
+    prompt_used: str | None = None
+    status: MediaStatus = "pending"
+    created_at: int = Field(default_factory=now_ts)
+
+
+class FtsDocHit(BaseModel):
+    """FTS5 全文检索命中结果。"""
+
+    card_id: str
+    scope: FtsScope
+    rel_path: str
+    title: str
+    keywords: str
+    content: str
+    score: float = 0.0
+
+
+class SyncEventRecord(BaseModel):
+    """sync_events 表记录模型。"""
+
+    seq_id: int
+    card_id: str | None = None
+    event_type: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: int

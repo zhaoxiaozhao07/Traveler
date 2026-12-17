@@ -1,0 +1,220 @@
+"""SQLite (aiosqlite) 连接管理、WAL/FTS5 初始化与事务封装。"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import aiosqlite
+
+# 严格对齐工程规格书第 4 节的全部 10 张表与索引 DDL
+SCHEMA_SQL = """
+-- 1. 供应商配置表
+CREATE TABLE IF NOT EXISTS providers (
+    id              TEXT PRIMARY KEY,
+    display_name    TEXT NOT NULL,
+    api_type        TEXT NOT NULL,
+    base_url        TEXT NOT NULL,
+    api_key_enc     TEXT NOT NULL,
+    extra_headers   TEXT DEFAULT '{}',
+    compat_json     TEXT DEFAULT '{}',
+    enabled         INTEGER DEFAULT 1,
+    updated_at      INTEGER NOT NULL
+);
+
+-- 2. 模型注册表
+CREATE TABLE IF NOT EXISTS models (
+    id                      TEXT PRIMARY KEY,
+    provider_id             TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    model_name              TEXT NOT NULL,
+    context_window          INTEGER NOT NULL,
+    max_output_tokens       INTEGER DEFAULT 8192,
+    supports_vision         INTEGER DEFAULT 0,
+    supports_reasoning      INTEGER DEFAULT 0,
+    default_thinking_level  TEXT DEFAULT 'off',
+    cache_retention         TEXT DEFAULT 'auto',
+    input_price_per_m       REAL DEFAULT 0.0,
+    output_price_per_m      REAL DEFAULT 0.0
+);
+
+-- 3. 模型槽位配置表
+CREATE TABLE IF NOT EXISTS model_slots (
+    scope_id        TEXT NOT NULL,
+    slot_name       TEXT NOT NULL,
+    model_id        TEXT NOT NULL REFERENCES models(id),
+    temperature     REAL DEFAULT 0.8,
+    thinking_level  TEXT,
+    updated_at      INTEGER NOT NULL,
+    PRIMARY KEY (scope_id, slot_name)
+);
+
+-- 4. 角色卡主表与运行态配置
+CREATE TABLE IF NOT EXISTS cards (
+    id                          TEXT PRIMARY KEY,
+    name                        TEXT NOT NULL,
+    avatar_media_id             TEXT,
+    trigger_config_json         TEXT NOT NULL,
+    heartbeat_config_json       TEXT NOT NULL,
+    compact_ratio               REAL DEFAULT 0.90,
+    compact_max_tokens          INTEGER,
+    retain_director_notes       INTEGER DEFAULT 1,
+    turns_since_back            INTEGER DEFAULT 0,
+    next_back_threshold         INTEGER DEFAULT 3,
+    unread_proactive_count      INTEGER DEFAULT 0,
+    last_user_activity_at       INTEGER DEFAULT 0,
+    frozen_system_prompt        TEXT,
+    frozen_prompt_version       INTEGER DEFAULT 0,
+    prefix_dirty                INTEGER DEFAULT 1,
+    created_at                  INTEGER NOT NULL,
+    updated_at                  INTEGER NOT NULL
+);
+
+-- 5. 单主线对话轮次表
+CREATE TABLE IF NOT EXISTS turns (
+    id                  TEXT PRIMARY KEY,
+    card_id             TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    turn_index          INTEGER NOT NULL,
+    origin              TEXT NOT NULL,
+    user_content        TEXT NOT NULL,
+    director_tier       TEXT,
+    director_note       TEXT,
+    assistant_content   TEXT,
+    tool_trace_json     TEXT DEFAULT '[]',
+    pre_turn_commit     TEXT NOT NULL,
+    post_back_commit    TEXT NOT NULL,
+    post_turn_commit    TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    is_compacted        INTEGER DEFAULT 0,
+    model_used_main     TEXT,
+    model_used_back     TEXT,
+    usage_json          TEXT DEFAULT '{}',
+    created_at          INTEGER NOT NULL,
+    UNIQUE(card_id, turn_index)
+);
+CREATE INDEX IF NOT EXISTS idx_turns_card_active ON turns(card_id, is_compacted, turn_index);
+
+-- 6. 上下文压缩摘要表
+CREATE TABLE IF NOT EXISTS compactions (
+    id                  TEXT PRIMARY KEY,
+    card_id             TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    from_turn_index     INTEGER NOT NULL,
+    to_turn_index       INTEGER NOT NULL,
+    summary_text        TEXT NOT NULL,
+    token_estimate      INTEGER NOT NULL,
+    created_at          INTEGER NOT NULL
+);
+
+-- 7. 持久化调度任务表
+CREATE TABLE IF NOT EXISTS scheduled_jobs (
+    id                  TEXT PRIMARY KEY,
+    card_id             TEXT REFERENCES cards(id) ON DELETE CASCADE,
+    job_type            TEXT NOT NULL,
+    run_at              INTEGER NOT NULL,
+    cron_expr           TEXT,
+    status              TEXT NOT NULL,
+    payload_json        TEXT DEFAULT '{}',
+    last_error          TEXT,
+    updated_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_due ON scheduled_jobs(status, run_at);
+
+-- 8. 多媒体资产表
+CREATE TABLE IF NOT EXISTS media_assets (
+    id                  TEXT PRIMARY KEY,
+    card_id             TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    turn_id             TEXT REFERENCES turns(id) ON DELETE SET NULL,
+    mime_type           TEXT NOT NULL,
+    rel_path            TEXT NOT NULL,
+    prompt_used         TEXT,
+    status              TEXT NOT NULL,
+    created_at          INTEGER NOT NULL
+);
+
+-- 9. 世界书与记忆全文索引 (FTS5 trigram 支持中文模糊匹配)
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_docs USING fts5(
+    card_id UNINDEXED,
+    scope UNINDEXED,
+    rel_path UNINDEXED,
+    title,
+    keywords,
+    content,
+    tokenize = 'trigram'
+);
+
+-- 10. 离线增量同步事件日志
+CREATE TABLE IF NOT EXISTS sync_events (
+    seq_id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    card_id             TEXT,
+    event_type          TEXT NOT NULL,
+    payload_json        TEXT NOT NULL,
+    created_at          INTEGER NOT NULL
+);
+"""
+
+
+class Database:
+    """异步 SQLite 数据库连接与生命周期管理器。"""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        """获取当前活跃连接；未初始化时抛出异常。"""
+        if self._conn is None:
+            raise RuntimeError("数据库尚未初始化，请先调用 await db.connect()")
+        return self._conn
+
+    async def connect(self) -> None:
+        """打开 SQLite 连接、启用 WAL/外键/忙等待并初始化全部表结构。"""
+        if self._conn is not None:
+            return
+        if str(self.db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = await aiosqlite.connect(str(self.db_path), isolation_level=None)
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA foreign_keys=ON;")
+        await conn.execute("PRAGMA busy_timeout=5000;")
+        await conn.executescript(SCHEMA_SQL)
+        self._conn = conn
+
+    async def close(self) -> None:
+        """关闭数据库连接。"""
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        """串行化的显式写事务上下文，确保 WAL 模式下多协程写操作原子且不冲突。"""
+        async with self._write_lock:
+            conn = self.conn
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                await conn.execute("COMMIT")
+            except BaseException:
+                await conn.execute("ROLLBACK")
+                raise
+
+    async def execute_write(self, sql: str, params: tuple | list = ()) -> aiosqlite.Cursor:
+        """执行单条写语句并自动提交（受写锁保护）。"""
+        async with self._write_lock:
+            cursor = await self.conn.execute(sql, params)
+            return cursor
+
+    async def fetchone(self, sql: str, params: tuple | list = ()) -> aiosqlite.Row | None:
+        """执行只读单行查询。"""
+        async with self.conn.execute(sql, params) as cursor:
+            return await cursor.fetchone()
+
+    async def fetchall(self, sql: str, params: tuple | list = ()) -> list[aiosqlite.Row]:
+        """执行只读多行查询。"""
+        async with self.conn.execute(sql, params) as cursor:
+            rows = await cursor.fetchall()
+            return list(rows)
