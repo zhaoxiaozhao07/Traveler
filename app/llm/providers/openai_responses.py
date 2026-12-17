@@ -180,7 +180,7 @@ class OpenAIResponsesDriver(BaseDriver):
                         "summary": options.reasoning_summary or "auto",
                     }
                 body["include"] = ["reasoning.encrypted_content"]
-            else:
+            elif compat.send_reasoning_effort_none:
                 body["reasoning"] = {"effort": "none"}
 
         # Prompt Cache 配置

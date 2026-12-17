@@ -222,6 +222,7 @@ class OpenAIResponsesCompat(BaseModel):
     supports_long_cache_retention: bool = True
     supports_explicit_prompt_cache_mode: bool = False
     supports_mid_convo_effort: bool = False
+    send_reasoning_effort_none: bool = False
     prefer_long_cache: bool = False
     cache_read_price_per_m: float | None = None
     cache_write_price_per_m: float | None = None
@@ -237,6 +238,7 @@ class AnthropicCompat(BaseModel):
     supports_long_cache_retention: bool = True
     supports_temperature: bool = True
     force_adaptive_thinking: bool = False
+    send_thinking_disabled: bool = False
     allow_empty_signature: bool = False
     supports_eager_tool_input_streaming: bool = False
     interleaved_thinking: bool = True

@@ -250,7 +250,12 @@ class AnthropicMessagesDriver(BaseDriver):
                         budget = max(1024, max_tokens - 1024)
                     body["max_tokens"] = max_tokens
                 body["thinking"] = {"type": "enabled", "budget_tokens": budget}
-        elif model.supports_reasoning and not forced_tool_mode and options.thinking_level == "off":
+        elif (
+            model.supports_reasoning
+            and not forced_tool_mode
+            and options.thinking_level == "off"
+            and compat.send_thinking_disabled
+        ):
             body["thinking"] = {"type": "disabled"}
 
         if native_json_schema is not None:

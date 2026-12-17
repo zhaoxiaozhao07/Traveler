@@ -1210,3 +1210,61 @@ async def test_responses_anthropic_google_protocol_edge_guards() -> None:
         )
     assert blocked_msg.stop_reason == "error"
     assert "PROHIBITED_CONTENT" in (blocked_msg.error_message or "")
+
+
+def test_thinking_off_omit_vs_explicit_disabled_compat() -> None:
+    """验证 thinking_level=off 默认省略 thinking/reasoning（兼容 MiniMax-M4 等始终推理模型），显式开关才发 disabled/none。"""
+    ctx = LLMContext(messages=[UserMessage(content="你好")])
+
+    # 1. Anthropic Messages
+    ant_driver = AnthropicMessagesDriver()
+    ant_model = ModelConfig(
+        id="p/MiniMax-M4",
+        provider_id="p",
+        model_name="MiniMax-M4",
+        context_window=1000000,
+        supports_reasoning=True,
+    )
+    ant_default = ProviderConfig(
+        id="p",
+        api_type="anthropic-messages",
+        base_url="http://example.com/v1",
+        api_key="sk-x",
+    )
+    _, _, body_default, _, _ = ant_driver.build_request(
+        ant_default, ant_model, ctx, StreamOptions(thinking_level="off")
+    )
+    assert "thinking" not in body_default
+
+    ant_explicit = ant_default.model_copy(update={"compat_json": {"send_thinking_disabled": True}})
+    _, _, body_explicit, _, _ = ant_driver.build_request(
+        ant_explicit, ant_model, ctx, StreamOptions(thinking_level="off")
+    )
+    assert body_explicit["thinking"] == {"type": "disabled"}
+
+    # 2. OpenAI Responses
+    resp_driver = OpenAIResponsesDriver()
+    resp_model = ModelConfig(
+        id="r/MiniMax-M4",
+        provider_id="r",
+        model_name="MiniMax-M4",
+        context_window=1000000,
+        supports_reasoning=True,
+    )
+    resp_default = ProviderConfig(
+        id="r",
+        api_type="openai-responses",
+        base_url="http://example.com/v1",
+        api_key="sk-x",
+    )
+    _, _, rbody_default, _ = resp_driver.build_request(
+        resp_default, resp_model, ctx, StreamOptions(thinking_level="off")
+    )
+    assert "reasoning" not in rbody_default
+
+    resp_explicit = resp_default.model_copy(update={"compat_json": {"send_reasoning_effort_none": True}})
+    _, _, rbody_explicit, _ = resp_driver.build_request(
+        resp_explicit, resp_model, ctx, StreamOptions(thinking_level="off")
+    )
+    assert rbody_explicit["reasoning"] == {"effort": "none"}
+

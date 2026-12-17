@@ -48,7 +48,7 @@
 - [x] `app/workers/compactor.py`：90% / `compact_max_tokens` 止损压缩（折叠最早 60% 活跃轮次、清洗旧内部标签、重建 Frozen Prefix）（`9a126cb`）
 - [x] `app/workers/dreamer.py`：每日凌晨 2:00（Cron 可配 + 手动触发）、15 分钟活跃礼让、双工作区保守整理与防腰斩安全护栏（`9a126cb`）
 - [x] `app/workers/scheduler.py`：SQLite 持久化调度循环、崩溃恢复、Heartbeat 三道门禁（空闲/勿扰/未读熔断）与 BackAgent 统一决策链路（`9a126cb`）
-- [ ] 真实 Provider / Model 端到端联调测试（`tests/test_live_llm.py`，待用户提供真实供应商与模型配置后执行）
+- [x] 真实 Provider / Model 端到端联调测试（`tests/test_live_llm.py`，实测 `openai-completions` / `openai-responses` / `anthropic-messages` 三协议 × `DeepSeek-V4.1-Flash` / `MiniMax-M4` / `DeepSeek-Flash` 流式、思考、工具闭环、视觉、跨供应商 Handoff、双 Agent 编排与 M3 后台全链路全部通过）
 
 ---
 
