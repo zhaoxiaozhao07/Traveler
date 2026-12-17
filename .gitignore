@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# 环境变量与密钥（严禁提交真实 API Key）
+.env
+.env.*
+!.env.example
+
+# 外部参考项目（统一存放于 references/，不纳入主仓库版本控制）
+references/
+
+# 运行时工作区与测试临时数据
+MainWorkSpace/
+*.db
+*.db-wal
+*.db-shm
+
+# IDE 与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
