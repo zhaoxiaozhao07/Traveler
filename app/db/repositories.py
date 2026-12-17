@@ -31,6 +31,38 @@ from app.db.models import (
 
 # 提取连续中英文/数字词段，避免标点符号触发 FTS5 语法错误
 _QUERY_TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]+", re.UNICODE)
+_CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def _expand_trigram_terms(tokens: list[str], *, max_terms: int = 24) -> list[str]:
+    """将连续词段扩展为 FTS5 trigram 检索词：英文词保持整体，超长中文整句切分为 3-gram 滑窗。"""
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(term: str) -> None:
+        if len(term) >= 3 and term not in seen and len(terms) < max_terms:
+            seen.add(term)
+            terms.append(term)
+
+    for tok in tokens:
+        if len(tok) < 3:
+            continue
+        cjk_spans = _CJK_SPAN_RE.findall(tok)
+        if not cjk_spans:
+            _add(tok)
+            continue
+        # 包含中文的长句按 3-gram 滑窗拆解，确保自然语言整句也能命中世界书实体词
+        for span in cjk_spans:
+            if len(span) <= 3:
+                _add(span)
+            else:
+                for i in range(len(span) - 2):
+                    _add(span[i : i + 3])
+        # 同时保留嵌入其中的英文/数字长词
+        for ascii_part in re.findall(r"[A-Za-z0-9_]{3,}", tok):
+            _add(ascii_part)
+
+    return terms
 
 
 def _json_dumps(obj: Any) -> str:
@@ -1085,14 +1117,14 @@ class Repository:
             scope_clause = f" AND scope IN ({placeholders})"
             scope_params = list(scopes)
 
-        trigram_tokens = [tok for tok in raw_tokens if len(tok) >= 3]
+        trigram_tokens = _expand_trigram_terms(raw_tokens)
         hits: list[FtsDocHit] = []
         seen_keys: set[tuple[str, str]] = set()
 
         # 优先使用 FTS5 trigram 索引进行高速模糊召回
         if trigram_tokens:
             # 用双引号包裹避免保留字冲突，使用 OR 提升自然语言语句的召回率
-            match_expr = " OR ".join(f'"{tok.replace(chr(34), "")}"' for tok in trigram_tokens[:12])
+            match_expr = " OR ".join(f'"{tok.replace(chr(34), "")}"' for tok in trigram_tokens)
             rows = await self.db.fetchall(
                 f"""
                 SELECT card_id, scope, rel_path, title, keywords, content, bm25(fts_docs) AS score
