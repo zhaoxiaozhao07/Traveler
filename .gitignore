@@ -1,0 +1,28 @@
+# Python / Backend
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.env
+.env.*
+!.env.example
+
+# Node / Web
+node_modules/
+Traveler-web/dist/
+*.local
+
+# Runtime Workspace (严禁跟踪，防止与角色卡隐式 .git 仓库冲突)
+workspace/
+MainWorkSpace/
+*.db
+*.db-wal
+*.db-shm
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
