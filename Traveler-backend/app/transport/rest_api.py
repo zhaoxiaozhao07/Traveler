@@ -28,8 +28,17 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from app.architect.service import (
+    ArchitectConflictError,
+    ArchitectLockedError,
+    ArchitectNotFoundError,
+    ArchitectValidationError,
+)
+from app.architect.st_parser import MAX_ST_UPLOAD_BYTES
 from app.db.models import (
     ApiType,
+    ArchitectMode,
+    ArchitectReviewStatus,
     CacheRetention,
     CardRecord,
     DreamConfig,
@@ -41,6 +50,7 @@ from app.db.models import (
     ModelSlotRecord,
     ProviderRecord,
     SlotName,
+    StateConfig,
     ThinkingLevel,
     TriggerConfig,
     now_ts,
@@ -75,9 +85,15 @@ from app.sandbox.skill_loader import (
 )
 from app.sandbox.vfs import (
     AgentRole,
+    CardVFS,
     VFSPathViolationError,
     VFSReadOnlyError,
     VFSThreatDetectedError,
+)
+from app.state.schema import (
+    filter_state_for_view,
+    load_card_state_current,
+    load_card_state_schema,
 )
 from app.transport.ws_manager import ChannelSessionHandler, FastAPIWebSocketChannel
 
@@ -115,6 +131,7 @@ class CardConfigPatchRequest(BaseModel):
     trigger_config: dict[str, Any] | None = None
     heartbeat_config: dict[str, Any] | None = None
     dream_config: dict[str, Any] | None = None
+    state_config: dict[str, Any] | None = None
     compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     compact_max_tokens: int | None = Field(default=None, ge=1000)
     retain_director_notes: bool | None = None
@@ -237,6 +254,57 @@ class ModelSlotsPutRequest(BaseModel):
     """批量或单条设置某作用域（__global__ 或 card_id）的模型槽位。"""
 
     slots: list[ModelSlotItemRequest]
+
+
+class ArchitectStartRequest(BaseModel):
+    """开启构建师草稿会话的 JSON 请求体（亦支持 multipart/form-data 上传文件）。"""
+
+    mode: ArchitectMode
+    card_id: str | None = None
+    force: bool = False
+    model_id: str | None = None
+    initial_idea: str | None = None
+
+
+class ArchitectPatchRequest(BaseModel):
+    """更新构建师会话属性的 JSON 请求体（支持显式传 null 清除模型或开场白）。"""
+
+    model_id: str | None = None
+    stage: int | None = Field(default=None, ge=1, le=4)
+    selected_greeting: str | None = None
+    selected_greeting_index: int | None = None
+    greetings: list[dict[str, Any]] | None = None
+    state_enabled: bool | None = None
+
+
+class ArchitectChatRequest(BaseModel):
+    """向构建师发送对话消息的请求体。"""
+
+    message: str = ""
+    model_id: str | None = None
+    stage: int | None = Field(default=None, ge=1, le=4)
+    auto_trigger: bool = False
+
+
+class ArchitectDraftFilePutRequest(BaseModel):
+    """用户手动编辑虚拟草稿文件、确认审核、解锁或切换世界书解封的请求体。"""
+
+    content: str | None = None
+    review_status: ArchitectReviewStatus | None = None
+    is_locked: bool | None = None
+    unlock_confirm: bool = False
+    is_deleted: bool | None = None
+    worldbook_unlock_to_main: bool | None = None
+    summary: str | None = None
+
+
+class ArchitectCommitRequest(BaseModel):
+    """执行构建师虚拟草稿原子落盘的请求体。"""
+
+    force: bool = False
+    reset_state_values: bool = False
+    card_id: str | None = None
+    state_enabled: bool | None = None
 
 
 # =============================================================================
@@ -393,6 +461,27 @@ def _serialize_card(card: CardRecord, default_compact_ratio: float) -> dict[str,
     return data
 
 
+def _serialize_turn_for_view(turn: Any, *, debug: bool = False) -> dict[str, Any]:
+    """按视角序列化单轮记录：非调试模式下严格过滤 state_patches 中的隐藏字段变动。"""
+    data = turn.model_dump()
+    if not debug:
+        raw_patches = data.get("state_patches") or []
+        data["state_patches"] = [
+            p for p in raw_patches if isinstance(p, dict) and not bool(p.get("hidden", False))
+        ]
+    return data
+
+
+def _is_state_path_parts(parts: tuple[str, ...]) -> bool:
+    """判断规范化后的角色卡相对路径段是否位于 State 目录或其自身。"""
+    return bool(parts) and parts[0].lower() == "state"
+
+
+def _is_state_current_json_parts(parts: tuple[str, ...]) -> bool:
+    """判断规范化后的角色卡相对路径段是否为只读运行态文件 State/current.json（大小写不敏感）。"""
+    return len(parts) == 2 and parts[0].lower() == "state" and parts[1].lower() == "current.json"
+
+
 async def _refresh_card_frozen_prefix(
     rt: Any,
     card_id: str,
@@ -459,6 +548,14 @@ def _serialize_provider_safe(provider: ProviderRecord) -> dict[str, Any]:
 
 def _map_domain_error(exc: Exception) -> HTTPException:
     """将领域与沙箱异常统一映射为清晰的 HTTP 状态码。"""
+    if isinstance(exc, ArchitectConflictError):
+        return HTTPException(status_code=409, detail=exc.detail)
+    if isinstance(exc, ArchitectLockedError):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, ArchitectNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, ArchitectValidationError):
+        return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, (CardNotFoundError, TurnNotFoundError, FileNotFoundError, LookupError)):
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, (VFSPathViolationError, VFSReadOnlyError)):
@@ -471,6 +568,36 @@ def _map_domain_error(exc: Exception) -> HTTPException:
     if isinstance(exc, (OrchestratorError, CardLockTimeoutError)):
         return HTTPException(status_code=409, detail=str(exc))
     return HTTPException(status_code=500, detail=str(exc))
+
+
+def _parse_form_bool(raw: Any, *, default: bool = False) -> bool:
+    """安全解析表单字符串或布尔值为 bool。"""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
+async def _read_upload_bounded(upload: Any, *, max_bytes: int, label: str) -> bytes:
+    """分块有界读取 UploadFile，超出字节上限立即返回 413。"""
+    buf = bytearray()
+    while True:
+        chunk = await upload.read(_UPLOAD_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"{label}超过 {max_bytes // (1024 * 1024)}MB 体积上限",
+            )
+    return bytes(buf)
 
 
 # =============================================================================
@@ -594,6 +721,14 @@ def build_api_router() -> APIRouter:
                 raise HTTPException(status_code=422, detail=f"dream_config 配置非法: {exc}") from exc
             updates["dream_config"] = merged_dream
 
+        if "state_config" in fields_set and body.state_config is not None:
+            merged_state_raw = {**existing.state_config.model_dump(), **body.state_config}
+            try:
+                merged_state = StateConfig.model_validate(merged_state_raw)
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=f"state_config 配置非法: {exc}") from exc
+            updates["state_config"] = merged_state
+
         updated = await rt.repo.update_card_fields(card_id, **updates)
         if updated is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
@@ -612,30 +747,99 @@ def build_api_router() -> APIRouter:
         default_ratio = await rt.repo.get_default_compact_ratio()
         return _serialize_card(updated, default_ratio)
 
+    @router.get("/cards/{card_id}/state")
+    async def get_card_state(
+        card_id: str,
+        request: Request,
+        debug: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        card = await rt.repo.get_card(card_id)
+        if card is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+        try:
+            vfs = rt.orchestrator.get_card_vfs(card_id)
+            schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir)
+            if schema is None:
+                return {
+                    "card_id": card_id,
+                    "enabled": card.state_config.enabled,
+                    "has_schema": False,
+                    "schema": None,
+                    "current": None,
+                }
+            current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema)
+            view_schema, view_current = filter_state_for_view(schema, current, debug=debug)
+            return {
+                "card_id": card_id,
+                "enabled": card.state_config.enabled,
+                "has_schema": True,
+                "schema": view_schema.model_dump(),
+                "current": view_current.model_dump(),
+            }
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
     @router.get("/cards/{card_id}/files")
     async def list_card_files(
         card_id: str,
         request: Request,
         path: str = Query(default="."),
+        debug: bool = Query(default=False),
     ) -> list[dict[str, Any]]:
         rt = _get_runtime(request)
         if await rt.repo.get_card(card_id) is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
         try:
+            parts = CardVFS._parse_and_sanitize_rel_path(path, allow_empty=True)
+            if not debug and _is_state_path_parts(parts):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="普通模式下禁止访问 State 目录",
+                )
             vfs = rt.orchestrator.get_card_vfs(card_id)
-            return await vfs.list_dir(AgentRole.ADMIN, path)
+            entries = await vfs.list_dir(AgentRole.ADMIN, path)
+            filtered: list[dict[str, Any]] = []
+            for entry in entries:
+                entry_path = str(entry.get("path") or "")
+                try:
+                    entry_parts = CardVFS._parse_and_sanitize_rel_path(entry_path, allow_empty=True)
+                except VFSPathViolationError:
+                    continue
+                if not debug and _is_state_path_parts(entry_parts):
+                    continue
+                item = dict(entry)
+                if _is_state_current_json_parts(entry_parts):
+                    item["read_only"] = True
+                filtered.append(item)
+            return filtered
+        except HTTPException:
+            raise
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
     @router.get("/cards/{card_id}/files/{file_path:path}")
-    async def read_card_file(card_id: str, file_path: str, request: Request) -> dict[str, Any]:
+    async def read_card_file(
+        card_id: str,
+        file_path: str,
+        request: Request,
+        debug: bool = Query(default=False),
+    ) -> dict[str, Any]:
         rt = _get_runtime(request)
         if await rt.repo.get_card(card_id) is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
         try:
+            parts = CardVFS._parse_and_sanitize_rel_path(file_path, allow_empty=False)
+            if not debug and _is_state_path_parts(parts):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="普通模式下禁止读取 State 目录下的文件",
+                )
             vfs = rt.orchestrator.get_card_vfs(card_id)
             content = await vfs.read_file(AgentRole.ADMIN, file_path)
             return {"card_id": card_id, "path": file_path, "content": content}
+        except HTTPException:
+            raise
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
@@ -650,6 +854,12 @@ def build_api_router() -> APIRouter:
         if await rt.repo.get_card(card_id) is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
         try:
+            parts = CardVFS._parse_and_sanitize_rel_path(file_path, allow_empty=False)
+            if _is_state_current_json_parts(parts):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="State/current.json 为受控运行态文件，严格只读，禁止手动修改",
+                )
             async with rt.orchestrator.get_card_lock(card_id):
                 vfs = rt.orchestrator.get_card_vfs(card_id)
                 written_rel = await vfs.write_file(AgentRole.ADMIN, file_path, body.content)
@@ -676,6 +886,8 @@ def build_api_router() -> APIRouter:
                 card_id=card_id,
             )
             return {"card_id": card_id, "path": written_rel, "commit": commit_sha}
+        except HTTPException:
+            raise
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
@@ -687,18 +899,20 @@ def build_api_router() -> APIRouter:
         request: Request,
         before: int | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
+        debug: bool = Query(default=False),
     ) -> list[dict[str, Any]]:
         rt = _get_runtime(request)
         if await rt.repo.get_card(card_id) is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
         turns = await rt.repo.list_turns(card_id, before_index=before, limit=limit)
-        return [t.model_dump() for t in turns]
+        return [_serialize_turn_for_view(t, debug=debug) for t in turns]
 
     @router.post("/cards/{card_id}/turns")
     async def submit_turn(
         card_id: str,
         body: SubmitTurnRequest,
         request: Request,
+        debug: bool = Query(default=False),
     ) -> dict[str, Any]:
         rt = _get_runtime(request)
         try:
@@ -708,7 +922,7 @@ def build_api_router() -> APIRouter:
                 force_director=body.force_director,
                 hint=body.hint,
             )
-            return turn.model_dump()
+            return _serialize_turn_for_view(turn, debug=debug)
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
@@ -727,6 +941,7 @@ def build_api_router() -> APIRouter:
         card_id: str,
         body: RegenerateRequest,
         request: Request,
+        debug: bool = Query(default=False),
     ) -> dict[str, Any]:
         rt = _get_runtime(request)
         try:
@@ -735,7 +950,7 @@ def build_api_router() -> APIRouter:
                 mode=body.mode,
                 hint=body.hint,
             )
-            return turn.model_dump()
+            return _serialize_turn_for_view(turn, debug=debug)
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
@@ -1691,6 +1906,228 @@ def build_api_router() -> APIRouter:
             **asset.model_dump(),
             "url": f"/api/v1/media/{asset.id}",
         }
+
+    # --- 5. 角色卡构建师工作台（/api/v1/architect） ---
+
+    @router.get("/architect/session")
+    async def get_architect_session(request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        try:
+            return await rt.architect_service.get_session_payload()
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.get("/architect/avatar")
+    async def get_architect_avatar(request: Request) -> FileResponse:
+        rt = _get_runtime(request)
+        try:
+            avatar_path, mime_type = await rt.architect_service.resolve_avatar_file()
+            return FileResponse(
+                path=avatar_path,
+                media_type=mime_type,
+                headers={"Cache-Control": "no-store"},
+            )
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.post("/architect/session/start")
+    async def start_architect_session(request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        content_type = (request.headers.get("content-type") or "").lower()
+        try:
+            if "multipart/form-data" in content_type:
+                form = await request.form()
+                raw_mode = str(form.get("mode") or "").strip()
+                if raw_mode not in ("import_st", "from_scratch", "refactor"):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"无效的 mode 参数: {raw_mode!r}（仅支持 import_st / from_scratch / refactor）",
+                    )
+                mode: ArchitectMode = raw_mode  # type: ignore[assignment]
+                card_id_val = str(form.get("card_id") or "").strip() or None
+                force_val = _parse_form_bool(form.get("force"), default=False)
+                model_id_val = str(form.get("model_id") or "").strip() or None
+                idea_val = str(form.get("initial_idea") or "").strip() or None
+
+                upload_obj = form.get("file")
+                file_bytes: bytes | None = None
+                filename = ""
+                if upload_obj is not None and hasattr(upload_obj, "read"):
+                    filename = str(getattr(upload_obj, "filename", "") or "")
+                    file_bytes = await _read_upload_bounded(
+                        upload_obj,
+                        max_bytes=MAX_ST_UPLOAD_BYTES,
+                        label="上传角色卡文件",
+                    )
+
+                return await rt.architect_service.start_session(
+                    mode=mode,
+                    card_id=card_id_val,
+                    force=force_val,
+                    model_id=model_id_val,
+                    initial_idea=idea_val,
+                    file_bytes=file_bytes,
+                    filename=filename,
+                )
+
+            try:
+                raw_json = await request.json()
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"请求体不是合法 JSON: {exc}") from exc
+            try:
+                body = ArchitectStartRequest.model_validate(raw_json)
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=f"参数校验失败: {exc}") from exc
+
+            return await rt.architect_service.start_session(
+                mode=body.mode,
+                card_id=body.card_id,
+                force=body.force,
+                model_id=body.model_id,
+                initial_idea=body.initial_idea,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.patch("/architect/session")
+    async def patch_architect_session(request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        content_type = (request.headers.get("content-type") or "").lower()
+        try:
+            if "multipart/form-data" in content_type:
+                form = await request.form()
+                kwargs: dict[str, Any] = {}
+                if "model_id" in form:
+                    raw_mid = str(form.get("model_id") or "").strip()
+                    kwargs["model_id"] = raw_mid or None
+                if "stage" in form and str(form.get("stage") or "").strip():
+                    try:
+                        kwargs["stage"] = int(str(form.get("stage")).strip())
+                    except ValueError as exc:
+                        raise HTTPException(status_code=422, detail="stage 必须为整数 1-4") from exc
+                if "state_enabled" in form:
+                    kwargs["state_enabled"] = _parse_form_bool(form.get("state_enabled"), default=True)
+                upload_avatar = form.get("avatar_file") or form.get("file")
+                if upload_avatar is not None and hasattr(upload_avatar, "read"):
+                    kwargs["avatar_bytes"] = await _read_upload_bounded(
+                        upload_avatar,
+                        max_bytes=MAX_MEDIA_UPLOAD_BYTES,
+                        label="上传候选头像",
+                    )
+                return await rt.architect_service.patch_session(**kwargs)
+
+            try:
+                raw_json = await request.json()
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"请求体不是合法 JSON: {exc}") from exc
+            try:
+                body = ArchitectPatchRequest.model_validate(raw_json)
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=f"参数校验失败: {exc}") from exc
+
+            fields_set = body.model_fields_set
+            kwargs = {}
+            if "model_id" in fields_set:
+                kwargs["model_id"] = body.model_id
+            if "stage" in fields_set:
+                kwargs["stage"] = body.stage
+            if "greetings" in fields_set:
+                kwargs["greetings"] = body.greetings
+            if "selected_greeting_index" in fields_set:
+                kwargs["selected_greeting_index"] = body.selected_greeting_index
+            if "selected_greeting" in fields_set:
+                kwargs["selected_greeting"] = body.selected_greeting
+            if "state_enabled" in fields_set:
+                kwargs["state_enabled"] = body.state_enabled
+            return await rt.architect_service.patch_session(**kwargs)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.post("/architect/session/chat")
+    async def chat_architect_session(
+        body: ArchitectChatRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        try:
+            return await rt.architect_service.chat(
+                message=body.message,
+                model_id=body.model_id,
+                stage=body.stage,
+                auto_trigger=body.auto_trigger,
+            )
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.post("/architect/session/abort")
+    async def abort_architect_session(request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        try:
+            aborted = rt.architect_service.abort_chat()
+            return {"aborted": bool(aborted)}
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.get("/architect/files/{rel_path:path}")
+    async def get_architect_draft_file(
+        rel_path: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        try:
+            return await rt.architect_service.get_draft_file_detail(rel_path)
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.put("/architect/files/{rel_path:path}")
+    async def put_architect_draft_file(
+        rel_path: str,
+        body: ArchitectDraftFilePutRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        try:
+            return await rt.architect_service.update_draft_file(
+                rel_path,
+                content=body.content,
+                review_status=body.review_status,
+                is_locked=body.is_locked,
+                unlock_confirm=body.unlock_confirm,
+                is_deleted=body.is_deleted,
+                worldbook_unlock_to_main=body.worldbook_unlock_to_main,
+                summary=body.summary,
+            )
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.post("/architect/commit")
+    async def commit_architect_session(
+        request: Request,
+        body: ArchitectCommitRequest | None = None,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        req = body or ArchitectCommitRequest()
+        try:
+            return await rt.architect_service.commit_session(
+                force=req.force,
+                reset_state_values=req.reset_state_values,
+                card_id=req.card_id,
+                state_enabled=req.state_enabled,
+            )
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.delete("/architect/session")
+    async def delete_architect_session(request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        try:
+            return await rt.architect_service.delete_session()
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
 
     return router
 

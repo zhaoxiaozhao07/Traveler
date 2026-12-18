@@ -60,6 +60,14 @@ async function parseErrorResponse(response: Response): Promise<ApiError> {
       detail = json.detail ?? json;
       if (typeof json.detail === 'string' && json.detail.trim()) {
         message = json.detail.trim();
+      } else if (
+        typeof json.detail === 'object' &&
+        json.detail !== null &&
+        !Array.isArray(json.detail) &&
+        typeof (json.detail as Record<string, unknown>).message === 'string' &&
+        String((json.detail as Record<string, unknown>).message).trim()
+      ) {
+        message = String((json.detail as Record<string, unknown>).message).trim();
       } else if (Array.isArray(json.detail)) {
         const lines = (json.detail as ValidationErrorItem[])
           .map((item) => {

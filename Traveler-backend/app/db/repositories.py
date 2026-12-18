@@ -11,6 +11,8 @@ import aiosqlite
 
 from app.db.database import Database
 from app.db.models import (
+    ArchitectDraftFileRecord,
+    ArchitectSessionRecord,
     CardRecord,
     CompactionRecord,
     DreamConfig,
@@ -25,6 +27,7 @@ from app.db.models import (
     ProviderRecord,
     ScheduledJobRecord,
     SlotName,
+    StateConfig,
     SyncEventRecord,
     TriggerConfig,
     TurnRecord,
@@ -410,6 +413,7 @@ class Repository:
     def _row_to_card(row: aiosqlite.Row) -> CardRecord:
         keys = row.keys()
         dream_raw = row["dream_config_json"] if "dream_config_json" in keys else None
+        state_raw = row["state_config_json"] if "state_config_json" in keys else None
         ui_unread = (
             int(row["ui_unread_proactive_count"])
             if "ui_unread_proactive_count" in keys and row["ui_unread_proactive_count"] is not None
@@ -427,6 +431,7 @@ class Repository:
             trigger_config=TriggerConfig.model_validate(_json_loads(row["trigger_config_json"], {})),
             heartbeat_config=HeartbeatConfig.model_validate(_json_loads(row["heartbeat_config_json"], {})),
             dream_config=DreamConfig.model_validate(_json_loads(dream_raw, {})),
+            state_config=StateConfig.model_validate(_json_loads(state_raw, {})),
             compact_ratio=row["compact_ratio"],
             compact_max_tokens=row["compact_max_tokens"],
             retain_director_notes=bool(row["retain_director_notes"]),
@@ -461,18 +466,19 @@ class Repository:
             """
             INSERT INTO cards (
                 id, name, avatar_media_id, trigger_config_json, heartbeat_config_json,
-                dream_config_json, compact_ratio, compact_max_tokens, retain_director_notes,
+                dream_config_json, state_config_json, compact_ratio, compact_max_tokens, retain_director_notes,
                 turns_since_back, next_back_threshold, unread_proactive_count,
                 ui_unread_proactive_count, last_user_activity_at, last_dream_at,
                 frozen_system_prompt, frozen_prompt_version,
                 prefix_dirty, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 avatar_media_id = excluded.avatar_media_id,
                 trigger_config_json = excluded.trigger_config_json,
                 heartbeat_config_json = excluded.heartbeat_config_json,
                 dream_config_json = excluded.dream_config_json,
+                state_config_json = excluded.state_config_json,
                 compact_ratio = excluded.compact_ratio,
                 compact_max_tokens = excluded.compact_max_tokens,
                 retain_director_notes = excluded.retain_director_notes,
@@ -494,6 +500,7 @@ class Repository:
                 _json_dumps(updated.trigger_config.model_dump()),
                 _json_dumps(updated.heartbeat_config.model_dump()),
                 _json_dumps(updated.dream_config.model_dump()),
+                _json_dumps(updated.state_config.model_dump()),
                 updated.compact_ratio,
                 updated.compact_max_tokens,
                 1 if updated.retain_director_notes else 0,
@@ -523,6 +530,7 @@ class Repository:
             "trigger_config": "trigger_config_json",
             "heartbeat_config": "heartbeat_config_json",
             "dream_config": "dream_config_json",
+            "state_config": "state_config_json",
             "compact_ratio": "compact_ratio",
             "compact_max_tokens": "compact_max_tokens",
             "retain_director_notes": "retain_director_notes",
@@ -542,7 +550,7 @@ class Repository:
             if key not in column_map:
                 raise ValueError(f"不支持的 cards 更新字段: {key}")
             col = column_map[key]
-            if key in ("trigger_config", "heartbeat_config", "dream_config"):
+            if key in ("trigger_config", "heartbeat_config", "dream_config", "state_config"):
                 dumped = val.model_dump() if hasattr(val, "model_dump") else val
                 values.append(_json_dumps(dumped))
             elif key in ("retain_director_notes", "prefix_dirty"):
@@ -652,6 +660,12 @@ class Repository:
     def _row_to_turn(row: aiosqlite.Row) -> TurnRecord:
         keys = row.keys()
         api_type_main = row["api_type_used_main"] if "api_type_used_main" in keys else None
+        raw_state_patches = (
+            _json_loads(row["state_patches_json"], [])
+            if "state_patches_json" in keys
+            else []
+        )
+        state_patches = raw_state_patches if isinstance(raw_state_patches, list) else []
         return TurnRecord(
             id=row["id"],
             card_id=row["card_id"],
@@ -671,6 +685,7 @@ class Repository:
             api_type_used_main=api_type_main,
             model_used_back=row["model_used_back"],
             usage=_json_loads(row["usage_json"], {}),
+            state_patches=state_patches,
             created_at=row["created_at"],
         )
 
@@ -755,8 +770,8 @@ class Repository:
                 director_tier, director_note, assistant_content, tool_trace_json,
                 pre_turn_commit, post_back_commit, post_turn_commit,
                 status, is_compacted, model_used_main, api_type_used_main, model_used_back,
-                usage_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                usage_json, state_patches_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 turn.id,
@@ -777,6 +792,7 @@ class Repository:
                 turn.api_type_used_main,
                 turn.model_used_back,
                 _json_dumps(turn.usage),
+                _json_dumps(turn.state_patches),
                 turn.created_at,
             ),
         )
@@ -802,6 +818,7 @@ class Repository:
             "api_type_used_main": "api_type_used_main",
             "model_used_back": "model_used_back",
             "usage": "usage_json",
+            "state_patches": "state_patches_json",
         }
         assignments: list[str] = []
         values: list[Any] = []
@@ -809,7 +826,7 @@ class Repository:
             if key not in column_map:
                 raise ValueError(f"不支持的 turns 更新字段: {key}")
             col = column_map[key]
-            if key in ("user_content", "tool_trace", "usage"):
+            if key in ("user_content", "tool_trace", "usage", "state_patches"):
                 values.append(_json_dumps(val))
             elif key == "assistant_content":
                 values.append(_json_dumps(val) if val is not None else None)
@@ -1653,3 +1670,256 @@ class Repository:
             (key, _json_dumps(value), ts),
         )
         return value
+
+    # =========================================================================
+    # 12. Architect Sessions & Draft Files（全局单活跃构建师草稿会话与虚拟文件表）
+    # =========================================================================
+
+    @staticmethod
+    def _row_to_architect_session(row: aiosqlite.Row) -> ArchitectSessionRecord:
+        keys = row.keys()
+        raw_source = _json_loads(row["raw_source_json"], {})
+        greetings = _json_loads(row["greetings_json"], [])
+        messages = _json_loads(row["messages_json"], [])
+        blueprint = _json_loads(row["blueprint_json"], {})
+        pending_manual = (
+            _json_loads(row["pending_manual_edits_json"], [])
+            if "pending_manual_edits_json" in keys
+            else []
+        )
+        raw_stage = int(row["stage"] or 1)
+        clamped_stage = raw_stage if raw_stage in (1, 2, 3, 4) else 1
+        return ArchitectSessionRecord(
+            id=row["id"],
+            mode=row["mode"],
+            target_card_id=row["target_card_id"],
+            base_commit_sha=row["base_commit_sha"],
+            stage=clamped_stage,  # type: ignore[arg-type]
+            status=row["status"],
+            model_id=row["model_id"],
+            raw_source=raw_source if isinstance(raw_source, dict) else {},
+            avatar_temp_path=row["avatar_temp_path"],
+            greetings=greetings if isinstance(greetings, list) else [],
+            selected_greeting=row["selected_greeting"],
+            messages=messages if isinstance(messages, list) else [],
+            blueprint=blueprint if isinstance(blueprint, dict) else {},
+            pending_manual_edits=pending_manual if isinstance(pending_manual, list) else [],
+            has_dirty_changes=bool(row["has_dirty_changes"]),
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_architect_draft_file(row: aiosqlite.Row) -> ArchitectDraftFileRecord:
+        return ArchitectDraftFileRecord(
+            session_id=row["session_id"],
+            rel_path=row["rel_path"],
+            base_content=row["base_content"],
+            draft_content=row["draft_content"],
+            source_type=row["source_type"],
+            review_status=row["review_status"],
+            is_locked=bool(row["is_locked"]),
+            is_deleted=bool(row["is_deleted"]),
+            summary=row["summary"] or "",
+            updated_at=row["updated_at"],
+        )
+
+    async def get_active_architect_session(self) -> ArchitectSessionRecord | None:
+        """获取全局唯一的活跃构建师会话（按更新时间倒序取最新 1 条）。"""
+        row = await self.db.fetchone(
+            "SELECT * FROM architect_sessions ORDER BY updated_at DESC LIMIT 1"
+        )
+        return self._row_to_architect_session(row) if row else None
+
+    async def upsert_architect_session(
+        self,
+        session: ArchitectSessionRecord,
+    ) -> ArchitectSessionRecord:
+        """新增或覆盖保存构建师会话记录。"""
+        ts = now_ts()
+        updated = session.model_copy(update={"updated_at": ts})
+        await self.db.execute_write(
+            """
+            INSERT INTO architect_sessions (
+                id, mode, target_card_id, base_commit_sha, stage, status,
+                model_id, raw_source_json, avatar_temp_path, greetings_json,
+                selected_greeting, messages_json, blueprint_json,
+                pending_manual_edits_json, has_dirty_changes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                mode = excluded.mode,
+                target_card_id = excluded.target_card_id,
+                base_commit_sha = excluded.base_commit_sha,
+                stage = excluded.stage,
+                status = excluded.status,
+                model_id = excluded.model_id,
+                raw_source_json = excluded.raw_source_json,
+                avatar_temp_path = excluded.avatar_temp_path,
+                greetings_json = excluded.greetings_json,
+                selected_greeting = excluded.selected_greeting,
+                messages_json = excluded.messages_json,
+                blueprint_json = excluded.blueprint_json,
+                pending_manual_edits_json = excluded.pending_manual_edits_json,
+                has_dirty_changes = excluded.has_dirty_changes,
+                updated_at = excluded.updated_at
+            """,
+            (
+                updated.id,
+                updated.mode,
+                updated.target_card_id,
+                updated.base_commit_sha,
+                int(updated.stage),
+                updated.status,
+                updated.model_id,
+                _json_dumps(updated.raw_source),
+                updated.avatar_temp_path,
+                _json_dumps(updated.greetings),
+                updated.selected_greeting,
+                _json_dumps(updated.messages),
+                _json_dumps(updated.blueprint),
+                _json_dumps(updated.pending_manual_edits),
+                1 if updated.has_dirty_changes else 0,
+                updated.updated_at,
+            ),
+        )
+        return updated
+
+    async def update_architect_session_fields(
+        self,
+        session_id: str,
+        **fields: Any,
+    ) -> ArchitectSessionRecord | None:
+        """按字段局部更新构建师会话记录。"""
+        if not fields:
+            row = await self.db.fetchone(
+                "SELECT * FROM architect_sessions WHERE id = ?",
+                (session_id,),
+            )
+            return self._row_to_architect_session(row) if row else None
+
+        column_map: dict[str, str] = {
+            "mode": "mode",
+            "target_card_id": "target_card_id",
+            "base_commit_sha": "base_commit_sha",
+            "stage": "stage",
+            "status": "status",
+            "model_id": "model_id",
+            "raw_source": "raw_source_json",
+            "avatar_temp_path": "avatar_temp_path",
+            "greetings": "greetings_json",
+            "selected_greeting": "selected_greeting",
+            "messages": "messages_json",
+            "blueprint": "blueprint_json",
+            "pending_manual_edits": "pending_manual_edits_json",
+            "has_dirty_changes": "has_dirty_changes",
+        }
+        assignments: list[str] = []
+        values: list[Any] = []
+        for key, val in fields.items():
+            if key not in column_map:
+                raise ValueError(f"不支持的 architect_sessions 更新字段: {key}")
+            col = column_map[key]
+            if key in ("raw_source", "greetings", "messages", "blueprint", "pending_manual_edits"):
+                values.append(_json_dumps(val))
+            elif key == "has_dirty_changes":
+                values.append(1 if val else 0)
+            elif key == "stage":
+                values.append(int(val))
+            else:
+                values.append(val)
+            assignments.append(f"{col} = ?")
+
+        assignments.append("updated_at = ?")
+        values.append(now_ts())
+        values.append(session_id)
+        await self.db.execute_write(
+            f"UPDATE architect_sessions SET {', '.join(assignments)} WHERE id = ?",
+            values,
+        )
+        row = await self.db.fetchone(
+            "SELECT * FROM architect_sessions WHERE id = ?",
+            (session_id,),
+        )
+        return self._row_to_architect_session(row) if row else None
+
+    async def delete_all_architect_sessions(self) -> int:
+        """清空全局所有构建师会话（通过外键 ON DELETE CASCADE 同步清空全部草稿文件）。"""
+        async with self.db.transaction() as conn:
+            await conn.execute("DELETE FROM architect_draft_files")
+            cursor = await conn.execute("DELETE FROM architect_sessions")
+            return int(cursor.rowcount or 0)
+
+    async def list_architect_draft_files(self, session_id: str) -> list[ArchitectDraftFileRecord]:
+        """按相对路径字典序获取指定会话的全部虚拟草稿文件记录。"""
+        rows = await self.db.fetchall(
+            """
+            SELECT * FROM architect_draft_files
+            WHERE session_id = ?
+            ORDER BY rel_path ASC
+            """,
+            (session_id,),
+        )
+        return [self._row_to_architect_draft_file(r) for r in rows]
+
+    async def get_architect_draft_file(
+        self,
+        session_id: str,
+        rel_path: str,
+    ) -> ArchitectDraftFileRecord | None:
+        """按 (session_id, rel_path) 查询单条虚拟草稿文件记录。"""
+        row = await self.db.fetchone(
+            """
+            SELECT * FROM architect_draft_files
+            WHERE session_id = ? AND rel_path = ?
+            """,
+            (session_id, rel_path),
+        )
+        return self._row_to_architect_draft_file(row) if row else None
+
+    async def upsert_architect_draft_file(
+        self,
+        draft: ArchitectDraftFileRecord,
+    ) -> ArchitectDraftFileRecord:
+        """新增或覆盖保存虚拟草稿文件记录。"""
+        ts = now_ts()
+        updated = draft.model_copy(update={"updated_at": ts})
+        await self.db.execute_write(
+            """
+            INSERT INTO architect_draft_files (
+                session_id, rel_path, base_content, draft_content, source_type,
+                review_status, is_locked, is_deleted, summary, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id, rel_path) DO UPDATE SET
+                base_content = excluded.base_content,
+                draft_content = excluded.draft_content,
+                source_type = excluded.source_type,
+                review_status = excluded.review_status,
+                is_locked = excluded.is_locked,
+                is_deleted = excluded.is_deleted,
+                summary = excluded.summary,
+                updated_at = excluded.updated_at
+            """,
+            (
+                updated.session_id,
+                updated.rel_path,
+                updated.base_content,
+                updated.draft_content,
+                updated.source_type,
+                updated.review_status,
+                1 if updated.is_locked else 0,
+                1 if updated.is_deleted else 0,
+                updated.summary,
+                updated.updated_at,
+            ),
+        )
+        return updated
+
+    async def delete_architect_draft_file_row(self, session_id: str, rel_path: str) -> bool:
+        """物理删除指定虚拟草稿文件行（常用于二次改造落盘后清理已删除项）。"""
+        cursor = await self.db.execute_write(
+            """
+            DELETE FROM architect_draft_files
+            WHERE session_id = ? AND rel_path = ?
+            """,
+            (session_id, rel_path),
+        )
+        return cursor.rowcount > 0

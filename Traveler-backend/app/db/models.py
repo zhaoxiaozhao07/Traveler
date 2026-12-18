@@ -19,7 +19,7 @@ ApiType = Literal[
     "anthropic-messages",
     "google-genai",
 ]
-SlotName = Literal["main", "back", "memory", "compact", "heartbeat"]
+SlotName = Literal["main", "back", "memory", "compact", "heartbeat", "state", "architect"]
 ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 CacheRetention = Literal["none", "short", "long", "auto"]
 JsonOutputMode = Literal["auto", "json_schema", "json_object", "tool_forcing", "prompt"]
@@ -30,6 +30,11 @@ JobType = Literal["heartbeat", "dream", "memory_extract", "compact"]
 JobStatus = Literal["pending", "running", "done", "cancelled", "failed"]
 MediaStatus = Literal["pending", "ready", "failed"]
 FtsScope = Literal["back_worldbook", "main_worldbook", "back_memory", "main_memory"]
+ArchitectMode = Literal["import_st", "from_scratch", "refactor"]
+ArchitectStage = Literal[1, 2, 3, 4]
+ArchitectStatus = Literal["drafting", "committed"]
+ArchitectSourceType = Literal["converted", "ai_supplemented", "manual", "existing"]
+ArchitectReviewStatus = Literal["pending", "approved"]
 SyncEventType = Literal[
     "turn_created",
     "turn_updated",
@@ -38,6 +43,7 @@ SyncEventType = Literal[
     "media_pending",
     "media_ready",
     "card_updated",
+    "state_updated",
 ]
 
 
@@ -131,6 +137,12 @@ class DreamConfig(BaseModel):
         return cleaned
 
 
+class StateConfig(BaseModel):
+    """单卡状态引擎（StateAgent）启停配置。"""
+
+    enabled: bool = True
+
+
 # --- 数据库表对应领域模型 ---
 
 
@@ -185,6 +197,7 @@ class CardRecord(BaseModel):
     trigger_config: TriggerConfig = Field(default_factory=TriggerConfig)
     heartbeat_config: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
     dream_config: DreamConfig = Field(default_factory=DreamConfig)
+    state_config: StateConfig = Field(default_factory=StateConfig)
     compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     compact_max_tokens: int | None = None
     retain_director_notes: bool = True
@@ -222,6 +235,7 @@ class TurnRecord(BaseModel):
     api_type_used_main: ApiType | None = None
     model_used_back: str | None = None
     usage: dict[str, Any] = Field(default_factory=dict)
+    state_patches: list[dict[str, Any]] = Field(default_factory=list)
     created_at: int = Field(default_factory=now_ts)
 
 
@@ -286,3 +300,39 @@ class SyncEventRecord(BaseModel):
     event_type: str
     payload: dict[str, Any] = Field(default_factory=dict)
     created_at: int
+
+
+class ArchitectSessionRecord(BaseModel):
+    """architect_sessions 表记录模型（全局单活跃构建师草稿会话）。"""
+
+    id: str = Field(default_factory=new_uuid7)
+    mode: ArchitectMode
+    target_card_id: str | None = None
+    base_commit_sha: str | None = None
+    stage: ArchitectStage = 1
+    status: ArchitectStatus = "drafting"
+    model_id: str | None = None
+    raw_source: dict[str, Any] = Field(default_factory=dict)
+    avatar_temp_path: str | None = None
+    greetings: list[dict[str, Any]] = Field(default_factory=list)
+    selected_greeting: str | None = None
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    blueprint: dict[str, Any] = Field(default_factory=dict)
+    pending_manual_edits: list[dict[str, Any]] = Field(default_factory=list)
+    has_dirty_changes: bool = False
+    updated_at: int = Field(default_factory=now_ts)
+
+
+class ArchitectDraftFileRecord(BaseModel):
+    """architect_draft_files 表记录模型（虚拟草稿区单文件记录）。"""
+
+    session_id: str
+    rel_path: str
+    base_content: str | None = None
+    draft_content: str = ""
+    source_type: ArchitectSourceType = "ai_supplemented"
+    review_status: ArchitectReviewStatus = "pending"
+    is_locked: bool = False
+    is_deleted: bool = False
+    summary: str = ""
+    updated_at: int = Field(default_factory=now_ts)

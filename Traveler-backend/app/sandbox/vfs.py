@@ -422,6 +422,8 @@ class CardVFS:
                 raise VFSPathViolationError("MainAgent 严禁访问 BackAgentWorkSpace")
             if first_lower == "card.yaml":
                 raise VFSPathViolationError("MainAgent 严禁访问角色卡根目录 card.yaml")
+            if first_lower == "state":
+                raise VFSPathViolationError("MainAgent 严禁直接访问角色卡根目录 State/")
             if parts[0] == _MAIN_WORKSPACE:
                 return parts
             if first_lower == _MAIN_WORKSPACE.lower():
@@ -434,6 +436,8 @@ class CardVFS:
                     return (_BACK_WORKSPACE,)
                 raise VFSPathViolationError("文件路径不能为空")
             first_lower = parts[0].lower()
+            if first_lower == "state":
+                raise VFSPathViolationError("BackAgent 严禁直接访问角色卡根目录 State/")
             if first_lower == _BACK_WORKSPACE.lower():
                 return (_BACK_WORKSPACE, *parts[1:])
             if first_lower == _MAIN_WORKSPACE.lower():

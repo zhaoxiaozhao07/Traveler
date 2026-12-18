@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   AlertCircle,
@@ -34,6 +34,7 @@ import {
   useStreamStore,
   type CardStreamState,
 } from '@/stores/useStreamStore';
+import { useUIStore } from '@/stores/useUIStore';
 import { AssistantTurn } from './AssistantTurn';
 import { UserBubble } from './UserBubble';
 
@@ -158,9 +159,11 @@ export function MessageList({
   onRewind,
   className,
 }: MessageListProps) {
+  const queryClient = useQueryClient();
   const stream = useStreamStore((s) => s.streamsByCard[card.id]);
+  const directorDebugMode = useUIStore((s) => s.directorDebugMode);
 
-  // 拉取最新一页（50 条）持久化对话轮次
+  // 拉取最新一页（50 条）持久化对话轮次（按 directorDebugMode 分 key，切换视角无需刷新即可即时重拉）
   const {
     data: latestTurns = [],
     isLoading: isLoadingLatest,
@@ -168,8 +171,9 @@ export function MessageList({
     error: latestError,
     refetch: refetchLatest,
   } = useQuery({
-    queryKey: queryKeys.turns(card.id),
-    queryFn: () => listTurns(card.id, { limit: PAGE_SIZE }),
+    queryKey: queryKeys.turns(card.id, directorDebugMode),
+    queryFn: () =>
+      listTurns(card.id, { limit: PAGE_SIZE, debug: directorDebugMode }),
     staleTime: 10_000,
   });
 
@@ -188,6 +192,8 @@ export function MessageList({
   const initialScrolledCardRef = useRef<string | null>(null);
   const loadingOlderRef = useRef(false);
   const pendingAnchorRef = useRef<PendingScrollAnchor | null>(null);
+  const debugModeRef = useRef(directorDebugMode);
+  debugModeRef.current = directorDebugMode;
 
   // 切换角色卡或执行回退后重置更早分页与弹窗状态
   useEffect(() => {
@@ -202,6 +208,27 @@ export function MessageList({
     loadingOlderRef.current = false;
     pendingAnchorRef.current = null;
   }, [card.id, rewindVersion]);
+
+  // 切换导演调试视角时重置已加载的更早历史分页，并在关闭调试视角时清除 debug 缓存防剧透残留
+  useEffect(() => {
+    setOlderTurns([]);
+    setHasMoreOlder(true);
+    setIsLoadingOlder(false);
+    setOlderError(null);
+    loadingOlderRef.current = false;
+    pendingAnchorRef.current = null;
+
+    if (!directorDebugMode) {
+      queryClient.removeQueries({
+        queryKey: queryKeys.turns(card.id, true),
+        exact: true,
+      });
+      queryClient.removeQueries({
+        queryKey: queryKeys.cardState(card.id, true),
+        exact: true,
+      });
+    }
+  }, [card.id, directorDebugMode, queryClient]);
 
   // 切换角色卡时重置首次贴底标记
   useEffect(() => {
@@ -319,15 +346,17 @@ export function MessageList({
     setIsLoadingOlder(true);
     setOlderError(null);
     const targetCardId = card.id;
+    const targetDebugMode = directorDebugMode;
 
     try {
       const olderBatch = await listTurns(targetCardId, {
         before: earliestTurnIndex,
         limit: PAGE_SIZE,
+        debug: targetDebugMode,
       });
 
-      // 防止切换角色卡后的陈旧响应回写
-      if (targetCardId !== card.id) {
+      // 防止切换角色卡或切换导演视角后的陈旧响应回写
+      if (targetCardId !== card.id || targetDebugMode !== debugModeRef.current) {
         return;
       }
 
@@ -367,7 +396,14 @@ export function MessageList({
       loadingOlderRef.current = false;
       setIsLoadingOlder(false);
     }
-  }, [card.id, containerRef, earliestTurnIndex, hasMoreOlder, isLoadingLatest]);
+  }, [
+    card.id,
+    containerRef,
+    directorDebugMode,
+    earliestTurnIndex,
+    hasMoreOlder,
+    isLoadingLatest,
+  ]);
 
   // 监听上滑触顶自动加载更早历史
   useEffect(() => {

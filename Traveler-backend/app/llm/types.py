@@ -17,7 +17,7 @@ ApiType = Literal[
     "anthropic-messages",
     "google-genai",
 ]
-SlotName = Literal["main", "back", "memory", "compact", "heartbeat"]
+SlotName = Literal["main", "back", "memory", "compact", "heartbeat", "state", "architect"]
 ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 CacheRetention = Literal["none", "short", "long", "auto"]
 JsonOutputMode = Literal["auto", "json_schema", "json_object", "tool_forcing", "prompt"]

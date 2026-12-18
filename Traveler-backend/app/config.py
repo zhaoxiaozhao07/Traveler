@@ -69,6 +69,7 @@ class Settings(BaseSettings):
     # 离线做梦与调度默认配置
     default_dream_cron: str = Field(default="0 2 * * *", description="全局默认 Dreamer 每日执行 Cron")
     scheduler_poll_interval_seconds: float = Field(default=5.0, description="调度器轮询数据库间隔（秒）")
+    state_agent_timeout_seconds: float = Field(default=30.0, description="独立状态结算器 StateAgent 单轮超时时间（秒）")
 
     @property
     def resolved_workspace_dir(self) -> Path:

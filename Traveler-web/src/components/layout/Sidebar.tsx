@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   Activity,
@@ -10,6 +10,7 @@ import {
   Loader2,
   Moon,
   PanelLeftClose,
+  Plus,
   RefreshCw,
   Search,
   Settings,
@@ -18,7 +19,12 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { markCardRead, queryKeys, rescanCards } from '@/api/endpoints';
+import {
+  getArchitectSession,
+  markCardRead,
+  queryKeys,
+  rescanCards,
+} from '@/api/endpoints';
 import type { CardRecord, WsConnectionStatus } from '@/api/types';
 import { wsManager } from '@/api/ws';
 import { AuthImage } from '@/components/common/AuthImage';
@@ -40,7 +46,7 @@ export interface SidebarProps {
 }
 
 const SHORTCUT_ITEMS: Array<{
-  view: Exclude<ActiveView, 'chat'>;
+  view: Exclude<ActiveView, 'chat' | 'architect'>;
   label: string;
   icon: typeof ImageIcon;
 }> = [
@@ -110,9 +116,23 @@ export function Sidebar({
   const toggleTheme = useUIStore((s) => s.toggleTheme);
   const openGlobalSettings = useUIStore((s) => s.openGlobalSettings);
   const openCardSettings = useUIStore((s) => s.openCardSettings);
+  const openArchitect = useUIStore((s) => s.openArchitect);
 
   const wsStatus = useStreamStore((s) => s.wsStatus);
   const streamsByCard = useStreamStore((s) => s.streamsByCard);
+
+  // 轻量检测构建师是否存在未落盘草稿，用于在侧边栏按钮展示继续提示角标
+  const { data: architectSessionRes } = useQuery({
+    queryKey: queryKeys.architectSession,
+    queryFn: getArchitectSession,
+    staleTime: 30_000,
+  });
+
+  const hasPendingArchitectDraft = Boolean(
+    architectSessionRes?.session &&
+      (architectSessionRes.session.has_dirty_changes ||
+        architectSessionRes.session.status === 'drafting'),
+  );
 
   const rescanMutation = useMutation({
     mutationFn: rescanCards,
@@ -213,6 +233,28 @@ export function Sidebar({
       return;
     }
     setActiveView(view);
+  };
+
+  /**
+   * 进入角色卡构建师工作台（离开有未保存工作区的对话视图前弹出确认）。
+   */
+  const handleOpenArchitect = () => {
+    if (activeView === 'architect') {
+      setMobileSidebarOpen(false);
+      return;
+    }
+    if (workspaceDirty && activeView === 'chat') {
+      setPendingNavAction({
+        description:
+          '右侧工作区编辑器中存在未保存的修改。进入角色卡构建师后未保存内容将丢失，确认继续切换吗？',
+        run: () => {
+          setWorkspaceDirty(false);
+          openArchitect(null);
+        },
+      });
+      return;
+    }
+    openArchitect(null);
   };
 
   return (
@@ -333,7 +375,42 @@ export function Sidebar({
       {/* 分隔线 */}
       <div className="mx-3 my-2.5 border-t border-[var(--border-subtle)]" />
 
-      {/* 3. 角色卡列表头部与滚动区 */}
+      {/* 3. 角色卡构建师入口 + 角色卡列表头部与滚动区 */}
+      <div className="shrink-0 px-2.5 pb-2">
+        <button
+          type="button"
+          onClick={handleOpenArchitect}
+          className={cn(
+            'group flex w-full flex-col gap-1 rounded-xl border px-3 py-2 text-left transition-all',
+            activeView === 'architect'
+              ? 'border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--accent)] shadow-xs'
+              : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent)]/40 hover:bg-[var(--bg-hover)]',
+          )}
+        >
+          <span className="flex items-center justify-between gap-2">
+            <span className="flex min-w-0 items-center gap-2 text-[13px] font-semibold">
+              <span
+                className={cn(
+                  'flex h-5 w-5 shrink-0 items-center justify-center rounded-md transition-colors',
+                  activeView === 'architect'
+                    ? 'bg-[var(--accent)] text-white dark:text-[#131314]'
+                    : 'bg-[var(--accent-soft)] text-[var(--accent)]',
+                )}
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </span>
+              <span className="truncate">新建 / 导入角色卡</span>
+            </span>
+          </span>
+          {hasPendingArchitectDraft && (
+            <span className="inline-flex w-fit items-center gap-1.5 rounded-full bg-[var(--warning-bg)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--warning)]">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--warning)] animate-pulse" />
+              继续未完成草稿
+            </span>
+          )}
+        </button>
+      </div>
+
       <div className="flex items-center justify-between px-4 pb-1.5">
         <span className="text-[11px] font-medium tracking-wide text-[var(--text-secondary)]">
           角色卡 ({cards.length})

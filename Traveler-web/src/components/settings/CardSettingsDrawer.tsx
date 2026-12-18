@@ -6,6 +6,7 @@ import { Controller, useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
@@ -16,13 +17,16 @@ import {
   Layers,
   Loader2,
   MoonStar,
+  PanelRightOpen,
   Play,
   Plus,
   Save,
   Sparkles,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
+  getCardState,
   getRuntimeSettings,
   patchCardConfig,
   queryKeys,
@@ -46,7 +50,7 @@ import {
   isValidHHMM,
   timeToCron,
 } from '@/lib/utils';
-import { useUIStore } from '@/stores/useUIStore';
+import { useUIStore, type CardSettingsTab } from '@/stores/useUIStore';
 
 // =============================================================================
 // 类型与常量
@@ -56,7 +60,7 @@ export interface CardSettingsDrawerProps {
   cards: CardRecord[];
 }
 
-type CardSettingsSection = 'slots' | 'trigger' | 'heartbeat' | 'dream';
+type CardSettingsSection = CardSettingsTab;
 
 const SECTION_TABS: ReadonlyArray<{
   id: CardSettingsSection;
@@ -64,6 +68,7 @@ const SECTION_TABS: ReadonlyArray<{
   icon: typeof Cpu;
 }> = [
   { id: 'slots', label: '模型覆写', icon: Cpu },
+  { id: 'state', label: '状态追踪', icon: Activity },
   { id: 'trigger', label: '导演触发', icon: Film },
   { id: 'heartbeat', label: '主动心跳', icon: HeartPulse },
   { id: 'dream', label: '做梦与压缩', icon: MoonStar },
@@ -246,6 +251,173 @@ function DrawerSwitch({
         )}
       />
     </Switch.Root>
+  );
+}
+
+// =============================================================================
+// 分组 1.5：状态追踪（StateAgent）开关与状态快照概览
+// =============================================================================
+
+function StateTrackingSection({
+  card,
+  onDirtyChange,
+  onJumpToSlots,
+  onOpenStateDrawer,
+}: {
+  card: CardRecord;
+  onDirtyChange?: (dirty: boolean) => void;
+  onJumpToSlots: () => void;
+  onOpenStateDrawer: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const directorDebugMode = useUIStore((s) => s.directorDebugMode);
+  const currentEnabled = card.state_config?.enabled ?? true;
+  const [optimisticEnabled, setOptimisticEnabled] = useState<boolean>(currentEnabled);
+
+  useEffect(() => {
+    setOptimisticEnabled(currentEnabled);
+  }, [card.id, currentEnabled]);
+
+  useEffect(() => {
+    onDirtyChange?.(false);
+  }, [onDirtyChange]);
+
+  const { data: stateData, isLoading: loadingState } = useQuery({
+    queryKey: queryKeys.cardState(card.id, directorDebugMode),
+    queryFn: () => getCardState(card.id, directorDebugMode),
+    staleTime: 10_000,
+  });
+
+  const toggleMutation = useMutation({
+    mutationFn: (enabled: boolean) =>
+      patchCardConfig(card.id, { state_config: { enabled } }),
+    onMutate: (enabled) => {
+      setOptimisticEnabled(enabled);
+    },
+    onSuccess: (updatedCard, enabled) => {
+      queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
+        prev?.map((item) => (item.id === updatedCard.id ? updatedCard : item)),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.card(card.id) });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.cardStatePrefix(card.id),
+      });
+      toast.success(
+        enabled
+          ? '已开启状态追踪（StateAgent），下一轮对话后生效'
+          : '已关闭状态追踪（StateAgent），对话将暂停自动结算状态',
+      );
+    },
+    onError: (err) => {
+      setOptimisticEnabled(currentEnabled);
+      toast.error(err instanceof Error ? err.message : '更新状态追踪开关失败');
+    },
+  });
+
+  const fieldCount = stateData?.schema?.fields?.length ?? 0;
+  const pinnedCount =
+    stateData?.schema?.fields?.filter((field) => field.pinned).length ?? 0;
+
+  return (
+    <div className="space-y-4 pb-[env(safe-area-inset-bottom)]">
+      {/* 状态追踪（StateAgent）总开关 */}
+      <div className="flex items-start justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold text-[var(--text-primary)]">
+              状态追踪（StateAgent）
+            </span>
+            <span
+              className={cn(
+                'inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
+                optimisticEnabled
+                  ? 'bg-[var(--success-bg)] text-[var(--success)]'
+                  : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]',
+              )}
+            >
+              {optimisticEnabled ? '已开启' : '已关闭'}
+            </span>
+          </div>
+          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+            开启后，若该角色卡存在合法的 <span className="font-mono">State/schema.json</span>，每轮主对话完成吐字后将由低延迟状态结算器自动计算好感、位置、物品等结构化变动并随隐式 Git 提交一并存档。
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2 pt-0.5">
+          {toggleMutation.isPending && (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+          )}
+          <DrawerSwitch
+            checked={optimisticEnabled}
+            disabled={toggleMutation.isPending}
+            onCheckedChange={(checked) => toggleMutation.mutate(checked)}
+            ariaLabel="状态追踪（StateAgent）开关"
+          />
+        </div>
+      </div>
+
+      {/* 当前卡片状态 Schema 概览 */}
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-xs font-semibold text-[var(--text-primary)]">
+            当前状态模板概览
+          </div>
+          {loadingState && (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+          )}
+        </div>
+
+        {stateData?.has_schema && stateData.schema ? (
+          <div className="mt-2.5 space-y-2.5">
+            <div className="flex flex-wrap gap-2 text-xs text-[var(--text-secondary)]">
+              <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1">
+                可见字段：<strong className="font-mono text-[var(--text-primary)]">{fieldCount}</strong> 项
+              </span>
+              <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1">
+                顶栏置顶：<strong className="font-mono text-[var(--text-primary)]">{pinnedCount}</strong> 项
+              </span>
+              <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1">
+                最近结算：
+                <strong className="font-mono text-[var(--text-primary)]">
+                  {stateData.current && stateData.current.last_turn_index > 0
+                    ? `第 ${stateData.current.last_turn_index} 轮`
+                    : '初始基线'}
+                </strong>
+              </span>
+            </div>
+            <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+              运行态数值 <span className="font-mono">State/current.json</span> 全链路严格只读，支持随重生成与时空回退自动回档，保障状态与剧情 100% 一致。
+            </p>
+          </div>
+        ) : (
+          <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+            当前角色卡尚未检测到有效的 <span className="font-mono">State/schema.json</span>。即使开关处于开启状态，在添加状态模板前也不会触发额外模型调用。
+          </p>
+        )}
+
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={onJumpToSlots}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+          >
+            <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
+            配置状态结算模型（state 槽位）
+          </button>
+
+          {stateData?.has_schema && (
+            <button
+              type="button"
+              onClick={onOpenStateDrawer}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+            >
+              <PanelRightOpen className="h-3.5 w-3.5 text-[var(--accent)]" />
+              打开右侧状态面板
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -1733,7 +1905,8 @@ function DreamAndCompactSection({
 
 type PendingDiscardAction =
   | { type: 'switch_tab'; target: CardSettingsSection }
-  | { type: 'close_drawer' };
+  | { type: 'close_drawer' }
+  | { type: 'open_architect'; cardId: string };
 
 /**
  * 单卡设置右侧抽屉：
@@ -1743,7 +1916,10 @@ type PendingDiscardAction =
  */
 export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
   const cardSettingsCardId = useUIStore((s) => s.cardSettingsCardId);
+  const cardSettingsTab = useUIStore((s) => s.cardSettingsTab);
   const closeCardSettings = useUIStore((s) => s.closeCardSettings);
+  const openWorkspaceDrawerTab = useUIStore((s) => s.openWorkspaceDrawerTab);
+  const openArchitect = useUIStore((s) => s.openArchitect);
   const [activeSection, setActiveSection] =
     useState<CardSettingsSection>('slots');
   const [isSectionDirty, setIsSectionDirty] = useState(false);
@@ -1755,14 +1931,14 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
     [cards, cardSettingsCardId],
   );
 
-  // 切换不同角色卡或关闭后重置分组与脏状态
+  // 切换不同角色卡、指定初始分组或关闭后同步分组与脏状态
   useEffect(() => {
     if (cardSettingsCardId) {
-      setActiveSection('slots');
+      setActiveSection(cardSettingsTab);
     }
     setIsSectionDirty(false);
     setPendingDiscard(null);
-  }, [cardSettingsCardId]);
+  }, [cardSettingsCardId, cardSettingsTab]);
 
   const handleSectionDirtyChange = useCallback((dirty: boolean) => {
     setIsSectionDirty(dirty);
@@ -1787,6 +1963,18 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
     closeCardSettings();
   };
 
+  const requestEnterArchitectRefactor = () => {
+    if (!card) {
+      return;
+    }
+    if (isSectionDirty) {
+      setPendingDiscard({ type: 'open_architect', cardId: card.id });
+      return;
+    }
+    closeCardSettings();
+    openArchitect({ mode: 'refactor', cardId: card.id });
+  };
+
   const handleConfirmDiscard = () => {
     const action = pendingDiscard;
     setPendingDiscard(null);
@@ -1796,6 +1984,9 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
     }
     if (action.type === 'switch_tab') {
       setActiveSection(action.target);
+    } else if (action.type === 'open_architect') {
+      closeCardSettings();
+      openArchitect({ mode: 'refactor', cardId: action.cardId });
     } else {
       closeCardSettings();
     }
@@ -1844,14 +2035,29 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={requestCloseDrawer}
-                aria-label="关闭单卡设置"
-                className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <X className="h-4.5 w-4.5" />
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {card && (
+                  <button
+                    type="button"
+                    onClick={requestEnterArchitectRefactor}
+                    title="将该角色卡载入构建师工作台进行二次改造"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/55 px-2.5 py-1.5 text-xs font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent-soft)]"
+                  >
+                    <Wand2 className="h-3.5 w-3.5 shrink-0" />
+                    <span className="hidden sm:inline">进入构建师改造</span>
+                    <span className="sm:hidden">改造</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={requestCloseDrawer}
+                  aria-label="关闭单卡设置"
+                  className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-4.5 w-4.5" />
+                </button>
+              </div>
             </div>
 
             {/* 4 分组切换栏 */}
@@ -1901,7 +2107,7 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
                   {activeSection === 'slots' && (
                     <div className="space-y-3">
                       <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-                        默认全部槽位跟随全局配置；你可以按需仅覆写该角色的个别槽位（例如主对话或幕后导演），保存后下一轮对话立即生效。
+                        默认全部槽位跟随全局配置；你可以按需仅覆写该角色的个别槽位（例如主对话、幕后导演或状态结算），保存后下一轮对话立即生效。
                       </p>
                       <ModelSlotSelector
                         mode="card"
@@ -1909,6 +2115,18 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
                         onDirtyChange={handleSectionDirtyChange}
                       />
                     </div>
+                  )}
+
+                  {activeSection === 'state' && (
+                    <StateTrackingSection
+                      card={card}
+                      onDirtyChange={handleSectionDirtyChange}
+                      onJumpToSlots={() => setActiveSection('slots')}
+                      onOpenStateDrawer={() => {
+                        closeCardSettings();
+                        openWorkspaceDrawerTab('state');
+                      }}
+                    />
                   )}
 
                   {activeSection === 'trigger' && (
@@ -1949,10 +2167,16 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
         description={
           pendingDiscard?.type === 'close_drawer'
             ? '当前设置分组有尚未保存的配置更改，关闭抽屉将丢失这些修改，确定要放弃吗？'
-            : '当前设置分组有尚未保存的配置更改，切换分组将丢失这些修改，确定要放弃吗？'
+            : pendingDiscard?.type === 'open_architect'
+              ? '当前设置分组有尚未保存的配置更改，进入角色卡构建师改造将丢失这些修改，确定要放弃吗？'
+              : '当前设置分组有尚未保存的配置更改，切换分组将丢失这些修改，确定要放弃吗？'
         }
         confirmText={
-          pendingDiscard?.type === 'close_drawer' ? '放弃并关闭' : '放弃并切换'
+          pendingDiscard?.type === 'close_drawer'
+            ? '放弃并关闭'
+            : pendingDiscard?.type === 'open_architect'
+              ? '放弃并进入改造'
+              : '放弃并切换'
         }
         cancelText="继续编辑"
         variant="danger"

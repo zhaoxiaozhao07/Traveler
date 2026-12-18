@@ -1,10 +1,22 @@
 import { create } from 'zustand';
-import type { CardRecord } from '@/api/types';
+import type { ArchitectMode, CardRecord } from '@/api/types';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type ResolvedTheme = 'light' | 'dark';
-export type ActiveView = 'chat' | 'media' | 'scheduler' | 'capabilities';
+export type ActiveView =
+  | 'chat'
+  | 'media'
+  | 'scheduler'
+  | 'capabilities'
+  | 'architect';
 export type GlobalSettingsTab = 'providers' | 'slots' | 'runtime' | 'appearance';
+export type WorkspaceDrawerTab = 'state' | 'files';
+export type CardSettingsTab = 'slots' | 'state' | 'trigger' | 'heartbeat' | 'dream';
+
+export interface ArchitectEntryPreset {
+  mode?: ArchitectMode;
+  cardId?: string;
+}
 
 export interface LightboxImage {
   src: string;
@@ -106,14 +118,19 @@ export interface UIStoreState {
   sidebarOpen: boolean;
   mobileSidebarOpen: boolean;
   workspaceDrawerOpen: boolean;
+  /** 右侧工作区抽屉当前页签（状态只读页签或工作区文件树） */
+  workspaceDrawerTab: WorkspaceDrawerTab;
   /** 右侧工作区文件编辑器是否存在未保存修改 */
   workspaceDirty: boolean;
   directorDebugMode: boolean;
   activeView: ActiveView;
   activeCardId: string | null;
+  /** 进入构建师工作台时携带的一次性预设意图（如单卡设置点击改造直达） */
+  architectEntryPreset: ArchitectEntryPreset | null;
   globalSettingsOpen: boolean;
   globalSettingsTab: GlobalSettingsTab;
   cardSettingsCardId: string | null;
+  cardSettingsTab: CardSettingsTab;
   lightbox: LightboxImage | null;
   unreadCounts: Record<string, number>;
 
@@ -127,6 +144,8 @@ export interface UIStoreState {
 
   setWorkspaceDrawerOpen: (open: boolean) => void;
   toggleWorkspaceDrawer: () => void;
+  setWorkspaceDrawerTab: (tab: WorkspaceDrawerTab) => void;
+  openWorkspaceDrawerTab: (tab: WorkspaceDrawerTab) => void;
   setWorkspaceDirty: (dirty: boolean) => void;
 
   setDirectorDebugMode: (enabled: boolean) => void;
@@ -135,11 +154,13 @@ export interface UIStoreState {
   setActiveView: (view: ActiveView) => void;
   setActiveCardId: (cardId: string | null) => void;
   selectCard: (cardId: string) => void;
+  openArchitect: (preset?: ArchitectEntryPreset | null) => void;
+  clearArchitectEntryPreset: () => void;
 
   openGlobalSettings: (tab?: GlobalSettingsTab) => void;
   closeGlobalSettings: () => void;
 
-  openCardSettings: (cardId: string) => void;
+  openCardSettings: (cardId: string, tab?: CardSettingsTab) => void;
   closeCardSettings: () => void;
 
   openLightbox: (image: LightboxImage) => void;
@@ -160,13 +181,16 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
   sidebarOpen: readStoredSidebarOpen(),
   mobileSidebarOpen: false,
   workspaceDrawerOpen: false,
+  workspaceDrawerTab: 'files',
   workspaceDirty: false,
   directorDebugMode: false,
   activeView: 'chat',
   activeCardId: readStoredActiveCardId(),
+  architectEntryPreset: null,
   globalSettingsOpen: false,
   globalSettingsTab: 'providers',
   cardSettingsCardId: null,
+  cardSettingsTab: 'slots',
   lightbox: null,
   unreadCounts: {},
 
@@ -227,6 +251,17 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
     });
   },
 
+  setWorkspaceDrawerTab: (workspaceDrawerTab) => {
+    set({ workspaceDrawerTab });
+  },
+
+  openWorkspaceDrawerTab: (workspaceDrawerTab) => {
+    set({
+      workspaceDrawerOpen: true,
+      workspaceDrawerTab,
+    });
+  },
+
   setWorkspaceDirty: (workspaceDirty) => {
     set((state) => (state.workspaceDirty === workspaceDirty ? state : { workspaceDirty }));
   },
@@ -276,6 +311,22 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
     }));
   },
 
+  openArchitect: (preset = null) => {
+    set({
+      activeView: 'architect',
+      mobileSidebarOpen: false,
+      architectEntryPreset: preset ?? null,
+    });
+  },
+
+  clearArchitectEntryPreset: () => {
+    set((state) =>
+      state.architectEntryPreset === null
+        ? state
+        : { architectEntryPreset: null },
+    );
+  },
+
   openGlobalSettings: (tab) => {
     set((state) => ({
       globalSettingsOpen: true,
@@ -288,9 +339,10 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
     set({ globalSettingsOpen: false });
   },
 
-  openCardSettings: (cardId) => {
+  openCardSettings: (cardId, tab) => {
     set({
       cardSettingsCardId: cardId,
+      cardSettingsTab: tab ?? 'slots',
       mobileSidebarOpen: false,
     });
   },

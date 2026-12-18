@@ -6,6 +6,7 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   ChevronDown,
@@ -26,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  getCardState,
   listCardFiles,
   queryKeys,
   readCardFile,
@@ -35,6 +37,7 @@ import type { CardFileEntry, CardRecord } from '@/api/types';
 import { MarkdownBlock } from '@/components/chat/MarkdownBlock';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
+import { StateReadOnlyPanel } from '@/components/drawer/StateReadOnlyPanel';
 import { cn, formatFileSize } from '@/lib/utils';
 import { useUIStore } from '@/stores/useUIStore';
 
@@ -44,6 +47,8 @@ export interface WorkspaceDrawerProps {
 
 const MAIN_WS_NAME = 'MainAgentWorkSpace';
 const BACK_WS_NAME = 'BackAgentWorkSpace';
+const STATE_DIR_NAME = 'State';
+const STATE_CURRENT_PATH = 'State/current.json';
 const CARD_YAML_NAME = 'card.yaml';
 
 /**
@@ -71,6 +76,23 @@ function isBackWorkspacePath(relPath: string): boolean {
   return (
     normalized === BACK_WS_NAME || normalized.startsWith(`${BACK_WS_NAME}/`)
   );
+}
+
+/**
+ * 判断路径是否属于结构化状态目录（State）。
+ */
+function isStateDirPath(relPath: string): boolean {
+  const normalized = normalizeRelPath(relPath);
+  return (
+    normalized === STATE_DIR_NAME || normalized.startsWith(`${STATE_DIR_NAME}/`)
+  );
+}
+
+/**
+ * 判断文件是否为严格只读的运行态快照文件 State/current.json。
+ */
+function isStateCurrentPath(filePath: string): boolean {
+  return normalizeRelPath(filePath).toLowerCase() === STATE_CURRENT_PATH.toLowerCase();
 }
 
 /**
@@ -104,7 +126,7 @@ function getFileFormatBadge(filePath: string): string {
 }
 
 /**
- * 排序目录项：目录在前、文件在后；根目录固定 Main -> Back -> card.yaml 顺序。
+ * 排序目录项：目录在前、文件在后；根目录固定 Main -> Back -> State -> card.yaml 顺序。
  */
 function sortEntries(
   entries: CardFileEntry[],
@@ -113,7 +135,8 @@ function sortEntries(
   const rootOrder: Record<string, number> = {
     [MAIN_WS_NAME]: 0,
     [BACK_WS_NAME]: 1,
-    [CARD_YAML_NAME]: 2,
+    [STATE_DIR_NAME]: 2,
+    [CARD_YAML_NAME]: 3,
   };
 
   return [...entries].sort((a, b) => {
@@ -158,6 +181,8 @@ function getFileIcon(entry: CardFileEntry) {
 export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
   const queryClient = useQueryClient();
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
+  const workspaceDrawerTab = useUIStore((s) => s.workspaceDrawerTab);
+  const setWorkspaceDrawerTab = useUIStore((s) => s.setWorkspaceDrawerTab);
   const setWorkspaceDrawerOpen = useUIStore((s) => s.setWorkspaceDrawerOpen);
   const openCardSettings = useUIStore((s) => s.openCardSettings);
 
@@ -185,16 +210,44 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
   // 打开文件请求序号，防止快速连点或防剧透关闭时产生异步竞态
   const openSeqRef = useRef(0);
 
-  // 当前文件是否可进入编辑态（后端只读文件保持只读）
-  const isSelectedReadOnly = Boolean(selectedEntry?.read_only);
+  // 当前文件是否可进入编辑态（后端只读文件与 State/current.json 始终保持只读）
+  const isSelectedStateCurrent = Boolean(
+    selectedEntry && isStateCurrentPath(selectedEntry.path),
+  );
+  const isSelectedReadOnly = Boolean(
+    selectedEntry?.read_only || isSelectedStateCurrent,
+  );
   const currentFileKey = selectedEntry
     ? `${card.id}::${selectedEntry.path}`
     : null;
 
-  // 1. 根目录列表 Query（对齐 ['cards', cardId, 'files', '.']）
+  // 0. 角色卡结构化状态 Query（用于决定是否展示「状态」只读页签及联动导演视角）
+  const stateQuery = useQuery({
+    queryKey: queryKeys.cardState(card.id, directorDebugMode),
+    queryFn: () => getCardState(card.id, directorDebugMode),
+    staleTime: 10_000,
+  });
+
+  const hasStateSchema = Boolean(stateQuery.data?.has_schema);
+  const activeTab = hasStateSchema ? workspaceDrawerTab : 'files';
+
+  // 若切换卡片后该卡无有效 State/schema.json，则自动回退到文件页签
+  useEffect(() => {
+    if (stateQuery.isSuccess && !stateQuery.data.has_schema && workspaceDrawerTab === 'state') {
+      setWorkspaceDrawerTab('files');
+    }
+  }, [
+    setWorkspaceDrawerTab,
+    stateQuery.data?.has_schema,
+    stateQuery.isSuccess,
+    workspaceDrawerTab,
+  ]);
+
+  // 1. 根目录列表 Query（携带 debug 维度确保切换导演视角即时重拉 State 目录）
   const rootFilesQuery = useQuery({
-    queryKey: queryKeys.cardFiles(card.id, '.'),
-    queryFn: async () => sortEntries(await listCardFiles(card.id, '.'), true),
+    queryKey: queryKeys.cardFiles(card.id, '.', directorDebugMode),
+    queryFn: async () =>
+      sortEntries(await listCardFiles(card.id, '.', directorDebugMode), true),
     staleTime: 10_000,
   });
 
@@ -206,6 +259,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
         (entry) =>
           entry.path === MAIN_WS_NAME ||
           entry.path === BACK_WS_NAME ||
+          entry.path === STATE_DIR_NAME ||
           entry.name === CARD_YAML_NAME,
       );
     }
@@ -234,12 +288,15 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
     rootFilesQuery.isSuccess,
   ]);
 
-  // 2. 已展开子目录并发 Query（对齐 ['cards', cardId, 'files', dirPath]）
+  // 2. 已展开子目录并发 Query（携带 debug 维度确保 State 目录权限准确）
   const expandedDirQueries = useQueries({
     queries: activeExpandedDirs.map((dirPath) => ({
-      queryKey: queryKeys.cardFiles(card.id, dirPath),
+      queryKey: queryKeys.cardFiles(card.id, dirPath, directorDebugMode),
       queryFn: async () =>
-        sortEntries(await listCardFiles(card.id, dirPath), false),
+        sortEntries(
+          await listCardFiles(card.id, dirPath, directorDebugMode),
+          false,
+        ),
       staleTime: 10_000,
     })),
   });
@@ -276,17 +333,18 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
       (directorDebugMode || isSafeMainPath(selectedEntry.path)),
   );
 
-  // 3. 当前选中文件内容 Query（对齐 ['cards', cardId, 'fileContent', filePath]）
+  // 3. 当前选中文件内容 Query（对齐 ['cards', cardId, 'fileContent', filePath, debugMode]）
   const fileContentQuery = useQuery({
     queryKey: queryKeys.cardFileContent(
       card.id,
       selectedEntry?.path ?? '__none__',
+      directorDebugMode,
     ),
     queryFn: () => {
       if (!selectedEntry) {
         throw new Error('未选择文件');
       }
-      return readCardFile(card.id, selectedEntry.path);
+      return readCardFile(card.id, selectedEntry.path, directorDebugMode);
     },
     enabled: Boolean(selectedEntry && isSelectedAllowed),
     staleTime: 5_000,
@@ -393,7 +451,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
       return next.length === prev.length ? prev : next;
     });
 
-    // 从 TanStack Query 缓存中彻底清除非安全路径（BackAgentWorkSpace 与 card.yaml）的目录和内容缓存，防止剧透残留
+    // 从 TanStack Query 缓存中彻底清除非安全路径（BackAgentWorkSpace、State 与 card.yaml）与 debug 分支缓存，防止剧透残留
     queryClient.removeQueries({
       predicate: (query) => {
         const key = query.queryKey;
@@ -401,7 +459,14 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
           return false;
         }
         const category = key[2];
+        if (category === 'state') {
+          return key[3] === 'debug';
+        }
         const targetPath = key[3];
+        const modeTag = key[4];
+        if (modeTag === 'debug') {
+          return true;
+        }
         if (typeof targetPath !== 'string') {
           return false;
         }
@@ -435,7 +500,11 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
 
       // 同步回写内容缓存并触发关联查询失效
       queryClient.setQueryData(
-        queryKeys.cardFileContent(variables.cardId, variables.filePath),
+        queryKeys.cardFileContent(
+          variables.cardId,
+          variables.filePath,
+          directorDebugMode,
+        ),
         {
           card_id: variables.cardId,
           path: variables.filePath,
@@ -445,6 +514,11 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
       void queryClient.invalidateQueries({
         queryKey: ['cards', variables.cardId, 'files'],
       });
+      if (isStateDirPath(variables.filePath)) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.cardStatePrefix(variables.cardId),
+        });
+      }
       void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
 
       const shortCommit = res.commit ? res.commit.slice(0, 7) : 'HEAD';
@@ -483,7 +557,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
         card_id: string;
         path: string;
         content: string;
-      }>(queryKeys.cardFileContent(card.id, entry.path));
+      }>(queryKeys.cardFileContent(card.id, entry.path, directorDebugMode));
 
       if (seq !== openSeqRef.current) {
         return;
@@ -540,21 +614,28 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
     clearSelectedFile();
   };
 
-  // 手动刷新当前卡片的所有目录树与文件内容缓存
+  // 手动刷新当前卡片的状态快照、目录树与文件内容缓存
   const handleRefreshAll = async () => {
     setRefreshing(true);
     try {
       await Promise.all([
         queryClient.invalidateQueries({
+          queryKey: queryKeys.cardStatePrefix(card.id),
+        }),
+        queryClient.invalidateQueries({
           queryKey: ['cards', card.id, 'files'],
         }),
         selectedEntry && !isDirty
           ? queryClient.invalidateQueries({
-              queryKey: queryKeys.cardFileContent(card.id, selectedEntry.path),
+              queryKey: queryKeys.cardFileContent(
+                card.id,
+                selectedEntry.path,
+                directorDebugMode,
+              ),
             })
           : Promise.resolve(),
       ]);
-      if (selectedEntry && isDirty) {
+      if (activeTab === 'files' && selectedEntry && isDirty) {
         toast.info('目录树已刷新；当前文件含未保存草稿，已保留本地编辑内容');
       }
     } catch (err) {
@@ -620,8 +701,13 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
       const dirError = dirState?.error ?? null;
       const children = dirState?.entries ?? [];
       const isBackRoot = depth === 0 && entry.path === BACK_WS_NAME;
-      const isBackChild = isBackWorkspacePath(entry.path);
+      const isStateRoot = depth === 0 && entry.path === STATE_DIR_NAME;
+      const isDirectorArea =
+        isBackWorkspacePath(entry.path) || isStateDirPath(entry.path);
       const isSelected = selectedEntry?.path === entry.path;
+      const isEntryReadOnly = Boolean(
+        entry.read_only || (!isDir && isStateCurrentPath(entry.path)),
+      );
 
       if (isDir) {
         return (
@@ -632,7 +718,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
               style={{ paddingLeft: `${depth * 14 + 10}px` }}
               className={cn(
                 'flex w-full items-center gap-1.5 rounded-lg py-1.5 pr-2.5 text-left text-xs transition-colors hover:bg-[var(--bg-hover)]',
-                isBackRoot
+                isBackRoot || isStateRoot
                   ? 'text-[var(--director-warn)]'
                   : 'text-[var(--text-primary)]',
               )}
@@ -649,7 +735,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                 <FolderOpen
                   className={cn(
                     'h-4 w-4 shrink-0',
-                    isBackChild
+                    isDirectorArea
                       ? 'text-[var(--director-warn)]'
                       : 'text-[var(--accent)]',
                   )}
@@ -658,7 +744,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                 <Folder
                   className={cn(
                     'h-4 w-4 shrink-0',
-                    isBackChild
+                    isDirectorArea
                       ? 'text-[var(--director-warn)]'
                       : 'text-[var(--accent)]',
                   )}
@@ -672,6 +758,12 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
               {isBackRoot && (
                 <span className="shrink-0 rounded-full bg-[var(--director-warn-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--director-warn)]">
                   导演区
+                </span>
+              )}
+
+              {isStateRoot && (
+                <span className="shrink-0 rounded-full bg-[var(--director-warn-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--director-warn)]">
+                  状态区
                 </span>
               )}
 
@@ -737,13 +829,13 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
               'h-3.5 w-3.5 shrink-0',
               isSelected
                 ? 'text-[var(--accent)]'
-                : isBackChild
+                : isDirectorArea
                   ? 'text-[var(--director-warn)]/80'
                   : 'text-[var(--text-secondary)]',
             )}
           />
           <span className="min-w-0 flex-1 truncate">{entry.name}</span>
-          {entry.read_only && (
+          {isEntryReadOnly && (
             <span
               title="只读文件"
               className="shrink-0 rounded bg-[var(--bg-surface-subtle)] px-1 py-0.5 text-[10px] text-[var(--text-secondary)]"
@@ -787,8 +879,16 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
     selectedEntry && isCardYamlPath(selectedEntry.path),
   );
 
+  const stateErrorMessage =
+    stateQuery.error instanceof Error
+      ? stateQuery.error.message
+      : stateQuery.error
+        ? '无法加载角色状态快照'
+        : null;
+
   const isRefreshingVisual =
     refreshing ||
+    stateQuery.isFetching ||
     rootFilesQuery.isFetching ||
     fileContentQuery.isFetching;
 
@@ -797,7 +897,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
       {/* 抽屉顶栏 */}
       <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5">
         <div className="flex min-w-0 items-center gap-2">
-          {selectedEntry ? (
+          {activeTab === 'files' && selectedEntry ? (
             <button
               type="button"
               onClick={handleBackToTree}
@@ -808,9 +908,19 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
             </button>
           ) : (
             <>
-              <FolderOpen className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+              {activeTab === 'state' ? (
+                <Activity className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+              ) : (
+                <FolderOpen className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+              )}
               <div className="min-w-0">
-                <div className="truncate text-sm font-semibold">工作区文件</div>
+                <div className="truncate text-sm font-semibold">
+                  {hasStateSchema
+                    ? activeTab === 'state'
+                      ? '角色状态'
+                      : '工作区文件'
+                    : '工作区文件'}
+                </div>
               </div>
             </>
           )}
@@ -821,8 +931,8 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
             type="button"
             onClick={() => void handleRefreshAll()}
             disabled={isRefreshingVisual}
-            aria-label="刷新目录树"
-            title="刷新目录树"
+            aria-label={activeTab === 'state' ? '刷新状态快照' : '刷新目录树'}
+            title={activeTab === 'state' ? '刷新状态快照' : '刷新目录树'}
             className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
             <RefreshCw
@@ -841,14 +951,60 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                 setWorkspaceDrawerOpen(false);
               }
             }}
-            aria-label="关闭工作区文件抽屉"
-            title="关闭工作区文件抽屉"
+            aria-label="关闭工作区抽屉"
+            title="关闭工作区抽屉"
             className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
       </div>
+
+      {/* 存在有效 State/schema.json 时提供「状态 / 文件」双页签切换 */}
+      {hasStateSchema && (
+        <div
+          role="tablist"
+          aria-label="工作区抽屉页签"
+          className="flex shrink-0 items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'state'}
+            onClick={() => setWorkspaceDrawerTab('state')}
+            className={cn(
+              'inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
+              activeTab === 'state'
+                ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-2xs ring-1 ring-[var(--border-subtle)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+            )}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            <span>状态</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'files'}
+            onClick={() => setWorkspaceDrawerTab('files')}
+            className={cn(
+              'inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
+              activeTab === 'files'
+                ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-2xs ring-1 ring-[var(--border-subtle)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+            )}
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            <span>文件</span>
+            {isDirty && (
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-[var(--warning)]"
+                aria-label="存在未保存文件修改"
+              />
+            )}
+          </button>
+        </div>
+      )}
 
       {/* 防剧透视角状态横幅 */}
       <div
@@ -863,21 +1019,33 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
           <>
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">
-              导演调试视角：已解锁 BackAgentWorkSpace 与 card.yaml（含剧透）
+              {activeTab === 'state'
+                ? '导演调试视角：已展示全部隐藏状态字段与仅导演可见指标（含剧透）'
+                : '导演调试视角：已解锁 BackAgentWorkSpace、State 与 card.yaml（含剧透）'}
             </span>
           </>
         ) : (
           <>
             <Shield className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
             <span className="truncate">
-              防剧透模式：仅展示 MainAgentWorkSpace 演员记忆与档案
+              {activeTab === 'state'
+                ? '防剧透模式：隐藏状态字段已自动过滤，严格只读展示'
+                : '防剧透模式：仅展示 MainAgentWorkSpace 演员记忆与档案'}
             </span>
           </>
         )}
       </div>
 
-      {/* 主内容区：目录树视图 <-> 文件阅读/编辑视图 */}
-      {!selectedEntry ? (
+      {/* 主内容区：状态只读页签 <-> 目录树 / 文件阅读编辑视图 */}
+      {activeTab === 'state' ? (
+        <StateReadOnlyPanel
+          card={card}
+          stateData={stateQuery.data}
+          isLoading={stateQuery.isLoading}
+          errorMessage={stateErrorMessage}
+          onRetry={() => void stateQuery.refetch()}
+        />
+      ) : !selectedEntry ? (
         <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))]">
           {rootErrorMessage ? (
             <div className="m-2 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/50 p-3 text-xs text-[var(--danger)]">
@@ -949,9 +1117,11 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                   type="button"
                   disabled={isSelectedReadOnly}
                   title={
-                    isSelectedReadOnly
-                      ? '只读文件（如共享技能）不允许在线编辑'
-                      : '切换至纯文本编辑模式'
+                    isSelectedStateCurrent
+                      ? 'State/current.json 运行态快照严格只读，不支持手动编辑'
+                      : isSelectedReadOnly
+                        ? '只读文件（如共享技能）不允许在线编辑'
+                        : '切换至纯文本编辑模式'
                   }
                   onClick={() => setViewMode('edit')}
                   className={cn(
@@ -984,6 +1154,17 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                 </button>
               )}
             </div>
+
+            {/* State/current.json 运行态只读提示 */}
+            {isSelectedStateCurrent && (
+              <div className="flex items-start gap-2 rounded-lg border border-[color-mix(in_srgb,var(--director-warn)_35%,var(--border-subtle))] bg-[var(--director-warn-bg)]/50 px-2.5 py-2 text-[11px] leading-relaxed text-[var(--director-warn)]">
+                <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <span className="font-medium">运行态快照严格只读：</span>
+                  State/current.json 每轮由 StateAgent 自动结算并受隐式 Git 跟踪，不支持通过文件编辑器手动修改。
+                </div>
+              </div>
+            )}
 
             {/* card.yaml 静态元数据专项提示 */}
             {isViewingCardYaml && (

@@ -13,6 +13,7 @@ from croniter import croniter
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 
+from app.architect.service import ArchitectService
 from app.config import Settings
 from app.db.database import Database
 from app.db.repositories import Repository
@@ -51,6 +52,7 @@ class AppRuntime:
     compactor: ContextCompactor
     dreamer: MemoryDreamer
     scheduler: IdleScheduler
+    architect_service: ArchitectService
 
 
 def create_app(
@@ -203,6 +205,16 @@ def create_app(
         orchestrator.on_turn_completed = _on_turn_completed
         orchestrator.on_card_rewound = _on_card_rewound
 
+        architect_service = ArchitectService(
+            settings=cfg,
+            repo=repo,
+            llm_registry=registry,
+            orchestrator=orchestrator,
+            media_worker=media_worker,
+            ws_manager=ws_manager,
+            scheduler=scheduler,
+        )
+
         # 启动时自动扫描工作区角色卡并初始化 Git/共享技能/FTS5
         await orchestrator.rescan_cards()
         if cfg.enable_scheduler:
@@ -226,12 +238,14 @@ def create_app(
             compactor=compactor,
             dreamer=dreamer,
             scheduler=scheduler,
+            architect_service=architect_service,
         )
 
         try:
             yield
         finally:
-            # 严格按逆序优雅停机：先排空在途前台对话，再停后台调度与外设，最后关闭在线通道与 SQLite WAL
+            # 严格按逆序优雅停机：先中断构建师在途流并排空在途前台对话，再停后台调度与外设，最后关闭在线通道与 SQLite WAL
+            architect_service.abort_chat()
             drain_fn = getattr(orchestrator, "drain_active_turns", None)
             if callable(drain_fn):
                 try:

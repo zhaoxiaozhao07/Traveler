@@ -1,12 +1,25 @@
 import { apiFetchBlob, apiRequest, buildQueryString } from '@/api/client';
 import type {
   AbortTurnResponse,
+  ArchitectAbortResponse,
+  ArchitectChatRequest,
+  ArchitectChatResponse,
+  ArchitectCommitRequest,
+  ArchitectCommitResponse,
+  ArchitectDeleteSessionResponse,
+  ArchitectDraftFileDetail,
+  ArchitectPatchSessionRequest,
+  ArchitectSessionResponse,
+  ArchitectStartSessionParams,
+  ArchitectUpdateFileRequest,
+  ArchitectUpdateFileResponse,
   BatchCreateModelsResponse,
   CardConfigPatchRequest,
   CardFileEntry,
   CardFileReadResponse,
   CardFileWriteResponse,
   CardRecord,
+  CardStateResponse,
   CompactTriggerResponse,
   DeleteResponse,
   DreamRunResponse,
@@ -54,10 +67,21 @@ import { encodePathSegments } from '@/lib/utils';
 export const queryKeys = {
   cards: ['cards'] as const,
   card: (cardId: string) => ['cards', cardId] as const,
-  cardFiles: (cardId: string, path = '.') => ['cards', cardId, 'files', path] as const,
-  cardFileContent: (cardId: string, filePath: string) =>
-    ['cards', cardId, 'fileContent', filePath] as const,
-  turns: (cardId: string) => ['cards', cardId, 'turns'] as const,
+  cardStatePrefix: (cardId: string) => ['cards', cardId, 'state'] as const,
+  cardState: (cardId: string, debug = false) =>
+    ['cards', cardId, 'state', debug ? 'debug' : 'normal'] as const,
+  cardFiles: (cardId: string, path = '.', debug?: boolean) =>
+    debug === undefined
+      ? (['cards', cardId, 'files', path] as const)
+      : (['cards', cardId, 'files', path, debug ? 'debug' : 'normal'] as const),
+  cardFileContent: (cardId: string, filePath: string, debug?: boolean) =>
+    debug === undefined
+      ? (['cards', cardId, 'fileContent', filePath] as const)
+      : (['cards', cardId, 'fileContent', filePath, debug ? 'debug' : 'normal'] as const),
+  turns: (cardId: string, debug?: boolean) =>
+    debug === undefined
+      ? (['cards', cardId, 'turns'] as const)
+      : (['cards', cardId, 'turns', debug ? 'debug' : 'normal'] as const),
   providers: ['providers'] as const,
   models: (providerId?: string) =>
     providerId ? (['models', providerId] as const) : (['models'] as const),
@@ -68,6 +92,9 @@ export const queryKeys = {
   skills: (params?: { card_id?: string; agent?: 'main' | 'back' }) =>
     ['skills', params ?? {}] as const,
   mcpServers: ['mcp', 'servers'] as const,
+  architectSession: ['architect', 'session'] as const,
+  architectFilesPrefix: ['architect', 'files'] as const,
+  architectFile: (relPath: string) => ['architect', 'files', relPath] as const,
 };
 
 // =============================================================================
@@ -111,11 +138,26 @@ export function markCardRead(cardId: string): Promise<MarkCardReadResponse> {
   );
 }
 
+/**
+ * 获取角色卡当前结构化状态与 Schema 定义（普通模式自动过滤 hidden 字段，debug=true 时返回全量字段）。
+ */
+export function getCardState(
+  cardId: string,
+  debug = false,
+): Promise<CardStateResponse> {
+  const qs = buildQueryString({ debug: debug ? 1 : undefined });
+  return apiRequest<CardStateResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/state${qs}`,
+    { method: 'GET' },
+  );
+}
+
 export function listCardFiles(
   cardId: string,
   path = '.',
+  debug = false,
 ): Promise<CardFileEntry[]> {
-  const qs = buildQueryString({ path });
+  const qs = buildQueryString({ path, debug: debug ? 1 : undefined });
   return apiRequest<CardFileEntry[]>(
     `/api/v1/cards/${encodeURIComponent(cardId)}/files${qs}`,
     { method: 'GET' },
@@ -125,9 +167,11 @@ export function listCardFiles(
 export function readCardFile(
   cardId: string,
   filePath: string,
+  debug = false,
 ): Promise<CardFileReadResponse> {
+  const qs = buildQueryString({ debug: debug ? 1 : undefined });
   return apiRequest<CardFileReadResponse>(
-    `/api/v1/cards/${encodeURIComponent(cardId)}/files/${encodePathSegments(filePath)}`,
+    `/api/v1/cards/${encodeURIComponent(cardId)}/files/${encodePathSegments(filePath)}${qs}`,
     { method: 'GET' },
   );
 }
@@ -152,11 +196,12 @@ export function writeCardFile(
 
 export function listTurns(
   cardId: string,
-  params?: { before?: number; limit?: number },
+  params?: { before?: number; limit?: number; debug?: boolean },
 ): Promise<TurnRecord[]> {
   const qs = buildQueryString({
     before: params?.before,
     limit: params?.limit ?? 50,
+    debug: params?.debug ? 1 : undefined,
   });
   return apiRequest<TurnRecord[]>(
     `/api/v1/cards/${encodeURIComponent(cardId)}/turns${qs}`,
@@ -611,5 +656,175 @@ export function uploadMedia(
   return apiRequest<MediaAssetWithUrl>('/api/v1/media/upload', {
     method: 'POST',
     body: form,
+  });
+}
+
+// =============================================================================
+// 6. 角色卡构建师工作台（Architect）
+// =============================================================================
+
+/**
+ * 获取当前活跃的构建师草稿会话（若无活跃草稿返回 { session: null }）。
+ */
+export function getArchitectSession(): Promise<ArchitectSessionResponse> {
+  return apiRequest<ArchitectSessionResponse>('/api/v1/architect/session', {
+    method: 'GET',
+  });
+}
+
+/**
+ * 构造构建师临时候选头像的相对请求地址。
+ */
+export function getArchitectAvatarUrl(version?: number | string): string {
+  const qs = buildQueryString({ v: version });
+  return `/api/v1/architect/avatar${qs}`;
+}
+
+/**
+ * 带 Bearer Token 鉴权拉取构建师候选头像二进制 Blob。
+ */
+export function fetchArchitectAvatarBlob(
+  version?: number | string,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  return apiFetchBlob(getArchitectAvatarUrl(version), { signal });
+}
+
+/**
+ * 开启新的构建师草稿会话：
+ * - 含上传文件时自动使用 multipart/form-data；
+ * - 否则发送 JSON 载荷；
+ * - 若存在未落盘脏草稿且未传 force=true，后端将返回 409（detail.code === 'dirty_draft_exists'）。
+ */
+export function startArchitectSession(
+  params: ArchitectStartSessionParams,
+): Promise<ArchitectSessionResponse> {
+  if (params.file) {
+    const form = new FormData();
+    form.append('mode', params.mode);
+    if (params.card_id) {
+      form.append('card_id', params.card_id);
+    }
+    if (params.force !== undefined) {
+      form.append('force', String(Boolean(params.force)));
+    }
+    if (params.model_id) {
+      form.append('model_id', params.model_id);
+    }
+    if (params.initial_idea) {
+      form.append('initial_idea', params.initial_idea);
+    }
+    form.append('file', params.file, params.file.name);
+    return apiRequest<ArchitectSessionResponse>('/api/v1/architect/session/start', {
+      method: 'POST',
+      body: form,
+    });
+  }
+
+  return apiRequest<ArchitectSessionResponse>('/api/v1/architect/session/start', {
+    method: 'POST',
+    body: {
+      mode: params.mode,
+      card_id: params.card_id ?? undefined,
+      force: params.force ?? false,
+      model_id: params.model_id ?? undefined,
+      initial_idea: params.initial_idea ?? undefined,
+    },
+  });
+}
+
+/**
+ * 更新构建师会话元信息（切换模型、切换阶段、选择或修改开场白、开关状态追踪）。
+ */
+export function patchArchitectSession(
+  body: ArchitectPatchSessionRequest,
+): Promise<ArchitectSessionResponse> {
+  return apiRequest<ArchitectSessionResponse>('/api/v1/architect/session', {
+    method: 'PATCH',
+    body,
+  });
+}
+
+/**
+ * 手工上传替换当前构建师会话的候选头像图片。
+ */
+export function uploadArchitectAvatar(
+  file: File,
+): Promise<ArchitectSessionResponse> {
+  const form = new FormData();
+  form.append('avatar_file', file, file.name);
+  return apiRequest<ArchitectSessionResponse>('/api/v1/architect/session', {
+    method: 'PATCH',
+    body: form,
+  });
+}
+
+/**
+ * 向构建师发送对话讨论或阶段推进请求（流式正文与工具事件通过 WebSocket 实时推送）。
+ */
+export function sendArchitectChat(
+  body: ArchitectChatRequest,
+): Promise<ArchitectChatResponse> {
+  return apiRequest<ArchitectChatResponse>('/api/v1/architect/session/chat', {
+    method: 'POST',
+    body,
+  });
+}
+
+/**
+ * 中断构建师当前正在执行的流式生成。
+ */
+export function abortArchitectChat(): Promise<ArchitectAbortResponse> {
+  return apiRequest<ArchitectAbortResponse>('/api/v1/architect/session/abort', {
+    method: 'POST',
+  });
+}
+
+/**
+ * 读取指定路径的构建师虚拟草稿文件详情（含 base_content 与 draft_content）。
+ */
+export function getArchitectFile(
+  relPath: string,
+): Promise<ArchitectDraftFileDetail> {
+  return apiRequest<ArchitectDraftFileDetail>(
+    `/api/v1/architect/files/${encodePathSegments(relPath)}`,
+    { method: 'GET' },
+  );
+}
+
+/**
+ * 更新指定路径的构建师草稿文件（编辑正文、标记已审核、二次确认解锁或一键切换世界书解封）。
+ */
+export function updateArchitectFile(
+  relPath: string,
+  body: ArchitectUpdateFileRequest,
+): Promise<ArchitectUpdateFileResponse> {
+  return apiRequest<ArchitectUpdateFileResponse>(
+    `/api/v1/architect/files/${encodePathSegments(relPath)}`,
+    {
+      method: 'PUT',
+      body,
+    },
+  );
+}
+
+/**
+ * 执行构建师草稿原子落盘（新建角色卡或增量更新已有角色卡）。
+ */
+export function commitArchitectSession(
+  body: ArchitectCommitRequest = {},
+): Promise<ArchitectCommitResponse> {
+  return apiRequest<ArchitectCommitResponse>('/api/v1/architect/commit', {
+    method: 'POST',
+    body,
+  });
+}
+
+/**
+ * 放弃并彻底清空当前活跃构建师草稿会话（同步清理临时头像文件）。
+ */
+export function deleteArchitectSession(): Promise<ArchitectDeleteSessionResponse> {
+  return apiRequest<ArchitectDeleteSessionResponse>('/api/v1/architect/session', {
+    method: 'DELETE',
   });
 }

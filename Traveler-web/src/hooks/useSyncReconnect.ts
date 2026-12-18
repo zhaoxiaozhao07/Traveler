@@ -4,11 +4,14 @@ import { getSyncEvents, markCardRead, queryKeys } from '@/api/endpoints';
 import type {
   CardRecord,
   MediaStatus,
+  StatePatchRecord,
   SyncEventRecord,
   WsServerFrame,
 } from '@/api/types';
 import { wsManager } from '@/api/ws';
 import { useAuthStore } from '@/stores/useAuthStore';
+import { useArchitectStreamStore } from '@/stores/useArchitectStreamStore';
+import { useStateHighlightStore } from '@/stores/useStateHighlightStore';
 import { useStreamStore } from '@/stores/useStreamStore';
 import { getCardUiUnreadCount, useUIStore } from '@/stores/useUIStore';
 
@@ -198,6 +201,9 @@ export function useSyncReconnect(): {
             void queryClient.invalidateQueries({
               queryKey: queryKeys.card(cardId),
             });
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.cardStatePrefix(cardId),
+            });
           }
           void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
           void queryClient.invalidateQueries({ queryKey: ['jobs'] });
@@ -218,14 +224,60 @@ export function useSyncReconnect(): {
           break;
         }
 
+        case 'state_updated': {
+          if (cardId) {
+            const visiblePatches = Array.isArray(event.payload.visible_patches)
+              ? (event.payload.visible_patches as StatePatchRecord[])
+              : [];
+            const hasHiddenChanges = Boolean(event.payload.has_hidden_changes);
+            const turnId =
+              typeof event.payload.turn_id === 'string'
+                ? event.payload.turn_id
+                : null;
+            const turnIndex =
+              typeof event.payload.turn_index === 'number'
+                ? event.payload.turn_index
+                : null;
+
+            useStateHighlightStore.getState().recordStateUpdate(cardId, {
+              turnId,
+              turnIndex,
+              patches: visiblePatches,
+              hasHiddenChanges,
+            });
+
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.cardStatePrefix(cardId),
+            });
+
+            // 导演调试视角下（尤其包含隐藏字段变动时），立刻重拉 ?debug=1 的最新完整状态与轮次
+            if (uiState.directorDebugMode) {
+              void queryClient.refetchQueries({
+                queryKey: queryKeys.cardState(cardId, true),
+                type: 'active',
+              });
+              if (hasHiddenChanges) {
+                void queryClient.invalidateQueries({
+                  queryKey: queryKeys.turns(cardId),
+                });
+              }
+            }
+          }
+          break;
+        }
+
         case 'rewound': {
           if (cardId) {
             streamActions.resetCardStream(cardId);
+            useStateHighlightStore.getState().clearCardHighlights(cardId);
             void queryClient.invalidateQueries({
               queryKey: queryKeys.turns(cardId),
             });
             void queryClient.invalidateQueries({
               queryKey: queryKeys.card(cardId),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.cardStatePrefix(cardId),
             });
             void queryClient.invalidateQueries({
               queryKey: ['cards', cardId, 'files'],
@@ -324,6 +376,9 @@ export function useSyncReconnect(): {
           if (cardId) {
             void queryClient.invalidateQueries({
               queryKey: queryKeys.card(cardId),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.cardStatePrefix(cardId),
             });
             if (
               event.payload.file_updated ||
@@ -478,6 +533,50 @@ export function useSyncReconnect(): {
 
     const unsubEvent = wsManager.subscribeEvent((frame: WsServerFrame) => {
       if (frame.kind === 'transient') {
+        if (frame.event_type === 'architect_delta') {
+          useArchitectStreamStore.getState().handleDelta(frame.payload);
+          return;
+        }
+        if (frame.event_type === 'architect_tool') {
+          useArchitectStreamStore.getState().handleTool(frame.payload);
+          return;
+        }
+        if (frame.event_type === 'architect_draft_updated') {
+          useArchitectStreamStore.getState().handleDraftUpdated(frame.payload);
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.architectSession,
+          });
+          const affectedPaths = [
+            ...(Array.isArray(frame.payload.changed_paths)
+              ? frame.payload.changed_paths
+              : []),
+            ...(Array.isArray(frame.payload.deleted_paths)
+              ? frame.payload.deleted_paths
+              : []),
+          ];
+          if (affectedPaths.length > 0) {
+            for (const relPath of affectedPaths) {
+              void queryClient.invalidateQueries({
+                queryKey: queryKeys.architectFile(relPath),
+              });
+            }
+          } else {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.architectFilesPrefix,
+            });
+          }
+          return;
+        }
+        if (frame.event_type === 'architect_done') {
+          useArchitectStreamStore.getState().handleDone(frame.payload);
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.architectSession,
+          });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.architectFilesPrefix,
+          });
+          return;
+        }
         useStreamStore.getState().handleTransientFrame(frame);
         return;
       }

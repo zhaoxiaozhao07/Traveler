@@ -342,3 +342,35 @@ body,
 .animate-breathe {
   animation: traveler-breathe 2.2s ease-in-out infinite;
 }
+
+/* 状态胶囊更新微光高亮与角标弹入动效 */
+@keyframes traveler-state-flash {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+  45% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@keyframes traveler-badge-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(3px) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-state-flash {
+  animation: traveler-state-flash 1.4s ease-out 2;
+}
+
+.animate-badge-pop {
+  animation: traveler-badge-pop 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}

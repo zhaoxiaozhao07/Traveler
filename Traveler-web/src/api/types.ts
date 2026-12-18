@@ -14,7 +14,14 @@ export type ApiType =
   | 'anthropic-messages'
   | 'google-genai';
 
-export type SlotName = 'main' | 'back' | 'memory' | 'compact' | 'heartbeat';
+export type SlotName =
+  | 'main'
+  | 'back'
+  | 'memory'
+  | 'compact'
+  | 'heartbeat'
+  | 'state'
+  | 'architect';
 
 export const ALL_SLOT_NAMES: readonly SlotName[] = [
   'main',
@@ -22,6 +29,18 @@ export const ALL_SLOT_NAMES: readonly SlotName[] = [
   'memory',
   'compact',
   'heartbeat',
+  'state',
+  'architect',
+] as const;
+
+/** 单卡设置中允许覆写的模型槽位列表（不含全局专属的 architect 槽位） */
+export const CARD_SLOT_NAMES: readonly SlotName[] = [
+  'main',
+  'back',
+  'memory',
+  'compact',
+  'heartbeat',
+  'state',
 ] as const;
 
 export const GLOBAL_SCOPE_ID = '__global__';
@@ -62,7 +81,8 @@ export type SyncEventType =
   | 'rewound'
   | 'media_pending'
   | 'media_ready'
-  | 'card_updated';
+  | 'card_updated'
+  | 'state_updated';
 
 export type StreamPhase =
   | 'director_thinking'
@@ -111,6 +131,77 @@ export interface DreamConfig {
   cron_expr: string | null;
 }
 
+export interface StateConfig {
+  enabled: boolean;
+}
+
+// =============================================================================
+// 角色卡结构化状态引擎类型定义（StateAgent）
+// =============================================================================
+
+export type StateFieldType = 'gauge' | 'number' | 'text' | 'tags';
+
+export interface StateGroup {
+  id: string;
+  label: string;
+}
+
+export interface StateField {
+  key: string;
+  label: string;
+  type: StateFieldType;
+  group?: string | null;
+  default: unknown;
+  min?: number | null;
+  max?: number | null;
+  max_delta_per_turn?: number | null;
+  pinned?: boolean;
+  hidden?: boolean;
+  visible_to_main?: boolean;
+  update_rule?: string;
+}
+
+export interface StateSchema {
+  version: number;
+  groups: StateGroup[];
+  fields: StateField[];
+}
+
+export interface StatePatchRecord {
+  key: string;
+  label?: string;
+  op: 'delta' | 'set' | 'add' | 'remove' | string;
+  value: unknown;
+  effective_delta?: number | null;
+  before?: unknown;
+  after?: unknown;
+  reason?: string;
+  hidden?: boolean;
+}
+
+export interface StateCurrent {
+  values: Record<string, unknown>;
+  last_turn_index: number;
+  last_patches: StatePatchRecord[];
+}
+
+export interface CardStateResponse {
+  card_id: string;
+  enabled: boolean;
+  has_schema: boolean;
+  schema: StateSchema | null;
+  current: StateCurrent | null;
+}
+
+export interface WsStateUpdatedPayload {
+  card_id: string;
+  turn_id?: string;
+  turn_index?: number;
+  values: Record<string, unknown>;
+  visible_patches: StatePatchRecord[];
+  has_hidden_changes: boolean;
+}
+
 export interface CardRecord {
   id: string;
   name: string;
@@ -118,6 +209,8 @@ export interface CardRecord {
   trigger_config: TriggerConfig;
   heartbeat_config: HeartbeatConfig;
   dream_config: DreamConfig;
+  /** 单卡结构化状态追踪（StateAgent）开关配置 */
+  state_config?: StateConfig;
   /** 单卡自定义压缩比例，null 表示继承全局默认压缩比例 */
   compact_ratio: number | null;
   /** 后端计算返回的实际生效压缩比例 */
@@ -146,6 +239,7 @@ export interface CardConfigPatchRequest {
   trigger_config?: TriggerConfig;
   heartbeat_config?: HeartbeatConfig;
   dream_config?: DreamConfig;
+  state_config?: StateConfig;
   compact_ratio?: number | null;
   compact_max_tokens?: number | null;
   retain_director_notes?: boolean;
@@ -250,6 +344,7 @@ export interface UsageDetail {
 export interface TurnUsage extends UsageDetail {
   main?: UsageDetail;
   back?: UsageDetail;
+  state?: UsageDetail;
 }
 
 export interface AgentToolTraceEntry {
@@ -324,6 +419,8 @@ export interface TurnRecord {
   api_type_used_main?: ApiType | null;
   model_used_back: string | null;
   usage: TurnUsage;
+  /** 本轮经 StateAgent 硬校验落盘的状态变动记录 */
+  state_patches?: StatePatchRecord[];
   created_at: number;
 }
 
@@ -788,6 +885,227 @@ export interface WsToolEndPayload {
   agent?: 'main' | 'back';
 }
 
+// =============================================================================
+// 角色卡构建师工作台（Architect）领域模型与接口契约
+// =============================================================================
+
+export type ArchitectMode = 'import_st' | 'from_scratch' | 'refactor';
+
+export type ArchitectStage = 1 | 2 | 3 | 4;
+
+export type ArchitectSourceType =
+  | 'converted'
+  | 'ai_supplemented'
+  | 'manual'
+  | 'existing';
+
+export type ArchitectReviewStatus = 'pending' | 'approved';
+
+export interface ArchitectGreetingItem {
+  index: number;
+  label: string;
+  raw_text: string;
+  cleaned_text: string;
+  was_cleaned: boolean;
+  strip_notes?: string[];
+}
+
+export interface ArchitectDraftFileMeta {
+  rel_path: string;
+  source_type: ArchitectSourceType;
+  review_status: ArchitectReviewStatus;
+  is_locked: boolean;
+  is_deleted: boolean;
+  summary: string;
+  char_count: number;
+  has_base_content: boolean;
+  is_modified_from_base: boolean;
+  updated_at: number;
+}
+
+export interface ArchitectDraftFileDetail {
+  rel_path: string;
+  base_content: string | null;
+  draft_content: string;
+  source_type: ArchitectSourceType;
+  review_status: ArchitectReviewStatus;
+  is_locked: boolean;
+  is_deleted: boolean;
+  summary: string;
+  char_count?: number;
+  has_base_content?: boolean;
+  is_modified_from_base?: boolean;
+  updated_at?: number;
+  session?: ArchitectSession;
+}
+
+export interface ArchitectWorldbookEntryView {
+  slug: string;
+  title: string;
+  keywords: string[];
+  constant: boolean;
+  in_back: boolean;
+  in_main: boolean;
+  back_path: string;
+  main_path: string | null;
+  source_type: ArchitectSourceType;
+  review_status: ArchitectReviewStatus;
+  char_count: number;
+  preview: string;
+}
+
+export interface ArchitectToolEvent {
+  tool_call_id?: string;
+  tool_name: string;
+  label: string;
+  target_path?: string | null;
+  is_error?: boolean;
+  summary?: string | null;
+  phase?: 'start' | 'end';
+}
+
+export interface ArchitectChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  thinking?: string | null;
+  tool_events?: ArchitectToolEvent[];
+  stage?: number;
+  created_at: number;
+}
+
+export interface ArchitectSession {
+  id: string;
+  mode: ArchitectMode;
+  target_card_id: string | null;
+  base_commit_sha: string | null;
+  stage: ArchitectStage;
+  status: 'drafting' | 'committed';
+  model_id: string | null;
+  raw_source: Record<string, unknown>;
+  has_avatar: boolean;
+  avatar_preview_url: string | null;
+  greetings: ArchitectGreetingItem[];
+  selected_greeting: string | null;
+  selected_greeting_index: number | null;
+  messages: ArchitectChatMessage[];
+  blueprint: Record<string, unknown>;
+  has_dirty_changes: boolean;
+  is_generating: boolean;
+  updated_at: number;
+  files: ArchitectDraftFileMeta[];
+  worldbook_entries: ArchitectWorldbookEntryView[];
+  state_enabled?: boolean;
+}
+
+export interface ArchitectSessionResponse {
+  session: ArchitectSession | null;
+}
+
+export interface ArchitectStartSessionParams {
+  mode: ArchitectMode;
+  card_id?: string | null;
+  force?: boolean;
+  model_id?: string | null;
+  initial_idea?: string | null;
+  file?: File | null;
+}
+
+export interface ArchitectPatchSessionRequest {
+  model_id?: string | null;
+  stage?: ArchitectStage;
+  selected_greeting?: string | null;
+  selected_greeting_index?: number | null;
+  greetings?: ArchitectGreetingItem[];
+  state_enabled?: boolean;
+}
+
+export interface ArchitectChatRequest {
+  message: string;
+  model_id?: string | null;
+  stage?: ArchitectStage;
+  auto_trigger?: boolean;
+}
+
+export interface ArchitectChatResponse {
+  session: ArchitectSession;
+  message?: ArchitectChatMessage;
+}
+
+export interface ArchitectAbortResponse {
+  aborted: boolean;
+}
+
+export interface ArchitectUpdateFileRequest {
+  content?: string;
+  review_status?: ArchitectReviewStatus;
+  is_locked?: boolean;
+  unlock_confirm?: boolean;
+  is_deleted?: boolean;
+  worldbook_unlock_to_main?: boolean;
+  summary?: string;
+}
+
+export interface ArchitectUpdateFileResponse extends Partial<ArchitectDraftFileDetail> {
+  file?: ArchitectDraftFileDetail;
+  session?: ArchitectSession;
+}
+
+export interface ArchitectCommitRequest {
+  force?: boolean;
+  reset_state_values?: boolean;
+  card_id?: string;
+  state_enabled?: boolean;
+}
+
+export interface ArchitectCommitResponse {
+  card_id: string;
+  mode: ArchitectMode;
+  commit_sha: string;
+  created_initial_greeting: boolean;
+  card: CardRecord;
+  session: ArchitectSession;
+}
+
+export interface ArchitectDeleteSessionResponse {
+  deleted: boolean;
+}
+
+export interface WsArchitectDeltaPayload {
+  session_id: string;
+  message_id: string;
+  kind: 'thinking' | 'text';
+  delta: string;
+}
+
+export interface WsArchitectToolPayload {
+  session_id: string;
+  message_id: string;
+  phase: 'start' | 'end';
+  tool_call_id: string;
+  tool_name: string;
+  label: string;
+  target_path?: string | null;
+  is_error?: boolean;
+  summary?: string | null;
+}
+
+export interface WsArchitectDraftUpdatedPayload {
+  session_id: string;
+  changed_paths: string[];
+  deleted_paths: string[];
+  greetings_updated?: boolean;
+  blueprint_updated?: boolean;
+}
+
+export interface WsArchitectDonePayload {
+  session_id: string;
+  message_id: string;
+  status: 'completed' | 'aborted' | 'error';
+  error?: string | null;
+  usage?: UsageDetail;
+}
+
 export type WsTransientFrame =
   | {
       kind: 'transient';
@@ -822,6 +1140,34 @@ export type WsTransientFrame =
       card_id: string | null;
       event_type: 'tool_end';
       payload: WsToolEndPayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'architect_delta';
+      payload: WsArchitectDeltaPayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'architect_tool';
+      payload: WsArchitectToolPayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'architect_draft_updated';
+      payload: WsArchitectDraftUpdatedPayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'architect_done';
+      payload: WsArchitectDonePayload;
       ts: number;
     };
 

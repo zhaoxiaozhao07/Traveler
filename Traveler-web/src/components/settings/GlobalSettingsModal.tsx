@@ -113,7 +113,7 @@ const NAV_TABS: ReadonlyArray<{
     id: 'slots',
     label: '默认模型槽位',
     shortLabel: '默认槽位',
-    description: '管理全局 5 个角色分工的默认模型',
+    description: '管理全局 7 个角色分工的默认模型',
     icon: Cpu,
   },
   {
@@ -339,6 +339,8 @@ const SLOT_NAME_LABELS: Record<string, string> = {
   memory: '记忆与做梦（memory）',
   compact: '上下文压缩（compact）',
   heartbeat: '主动消息（heartbeat）',
+  state: '状态结算（state）',
+  architect: '角色卡构建师（architect）',
 };
 
 /**
@@ -4071,7 +4073,7 @@ export function GlobalSettingsModal() {
                         全局默认模型槽位
                       </h3>
                       <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                        所有未进行单卡覆写的角色卡将自动继承此处的 5 个模型槽位配置。
+                        所有未进行单卡覆写的角色卡将自动继承此处的 7 个模型槽位配置。
                       </p>
                     </div>
                     <ModelSlotSelector mode="global" scopeId={GLOBAL_SCOPE_ID} />

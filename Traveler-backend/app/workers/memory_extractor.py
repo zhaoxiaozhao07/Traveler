@@ -46,6 +46,7 @@ TRANSCRIPT_GUARD = (
 _INTERNAL_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<director_note\b[^>]*>.*?</director_note>", re.IGNORECASE | re.DOTALL),
     re.compile(r"<world_recall\b[^>]*>.*?</world_recall>", re.IGNORECASE | re.DOTALL),
+    re.compile(r"<current_state\b[^>]*>.*?</current_state>", re.IGNORECASE | re.DOTALL),
 )
 _USER_INPUT_WRAPPER_RE = re.compile(r"<user_input>\s*(.*?)\s*</user_input>", re.IGNORECASE | re.DOTALL)
 

@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Activity,
+  AlertCircle,
   Brain,
   Check,
+  Compass,
   Cpu,
   Eye,
   Film,
@@ -14,7 +17,6 @@ import {
   Save,
   Sliders,
   Sparkles,
-  AlertCircle,
 } from 'lucide-react';
 import {
   getModelSlots,
@@ -25,6 +27,7 @@ import {
 } from '@/api/endpoints';
 import {
   ALL_SLOT_NAMES,
+  CARD_SLOT_NAMES,
   GLOBAL_SCOPE_ID,
   type ModelRecord,
   type ModelSlotItemRequest,
@@ -90,6 +93,24 @@ export const SLOT_META: Record<SlotName, SlotMetaInfo> = {
     description: '在用户空闲时段评估是否发起主动关怀消息及配图。',
     defaultTemperature: 0.75,
     icon: HeartPulse,
+  },
+  state: {
+    slot: 'state',
+    label: '状态结算',
+    subtitle: 'state',
+    description:
+      '每轮对话后轻量结算好感、位置、物品等结构化状态，建议使用低延迟快模型（未配置时自动回退 memory -> main）。',
+    defaultTemperature: 0.2,
+    icon: Activity,
+  },
+  architect: {
+    slot: 'architect',
+    label: '角色卡构建师',
+    subtitle: 'architect',
+    description:
+      '专供角色卡构建师工作台导入拆解、从零建卡与二次改造使用，建议使用强逻辑长输出模型。',
+    defaultTemperature: 0.6,
+    icon: Compass,
   },
 };
 
@@ -224,9 +245,9 @@ function formatModelOptionText(model: ModelRecord): string {
 }
 
 /**
- * 可复用的五槽位模型选择器：
- * - 全局模式：维护 __global__ 全局默认模型槽位；
- * - 单卡模式：首项固定「跟随全局默认（当前：xxx）」，支持醒目覆写标记与一键恢复跟随全局。
+ * 可复用的多槽位模型选择器：
+ * - 全局模式：维护 __global__ 全局默认 7 个模型槽位（含 state 与 architect）；
+ * - 单卡模式：维护单卡适用的 6 个槽位覆写（不含全局专属 architect），首项固定「跟随全局默认（当前：xxx）」。
  */
 export function ModelSlotSelector({
   mode,
@@ -238,6 +259,7 @@ export function ModelSlotSelector({
   const queryClient = useQueryClient();
   const openGlobalSettings = useUIStore((s) => s.openGlobalSettings);
   const closeCardSettings = useUIStore((s) => s.closeCardSettings);
+  const visibleSlots = mode === 'global' ? ALL_SLOT_NAMES : CARD_SLOT_NAMES;
 
   const { data: providers = [], isLoading: loadingProviders } = useQuery({
     queryKey: queryKeys.providers,
@@ -327,10 +349,10 @@ export function ModelSlotSelector({
   }, [globalSlots]);
 
   const dirtySlots = useMemo(() => {
-    return ALL_SLOT_NAMES.filter(
+    return visibleSlots.filter(
       (slot) => !isSlotDraftEqual(drafts[slot], remoteDrafts[slot]),
     );
-  }, [drafts, remoteDrafts]);
+  }, [drafts, remoteDrafts, visibleSlots]);
 
   const hasDirty = dirtySlots.length > 0;
   hasDirtyRef.current = hasDirty;
@@ -452,7 +474,7 @@ export function ModelSlotSelector({
   // 计算各槽位的温度与供应商启用校验错误
   const slotValidationErrors = useMemo(() => {
     const errMap: Partial<Record<SlotName, { tempError?: string; disabledProviderError?: string }>> = {};
-    for (const slot of ALL_SLOT_NAMES) {
+    for (const slot of visibleSlots) {
       const d = drafts[slot];
       if (!d.modelId) {
         continue;
@@ -470,10 +492,10 @@ export function ModelSlotSelector({
       }
     }
     return errMap;
-  }, [drafts, modelMap, providerMap]);
+  }, [drafts, modelMap, providerMap, visibleSlots]);
 
   const handleSaveAll = () => {
-    const targetSlots = dirtySlots.length > 0 ? dirtySlots : [...ALL_SLOT_NAMES];
+    const targetSlots = dirtySlots.length > 0 ? dirtySlots : [...visibleSlots];
     const items: ModelSlotItemRequest[] = [];
 
     for (const slot of targetSlots) {
@@ -519,7 +541,7 @@ export function ModelSlotSelector({
   if (isLoading) {
     return (
       <div className={cn('space-y-3', className)}>
-        {ALL_SLOT_NAMES.map((slot) => (
+        {visibleSlots.map((slot) => (
           <div
             key={slot}
             className="h-28 animate-pulse rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]"
@@ -558,9 +580,9 @@ export function ModelSlotSelector({
         </div>
       )}
 
-      {/* 五个模型槽位卡片列表 */}
+      {/* 模型槽位卡片列表 */}
       <div className="space-y-3">
-        {ALL_SLOT_NAMES.map((slot) => {
+        {visibleSlots.map((slot) => {
           const meta = SLOT_META[slot];
           const Icon = meta.icon;
           const draft = drafts[slot];

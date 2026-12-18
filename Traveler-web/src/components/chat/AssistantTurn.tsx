@@ -7,12 +7,14 @@ import {
 } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
+  Activity,
   AlertCircle,
   Check,
   ChevronDown,
   ChevronRight,
   Clock,
   Copy,
+  EyeOff,
   History,
   Loader2,
   OctagonX,
@@ -35,6 +37,7 @@ import type {
 } from '@/api/types';
 import { toast } from '@/components/common/Toast';
 import { copyToClipboard } from '@/lib/clipboard';
+import { formatStatePatch } from '@/lib/stateFormat';
 import {
   cn,
   formatCostUsd,
@@ -171,7 +174,11 @@ function hasUsageStats(usage?: UsageDetail | TurnUsage | null): boolean {
     return true;
   }
   const turnUsage = usage as TurnUsage;
-  return hasUsageStats(turnUsage.main) || hasUsageStats(turnUsage.back);
+  return (
+    hasUsageStats(turnUsage.main) ||
+    hasUsageStats(turnUsage.back) ||
+    hasUsageStats(turnUsage.state)
+  );
 }
 
 // =============================================================================
@@ -235,7 +242,7 @@ function DirectorDetailsPanel({
     ? DIRECTOR_TIER_META[turn.director_tier]
     : null;
   const usage = turn.usage;
-  const hasMainBackBreakdown = Boolean(usage?.main || usage?.back);
+  const hasAgentBreakdown = Boolean(usage?.main || usage?.back || usage?.state);
 
   return (
     <div className="mt-2.5 rounded-2xl border border-[color-mix(in_srgb,var(--director-warn)_38%,var(--border-subtle))] bg-[color-mix(in_srgb,var(--director-warn-bg)_42%,var(--bg-card))] p-3.5 text-xs">
@@ -300,13 +307,16 @@ function DirectorDetailsPanel({
       {/* Token、缓存命中与费用统计 */}
       {hasUsageStats(usage) && (
         <div className="mt-2.5 space-y-1.5 rounded-xl border border-[var(--border-subtle)]/80 bg-[var(--bg-surface)]/75 px-3 py-2">
-          {hasMainBackBreakdown ? (
+          {hasAgentBreakdown ? (
             <>
               {usage.main && hasUsageStats(usage.main) && (
                 <UsageMetricsRow label="演员用量" detail={usage.main} />
               )}
               {usage.back && hasUsageStats(usage.back) && (
                 <UsageMetricsRow label="导演用量" detail={usage.back} />
+              )}
+              {usage.state && hasUsageStats(usage.state) && (
+                <UsageMetricsRow label="状态结算用量" detail={usage.state} />
               )}
               <div className="border-t border-[var(--border-subtle)]/70 pt-1">
                 <UsageMetricsRow label="本轮合计" detail={usage} />
@@ -708,7 +718,17 @@ export const AssistantTurn = memo(function AssistantTurn({
     return null;
   }, [isLiveStreaming, stream]);
 
-  // 6. 导演调试详情可见条件
+  // 6. 本轮可见的状态变动微标列表（非调试模式下前端兜底过滤 hidden 字段）
+  const visibleStatePatches = useMemo(() => {
+    if (isLiveStreaming || !turn?.state_patches || turn.state_patches.length === 0) {
+      return [];
+    }
+    return turn.state_patches
+      .filter((patch) => patch && patch.key && (directorDebugMode || !patch.hidden))
+      .map((patch) => formatStatePatch(patch));
+  }, [directorDebugMode, isLiveStreaming, turn?.state_patches]);
+
+  // 7. 导演调试详情可见条件
   const hasDirectorDetails = useMemo(() => {
     if (!directorDebugMode || !turn) {
       return false;
@@ -878,6 +898,80 @@ export const AssistantTurn = memo(function AssistantTurn({
               </p>
             )}
           </div>
+        </div>
+      )}
+
+      {/* 本轮状态变动微标摘要（极轻单行，位于正文下方、操作栏上方） */}
+      {visibleStatePatches.length > 0 && (
+        <div
+          aria-label="本轮状态变动摘要"
+          className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] leading-relaxed text-[var(--text-secondary)]"
+        >
+          <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]/85">
+            <Activity className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+            <span>状态变动：</span>
+          </span>
+          {visibleStatePatches.map((item, idx) => (
+            <span
+              key={`${item.key}-${idx}`}
+              className="inline-flex flex-wrap items-center gap-1"
+            >
+              {idx > 0 && (
+                <span aria-hidden="true" className="text-[var(--text-secondary)]/45">
+                  ·
+                </span>
+              )}
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1',
+                  item.hidden &&
+                    'rounded-md border border-[color-mix(in_srgb,var(--director-warn)_38%,transparent)] bg-[var(--director-warn-bg)]/55 px-1.5 py-0.5 text-[var(--director-warn)]',
+                )}
+              >
+                {item.hidden && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] font-medium">
+                    <EyeOff className="h-2.5 w-2.5 shrink-0" />
+                    隐藏
+                  </span>
+                )}
+                <span
+                  className={cn(
+                    'font-medium',
+                    item.hidden
+                      ? 'text-[var(--director-warn)]'
+                      : 'text-[var(--text-primary)]/90',
+                  )}
+                >
+                  {item.label}
+                </span>
+                <span
+                  className={cn(
+                    'font-mono font-semibold',
+                    item.hidden
+                      ? 'text-[var(--director-warn)]'
+                      : item.tone === 'positive'
+                        ? 'text-[var(--success)]'
+                        : item.tone === 'negative'
+                          ? 'text-[var(--danger)]'
+                          : 'text-[var(--accent)]',
+                  )}
+                >
+                  {item.deltaText}
+                </span>
+                {item.reason && (
+                  <span
+                    className={cn(
+                      item.hidden
+                        ? 'text-[var(--director-warn)]/85'
+                        : 'text-[var(--text-secondary)]/85',
+                    )}
+                  >
+                    （{item.reason}）
+                  </span>
+                )}
+              </span>
+            </span>
+          ))}
         </div>
       )}
 

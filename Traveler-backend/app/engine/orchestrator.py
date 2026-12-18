@@ -18,6 +18,7 @@ from app.db.models import (
     DreamConfig,
     HeartbeatConfig,
     JobType,
+    StateConfig,
     TriggerConfig,
     TurnRecord,
 )
@@ -38,6 +39,15 @@ from app.sandbox.mcp_hub import MCPHub
 from app.sandbox.script_runner import ScriptRunner
 from app.sandbox.skill_loader import sync_shared_symlinks
 from app.sandbox.vfs import CardVFS
+from app.state.schema import (
+    StateCurrent,
+    StateSchema,
+    filter_state_for_view,
+    load_card_state_current,
+    load_card_state_schema,
+    save_card_state_current,
+)
+from app.state.state_agent import StateAgentExecutor
 from app.transport.ws_manager import WSManager
 from app.workers.media_worker import MediaWorker
 
@@ -129,19 +139,32 @@ def _normalize_user_content(user_content: str | list[dict[str, Any]]) -> list[di
 def _combine_usage(
     main_usage: dict[str, Any] | None,
     back_usage: dict[str, Any] | None,
+    state_usage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """合并 MainAgent 与 BackAgent 的 Token 消耗统计，保留顶层汇总与分角色明细。"""
+    """合并 MainAgent、BackAgent 与 StateAgent 的 Token 消耗统计，保留顶层汇总与分角色明细。"""
     m = dict(main_usage or {})
     b = dict(back_usage or {})
+    s = dict(state_usage or {})
     keys = ("input", "output", "cache_read", "cache_write", "cache_write_1h", "reasoning", "total_tokens")
     combined: dict[str, Any] = {}
     for key in keys:
-        combined[key] = int(m.get(key, 0) or 0) + int(b.get(key, 0) or 0)
-    combined["cost"] = round(float(m.get("cost", 0.0) or 0.0) + float(b.get("cost", 0.0) or 0.0), 8)
+        combined[key] = (
+            int(m.get(key, 0) or 0)
+            + int(b.get(key, 0) or 0)
+            + int(s.get(key, 0) or 0)
+        )
+    combined["cost"] = round(
+        float(m.get("cost", 0.0) or 0.0)
+        + float(b.get("cost", 0.0) or 0.0)
+        + float(s.get("cost", 0.0) or 0.0),
+        8,
+    )
     if m:
         combined["main"] = m
     if b:
         combined["back"] = b
+    if s:
+        combined["state"] = s
     return combined
 
 
@@ -235,6 +258,7 @@ class TurnOrchestrator:
         script_runner: ScriptRunner,
         back_agent: BackAgentExecutor | None = None,
         main_agent: MainAgentExecutor | None = None,
+        state_agent: StateAgentExecutor | None = None,
         on_turn_completed: Callable[[str, str], Awaitable[None]] | None = None,
         on_card_rewound: Callable[[str], Awaitable[None]] | None = None,
         card_lock_timeout: float | None = None,
@@ -269,6 +293,10 @@ class TurnOrchestrator:
             media_worker=media_worker,
             script_runner=script_runner,
             ws_manager=ws_manager,
+        )
+        self.state_agent = state_agent or StateAgentExecutor(
+            llm_registry=llm_registry,
+            timeout_seconds=float(getattr(settings, "state_agent_timeout_seconds", 30.0)),
         )
 
         # 单卡运行时状态缓存
@@ -527,6 +555,13 @@ class TurnOrchestrator:
                         except Exception as exc:
                             logger.warning("卡片 %s dream_config 校验失败，使用默认值: %s", card_id, exc)
 
+                    state_cfg = StateConfig()
+                    if isinstance(meta.get("state_config"), dict):
+                        try:
+                            state_cfg = StateConfig.model_validate(meta["state_config"])
+                        except Exception as exc:
+                            logger.warning("卡片 %s state_config 校验失败，使用默认值: %s", card_id, exc)
+
                     # 新卡未在 card.yaml 显式指定 compact_ratio 时存 None，真正继承全局默认压缩比例
                     compact_ratio: float | None = None
                     if isinstance(meta.get("compact_ratio"), (int, float)):
@@ -548,6 +583,7 @@ class TurnOrchestrator:
                             trigger_config=trigger_cfg,
                             heartbeat_config=hb_cfg,
                             dream_config=dream_cfg,
+                            state_config=state_cfg,
                             compact_ratio=compact_ratio,
                             compact_max_tokens=compact_max_tokens,
                             retain_director_notes=retain_notes,
@@ -671,6 +707,109 @@ class TurnOrchestrator:
         if not (tracker.card_dir / ".git").exists():
             await tracker.ensure_repo()
         return tracker
+
+    async def _run_state_settlement_if_enabled(
+        self,
+        *,
+        card: CardRecord,
+        vfs: CardVFS,
+        turn_index: int,
+        origin: str,
+        user_text: str,
+        assistant_text: str,
+        abort_event: asyncio.Event | None = None,
+    ) -> tuple[
+        StateSchema | None,
+        StateCurrent | None,
+        list[dict[str, Any]],
+        dict[str, Any] | None,
+        bool,
+    ]:
+        """在开启状态引擎且存在合法 State/schema.json 时执行状态结算并原子落盘，异常严格软降级。"""
+        if not card.state_config.enabled:
+            return None, None, [], None, False
+
+        schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir)
+        if schema is None:
+            return None, None, [], None, False
+
+        current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema)
+        try:
+            settlement = await self.state_agent.settle_turn(
+                card_id=card.id,
+                schema=schema,
+                current=current,
+                turn_index=turn_index,
+                origin=origin,
+                user_text=user_text,
+                assistant_text=assistant_text,
+                abort_event=abort_event,
+            )
+        except Exception as exc:
+            logger.warning(
+                "角色卡 %s 第 %d 轮状态结算执行器抛出未预期异常，已软降级为空补丁: %s",
+                card.id,
+                turn_index,
+                exc,
+            )
+            return schema, current, [], None, False
+
+        applied_patches = list(settlement.patches)
+        state_usage = dict(settlement.usage) if settlement.usage else None
+        wrote_file = False
+        if applied_patches:
+            try:
+                await asyncio.to_thread(save_card_state_current, vfs.card_dir, settlement.current)
+                wrote_file = True
+            except Exception as exc:
+                logger.warning(
+                    "角色卡 %s 第 %d 轮原子写入 State/current.json 失败，已软降级为空补丁: %s",
+                    card.id,
+                    turn_index,
+                    exc,
+                )
+                return schema, current, [], state_usage, False
+
+        return schema, settlement.current, applied_patches, state_usage, wrote_file
+
+    async def _emit_state_updated(
+        self,
+        *,
+        card_id: str,
+        turn_id: str | None,
+        turn_index: int,
+        schema: StateSchema,
+        current: StateCurrent,
+        applied_patches: list[dict[str, Any]],
+        extra_payload: dict[str, Any] | None = None,
+    ) -> None:
+        """向全端广播 state_updated 同步事件，严格仅携带公开字段 values、visible_patches 与 has_hidden_changes。"""
+        _, filtered_current = filter_state_for_view(schema, current, debug=False)
+        visible_patches = [
+            dict(p)
+            for p in applied_patches
+            if isinstance(p, dict) and not bool(p.get("hidden", False))
+        ]
+        has_hidden_changes = any(
+            isinstance(p, dict) and bool(p.get("hidden", False))
+            for p in applied_patches
+        )
+        payload: dict[str, Any] = {
+            "card_id": card_id,
+            "turn_id": turn_id,
+            "turn_index": turn_index,
+            "values": filtered_current.values,
+            "visible_patches": visible_patches,
+            "has_hidden_changes": has_hidden_changes,
+        }
+        if extra_payload:
+            payload.update(extra_payload)
+        await self.ws_manager.emit_sync_event(
+            self.repo,
+            "state_updated",
+            payload,
+            card_id=card_id,
+        )
 
     # =========================================================================
     # 前台用户对话 Turn 主状态机
@@ -938,9 +1077,32 @@ class TurnOrchestrator:
                 main_result.assistant_content_dicts,
                 db_turn_snapshot.assistant_content if db_turn_snapshot is not None else None,
             )
-            combined_usage = _combine_usage(main_result.usage, back_usage)
 
-            # 10. 锚定 post_turn_commit 并更新 turns 表终态（含 api_type_used_main）
+            # 9.5 若 MainAgent 正常完成且开启状态追踪，在 post_turn_commit 之前执行 StateAgent 结算
+            state_schema: StateSchema | None = None
+            state_current: StateCurrent | None = None
+            applied_state_patches: list[dict[str, Any]] = []
+            state_usage: dict[str, Any] | None = None
+            if main_result.status == "completed":
+                (
+                    state_schema,
+                    state_current,
+                    applied_state_patches,
+                    state_usage,
+                    _wrote_state,
+                ) = await self._run_state_settlement_if_enabled(
+                    card=card,
+                    vfs=vfs,
+                    turn_index=turn_index,
+                    origin="user",
+                    user_text=user_text,
+                    assistant_text=extract_plain_text_from_blocks(merged_assistant_content),
+                    abort_event=abort_event,
+                )
+
+            combined_usage = _combine_usage(main_result.usage, back_usage, state_usage)
+
+            # 10. 锚定 post_turn_commit（包含最新 State/current.json）并更新 turns 表终态
             post_turn_commit = await git_tracker.commit_snapshot(
                 f"feat(turn): turn {turn_index} {main_result.status}"
             )
@@ -957,10 +1119,20 @@ class TurnOrchestrator:
                 api_type_used_main=main_result.api_type_used,
                 model_used_back=model_used_back,
                 usage=combined_usage,
+                state_patches=applied_state_patches,
             )
             assert final_turn is not None
 
-            # 11. 落库并广播 turn_completed 持久化同步事件
+            # 11. 广播 state_updated（仅公开字段）与 turn_completed 持久化同步事件
+            if state_schema is not None and state_current is not None and applied_state_patches:
+                await self._emit_state_updated(
+                    card_id=card_id,
+                    turn_id=final_turn.id,
+                    turn_index=final_turn.turn_index,
+                    schema=state_schema,
+                    current=state_current,
+                    applied_patches=applied_state_patches,
+                )
             await self._emit_turn_completed(final_turn)
             return final_turn
 
@@ -1220,6 +1392,34 @@ class TurnOrchestrator:
                 db_turn_snapshot.assistant_content if db_turn_snapshot is not None else None,
             )
 
+            # 若主动问候成功完成且开启状态追踪，按 origin="proactive" 执行受限状态结算
+            state_schema: StateSchema | None = None
+            state_current: StateCurrent | None = None
+            applied_state_patches: list[dict[str, Any]] = []
+            state_usage: dict[str, Any] | None = None
+            if main_result.status == "completed":
+                (
+                    state_schema,
+                    state_current,
+                    applied_state_patches,
+                    state_usage,
+                    _wrote_state,
+                ) = await self._run_state_settlement_if_enabled(
+                    card=card,
+                    vfs=vfs,
+                    turn_index=turn_index,
+                    origin="proactive",
+                    user_text="",
+                    assistant_text=extract_plain_text_from_blocks(merged_assistant_blocks),
+                    abort_event=abort_event,
+                )
+
+            proactive_usage = (
+                _combine_usage(main_result.usage, None, state_usage)
+                if state_usage
+                else main_result.usage
+            )
+
             post_turn_commit = await git_tracker.commit_snapshot(
                 f"feat(proactive): turn {turn_index} {main_result.status}"
             )
@@ -1232,12 +1432,23 @@ class TurnOrchestrator:
                 model_used_main=main_result.model_used or None,
                 api_type_used_main=main_result.api_type_used,
                 model_used_back=model_used_back,
-                usage=main_result.usage,
+                usage=proactive_usage,
+                state_patches=applied_state_patches,
             )
             assert final_turn is not None
 
             if final_turn.status == "completed" and increment_unread:
                 await self.repo.increment_unread_proactive(card_id)
+
+            if state_schema is not None and state_current is not None and applied_state_patches:
+                await self._emit_state_updated(
+                    card_id=card_id,
+                    turn_id=final_turn.id,
+                    turn_index=final_turn.turn_index,
+                    schema=state_schema,
+                    current=state_current,
+                    applied_patches=applied_state_patches,
+                )
 
             extra = {"media_id": effective_media_id} if effective_media_id else None
             await self._emit_turn_completed(final_turn, extra_payload=extra)
@@ -1372,6 +1583,9 @@ class TurnOrchestrator:
         if current_task is not None:
             self._active_turn_tasks[card_id] = current_task
 
+        # 记录旧轮次是否存在状态变动，便于重生成后无新变动时亦通知前端同步回档值并清空旧微标
+        had_old_state_patches = bool(last_turn.state_patches)
+
         # 保留原有导演阶段的工具轨迹与用量
         preserved_back_trace = [
             item
@@ -1395,6 +1609,7 @@ class TurnOrchestrator:
                 post_turn_commit=commit_sha,
                 status="aborted",
                 usage=_combine_usage(None, preserved_back_usage),
+                state_patches=[],
             )
             await self._safe_emit_turn_completed(
                 aborted,
@@ -1465,6 +1680,32 @@ class TurnOrchestrator:
                 db_turn_snapshot.assistant_content if db_turn_snapshot is not None else None,
             )
 
+            # main_only 重生成已将磁盘回滚至 post_back_commit；重跑 StateAgent 并强制覆写 state_patches
+            state_schema: StateSchema | None = None
+            state_current: StateCurrent | None = None
+            applied_state_patches: list[dict[str, Any]] = []
+            state_usage: dict[str, Any] | None = None
+            if main_result.status == "completed":
+                (
+                    state_schema,
+                    state_current,
+                    applied_state_patches,
+                    state_usage,
+                    _wrote_state,
+                ) = await self._run_state_settlement_if_enabled(
+                    card=card,
+                    vfs=vfs,
+                    turn_index=last_turn.turn_index,
+                    origin=last_turn.origin,
+                    user_text=extract_plain_text_from_blocks(last_turn.user_content),
+                    assistant_text=extract_plain_text_from_blocks(merged_assistant_content),
+                    abort_event=abort_event,
+                )
+            elif had_old_state_patches and card.state_config.enabled:
+                state_schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir)
+                if state_schema is not None:
+                    state_current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, state_schema)
+
             post_turn_commit = await git_tracker.commit_snapshot(
                 f"feat(regen): turn {last_turn.turn_index} main_only {main_result.status}"
             )
@@ -1476,9 +1717,23 @@ class TurnOrchestrator:
                 status=main_result.status,
                 model_used_main=main_result.model_used or None,
                 api_type_used_main=main_result.api_type_used,
-                usage=_combine_usage(main_result.usage, preserved_back_usage),
+                usage=_combine_usage(main_result.usage, preserved_back_usage, state_usage),
+                state_patches=applied_state_patches,
             )
             assert updated_turn is not None
+
+            if state_schema is not None and state_current is not None and (
+                applied_state_patches or had_old_state_patches
+            ):
+                await self._emit_state_updated(
+                    card_id=card_id,
+                    turn_id=updated_turn.id,
+                    turn_index=updated_turn.turn_index,
+                    schema=state_schema,
+                    current=state_current,
+                    applied_patches=applied_state_patches,
+                    extra_payload={"regenerated": True, "mode": "main_only"},
+                )
 
             await self._emit_turn_completed(
                 updated_turn,
@@ -1504,6 +1759,7 @@ class TurnOrchestrator:
                 tool_trace=[*preserved_back_trace, {"type": "error", "message": str(exc)}],
                 post_turn_commit=post_turn_commit,
                 status="error",
+                state_patches=[],
             )
             await self._safe_emit_turn_completed(
                 err_turn,
@@ -1588,6 +1844,28 @@ class TurnOrchestrator:
             # 5. 原子清理后续轮次与失效压缩摘要
             deleted_turns = await self.repo.rewind_turns_and_compactions(cid, target_turn_index)
 
+            # 5.5 若回退至第 0 轮且 card.yaml 配置了非空 initial_greeting，自动恢复干净的初始开场白轮次
+            restored_initial_greeting = False
+            if target_turn_index == 0:
+                card_meta = await asyncio.to_thread(_read_card_yaml, vfs.card_dir)
+                raw_greeting = card_meta.get("initial_greeting")
+                if isinstance(raw_greeting, str) and raw_greeting.strip():
+                    await self.repo.create_turn(
+                        TurnRecord(
+                            card_id=cid,
+                            turn_index=1,
+                            origin="proactive",
+                            user_content=[],
+                            assistant_content=[{"type": "text", "text": raw_greeting.strip()}],
+                            pre_turn_commit=commit_sha,
+                            post_back_commit=commit_sha,
+                            post_turn_commit=commit_sha,
+                            status="completed",
+                            state_patches=[],
+                        )
+                    )
+                    restored_initial_greeting = True
+
             # 6. 全量重建该卡 FTS5 索引与回档后的磁盘文件保持严格一致
             reindexed_docs = await vfs.rebuild_fts_index()
 
@@ -1608,6 +1886,23 @@ class TurnOrchestrator:
                 force_rebuild=True,
             )
 
+            # 7.5 若存在合法 State/schema.json 且开启状态引擎，同步推送回档后的公开状态快照
+            if updated_card.state_config.enabled:
+                rewound_schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir)
+                if rewound_schema is not None:
+                    rewound_current = await asyncio.to_thread(
+                        load_card_state_current, vfs.card_dir, rewound_schema
+                    )
+                    await self._emit_state_updated(
+                        card_id=cid,
+                        turn_id=None,
+                        turn_index=target_turn_index,
+                        schema=rewound_schema,
+                        current=rewound_current,
+                        applied_patches=[],
+                        extra_payload={"rewound": True},
+                    )
+
             # 8. 落库并向全端广播 rewound 持久化同步事件
             sync_event = await self.ws_manager.emit_sync_event(
                 self.repo,
@@ -1621,6 +1916,7 @@ class TurnOrchestrator:
                     "commit_sha": commit_sha,
                     "generation": generation,
                     "frozen_prompt_version": updated_card.frozen_prompt_version,
+                    "restored_initial_greeting": restored_initial_greeting,
                 },
                 card_id=cid,
             )
@@ -1635,6 +1931,7 @@ class TurnOrchestrator:
                 "commit_sha": commit_sha,
                 "generation": generation,
                 "frozen_prompt_version": updated_card.frozen_prompt_version,
+                "restored_initial_greeting": restored_initial_greeting,
                 "seq_id": sync_event.seq_id,
             }
 

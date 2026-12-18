@@ -1,0 +1,1233 @@
+"""角色卡构建师 8 大专用虚拟草稿工具、前置 VFS 威胁扫描与 Schema/YAML 校验。
+
+职责：
+1. 严格约束构建师模型仅能通过 SQLite 虚拟草稿表读写文件，严禁触碰磁盘目录；
+2. 统一实现草稿路径白名单校验、核心常驻文件前置 VFS 威胁扫描（阻断注入与不可见符）及 Schema/YAML 校验；
+3. 提供 8 个构建师工具（list/read/search/upsert/patch/delete/classify_worldbook_entries/update_greetings）；
+4. 每次草稿变更实时通过 WSManager 广播 architect_draft_updated 瞬态事件驱动前端即时刷新。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+import yaml
+from pydantic import ValidationError
+
+from app.db.models import (
+    ArchitectDraftFileRecord,
+    ArchitectSourceType,
+    DreamConfig,
+    HeartbeatConfig,
+    StateConfig,
+    TriggerConfig,
+)
+from app.db.repositories import Repository
+from app.engine.trigger import MAX_TRIGGER_REGEX_LENGTH, is_safe_trigger_regex
+from app.llm.types import ToolDef
+from app.sandbox.vfs import (
+    CardVFS,
+    VFSPathViolationError,
+    VFSThreatDetectedError,
+    _extract_markdown_fts_meta,
+    _scan_sensitive_content,
+)
+from app.state.schema import StateCurrent, StateSchema, is_finite_number
+from app.transport.ws_manager import WSManager
+
+# 需要触发前置 VFS 威胁扫描的核心常驻文件名（大小写不敏感）
+CORE_SCANNED_FILENAMES_UPPER: frozenset[str] = frozenset(
+    {"SOUL.MD", "IDENTITY.MD", "AGENTS.MD", "USER.MD", "MEMORY.MD", "HEARTBEAT.MD"}
+)
+
+# 允许的世界书批量路由动作
+VALID_WORLDBOOK_ACTIONS: frozenset[str] = frozenset(
+    {"unlock_to_main", "keep_back_only", "merged_delete", "discard_garbage"}
+)
+
+_BACK_WORLDBOOK_PREFIX = "BackAgentWorkSpace/Worldbook/"
+_MAIN_WORLDBOOK_PREFIX = "MainAgentWorkSpace/Worldbook/"
+
+
+class DraftValidationError(ValueError):
+    """草稿路径不合法、Schema/YAML 校验失败或参数非法时抛出。"""
+
+
+class DraftLockedError(PermissionError):
+    """试图修改或删除处于锁定保护（is_locked=True）的草稿文件时抛出。"""
+
+
+def validate_draft_rel_path(rel_path: str) -> str:
+    """校验并规范化虚拟草稿相对路径，仅允许受控白名单区域，阻断穿越、.git 与 Skills/。"""
+    try:
+        parts = CardVFS._parse_and_sanitize_rel_path(rel_path, allow_empty=False)
+    except VFSPathViolationError as exc:
+        raise DraftValidationError(str(exc)) from exc
+
+    # 禁止任意层级触及 Skills 目录
+    if any(seg.lower() == "skills" for seg in parts):
+        raise DraftValidationError("构建师草稿区禁止写入或操作 Skills/ 目录")
+
+    first_lower = parts[0].lower()
+
+    # 1. card.yaml
+    if first_lower == "card.yaml":
+        if len(parts) != 1:
+            raise DraftValidationError("非法的 card.yaml 路径")
+        return "card.yaml"
+
+    # 2. State/schema.json 或 State/current.json
+    if first_lower == "state":
+        if len(parts) != 2:
+            raise DraftValidationError("State/ 目录下仅允许 schema.json 与 current.json")
+        second_lower = parts[1].lower()
+        if second_lower == "schema.json":
+            return "State/schema.json"
+        if second_lower == "current.json":
+            return "State/current.json"
+        raise DraftValidationError(
+            f"State/ 目录下不支持文件 {parts[1]!r}，仅允许 State/schema.json 与 State/current.json"
+        )
+
+    # 3. MainAgentWorkSpace/... 与 BackAgentWorkSpace/...
+    if first_lower in ("mainagentworkspace", "backagentworkspace"):
+        if len(parts) < 2:
+            raise DraftValidationError(f"{parts[0]}/ 下必须指定具体文件路径")
+        canonical_root = (
+            "MainAgentWorkSpace"
+            if first_lower == "mainagentworkspace"
+            else "BackAgentWorkSpace"
+        )
+        return "/".join((canonical_root, *parts[1:]))
+
+    raise DraftValidationError(
+        f"不允许的草稿路径 {rel_path!r}；仅允许 card.yaml、State/schema.json、State/current.json、"
+        "MainAgentWorkSpace/... 或 BackAgentWorkSpace/..."
+    )
+
+
+def _validate_state_current_against_schema(
+    current: StateCurrent,
+    schema: StateSchema,
+) -> None:
+    """校验 State/current.json 的键值与 State/schema.json 字段定义及类型一致。"""
+    field_map = schema.field_map()
+    unknown_keys = [k for k in current.values.keys() if k not in field_map]
+    if unknown_keys:
+        raise DraftValidationError(
+            f"State/current.json 包含未在 State/schema.json 中定义的字段: {', '.join(unknown_keys)}"
+        )
+
+    for key, val in current.values.items():
+        field_def = field_map[key]
+        if field_def.type in ("gauge", "number"):
+            if not is_finite_number(val):
+                raise DraftValidationError(
+                    f"State/current.json 字段 {key!r} (type={field_def.type}) 的值必须为有限数值，收到: {val!r}"
+                )
+        elif field_def.type == "text":
+            if not isinstance(val, str):
+                raise DraftValidationError(
+                    f"State/current.json 字段 {key!r} (type=text) 的值必须为字符串，收到: {type(val).__name__}"
+                )
+        elif field_def.type == "tags":
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                raise DraftValidationError(
+                    f"State/current.json 字段 {key!r} (type=tags) 的值必须为字符串数组"
+                )
+
+
+def _validate_card_yaml_content(content: str) -> dict[str, Any]:
+    """校验 card.yaml 的 YAML 语法及可选嵌套配置子块（trigger/heartbeat/dream/state）。"""
+    try:
+        parsed = yaml.safe_load(content)
+    except yaml.YAMLError as exc:
+        raise DraftValidationError(f"card.yaml YAML 语法解析失败: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise DraftValidationError("card.yaml 顶层必须为 YAML 映射对象（键值对）")
+
+    if parsed.get("trigger_config") is not None:
+        if not isinstance(parsed["trigger_config"], dict):
+            raise DraftValidationError("card.yaml 中的 trigger_config 必须为对象")
+        try:
+            trig = TriggerConfig.model_validate(parsed["trigger_config"])
+        except ValidationError as exc:
+            raise DraftValidationError(f"card.yaml trigger_config 校验失败: {exc}") from exc
+        for idx, pat in enumerate(trig.regexes):
+            if not pat:
+                continue
+            if len(pat) > MAX_TRIGGER_REGEX_LENGTH:
+                raise DraftValidationError(
+                    f"card.yaml trigger_config.regexes[{idx}] 超过长度上限 {MAX_TRIGGER_REGEX_LENGTH}"
+                )
+            safe, reason = is_safe_trigger_regex(pat)
+            if not safe:
+                raise DraftValidationError(
+                    f"card.yaml trigger_config.regexes[{idx}] 未通过安全检查: {reason}"
+                )
+            try:
+                re.compile(pat)
+            except re.error as exc:
+                raise DraftValidationError(
+                    f"card.yaml trigger_config.regexes[{idx}] 正则编译失败: {exc}"
+                ) from exc
+
+    if parsed.get("heartbeat_config") is not None:
+        if not isinstance(parsed["heartbeat_config"], dict):
+            raise DraftValidationError("card.yaml 中的 heartbeat_config 必须为对象")
+        try:
+            HeartbeatConfig.model_validate(parsed["heartbeat_config"])
+        except ValidationError as exc:
+            raise DraftValidationError(f"card.yaml heartbeat_config 校验失败: {exc}") from exc
+
+    if parsed.get("dream_config") is not None:
+        if not isinstance(parsed["dream_config"], dict):
+            raise DraftValidationError("card.yaml 中的 dream_config 必须为对象")
+        try:
+            DreamConfig.model_validate(parsed["dream_config"])
+        except ValidationError as exc:
+            raise DraftValidationError(f"card.yaml dream_config 校验失败: {exc}") from exc
+
+    if parsed.get("state_config") is not None:
+        if not isinstance(parsed["state_config"], dict):
+            raise DraftValidationError("card.yaml 中的 state_config 必须为对象")
+        try:
+            StateConfig.model_validate(parsed["state_config"])
+        except ValidationError as exc:
+            raise DraftValidationError(f"card.yaml state_config 校验失败: {exc}") from exc
+
+    return parsed
+
+
+def validate_draft_content(
+    rel_path: str,
+    content: str,
+    *,
+    existing_schema_content: str | None = None,
+) -> None:
+    """前置内容自检红线（构建师工具写入与用户 PUT 编辑共用）。
+
+    1. 核心常驻文件（SOUL/IDENTITY/AGENTS/USER/MEMORY/HEARTBEAT.md）立即执行 VFS 威胁扫描；
+    2. State/schema.json 立即执行 StateSchema 校验；
+    3. State/current.json 立即执行 StateCurrent 校验并与现有 schema 对齐；
+    4. card.yaml 立即执行 YAML 语法与嵌套配置模型校验。
+    """
+    if not isinstance(content, str):
+        raise DraftValidationError("文件内容必须是字符串")
+
+    filename = rel_path.rsplit("/", 1)[-1]
+    if filename.upper() in CORE_SCANNED_FILENAMES_UPPER:
+        try:
+            _scan_sensitive_content(content, filename)
+        except VFSThreatDetectedError as exc:
+            raise VFSThreatDetectedError(
+                f"{exc}。请先净化改写或移除其中的注入话术、隐藏 HTML 注释、隐藏 DOM 或不可见控制符后再重新写入。"
+            ) from exc
+
+    if rel_path == "State/schema.json":
+        try:
+            raw_obj = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise DraftValidationError(f"State/schema.json JSON 语法错误: {exc}") from exc
+        try:
+            StateSchema.model_validate(raw_obj)
+        except ValidationError as exc:
+            raise DraftValidationError(f"State/schema.json 结构校验失败: {exc}") from exc
+        return
+
+    if rel_path == "State/current.json":
+        try:
+            raw_obj = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise DraftValidationError(f"State/current.json JSON 语法错误: {exc}") from exc
+        try:
+            parsed_current = StateCurrent.model_validate(raw_obj)
+        except ValidationError as exc:
+            raise DraftValidationError(f"State/current.json 结构校验失败: {exc}") from exc
+
+        if existing_schema_content:
+            try:
+                schema_obj = StateSchema.model_validate(json.loads(existing_schema_content))
+            except Exception:
+                schema_obj = None
+            if schema_obj is not None:
+                _validate_state_current_against_schema(parsed_current, schema_obj)
+        return
+
+    if rel_path == "card.yaml":
+        _validate_card_yaml_content(content)
+
+
+def extract_worldbook_frontmatter_info(
+    markdown: str,
+    fallback_slug: str,
+) -> dict[str, Any]:
+    """解析世界书 Markdown 草稿的 Frontmatter 元数据与正文预览（供列表视图与阶段 3 索引共用）。"""
+    title, kw_csv, body = _extract_markdown_fts_meta(markdown, fallback_slug)
+    keywords = [k.strip() for k in kw_csv.split(",") if k.strip()] if kw_csv else []
+    constant = False
+
+    stripped = (markdown or "").lstrip("\ufeff")
+    if stripped.startswith("---"):
+        lines = stripped.splitlines(keepends=True)
+        if lines and lines[0].strip() == "---":
+            end_idx: int | None = None
+            for idx in range(1, len(lines)):
+                if lines[idx].strip() == "---":
+                    end_idx = idx
+                    break
+            if end_idx is not None:
+                fm_text = "".join(lines[1:end_idx])
+                try:
+                    loaded = yaml.safe_load(fm_text)
+                except yaml.YAMLError:
+                    loaded = None
+                if isinstance(loaded, dict):
+                    constant = bool(loaded.get("constant", False))
+                    raw_kw = loaded.get("keywords")
+                    if isinstance(raw_kw, list):
+                        keywords = [
+                            str(item).strip()
+                            for item in raw_kw
+                            if item is not None and str(item).strip()
+                        ]
+
+    preview_single = re.sub(r"\s+", " ", (body or "").strip())[:160]
+    return {
+        "title": title,
+        "keywords": keywords,
+        "constant": constant,
+        "preview": preview_single,
+        "body_char_count": len(body or ""),
+    }
+
+
+def _normalize_worldbook_slug_arg(raw_slug: str) -> str:
+    """兼容模型传入纯 slug、带 .md 后缀或完整 Worldbook 路径，统一还原为安全 slug。"""
+    s = (raw_slug or "").strip().replace("\\", "/")
+    if s.lower().startswith("backagentworkspace/worldbook/"):
+        s = s[len("backagentworkspace/worldbook/") :]
+    elif s.lower().startswith("mainagentworkspace/worldbook/"):
+        s = s[len("mainagentworkspace/worldbook/") :]
+    if s.lower().endswith(".md"):
+        s = s[:-3]
+    s = s.strip("/")
+    if not s or "/" in s or ".." in s:
+        raise DraftValidationError(f"非法的世界书词条 slug: {raw_slug!r}")
+    return s
+
+
+def build_architect_tool_defs() -> list[ToolDef]:
+    """构造构建师专属 8 大虚拟草稿工具定义列表。"""
+    return [
+        ToolDef(
+            name="list_draft_files",
+            description="列出当前虚拟草稿区中的所有文件路径、字数、来源类型、审核状态、锁定与删除标记及摘要。",
+            parameters={"type": "object", "properties": {}},
+        ),
+        ToolDef(
+            name="read_draft_file",
+            description="按需读取指定草稿文件的文本内容；超大文件可通过 start_line 与 end_line 分段阅读。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "rel_path": {
+                        "type": "string",
+                        "description": "草稿相对路径，如 MainAgentWorkSpace/SOUL.md、BackAgentWorkSpace/Worldbook/foo.md、State/schema.json。",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "可选起始行号（从 1 开始，包含该行）。",
+                        "minimum": 1,
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "可选结束行号（从 1 开始，包含该行）。",
+                        "minimum": 1,
+                    },
+                },
+                "required": ["rel_path"],
+            },
+        ),
+        ToolDef(
+            name="search_draft_files",
+            description="在当前全部未删除草稿文件中执行关键词搜索，返回匹配的文件路径与行片段。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "待搜索的关键词或短语。",
+                    }
+                },
+                "required": ["query"],
+            },
+        ),
+        ToolDef(
+            name="upsert_draft_file",
+            description=(
+                "创建或整文件覆写虚拟草稿区中的单个文件（支持 card.yaml、State/schema.json、State/current.json、"
+                "MainAgentWorkSpace/...、BackAgentWorkSpace/...）。写入核心文件自动执行安全扫描，写入 JSON/YAML 自动执行结构校验。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "rel_path": {
+                        "type": "string",
+                        "description": "目标草稿相对路径。",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "完整 UTF-8 文件内容。",
+                    },
+                    "source_type": {
+                        "type": "string",
+                        "enum": ["converted", "ai_supplemented"],
+                        "description": "来源类型：原卡已有内容直接转写用 converted，由 AI 推演补充或改写用 ai_supplemented。",
+                        "default": "ai_supplemented",
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "简短中文说明本次写入内容与补充依据（<=80字）。",
+                        "default": "",
+                    },
+                },
+                "required": ["rel_path", "content"],
+            },
+        ),
+        ToolDef(
+            name="patch_draft_file",
+            description="对已有草稿文件执行唯一精确局部替换，节省输出并保留未改动段落。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "rel_path": {
+                        "type": "string",
+                        "description": "目标草稿相对路径。",
+                    },
+                    "old_text": {
+                        "type": "string",
+                        "description": "待替换的唯一原始文本片段。",
+                    },
+                    "new_text": {
+                        "type": "string",
+                        "description": "替换后的新文本片段。",
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "简短中文说明本次局部修改意图。",
+                        "default": "",
+                    },
+                },
+                "required": ["rel_path", "old_text", "new_text"],
+            },
+        ),
+        ToolDef(
+            name="delete_draft_file",
+            description="将指定草稿文件标记为待删除（受 is_locked 保护，已锁定文件不可删除）。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "rel_path": {
+                        "type": "string",
+                        "description": "待删除的草稿相对路径。",
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "删除原因简述。",
+                        "default": "",
+                    },
+                },
+                "required": ["rel_path"],
+            },
+        ),
+        ToolDef(
+            name="classify_worldbook_entries",
+            description=(
+                "批量世界书双端路由工具：一次性将 BackAgentWorkSpace/Worldbook/<slug>.md 按决策解封复制到 Main、"
+                "仅留 Back 隐藏剧透、或标记合并/垃圾删除，无需逐条复写世界书正文。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "decisions": {
+                        "type": "array",
+                        "description": "世界书词条批量路由决策数组。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "slug": {
+                                    "type": "string",
+                                    "description": "词条文件名 slug（不含 .md 后缀）。",
+                                },
+                                "action": {
+                                    "type": "string",
+                                    "enum": [
+                                        "unlock_to_main",
+                                        "keep_back_only",
+                                        "merged_delete",
+                                        "discard_garbage",
+                                    ],
+                                    "description": "路由动作：unlock_to_main（双端保留初始解封）/ keep_back_only（仅导演可见）/ merged_delete（已并入核心常驻）/ discard_garbage（残余垃圾剔除）。",
+                                },
+                                "reason": {
+                                    "type": "string",
+                                    "description": "简短分类理由。",
+                                    "default": "",
+                                },
+                            },
+                            "required": ["slug", "action"],
+                        },
+                    }
+                },
+                "required": ["decisions"],
+            },
+        ),
+        ToolDef(
+            name="update_greetings",
+            description="更新候选开场白列表（剥离旧状态栏与美化残余代码，保留原文 raw_text 供前端对比）并设置默认开场白索引。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "greetings": {
+                        "type": "array",
+                        "description": "更新后的候选开场白数组。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "index": {"type": "integer"},
+                                "label": {"type": "string"},
+                                "cleaned_text": {"type": "string"},
+                                "raw_text": {"type": "string"},
+                                "strip_notes": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                            },
+                            "required": ["cleaned_text"],
+                        },
+                    },
+                    "selected_index": {
+                        "type": ["integer", "null"],
+                        "description": "默认选中的开场白序号（从 0 开始）；传 null 表示留空无开场白。",
+                    },
+                },
+                "required": ["greetings"],
+            },
+        ),
+    ]
+
+
+@dataclass
+class ArchitectToolExecutionOutcome:
+    """单次构建师工具执行的标准化结果（含给模型的文本、UI 胶囊摘要与变更通知）。"""
+
+    result_text: str
+    is_error: bool = False
+    label: str = ""
+    target_path: str | None = None
+    summary: str = ""
+    changed_paths: list[str] = field(default_factory=list)
+    deleted_paths: list[str] = field(default_factory=list)
+    greetings_updated: bool = False
+    blueprint_updated: bool = False
+
+
+class ArchitectToolExecutor:
+    """构建师 8 大虚拟草稿工具执行器（纯 SQLite 操作，绝不触碰磁盘工作区）。"""
+
+    def __init__(
+        self,
+        *,
+        repo: Repository,
+        ws_manager: WSManager,
+    ) -> None:
+        self.repo = repo
+        self.ws_manager = ws_manager
+
+    @staticmethod
+    def build_start_label(tool_name: str, arguments: dict[str, Any]) -> tuple[str, str | None]:
+        """生成工具开始执行时推送给前端的紧凑中文胶囊标签与定位路径。"""
+        rel_path = str(arguments.get("rel_path") or "").strip() or None
+        if tool_name == "list_draft_files":
+            return "正在查看草稿文件清单", None
+        if tool_name == "read_draft_file":
+            short = rel_path.rsplit("/", 1)[-1] if rel_path else "文件"
+            return f"正在读取 {short}", rel_path
+        if tool_name == "search_draft_files":
+            query = str(arguments.get("query") or "").strip()[:24]
+            return f"正在检索草稿「{query}」", None
+        if tool_name == "upsert_draft_file":
+            short = rel_path.rsplit("/", 1)[-1] if rel_path else "草稿"
+            return f"正在写入 {short}", rel_path
+        if tool_name == "patch_draft_file":
+            short = rel_path.rsplit("/", 1)[-1] if rel_path else "草稿"
+            return f"正在局部修改 {short}", rel_path
+        if tool_name == "delete_draft_file":
+            short = rel_path.rsplit("/", 1)[-1] if rel_path else "草稿"
+            return f"正在删除 {short}", rel_path
+        if tool_name == "classify_worldbook_entries":
+            decisions = arguments.get("decisions")
+            cnt = len(decisions) if isinstance(decisions, list) else 0
+            return f"正在批量分层 {cnt} 条世界书", "worldbook"
+        if tool_name == "update_greetings":
+            return "正在更新并净化候选开场白", "greetings"
+        return f"正在调用 {tool_name}", rel_path
+
+    async def execute(
+        self,
+        session_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> ArchitectToolExecutionOutcome:
+        """分发并执行指定构建师工具，自动处理前置校验与 WS 草稿更新广播。"""
+        args = arguments if isinstance(arguments, dict) else {}
+        try:
+            if tool_name == "list_draft_files":
+                return await self._tool_list_draft_files(session_id)
+            if tool_name == "read_draft_file":
+                return await self._tool_read_draft_file(session_id, args)
+            if tool_name == "search_draft_files":
+                return await self._tool_search_draft_files(session_id, args)
+            if tool_name == "upsert_draft_file":
+                return await self._tool_upsert_draft_file(session_id, args)
+            if tool_name == "patch_draft_file":
+                return await self._tool_patch_draft_file(session_id, args)
+            if tool_name == "delete_draft_file":
+                return await self._tool_delete_draft_file(session_id, args)
+            if tool_name == "classify_worldbook_entries":
+                return await self._tool_classify_worldbook_entries(session_id, args)
+            if tool_name == "update_greetings":
+                return await self._tool_update_greetings(session_id, args)
+            raise DraftValidationError(f"未知的构建师工具: {tool_name}")
+        except (DraftValidationError, DraftLockedError, VFSThreatDetectedError, FileNotFoundError, ValueError) as exc:
+            err_msg = str(exc)
+            rel_hint = str(args.get("rel_path") or "").strip() or None
+            return ArchitectToolExecutionOutcome(
+                result_text=json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False),
+                is_error=True,
+                label=f"{tool_name} 未通过校验",
+                target_path=rel_hint,
+                summary=err_msg[:200],
+            )
+        except Exception as exc:
+            err_msg = f"工具 {tool_name} 执行异常: {exc}"
+            rel_hint = str(args.get("rel_path") or "").strip() or None
+            return ArchitectToolExecutionOutcome(
+                result_text=json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False),
+                is_error=True,
+                label=f"{tool_name} 执行失败",
+                target_path=rel_hint,
+                summary=err_msg[:200],
+            )
+
+    async def _broadcast_draft_update(
+        self,
+        *,
+        session_id: str,
+        changed_paths: list[str] | None = None,
+        deleted_paths: list[str] | None = None,
+        greetings_updated: bool = False,
+        blueprint_updated: bool = False,
+    ) -> None:
+        """统一向前端推送 architect_draft_updated 瞬态同步事件。"""
+        await self.ws_manager.broadcast_transient(
+            "architect_draft_updated",
+            {
+                "session_id": session_id,
+                "changed_paths": list(changed_paths or []),
+                "deleted_paths": list(deleted_paths or []),
+                "greetings_updated": bool(greetings_updated),
+                "blueprint_updated": bool(blueprint_updated),
+            },
+        )
+
+    async def _get_draft_schema_content(self, session_id: str) -> str | None:
+        """读取草稿区中当前未删除的 State/schema.json 内容，用于联动校验 State/current.json。"""
+        schema_rec = await self.repo.get_architect_draft_file(session_id, "State/schema.json")
+        if schema_rec is not None and not schema_rec.is_deleted:
+            return schema_rec.draft_content
+        return None
+
+    async def _tool_list_draft_files(self, session_id: str) -> ArchitectToolExecutionOutcome:
+        files = await self.repo.list_architect_draft_files(session_id)
+        items = [
+            {
+                "rel_path": f.rel_path,
+                "char_count": len(f.draft_content),
+                "source_type": f.source_type,
+                "review_status": f.review_status,
+                "is_locked": f.is_locked,
+                "is_deleted": f.is_deleted,
+                "summary": f.summary,
+            }
+            for f in files
+        ]
+        active_cnt = sum(1 for f in files if not f.is_deleted)
+        return ArchitectToolExecutionOutcome(
+            result_text=json.dumps(
+                {"ok": True, "total": len(items), "active": active_cnt, "files": items},
+                ensure_ascii=False,
+            ),
+            label=f"已列举 {active_cnt} 个活跃草稿文件",
+            summary=f"共 {len(items)} 条草稿记录（活跃 {active_cnt}）",
+        )
+
+    async def _tool_read_draft_file(
+        self,
+        session_id: str,
+        args: dict[str, Any],
+    ) -> ArchitectToolExecutionOutcome:
+        rel_path = validate_draft_rel_path(str(args.get("rel_path") or ""))
+        rec = await self.repo.get_architect_draft_file(session_id, rel_path)
+        if rec is None:
+            raise FileNotFoundError(f"草稿文件不存在: {rel_path}")
+
+        content = rec.draft_content
+        lines = content.splitlines()
+        total_lines = len(lines)
+        start_line = args.get("start_line")
+        end_line = args.get("end_line")
+
+        if start_line is not None or end_line is not None:
+            s_idx = max(1, int(start_line)) if start_line is not None else 1
+            e_idx = min(total_lines, int(end_line)) if end_line is not None else total_lines
+            if s_idx > e_idx and total_lines > 0:
+                sliced = ""
+            else:
+                sliced = "\n".join(lines[s_idx - 1 : e_idx])
+            payload = {
+                "ok": True,
+                "rel_path": rec.rel_path,
+                "source_type": rec.source_type,
+                "review_status": rec.review_status,
+                "is_locked": rec.is_locked,
+                "is_deleted": rec.is_deleted,
+                "total_lines": total_lines,
+                "start_line": s_idx,
+                "end_line": e_idx,
+                "content": sliced,
+            }
+        else:
+            payload = {
+                "ok": True,
+                "rel_path": rec.rel_path,
+                "source_type": rec.source_type,
+                "review_status": rec.review_status,
+                "is_locked": rec.is_locked,
+                "is_deleted": rec.is_deleted,
+                "total_lines": total_lines,
+                "char_count": len(content),
+                "content": content,
+            }
+
+        short = rec.rel_path.rsplit("/", 1)[-1]
+        return ArchitectToolExecutionOutcome(
+            result_text=json.dumps(payload, ensure_ascii=False),
+            label=f"已读取 {short}",
+            target_path=rec.rel_path,
+            summary=f"{rec.rel_path}（{len(content)} 字）",
+        )
+
+    async def _tool_search_draft_files(
+        self,
+        session_id: str,
+        args: dict[str, Any],
+    ) -> ArchitectToolExecutionOutcome:
+        query = str(args.get("query") or "").strip()
+        if not query:
+            raise DraftValidationError("search_draft_files 的 query 不能为空")
+
+        q_lower = query.lower()
+        files = await self.repo.list_architect_draft_files(session_id)
+        matches: list[dict[str, Any]] = []
+        max_total_hits = 40
+
+        for f in files:
+            if f.is_deleted:
+                continue
+            file_hits: list[dict[str, Any]] = []
+            for line_no, line in enumerate(f.draft_content.splitlines(), start=1):
+                if q_lower in line.lower():
+                    file_hits.append({"line": line_no, "snippet": line.strip()[:200]})
+                    if len(file_hits) >= 5:
+                        break
+            if file_hits or q_lower in f.rel_path.lower():
+                matches.append(
+                    {
+                        "rel_path": f.rel_path,
+                        "source_type": f.source_type,
+                        "hits": file_hits,
+                    }
+                )
+                if len(matches) >= max_total_hits:
+                    break
+
+        return ArchitectToolExecutionOutcome(
+            result_text=json.dumps(
+                {"ok": True, "query": query, "matched_files": len(matches), "matches": matches},
+                ensure_ascii=False,
+            ),
+            label=f"检索「{query[:20]}」命中 {len(matches)} 个文件",
+            summary=f"命中 {len(matches)} 个草稿文件",
+        )
+
+    async def _tool_upsert_draft_file(
+        self,
+        session_id: str,
+        args: dict[str, Any],
+    ) -> ArchitectToolExecutionOutcome:
+        rel_path = validate_draft_rel_path(str(args.get("rel_path") or ""))
+        if "content" not in args or not isinstance(args.get("content"), str):
+            raise DraftValidationError("upsert_draft_file 必须提供字符串类型的 content")
+        content = args["content"]
+        raw_source_type = str(args.get("source_type") or "ai_supplemented").strip()
+        source_type: ArchitectSourceType = (
+            "converted" if raw_source_type == "converted" else "ai_supplemented"
+        )
+        summary = str(args.get("summary") or "").strip()[:240]
+
+        existing = await self.repo.get_architect_draft_file(session_id, rel_path)
+        if existing is not None and existing.is_locked:
+            raise DraftLockedError(
+                f"草稿文件 {rel_path} 当前处于锁定保护状态（is_locked=true），请提示用户在右侧解锁后再修改。"
+            )
+
+        schema_content = (
+            await self._get_draft_schema_content(session_id)
+            if rel_path == "State/current.json"
+            else None
+        )
+        validate_draft_content(rel_path, content, existing_schema_content=schema_content)
+
+        draft = ArchitectDraftFileRecord(
+            session_id=session_id,
+            rel_path=rel_path,
+            base_content=existing.base_content if existing is not None else None,
+            draft_content=content,
+            source_type=source_type,
+            review_status="pending",
+            is_locked=False,
+            is_deleted=False,
+            summary=summary or (existing.summary if existing is not None else ""),
+        )
+        await self.repo.upsert_architect_draft_file(draft)
+        await self.repo.update_architect_session_fields(session_id, has_dirty_changes=True)
+        await self._broadcast_draft_update(session_id=session_id, changed_paths=[rel_path])
+
+        short = rel_path.rsplit("/", 1)[-1]
+        return ArchitectToolExecutionOutcome(
+            result_text=json.dumps(
+                {
+                    "ok": True,
+                    "rel_path": rel_path,
+                    "source_type": source_type,
+                    "char_count": len(content),
+                    "summary": draft.summary,
+                },
+                ensure_ascii=False,
+            ),
+            label=f"已更新 {short}",
+            target_path=rel_path,
+            summary=draft.summary or f"写入 {len(content)} 字",
+            changed_paths=[rel_path],
+        )
+
+    async def _tool_patch_draft_file(
+        self,
+        session_id: str,
+        args: dict[str, Any],
+    ) -> ArchitectToolExecutionOutcome:
+        rel_path = validate_draft_rel_path(str(args.get("rel_path") or ""))
+        old_text = args.get("old_text")
+        new_text = args.get("new_text")
+        if not isinstance(old_text, str) or not old_text:
+            raise DraftValidationError("patch_draft_file 的 old_text 必须为非空字符串")
+        if not isinstance(new_text, str):
+            raise DraftValidationError("patch_draft_file 的 new_text 必须为字符串")
+        summary = str(args.get("summary") or "").strip()[:240]
+
+        existing = await self.repo.get_architect_draft_file(session_id, rel_path)
+        if existing is None or existing.is_deleted:
+            raise FileNotFoundError(f"草稿文件不存在或已标记删除: {rel_path}")
+        if existing.is_locked:
+            raise DraftLockedError(
+                f"草稿文件 {rel_path} 当前处于锁定保护状态（is_locked=true），禁止修改。"
+            )
+
+        occurrences = existing.draft_content.count(old_text)
+        if occurrences == 0:
+            raise DraftValidationError(
+                f"未在 {rel_path} 中找到精确匹配的 old_text，请先调用 read_draft_file 确认最新内容"
+            )
+        if occurrences > 1:
+            raise DraftValidationError(
+                f"old_text 在 {rel_path} 中匹配到 {occurrences} 处，存在歧义，请提供更长上下文确保唯一匹配"
+            )
+
+        updated_content = existing.draft_content.replace(old_text, new_text, 1)
+        schema_content = (
+            await self._get_draft_schema_content(session_id)
+            if rel_path == "State/current.json"
+            else None
+        )
+        validate_draft_content(rel_path, updated_content, existing_schema_content=schema_content)
+
+        next_source_type: ArchitectSourceType = (
+            "ai_supplemented"
+            if existing.source_type in ("existing", "manual")
+            else existing.source_type
+        )
+        draft = existing.model_copy(
+            update={
+                "draft_content": updated_content,
+                "source_type": next_source_type,
+                "review_status": "pending",
+                "summary": summary or existing.summary,
+            }
+        )
+        await self.repo.upsert_architect_draft_file(draft)
+        await self.repo.update_architect_session_fields(session_id, has_dirty_changes=True)
+        await self._broadcast_draft_update(session_id=session_id, changed_paths=[rel_path])
+
+        short = rel_path.rsplit("/", 1)[-1]
+        return ArchitectToolExecutionOutcome(
+            result_text=json.dumps(
+                {
+                    "ok": True,
+                    "rel_path": rel_path,
+                    "char_count": len(updated_content),
+                    "summary": draft.summary,
+                },
+                ensure_ascii=False,
+            ),
+            label=f"已局部修改 {short}",
+            target_path=rel_path,
+            summary=draft.summary or f"局部替换完成（现 {len(updated_content)} 字）",
+            changed_paths=[rel_path],
+        )
+
+    async def _tool_delete_draft_file(
+        self,
+        session_id: str,
+        args: dict[str, Any],
+    ) -> ArchitectToolExecutionOutcome:
+        rel_path = validate_draft_rel_path(str(args.get("rel_path") or ""))
+        summary = str(args.get("summary") or "").strip()[:240]
+
+        existing = await self.repo.get_architect_draft_file(session_id, rel_path)
+        if existing is None:
+            raise FileNotFoundError(f"草稿文件不存在: {rel_path}")
+        if existing.is_locked:
+            raise DraftLockedError(
+                f"草稿文件 {rel_path} 当前处于锁定保护状态（is_locked=true），禁止删除。"
+            )
+
+        updated = existing.model_copy(
+            update={
+                "is_deleted": True,
+                "summary": summary or existing.summary or "已标记删除",
+            }
+        )
+        await self.repo.upsert_architect_draft_file(updated)
+        await self.repo.update_architect_session_fields(session_id, has_dirty_changes=True)
+        await self._broadcast_draft_update(session_id=session_id, deleted_paths=[rel_path])
+
+        short = rel_path.rsplit("/", 1)[-1]
+        return ArchitectToolExecutionOutcome(
+            result_text=json.dumps(
+                {"ok": True, "rel_path": rel_path, "is_deleted": True, "summary": updated.summary},
+                ensure_ascii=False,
+            ),
+            label=f"已标记删除 {short}",
+            target_path=rel_path,
+            summary=updated.summary,
+            deleted_paths=[rel_path],
+        )
+
+    async def _tool_classify_worldbook_entries(
+        self,
+        session_id: str,
+        args: dict[str, Any],
+    ) -> ArchitectToolExecutionOutcome:
+        decisions = args.get("decisions")
+        if not isinstance(decisions, list) or not decisions:
+            raise DraftValidationError("classify_worldbook_entries 必须提供非空 decisions 数组")
+
+        all_files = await self.repo.list_architect_draft_files(session_id)
+        by_path = {f.rel_path: f for f in all_files}
+        # 建立大小写不敏感索引以兼容模型微调大小写
+        lower_path_map = {f.rel_path.lower(): f.rel_path for f in all_files}
+
+        changed_paths: list[str] = []
+        deleted_paths: list[str] = []
+        applied_counts: dict[str, int] = {
+            "unlock_to_main": 0,
+            "keep_back_only": 0,
+            "merged_delete": 0,
+            "discard_garbage": 0,
+        }
+        errors: list[str] = []
+
+        for item in decisions:
+            if not isinstance(item, dict):
+                errors.append("存在非对象格式的决策项")
+                continue
+            raw_slug = str(item.get("slug") or "").strip()
+            action = str(item.get("action") or "").strip()
+            reason = str(item.get("reason") or "").strip()[:240]
+
+            if action not in VALID_WORLDBOOK_ACTIONS:
+                errors.append(f"词条 {raw_slug!r} 的 action 无效: {action!r}")
+                continue
+            try:
+                slug = _normalize_worldbook_slug_arg(raw_slug)
+            except DraftValidationError as exc:
+                errors.append(str(exc))
+                continue
+
+            back_rel = f"{_BACK_WORLDBOOK_PREFIX}{slug}.md"
+            main_rel = f"{_MAIN_WORLDBOOK_PREFIX}{slug}.md"
+            actual_back_rel = lower_path_map.get(back_rel.lower(), back_rel)
+            actual_main_rel = lower_path_map.get(main_rel.lower(), main_rel)
+
+            back_rec = by_path.get(actual_back_rel)
+            main_rec = by_path.get(actual_main_rel)
+
+            if back_rec is None and main_rec is None:
+                errors.append(f"未找到世界书词条: {slug}")
+                continue
+
+            if action == "unlock_to_main":
+                source_rec = back_rec or main_rec
+                assert source_rec is not None
+                if back_rec is not None:
+                    if back_rec.is_locked:
+                        errors.append(f"词条 {actual_back_rel} 已锁定，跳过")
+                        continue
+                    updated_back = back_rec.model_copy(
+                        update={
+                            "is_deleted": False,
+                            "summary": reason or back_rec.summary or "已路由：双端解封",
+                        }
+                    )
+                    await self.repo.upsert_architect_draft_file(updated_back)
+                    by_path[actual_back_rel] = updated_back
+                    if actual_back_rel not in changed_paths:
+                        changed_paths.append(actual_back_rel)
+
+                if main_rec is not None and main_rec.is_locked:
+                    errors.append(f"词条 {actual_main_rel} 已锁定，跳过")
+                    continue
+
+                # 推导与 Back 同名的规范 Main 路径
+                canonical_slug_file = actual_back_rel.rsplit("/", 1)[-1]
+                target_main_rel = f"{_MAIN_WORLDBOOK_PREFIX}{canonical_slug_file}"
+                existing_target_main = by_path.get(target_main_rel)
+                new_main = ArchitectDraftFileRecord(
+                    session_id=session_id,
+                    rel_path=target_main_rel,
+                    base_content=(
+                        existing_target_main.base_content
+                        if existing_target_main is not None
+                        else source_rec.base_content
+                    ),
+                    draft_content=source_rec.draft_content,
+                    source_type="converted",
+                    review_status="approved",
+                    is_locked=False,
+                    is_deleted=False,
+                    summary=reason or "公开设定，初始解封至演员侧世界书",
+                )
+                await self.repo.upsert_architect_draft_file(new_main)
+                by_path[target_main_rel] = new_main
+                lower_path_map[target_main_rel.lower()] = target_main_rel
+                if target_main_rel not in changed_paths:
+                    changed_paths.append(target_main_rel)
+                applied_counts["unlock_to_main"] += 1
+
+            elif action == "keep_back_only":
+                if back_rec is not None and not back_rec.is_locked:
+                    updated_back = back_rec.model_copy(
+                        update={
+                            "is_deleted": False,
+                            "summary": reason or back_rec.summary or "仅导演侧保留（剧透/后期设定）",
+                        }
+                    )
+                    await self.repo.upsert_architect_draft_file(updated_back)
+                    by_path[actual_back_rel] = updated_back
+                    if actual_back_rel not in changed_paths:
+                        changed_paths.append(actual_back_rel)
+                if main_rec is not None:
+                    if main_rec.is_locked:
+                        errors.append(f"词条 {actual_main_rel} 已锁定，无法收回")
+                        continue
+                    updated_main = main_rec.model_copy(
+                        update={
+                            "is_deleted": True,
+                            "summary": reason or "仅导演侧保留，已从演员侧移除",
+                        }
+                    )
+                    await self.repo.upsert_architect_draft_file(updated_main)
+                    by_path[actual_main_rel] = updated_main
+                    if actual_main_rel not in deleted_paths:
+                        deleted_paths.append(actual_main_rel)
+                applied_counts["keep_back_only"] += 1
+
+            else:
+                # merged_delete / discard_garbage
+                default_reason = (
+                    "已完整融入常驻核心人设文件"
+                    if action == "merged_delete"
+                    else "前端/残余无效词条已剔除"
+                )
+                note = reason or default_reason
+                for target_rel, target_rec in (
+                    (actual_back_rel, back_rec),
+                    (actual_main_rel, main_rec),
+                ):
+                    if target_rec is None:
+                        continue
+                    if target_rec.is_locked:
+                        errors.append(f"词条 {target_rel} 已锁定，禁止删除")
+                        continue
+                    updated_rec = target_rec.model_copy(
+                        update={"is_deleted": True, "summary": note}
+                    )
+                    await self.repo.upsert_architect_draft_file(updated_rec)
+                    by_path[target_rel] = updated_rec
+                    if target_rel not in deleted_paths:
+                        deleted_paths.append(target_rel)
+                applied_counts[action] += 1
+
+        total_applied = sum(applied_counts.values())
+        if total_applied > 0:
+            await self.repo.update_architect_session_fields(session_id, has_dirty_changes=True)
+            await self._broadcast_draft_update(
+                session_id=session_id,
+                changed_paths=changed_paths,
+                deleted_paths=deleted_paths,
+            )
+
+        summary_str = (
+            f"解封双端 {applied_counts['unlock_to_main']} 条，"
+            f"仅留导演 {applied_counts['keep_back_only']} 条，"
+            f"合并删除 {applied_counts['merged_delete']} 条，"
+            f"剔除垃圾 {applied_counts['discard_garbage']} 条"
+        )
+        return ArchitectToolExecutionOutcome(
+            result_text=json.dumps(
+                {
+                    "ok": total_applied > 0 or not errors,
+                    "applied_total": total_applied,
+                    "counts": applied_counts,
+                    "errors": errors,
+                },
+                ensure_ascii=False,
+            ),
+            is_error=(total_applied == 0 and bool(errors)),
+            label=f"已完成 {total_applied} 条世界书分层",
+            target_path="worldbook",
+            summary=summary_str,
+            changed_paths=changed_paths,
+            deleted_paths=deleted_paths,
+        )
+
+    async def _tool_update_greetings(
+        self,
+        session_id: str,
+        args: dict[str, Any],
+    ) -> ArchitectToolExecutionOutcome:
+        raw_list = args.get("greetings")
+        if not isinstance(raw_list, list):
+            raise DraftValidationError("update_greetings 的 greetings 必须为数组")
+
+        session = await self.repo.get_active_architect_session()
+        if session is None or session.id != session_id:
+            raise FileNotFoundError("构建师会话不存在")
+
+        old_by_idx: dict[int, dict[str, Any]] = {}
+        for pos, item in enumerate(session.greetings):
+            if isinstance(item, dict):
+                old_idx = item.get("index", pos)
+                if isinstance(old_idx, int):
+                    old_by_idx[old_idx] = item
+
+        normalized_greetings: list[dict[str, Any]] = []
+        for pos, item in enumerate(raw_list):
+            if not isinstance(item, dict):
+                raise DraftValidationError(f"greetings[{pos}] 必须为对象")
+            cleaned = str(item.get("cleaned_text") or "").strip()
+            old_match = old_by_idx.get(item.get("index", pos), {}) if isinstance(item.get("index", pos), int) else {}
+            raw_text = (
+                str(item["raw_text"])
+                if isinstance(item.get("raw_text"), str)
+                else str(old_match.get("raw_text", cleaned))
+            )
+            label = (
+                str(item.get("label") or "").strip()
+                or str(old_match.get("label") or "").strip()
+                or ("主开场白" if pos == 0 else f"备用开场白 #{pos}")
+            )
+            raw_notes = item.get("strip_notes")
+            if isinstance(raw_notes, list):
+                strip_notes = [str(n).strip() for n in raw_notes if str(n).strip()]
+            else:
+                strip_notes = list(old_match.get("strip_notes") or [])
+            was_cleaned = cleaned != raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+            normalized_greetings.append(
+                {
+                    "index": pos,
+                    "label": label,
+                    "raw_text": raw_text,
+                    "cleaned_text": cleaned,
+                    "was_cleaned": was_cleaned,
+                    "strip_notes": strip_notes,
+                }
+            )
+
+        selected_greeting: str | None
+        if "selected_index" in args:
+            sel_idx = args.get("selected_index")
+            if sel_idx is None:
+                selected_greeting = None
+            else:
+                if not isinstance(sel_idx, int) or sel_idx < 0 or sel_idx >= len(normalized_greetings):
+                    raise DraftValidationError(
+                        f"selected_index 超出范围: {sel_idx!r}（候选总数: {len(normalized_greetings)}）"
+                    )
+                selected_greeting = normalized_greetings[sel_idx]["cleaned_text"] or None
+        else:
+            selected_greeting = (
+                normalized_greetings[0]["cleaned_text"] or None
+                if normalized_greetings
+                else None
+            )
+
+        await self.repo.update_architect_session_fields(
+            session_id,
+            greetings=normalized_greetings,
+            selected_greeting=selected_greeting,
+            has_dirty_changes=True,
+        )
+        await self._broadcast_draft_update(session_id=session_id, greetings_updated=True)
+
+        return ArchitectToolExecutionOutcome(
+            result_text=json.dumps(
+                {
+                    "ok": True,
+                    "greetings_count": len(normalized_greetings),
+                    "selected_greeting_length": len(selected_greeting or ""),
+                    "has_selected_greeting": selected_greeting is not None,
+                },
+                ensure_ascii=False,
+            ),
+            label=f"已更新 {len(normalized_greetings)} 条候选开场白",
+            target_path="greetings",
+            summary="已更新候选开场白并同步默认选中项",
+            greetings_updated=True,
+        )

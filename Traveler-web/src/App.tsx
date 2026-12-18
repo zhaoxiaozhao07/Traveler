@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { listCards, queryKeys } from '@/api/endpoints';
 import { ChatView } from '@/components/chat';
+import { ArchitectWorkbench } from '@/components/architect/ArchitectWorkbench';
 import { AuthGate } from '@/components/common/AuthGate';
 import { ImageLightbox } from '@/components/common/ImageLightbox';
 import { ToastViewport } from '@/components/common/Toast';
@@ -146,6 +147,7 @@ export default function App() {
         }
       >
         {activeView === 'chat' && <ChatView card={activeCard} />}
+        {activeView === 'architect' && <ArchitectWorkbench cards={cards} />}
         {activeView === 'media' && <MediaGalleryView cards={cards} />}
         {activeView === 'scheduler' && <SchedulerView cards={cards} />}
         {activeView === 'capabilities' && <CapabilitiesView cards={cards} />}

@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS cards (
     trigger_config_json         TEXT NOT NULL,
     heartbeat_config_json       TEXT NOT NULL,
     dream_config_json           TEXT NOT NULL DEFAULT '{"enabled":true,"cron_expr":null}',
+    state_config_json           TEXT NOT NULL DEFAULT '{"enabled": true}',
     compact_ratio               REAL DEFAULT NULL,
     compact_max_tokens          INTEGER,
     retain_director_notes       INTEGER DEFAULT 1,
@@ -95,6 +96,7 @@ CREATE TABLE IF NOT EXISTS turns (
     api_type_used_main  TEXT,
     model_used_back     TEXT,
     usage_json          TEXT DEFAULT '{}',
+    state_patches_json  TEXT NOT NULL DEFAULT '[]',
     created_at          INTEGER NOT NULL,
     UNIQUE(card_id, turn_index)
 );
@@ -165,6 +167,41 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value_json          TEXT NOT NULL,
     updated_at          INTEGER NOT NULL
 );
+
+-- 12. 角色卡构建师会话表 (业务逻辑约束：全局同一时间仅保留 1 条活跃会话记录)
+CREATE TABLE IF NOT EXISTS architect_sessions (
+    id                          TEXT PRIMARY KEY,
+    mode                        TEXT NOT NULL,
+    target_card_id              TEXT,
+    base_commit_sha             TEXT,
+    stage                       INTEGER DEFAULT 1,
+    status                      TEXT NOT NULL,
+    model_id                    TEXT,
+    raw_source_json             TEXT,
+    avatar_temp_path            TEXT,
+    greetings_json              TEXT DEFAULT '[]',
+    selected_greeting           TEXT,
+    messages_json               TEXT DEFAULT '[]',
+    blueprint_json              TEXT DEFAULT '{}',
+    pending_manual_edits_json   TEXT NOT NULL DEFAULT '[]',
+    has_dirty_changes           INTEGER DEFAULT 0,
+    updated_at                  INTEGER NOT NULL
+);
+
+-- 13. 角色卡构建师虚拟草稿文件表 (未最终确认落盘前不污染磁盘 CharacterCards 目录)
+CREATE TABLE IF NOT EXISTS architect_draft_files (
+    session_id          TEXT NOT NULL REFERENCES architect_sessions(id) ON DELETE CASCADE,
+    rel_path            TEXT NOT NULL,
+    base_content        TEXT,
+    draft_content       TEXT NOT NULL,
+    source_type         TEXT NOT NULL,
+    review_status       TEXT NOT NULL,
+    is_locked           INTEGER DEFAULT 0,
+    is_deleted          INTEGER DEFAULT 0,
+    summary             TEXT,
+    updated_at          INTEGER NOT NULL,
+    PRIMARY KEY (session_id, rel_path)
+);
 """
 
 
@@ -228,6 +265,14 @@ class Database:
                 ADD COLUMN last_dream_at INTEGER NOT NULL DEFAULT 0
                 """
             )
+        if "state_config_json" not in existing_cols:
+            await conn.execute(
+                """
+                ALTER TABLE cards
+                ADD COLUMN state_config_json TEXT NOT NULL
+                DEFAULT '{"enabled": true}'
+                """
+            )
 
         async with conn.execute("PRAGMA table_info(models)") as cursor:
             model_rows = await cursor.fetchall()
@@ -246,6 +291,10 @@ class Database:
         turn_cols = {str(row["name"]) for row in turn_rows}
         if "api_type_used_main" not in turn_cols:
             await conn.execute("ALTER TABLE turns ADD COLUMN api_type_used_main TEXT")
+        if "state_patches_json" not in turn_cols:
+            await conn.execute(
+                "ALTER TABLE turns ADD COLUMN state_patches_json TEXT NOT NULL DEFAULT '[]'"
+            )
 
         async with conn.execute("PRAGMA table_info(compactions)") as cursor:
             comp_rows = await cursor.fetchall()
@@ -257,6 +306,14 @@ class Database:
         if "variants_json" not in comp_cols:
             await conn.execute(
                 "ALTER TABLE compactions ADD COLUMN variants_json TEXT NOT NULL DEFAULT '{}'"
+            )
+
+        async with conn.execute("PRAGMA table_info(architect_sessions)") as cursor:
+            arch_rows = await cursor.fetchall()
+        arch_cols = {str(row["name"]) for row in arch_rows}
+        if arch_cols and "pending_manual_edits_json" not in arch_cols:
+            await conn.execute(
+                "ALTER TABLE architect_sessions ADD COLUMN pending_manual_edits_json TEXT NOT NULL DEFAULT '[]'"
             )
 
     async def close(self) -> None:

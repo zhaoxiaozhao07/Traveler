@@ -14,9 +14,12 @@ import type {
   UserContentBlock,
 } from '@/api/types';
 import { toast } from '@/components/common/Toast';
+import { useStateHighlightStore } from '@/stores/useStateHighlightStore';
 import { useStreamStore } from '@/stores/useStreamStore';
+import { useUIStore } from '@/stores/useUIStore';
 import { Composer } from './Composer';
 import { MessageList, type OptimisticUserMessage } from './MessageList';
+import { StateBar } from './StateBar';
 
 /**
  * 将新完成或重生成的轮次记录平滑合入 TanStack Query 最新页缓存（按 id 或 turn_index 去重替换）。
@@ -119,8 +122,9 @@ export function ChatView({ card }: ChatViewProps) {
         return false;
       }
 
+      const debugMode = useUIStore.getState().directorDebugMode;
       const cachedTurns = queryClient.getQueryData<TurnRecord[]>(
-        queryKeys.turns(targetCardId),
+        queryKeys.turns(targetCardId, debugMode),
       );
       const prevMaxTurnIndex =
         cachedTurns && cachedTurns.length > 0
@@ -153,8 +157,9 @@ export function ChatView({ card }: ChatViewProps) {
           force_director: forceDirector,
         });
 
+        const activeDebugMode = useUIStore.getState().directorDebugMode;
         queryClient.setQueryData<TurnRecord[]>(
-          queryKeys.turns(targetCardId),
+          queryKeys.turns(targetCardId, activeDebugMode),
           (prev) => upsertTurnInCache(prev, finalTurn),
         );
         useStreamStore
@@ -175,6 +180,9 @@ export function ChatView({ card }: ChatViewProps) {
         });
         void queryClient.invalidateQueries({
           queryKey: queryKeys.card(targetCardId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.cardStatePrefix(targetCardId),
         });
         void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
         void queryClient.invalidateQueries({
@@ -251,8 +259,9 @@ export function ChatView({ card }: ChatViewProps) {
         return;
       }
 
+      const debugMode = useUIStore.getState().directorDebugMode;
       const cachedTurns = queryClient.getQueryData<TurnRecord[]>(
-        queryKeys.turns(targetCardId),
+        queryKeys.turns(targetCardId, debugMode),
       );
       const latestTurnId =
         cachedTurns && cachedTurns.length > 0
@@ -274,8 +283,9 @@ export function ChatView({ card }: ChatViewProps) {
           hint: hint ?? null,
         });
 
+        const activeDebugMode = useUIStore.getState().directorDebugMode;
         queryClient.setQueryData<TurnRecord[]>(
-          queryKeys.turns(targetCardId),
+          queryKeys.turns(targetCardId, activeDebugMode),
           (prev) => upsertTurnInCache(prev, regenerated),
         );
         useStreamStore
@@ -287,6 +297,9 @@ export function ChatView({ card }: ChatViewProps) {
         });
         void queryClient.invalidateQueries({
           queryKey: queryKeys.card(targetCardId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.cardStatePrefix(targetCardId),
         });
         void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
         void queryClient.invalidateQueries({
@@ -331,6 +344,7 @@ export function ChatView({ card }: ChatViewProps) {
       try {
         const result = await rewindCard(targetCardId, targetTurnIndex);
         useStreamStore.getState().resetCardStream(targetCardId);
+        useStateHighlightStore.getState().clearCardHighlights(targetCardId);
 
         setOptimisticByCard((prev) => {
           if (!(targetCardId in prev)) {
@@ -345,9 +359,9 @@ export function ChatView({ card }: ChatViewProps) {
           [targetCardId]: (prev[targetCardId] ?? 0) + 1,
         }));
 
-        // 立刻裁剪本地最新页缓存，避免界面等待 refetch 期间残留未来轮次
-        queryClient.setQueryData<TurnRecord[]>(
-          queryKeys.turns(targetCardId),
+        // 立刻裁剪本地普通与调试两个分支的最新页缓存，避免界面等待 refetch 期间残留未来轮次
+        queryClient.setQueriesData<TurnRecord[]>(
+          { queryKey: queryKeys.turns(targetCardId) },
           (prev) =>
             prev
               ? prev.filter((item) => item.turn_index <= targetTurnIndex)
@@ -360,6 +374,9 @@ export function ChatView({ card }: ChatViewProps) {
           }),
           queryClient.invalidateQueries({
             queryKey: queryKeys.card(targetCardId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.cardStatePrefix(targetCardId),
           }),
           queryClient.invalidateQueries({ queryKey: queryKeys.cards }),
           queryClient.invalidateQueries({
@@ -419,6 +436,8 @@ export function ChatView({ card }: ChatViewProps) {
       aria-label={`${card.name} 对话视图`}
       className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]"
     >
+      <StateBar card={card} />
+
       <MessageList
         card={card}
         optimisticMessage={optimisticMessage}

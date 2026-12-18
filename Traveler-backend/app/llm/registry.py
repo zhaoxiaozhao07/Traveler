@@ -496,6 +496,48 @@ class LLMRegistry:
             thinking_level=effective_thinking,
         )
 
+    def resolve_model(
+        self,
+        model_id: str,
+        *,
+        temperature: float = 0.7,
+        thinking_level: ThinkingLevel | None = None,
+        slot_name: SlotName = "architect",
+    ) -> ResolvedSlot:
+        """直接按已注册 model_id 解析所属供应商与模型配置（供构建师工作台自由切换模型）。"""
+        cleaned_id = (model_id or "").strip()
+        if not cleaned_id:
+            raise SlotResolutionError("未指定有效的 model_id")
+
+        model = self._models.get(cleaned_id)
+        if model is None:
+            raise SlotResolutionError(f"指定的模型不存在: {cleaned_id}")
+
+        provider = self._providers.get(model.provider_id)
+        if provider is None:
+            raise SlotResolutionError(
+                f"模型 {model.id} 所属供应商不存在: {model.provider_id}"
+            )
+        if not provider.enabled:
+            raise SlotResolutionError(
+                f"模型 {model.id} 所属供应商已禁用: {provider.id}"
+            )
+
+        effective_thinking: ThinkingLevel = (
+            thinking_level if thinking_level is not None else model.default_thinking_level
+        )
+        if not model.supports_reasoning:
+            effective_thinking = "off"
+
+        return ResolvedSlot(
+            scope_id=GLOBAL_SCOPE_ID,
+            slot_name=slot_name,
+            provider=provider.model_copy(deep=True),
+            model=model.model_copy(deep=True),
+            temperature=temperature,
+            thinking_level=effective_thinking,
+        )
+
     def resolve_provider_key(self, provider: ProviderConfig) -> str:
         """解析供应商明文 API Key，优先采用运行态已注入的 provider.api_key。"""
         if provider.api_key is not None:
@@ -814,6 +856,59 @@ class LLMRegistry:
         """按 (card_id, slot_name) 自动解析槽位并发起流式调用。"""
         try:
             resolved = self.resolve_slot(card_id, slot_name)
+        except Exception as exc:
+            err_msg = str(exc) or exc.__class__.__name__
+            err_assistant = AssistantMessage(
+                provider_id="",
+                api_type="openai-completions",
+                model_name="",
+                stop_reason="error",
+                error_message=err_msg,
+            )
+            yield StreamErrorEvent(
+                stop_reason="error",
+                error_message=err_msg,
+                message=err_assistant,
+            )
+            return
+
+        base_opts = options or StreamOptions()
+        merged_opts = base_opts.model_copy(
+            update={
+                "temperature": (
+                    base_opts.temperature
+                    if base_opts.temperature is not None
+                    else resolved.temperature
+                ),
+                "thinking_level": (
+                    base_opts.thinking_level
+                    if base_opts.thinking_level is not None
+                    else resolved.thinking_level
+                ),
+            }
+        )
+        async for event in self.stream(
+            resolved.provider,
+            resolved.model,
+            context,
+            merged_opts,
+        ):
+            yield event
+
+    async def stream_for_model(
+        self,
+        model_id: str,
+        context: LLMContext,
+        options: StreamOptions | None = None,
+        *,
+        default_temperature: float = 0.7,
+    ) -> AsyncIterator[StreamEvent]:
+        """直接按已注册 model_id 发起流式调用（所有配置错误均收口为 StreamErrorEvent）。"""
+        try:
+            resolved = self.resolve_model(
+                model_id,
+                temperature=default_temperature,
+            )
         except Exception as exc:
             err_msg = str(exc) or exc.__class__.__name__
             err_assistant = AssistantMessage(

@@ -22,6 +22,7 @@ const VIEW_TITLES: Record<Exclude<ActiveView, 'chat'>, string> = {
   media: '媒体库',
   scheduler: '任务与心跳',
   capabilities: '能力中心',
+  architect: '角色卡构建师',
 };
 
 /**
