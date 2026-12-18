@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from app.db.database import Database
@@ -13,6 +14,8 @@ from app.engine.context_assembler import (
     ensure_frozen_system_prompt,
     estimate_active_context_tokens,
     estimate_tokens,
+    extract_recalled_paths_from_snapshot,
+    extract_state_worldbook_anchors,
     format_user_turn_xml,
     recall_main_worldbook,
     sanitize_user_input_for_xml,
@@ -20,6 +23,7 @@ from app.engine.context_assembler import (
 )
 from app.llm.types import ImageBlock
 from app.sandbox.vfs import AgentRole, CardVFS
+from app.state.schema import StateSchema, build_initial_state_current, save_card_state_current
 
 
 async def test_frozen_prefix_cache_stability_and_xml_assembly(tmp_path: Path) -> None:
@@ -421,6 +425,228 @@ async def test_proactive_empty_input_xml_spoof_escape_and_token_estimation(tmp_p
             current_user_blocks=[{"type": "text", "text": "看图"}],
         )
         assert est_with_image - est_no_image == ESTIMATED_TOKENS_PER_IMAGE
+    finally:
+        await db.close()
+
+
+async def test_state_aware_differential_worldbook_recall_lifecycle(tmp_path: Path) -> None:
+    """验证状态感知活跃窗口差集补召回的全生命周期：开局代词补召回、同场景去重、增量补召回与压缩防断档。"""
+    db = Database(tmp_path / "app.db")
+    await db.connect()
+    try:
+        repo = Repository(db)
+        global_skills = tmp_path / "Skills"
+        global_skills.mkdir()
+        card_dir = tmp_path / "CharacterCards" / "Card_Group"
+        vfs = CardVFS(card_dir=card_dir, global_skills_dir=global_skills, card_id="Card_Group", repo=repo)
+        await vfs.ensure_card_workspace_scaffold("江海群像")
+        await vfs.write_file(AgentRole.MAIN, "IDENTITY.md", "江海市群像舞台叙事者。")
+
+        # 写入多角色与地点公开世界书（含二字名与三字名，以及一个纯幕后字段对应词条）
+        await vfs.write_file(
+            AgentRole.MAIN,
+            "Worldbook/江海一中.md",
+            "---\ntitle: 江海一中\nkeywords:\n  - 江海一中\n  - 二楼连廊\n---\n位于铁路以北的重点中学，下午阳光穿过银杏叶。",
+        )
+        await vfs.write_file(
+            AgentRole.MAIN,
+            "Worldbook/苏念.md",
+            "---\ntitle: 苏念\nkeywords:\n  - 苏念\n---\n十五岁表妹，说话轻声细语。",
+        )
+        await vfs.write_file(
+            AgentRole.MAIN,
+            "Worldbook/姜晚晴.md",
+            "---\ntitle: 姜晚晴\nkeywords:\n  - 姜晚晴\n---\n高三绘画特长生，随身带着旧速写本。",
+        )
+        await vfs.write_file(
+            AgentRole.MAIN,
+            "Worldbook/温酒.md",
+            "---\ntitle: 温酒\nkeywords:\n  - 温酒\n---\n隔壁单元爱看书的初三女孩。",
+        )
+        await vfs.write_file(
+            AgentRole.MAIN,
+            "Worldbook/张晨.md",
+            "---\ntitle: 张晨\nkeywords:\n  - 张晨\n---\n计算机系室友兼创业合伙人。",
+        )
+        await vfs.write_file(
+            AgentRole.MAIN,
+            "Worldbook/神秘黑衣人.md",
+            "---\ntitle: 神秘黑衣人\nkeywords:\n  - 神秘黑衣人\n---\n仅在导演幕后字段记录的隐藏观察者，演员不可知。",
+        )
+
+        # 构造 State/schema.json 与初始 State/current.json
+        schema_dict = {
+            "version": 1,
+            "groups": [{"id": "scene", "label": "场景与在场"}],
+            "fields": [
+                {
+                    "key": "location",
+                    "label": "当前地点",
+                    "type": "text",
+                    "group": "scene",
+                    "default": "江海市铁路以北 江海一中二楼连廊",
+                    "visible_to_main": True,
+                    "hidden": False,
+                },
+                {
+                    "key": "present_characters",
+                    "label": "在场人物",
+                    "type": "tags",
+                    "group": "scene",
+                    "default": ["苏念", "姜晚晴"],
+                    "visible_to_main": True,
+                    "hidden": False,
+                },
+                {
+                    "key": "hidden_watcher",
+                    "label": "幕后场景监视者",
+                    "type": "text",
+                    "group": "scene",
+                    "default": "神秘黑衣人",
+                    "visible_to_main": False,
+                    "hidden": True,
+                },
+                {
+                    "key": "weather",
+                    "label": "天气",
+                    "type": "text",
+                    "group": "scene",
+                    "default": "初秋晴朗",
+                    "visible_to_main": True,
+                    "hidden": False,
+                },
+            ],
+        }
+        state_dir = card_dir / "State"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "schema.json").write_text(
+            json.dumps(schema_dict, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        schema = StateSchema.model_validate(schema_dict)
+        cur_state = build_initial_state_current(schema)
+        save_card_state_current(card_dir, cur_state)
+
+        # 验证状态锚点提取纯函数严格过滤 visible_to_main=False 与 weather 干扰字段
+        anchors = extract_state_worldbook_anchors(schema, cur_state)
+        assert "苏念" in anchors and "姜晚晴" in anchors
+        assert any("江海一中" in a for a in anchors)
+        assert "神秘黑衣人" not in anchors
+        assert "初秋晴朗" not in anchors
+
+        card = await repo.upsert_card(CardRecord(id="Card_Group", name="江海群像", retain_director_notes=True))
+
+        # 写入 Turn 1 固定开场白（无 tool_trace / 无 world_recall）
+        await repo.create_turn(
+            TurnRecord(
+                card_id="Card_Group",
+                turn_index=1,
+                origin="proactive",
+                user_content=[],
+                assistant_content=[{"type": "text", "text": "下课铃刚落，连廊地上散落着几截粉笔。"}],
+                tool_trace=[],
+                pre_turn_commit="a" * 40,
+                post_back_commit="a" * 40,
+                post_turn_commit="a" * 40,
+                status="completed",
+            )
+        )
+
+        # 阶段 A：开局第 1 轮玩家仅用代词发言 -> 状态锚点自动补召回江海一中、苏念、姜晚晴，严禁召回纯导演字段
+        asm_t2 = await assemble_main_context(
+            repo=repo,
+            card=card,
+            vfs=vfs,
+            card_dir=card_dir,
+            global_skills_dir=global_skills,
+            current_user_blocks=[{"type": "text", "text": "我走过去帮她把粉笔捡起来"}],
+        )
+        frozen_v1 = asm_t2.frozen_system_prompt
+        recalled_paths_t2 = extract_recalled_paths_from_snapshot(asm_t2.world_recall_text)
+        assert "Worldbook/江海一中.md" in recalled_paths_t2
+        assert "Worldbook/苏念.md" in recalled_paths_t2
+        assert "Worldbook/姜晚晴.md" in recalled_paths_t2
+        assert "Worldbook/神秘黑衣人.md" not in recalled_paths_t2
+
+        # 将 Turn 2（含 world_recall_snapshot）落库
+        await repo.create_turn(
+            TurnRecord(
+                card_id="Card_Group",
+                turn_index=2,
+                origin="user",
+                user_content=[{"type": "text", "text": "我走过去帮她把粉笔捡起来"}],
+                assistant_content=[{"type": "text", "text": "她低头接过粉笔，指尖沾着白灰。"}],
+                tool_trace=[{"type": "world_recall_snapshot", "content": asm_t2.world_recall_text}],
+                pre_turn_commit="a" * 40,
+                post_back_commit="a" * 40,
+                post_turn_commit="a" * 40,
+                status="completed",
+            )
+        )
+
+        # 阶段 B：连续同场景继续用代词对话 -> 活跃历史中已存在上述世界书，差集为空，0 重复注入且前缀逐字节不变
+        card_reloaded = await repo.get_card("Card_Group")
+        assert card_reloaded is not None
+        asm_t3 = await assemble_main_context(
+            repo=repo,
+            card=card_reloaded,
+            vfs=vfs,
+            card_dir=card_dir,
+            global_skills_dir=global_skills,
+            current_user_blocks=[{"type": "text", "text": "问她有没有摔疼"}],
+        )
+        assert asm_t3.world_recall_text == ""
+        assert asm_t3.frozen_system_prompt == frozen_v1
+
+        # 阶段 C：用户原话主动点名新角色“张晨”优先响应，不重复拉出旧在场角色
+        asm_t3_named = await assemble_main_context(
+            repo=repo,
+            card=card_reloaded,
+            vfs=vfs,
+            card_dir=card_dir,
+            global_skills_dir=global_skills,
+            current_user_blocks=[{"type": "text", "text": "顺手给张晨发了条微信问进度"}],
+        )
+        named_paths = extract_recalled_paths_from_snapshot(asm_t3_named.world_recall_text)
+        assert named_paths == {"Worldbook/张晨.md"}
+
+        # 新角色“温酒”进入在场列表 -> 代词发言仅增量补召回温酒.md，不重复注入已存在的苏念/姜晚晴/江海一中
+        cur_state.values["present_characters"] = ["苏念", "姜晚晴", "温酒"]
+        save_card_state_current(card_dir, cur_state)
+        asm_t4 = await assemble_main_context(
+            repo=repo,
+            card=card_reloaded,
+            vfs=vfs,
+            card_dir=card_dir,
+            global_skills_dir=global_skills,
+            current_user_blocks=[{"type": "text", "text": "递给她一本刚买的新书"}],
+        )
+        t4_paths = extract_recalled_paths_from_snapshot(asm_t4.world_recall_text)
+        assert t4_paths == {"Worldbook/温酒.md"}
+
+        # 阶段 D：Compaction 将 Turn 1..2 归档压缩后，活跃窗口不再携带旧快照 -> 再次代词发言自动防断档恢复召回
+        await repo.create_compaction_and_mark_turns(
+            CompactionRecord(
+                card_id="Card_Group",
+                from_turn_index=1,
+                to_turn_index=2,
+                summary_text="在连廊帮姜晚晴捡了粉笔。",
+                token_estimate=24,
+            )
+        )
+        asm_after_compact = await assemble_main_context(
+            repo=repo,
+            card=card_reloaded,
+            vfs=vfs,
+            card_dir=card_dir,
+            global_skills_dir=global_skills,
+            current_user_blocks=[{"type": "text", "text": "继续陪她在走廊里聊两句"}],
+        )
+        recovered_paths = extract_recalled_paths_from_snapshot(asm_after_compact.world_recall_text)
+        assert "Worldbook/江海一中.md" in recovered_paths
+        assert "Worldbook/苏念.md" in recovered_paths
+        assert "Worldbook/姜晚晴.md" in recovered_paths
+        assert "Worldbook/温酒.md" in recovered_paths
     finally:
         await db.close()
 

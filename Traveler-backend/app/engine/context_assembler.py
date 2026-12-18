@@ -34,6 +34,8 @@ from app.sandbox import vfs as vfs_module
 from app.sandbox.skill_loader import discover_skills, render_l1_catalog
 from app.sandbox.vfs import AgentRole, CardVFS
 from app.state.schema import (
+    StateCurrent,
+    StateSchema,
     format_state_for_prompt,
     load_card_state_current,
     load_card_state_schema,
@@ -53,6 +55,72 @@ DEFAULT_SUMMARY_BUDGET_RATIO = 0.20
 _SPOOFED_INTERNAL_TAG_RE = re.compile(
     r"<(?=\s*/?\s*(?:user_input|director_note|world_recall|conversation_summary|current_state)\b)",
     re.IGNORECASE,
+)
+# 从历史 world_recall_snapshot 提取已召回世界书的相对路径（兼容路径中含括号与单测简短路径）
+_RECALLED_HEADER_PATH_RE = re.compile(
+    r"^### .+ \((Worldbook/[^\n]+|[^()\n]+)\)$",
+    re.MULTILINE,
+)
+# 状态锚点过滤常量：屏蔽占位词与非场景/非在场人物的干扰字段
+_PLACEHOLDER_STATE_VALUES: frozenset[str] = frozenset(
+    {"无", "暂无", "未知", "空", "无人在场", "none", "null", "n/a", "-"}
+)
+_STATE_ANCHOR_EXCLUDE_KEYS: tuple[str, ...] = (
+    "time",
+    "weather",
+    "clue",
+    "route",
+    "line_active",
+    "foreshadow",
+    "inventory",
+    "secret",
+    "mood",
+    "note",
+    "stage",
+)
+_STATE_ANCHOR_EXCLUDE_LABELS: tuple[str, ...] = (
+    "时间",
+    "时段",
+    "天气",
+    "线索",
+    "物品",
+    "备注",
+    "阶段",
+    "伏笔",
+    "秘密",
+)
+_STATE_ANCHOR_CHAR_KEYS: tuple[str, ...] = (
+    "present",
+    "companion",
+    "characters",
+    "npcs",
+    "attendees",
+    "actors",
+)
+_STATE_ANCHOR_CHAR_LABELS: tuple[str, ...] = (
+    "在场",
+    "同行",
+    "出场人物",
+    "当前人物",
+    "身边人物",
+)
+_STATE_ANCHOR_LOC_KEYS: tuple[str, ...] = (
+    "location",
+    "scene",
+    "place",
+    "district",
+    "area",
+    "room",
+    "spot",
+    "zone",
+)
+_STATE_ANCHOR_LOC_LABELS: tuple[str, ...] = (
+    "地点",
+    "位置",
+    "场景",
+    "片区",
+    "区域",
+    "所在",
 )
 
 # MainAgent 协议级静默约束（写死在 Static 层，保证前缀恒定）
@@ -318,6 +386,59 @@ def _clip_text_to_token_budget(text: str, max_tokens: int) -> str:
     return text[:low].rstrip() + suffix
 
 
+def extract_recalled_paths_from_snapshot(snapshot: str | None) -> set[str]:
+    """从历史轮次的 world_recall_snapshot 文本中提取已注入上下文的世界书相对路径集合。"""
+    if not snapshot:
+        return set()
+    return {m.group(1).strip() for m in _RECALLED_HEADER_PATH_RE.finditer(snapshot) if m.group(1).strip()}
+
+
+def extract_state_worldbook_anchors(schema: StateSchema, current: StateCurrent) -> list[str]:
+    """从当前运行态提取对演员可见的在场人物与场景地点锚点词，严禁读取纯导演幕后字段。"""
+    anchors: list[str] = []
+    seen: set[str] = set()
+
+    def _push_term(raw: str, *, max_len: int) -> None:
+        cleaned = raw.strip()
+        if len(cleaned) < 2 or len(cleaned) > max_len:
+            return
+        low = cleaned.lower()
+        if low in _PLACEHOLDER_STATE_VALUES or low in seen:
+            return
+        seen.add(low)
+        anchors.append(cleaned)
+
+    for field in schema.fields:
+        # 安全红线：仅允许使用 visible_to_main == True 且类型为 text/tags 的字段
+        if not field.visible_to_main or field.type not in ("text", "tags"):
+            continue
+        key_low = field.key.lower()
+        label_text = field.label
+        if any(ex in key_low for ex in _STATE_ANCHOR_EXCLUDE_KEYS) or any(
+            ex in label_text for ex in _STATE_ANCHOR_EXCLUDE_LABELS
+        ):
+            continue
+
+        is_char_field = any(k in key_low for k in _STATE_ANCHOR_CHAR_KEYS) or any(
+            w in label_text for w in _STATE_ANCHOR_CHAR_LABELS
+        )
+        is_loc_field = any(k in key_low for k in _STATE_ANCHOR_LOC_KEYS) or any(
+            w in label_text for w in _STATE_ANCHOR_LOC_LABELS
+        )
+        if not (is_char_field or is_loc_field):
+            continue
+
+        raw_val = current.values.get(field.key)
+        if field.type == "tags" and isinstance(raw_val, list):
+            for item in raw_val:
+                if isinstance(item, str):
+                    _push_term(item, max_len=48)
+        elif field.type == "text" and isinstance(raw_val, str):
+            _push_term(raw_val, max_len=80)
+
+    return anchors
+
+
 async def recall_main_worldbook(
     *,
     repo: Repository,
@@ -325,17 +446,46 @@ async def recall_main_worldbook(
     query_text: str,
     max_tokens: int = 1500,
     top_k: int = 6,
+    state_anchor_terms: list[str] | None = None,
+    already_recalled_paths: set[str] | None = None,
 ) -> str:
-    """基于 FTS5 仅检索已解封的 main_worldbook 片段，严格限制总长不超过 max_tokens。"""
-    if not query_text.strip() or max_tokens <= 0:
+    """基于 FTS5 仅检索已解封的 main_worldbook 片段，支持用户原话主召回与状态锚点差集补召回。"""
+    if max_tokens <= 0 or top_k <= 0:
         return ""
 
-    hits = await repo.search_fts_docs(
-        card_id=card_id,
-        query=query_text,
-        scopes=["main_worldbook"],
-        limit=top_k,
+    # 1. 用户原话主召回（最高优先级，不受历史去重限制，确保主动点名必响应）
+    primary_hits = (
+        await repo.search_fts_docs(
+            card_id=card_id,
+            query=query_text,
+            scopes=["main_worldbook"],
+            limit=top_k,
+        )
+        if query_text.strip()
+        else []
     )
+    hits = list(primary_hits)
+    primary_paths = {h.rel_path for h in primary_hits}
+
+    # 2. 状态锚点差集补召回（仅填充剩余名额，且严格跳过主召回与活跃历史中已注入过的路径）
+    if state_anchor_terms and len(hits) < top_k:
+        anchor_query = " ".join(t.strip() for t in state_anchor_terms if t and t.strip()).strip()
+        if anchor_query:
+            excluded_paths = primary_paths | (already_recalled_paths or set())
+            anchor_hits = await repo.search_fts_docs(
+                card_id=card_id,
+                query=anchor_query,
+                scopes=["main_worldbook"],
+                limit=top_k,
+            )
+            for hit in anchor_hits:
+                if hit.rel_path in excluded_paths:
+                    continue
+                excluded_paths.add(hit.rel_path)
+                hits.append(hit)
+                if len(hits) >= top_k:
+                    break
+
     if not hits:
         return ""
 
@@ -906,10 +1056,13 @@ async def assemble_main_context(
             )
         )
 
-    # 2. 活跃未压缩历史轮次（根据 retain_director_notes 决定是否保留内部 XML 标签）
+    # 2. 活跃未压缩历史轮次（根据 retain_director_notes 决定是否保留内部 XML 标签，并收集已注入世界书路径）
     retain = updated_card.retain_director_notes
+    already_recalled_paths: set[str] = set()
     for turn in active_turns:
         hist_recall = extract_world_recall_snapshot(turn.tool_trace) if retain else None
+        if hist_recall:
+            already_recalled_paths.update(extract_recalled_paths_from_snapshot(hist_recall))
         hist_note = turn.director_note if retain else None
         is_empty_proactive = turn.origin == "proactive" and not turn.user_content
         user_msg = await build_user_message_from_blocks(
@@ -928,20 +1081,10 @@ async def assemble_main_context(
         if asst_msg is not None:
             messages.append(asst_msg)
 
-    # 3. 本轮最新用户输入 + FTS5 自动世界书召回（<= 1500 tokens）+ 尾部状态回喂 + 导演建议
+    # 3. 加载当前状态快照（一次磁盘读取同时产出尾部状态回喂与场景/在场角色锚点），再执行世界书召回与尾部装配
     # 缓存保活铁律：<current_state> 严禁注入历史轮次（1..N-1）或 frozen_system_prompt，仅注入最后一条 UserMessage 动态尾部
-    current_user_text = extract_plain_text_from_blocks(current_user_blocks)
-    if precomputed_world_recall is not None:
-        world_recall_text = precomputed_world_recall
-    else:
-        world_recall_text = await recall_main_worldbook(
-            repo=repo,
-            card_id=card.id,
-            query_text=current_user_text,
-            max_tokens=max_recall_tokens,
-        )
-
     current_state_text = ""
+    state_anchor_terms: list[str] = []
     if updated_card.state_config.enabled:
         state_schema = await asyncio.to_thread(load_card_state_schema, card_dir)
         if state_schema is not None:
@@ -952,6 +1095,20 @@ async def assemble_main_context(
                 include_hidden=True,
                 main_only=True,
             )
+            state_anchor_terms = extract_state_worldbook_anchors(state_schema, state_current)
+
+    current_user_text = extract_plain_text_from_blocks(current_user_blocks)
+    if precomputed_world_recall is not None:
+        world_recall_text = precomputed_world_recall
+    else:
+        world_recall_text = await recall_main_worldbook(
+            repo=repo,
+            card_id=card.id,
+            query_text=current_user_text,
+            max_tokens=max_recall_tokens,
+            state_anchor_terms=state_anchor_terms,
+            already_recalled_paths=already_recalled_paths,
+        )
 
     has_current_user_blocks = bool(current_user_blocks)
     has_internal_context = bool(

@@ -37,6 +37,46 @@ from app.db.models import (
 # 提取连续中英文/数字词段，避免标点符号触发 FTS5 语法错误
 _QUERY_TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]+", re.UNICODE)
 _CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff]+")
+# 拆分世界书 keywords 字段中的常见中英文分隔符
+_ENTITY_KEYWORD_SPLIT_RE = re.compile(r"[,，、;；|\r\n]+")
+
+
+def _extract_doc_entity_terms(title: str, keywords: str) -> list[str]:
+    """提取文档标题与显式关键词中的有效实体触发词（严格过滤长度小于 2 的单字与空占位）。"""
+    candidates: list[str] = []
+    if title:
+        candidates.append(title)
+    if keywords:
+        candidates.extend(_ENTITY_KEYWORD_SPLIT_RE.split(keywords))
+
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        cleaned = raw.strip().strip("\"'`")
+        if len(cleaned) < 2:
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        terms.append(cleaned)
+    return terms
+
+
+def _entity_term_matches_query(term: str, query_lower: str) -> bool:
+    """判断实体触发词是否在查询原文中精确命中（中文直接子串匹配，纯西文按单词边界防误触）。"""
+    if len(term) < 2 or not query_lower:
+        return False
+    term_lower = term.lower()
+    if _CJK_SPAN_RE.search(term):
+        return term_lower in query_lower
+    return (
+        re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(term_lower)}(?![A-Za-z0-9_])",
+            query_lower,
+        )
+        is not None
+    )
 
 
 def _expand_trigram_terms(tokens: list[str], *, max_terms: int = 24) -> list[str]:
@@ -1482,8 +1522,12 @@ class Repository:
         scopes: list[FtsScope] | None = None,
         limit: int = 8,
     ) -> list[FtsDocHit]:
-        """检索世界书与记忆：长度 >= 3 走 FTS5 trigram MATCH+BM25，短词自动降级安全 LIKE。"""
-        raw_tokens = _QUERY_TOKEN_RE.findall(query.strip())
+        """三阶混合检索世界书与记忆：显式标题/关键词反向精准命中 -> FTS5 trigram BM25 -> 短词 LIKE 兜底。"""
+        if limit <= 0:
+            return []
+
+        query_stripped = query.strip()
+        raw_tokens = _QUERY_TOKEN_RE.findall(query_stripped)
         if not raw_tokens:
             return []
 
@@ -1498,8 +1542,71 @@ class Repository:
         hits: list[FtsDocHit] = []
         seen_keys: set[tuple[str, str]] = set()
 
-        # 优先使用 FTS5 trigram 索引进行高速模糊召回
-        if trigram_tokens:
+        # 第 1 阶：显式 title / keywords 反向精准命中（解决连续中文句中二字人名/地名被 3-gram 漏检的问题）
+        query_lower = query_stripped.lower()
+        meta_rows = await self.db.fetchall(
+            f"""
+            SELECT scope, rel_path, title, keywords
+            FROM fts_docs
+            WHERE card_id = ? {scope_clause}
+            """,
+            [card_id, *scope_params],
+        )
+        ranked_entity_matches: list[tuple[tuple[int, int, int, str, str], tuple[str, str], int]] = []
+        for mrow in meta_rows:
+            title_val = str(mrow["title"] or "")
+            keywords_val = str(mrow["keywords"] or "")
+            terms = _extract_doc_entity_terms(title_val, keywords_val)
+            if not terms:
+                continue
+            matched_terms = [t for t in terms if _entity_term_matches_query(t, query_lower)]
+            if not matched_terms:
+                continue
+            clean_title = title_val.strip().strip("\"'`")
+            title_exact_hit = 1 if (len(clean_title) >= 2 and _entity_term_matches_query(clean_title, query_lower)) else 0
+            max_matched_len = max(len(t) for t in matched_terms)
+            matched_count = len(matched_terms)
+            scope_str = str(mrow["scope"])
+            rel_path_str = str(mrow["rel_path"])
+            sort_key = (-title_exact_hit, -max_matched_len, -matched_count, scope_str, rel_path_str)
+            ranked_entity_matches.append((sort_key, (scope_str, rel_path_str), max_matched_len))
+
+        if ranked_entity_matches:
+            ranked_entity_matches.sort(key=lambda item: item[0])
+            top_entity_matches = ranked_entity_matches[:limit]
+            pair_clauses: list[str] = []
+            pair_params: list[Any] = [card_id]
+            for _, (sc, rp), _ in top_entity_matches:
+                pair_clauses.append("(scope = ? AND rel_path = ?)")
+                pair_params.extend([sc, rp])
+            full_rows = await self.db.fetchall(
+                f"""
+                SELECT card_id, scope, rel_path, title, keywords, content
+                FROM fts_docs
+                WHERE card_id = ? AND ({' OR '.join(pair_clauses)})
+                """,
+                pair_params,
+            )
+            full_by_key = {(str(r["scope"]), str(r["rel_path"])): r for r in full_rows}
+            for _, key, max_len in top_entity_matches:
+                row = full_by_key.get(key)
+                if row is None or key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                hits.append(
+                    FtsDocHit(
+                        card_id=row["card_id"],
+                        scope=row["scope"],
+                        rel_path=row["rel_path"],
+                        title=row["title"],
+                        keywords=row["keywords"],
+                        content=row["content"],
+                        score=float(-1000.0 - max_len),
+                    )
+                )
+
+        # 第 2 阶：使用 FTS5 trigram 索引进行高速模糊召回（按 BM25 排序）
+        if len(hits) < limit and trigram_tokens:
             # 用双引号包裹避免保留字冲突，使用 OR 提升自然语言语句的召回率
             match_expr = " OR ".join(f'"{tok.replace(chr(34), "")}"' for tok in trigram_tokens)
             rows = await self.db.fetchall(
@@ -1527,8 +1634,10 @@ class Repository:
                             score=float(row["score"]),
                         )
                     )
+                    if len(hits) >= limit:
+                        break
 
-        # 对长度 < 3 的短词（如 1-2 字中文词）或长词无命中时，降级到精确子串扫描兜底
+        # 第 3 阶：对长度 < 3 的独立短词（如 1-2 字正文词）或长词无命中时，降级到精确子串扫描兜底
         short_tokens = [tok for tok in raw_tokens if 1 <= len(tok) < 3]
         fallback_tokens = short_tokens if short_tokens else (trigram_tokens if not hits else [])
         if len(hits) < limit and fallback_tokens:
@@ -1548,7 +1657,7 @@ class Repository:
                 WHERE card_id = ? {scope_clause} AND ({' OR '.join(like_clauses)})
                 LIMIT ?
                 """,
-                [card_id, *scope_params, *like_params, limit - len(hits)],
+                [card_id, *scope_params, *like_params, limit],
             )
             for row in rows:
                 key = (row["scope"], row["rel_path"])
@@ -1565,6 +1674,8 @@ class Repository:
                             score=0.0,
                         )
                     )
+                    if len(hits) >= limit:
+                        break
 
         return hits
 

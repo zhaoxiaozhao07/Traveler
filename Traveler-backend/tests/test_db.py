@@ -225,6 +225,91 @@ async def test_fts5_trigram_chinese_and_short_query_fallback(repo: Repository) -
     assert await repo.search_fts_docs("Card_001", "海岸灯塔", scopes=["main_worldbook"]) == []
 
 
+async def test_fts5_two_char_chinese_entity_and_boundary_safety(repo: Repository) -> None:
+    """验证连续无空格中文长句中的二字实体词精准召回、作用域隔离、单字防误触与英文词边界安全。"""
+    await repo.upsert_fts_doc(
+        card_id="Card_Entity",
+        scope="main_worldbook",
+        rel_path="Worldbook/温酒.md",
+        title="温酒",
+        keywords="温酒,小酒",
+        content="隔壁单元爱看书的初三女生。",
+    )
+    await repo.upsert_fts_doc(
+        card_id="Card_Entity",
+        scope="back_worldbook",
+        rel_path="Worldbook/温酒_私密信息.md",
+        title="温酒",
+        keywords="温酒,私密",
+        content="仅导演可见的温酒隐藏设定，严禁泄露给演员。",
+    )
+    await repo.upsert_fts_doc(
+        card_id="Card_Entity",
+        scope="main_worldbook",
+        rel_path="Worldbook/张晨.md",
+        title="张晨",
+        keywords="张晨,室友",
+        content="计算机系室友兼创业合伙人。",
+    )
+    await repo.upsert_fts_doc(
+        card_id="Card_Entity",
+        scope="main_worldbook",
+        rel_path="Worldbook/江海大学.md",
+        title="江海大学",
+        keywords="江海大学,大学城",
+        content="位于城南大学城的综合性高校。",
+    )
+    # 干扰词条：仅含单字关键词与酒馆卡残留空引号
+    await repo.upsert_fts_doc(
+        card_id="Card_Entity",
+        scope="main_worldbook",
+        rel_path="Worldbook/noise_single.md",
+        title="x",
+        keywords='家,"",她',
+        content="不应被普通句子误触发的单字干扰词条。",
+    )
+    # 英文短关键词词条：验证单词边界防护
+    await repo.upsert_fts_doc(
+        card_id="Card_Entity",
+        scope="main_worldbook",
+        rel_path="Worldbook/ai_term.md",
+        title="人工智能模块",
+        keywords="AI",
+        content="关于 AI 助手的技术文档。",
+    )
+
+    # 1. 连续无空格中文长句同时精准命中二字人名与四字地名，且不泄露 back_worldbook，也不误触单字干扰项
+    hits = await repo.search_fts_docs(
+        "Card_Entity",
+        "我推门去问温酒和张晨在江海大学门口等谁回家",
+        scopes=["main_worldbook"],
+        limit=6,
+    )
+    hit_paths = {h.rel_path for h in hits}
+    assert "Worldbook/温酒.md" in hit_paths
+    assert "Worldbook/张晨.md" in hit_paths
+    assert "Worldbook/江海大学.md" in hit_paths
+    assert "Worldbook/温酒_私密信息.md" not in hit_paths
+    assert "Worldbook/noise_single.md" not in hit_paths
+
+    # 2. 纯英文短词边界保护："wait" / "said" 不应误命中 keywords="AI"，独立词 "AI" 应精准命中
+    no_false_hits = await repo.search_fts_docs(
+        "Card_Entity",
+        "They said wait for five minutes",
+        scopes=["main_worldbook"],
+        limit=6,
+    )
+    assert all(h.rel_path != "Worldbook/ai_term.md" for h in no_false_hits)
+
+    exact_en_hits = await repo.search_fts_docs(
+        "Card_Entity",
+        "Ask the AI assistant for help",
+        scopes=["main_worldbook"],
+        limit=6,
+    )
+    assert any(h.rel_path == "Worldbook/ai_term.md" for h in exact_en_hits)
+
+
 async def test_scheduled_jobs_media_and_sync_events(repo: Repository) -> None:
     """验证调度任务到期抢占/取消/恢复、多媒体冷却统计与离线同步事件顺序补拉。"""
     await repo.upsert_card(CardRecord(id="Card_001", name="林夕"))

@@ -352,7 +352,9 @@ async def test_worldbook_memory_fts5_sync_and_rebuild(vfs_env) -> None:
         "古老怀表会逆转时间",
         "星象仪会指向失落灯塔",
     )
-    assert await repo.search_fts_docs("Card_001", "古老怀表", scopes=["main_worldbook"]) == []
+    # 正文中已替换且不在 frontmatter keywords 中的旧词不再命中，保留的二字关键词与新正文均可命中
+    assert await repo.search_fts_docs("Card_001", "逆转时间", scopes=["main_worldbook"]) == []
+    assert len(await repo.search_fts_docs("Card_001", "古老怀表", scopes=["main_worldbook"])) == 1
     assert len(await repo.search_fts_docs("Card_001", "失落灯塔", scopes=["main_worldbook"])) == 1
 
     # delete_file 联动删除 FTS5
