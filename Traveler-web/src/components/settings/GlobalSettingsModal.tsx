@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
@@ -6,6 +6,7 @@ import { Controller, useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import {
+  AlertTriangle,
   Brain,
   Check,
   ChevronDown,
@@ -37,7 +38,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { verifyAuthToken } from '@/api/client';
+import { ApiError, verifyAuthToken } from '@/api/client';
 import {
   batchCreateModels,
   createModel,
@@ -199,6 +200,78 @@ function isBasicFivePartCron(expr: string): boolean {
   return parts.length === 5 && parts.every((part) => part.length > 0);
 }
 
+/**
+ * 校验单个 5 段 Cron 字段是否符合标准语法（支持 *、范围 a-b、步长 /n、逗号列表与上下界约束）。
+ */
+function isValidCronField(field: string, min: number, max: number): boolean {
+  if (!field) {
+    return false;
+  }
+  const items = field.split(',');
+  for (const rawItem of items) {
+    if (!rawItem) {
+      return false;
+    }
+    const stepParts = rawItem.split('/');
+    if (stepParts.length > 2) {
+      return false;
+    }
+    const [base, stepStr] = stepParts;
+    if (stepStr !== undefined) {
+      if (!/^\d+$/.test(stepStr)) {
+        return false;
+      }
+      const step = Number.parseInt(stepStr, 10);
+      if (step < 1 || step > max) {
+        return false;
+      }
+    }
+    if (base === '*') {
+      continue;
+    }
+    if (base.includes('-')) {
+      const rangeParts = base.split('-');
+      if (rangeParts.length !== 2) {
+        return false;
+      }
+      if (!/^\d+$/.test(rangeParts[0]) || !/^\d+$/.test(rangeParts[1])) {
+        return false;
+      }
+      const start = Number.parseInt(rangeParts[0], 10);
+      const end = Number.parseInt(rangeParts[1], 10);
+      if (start < min || end > max || start > end) {
+        return false;
+      }
+      continue;
+    }
+    if (!/^\d+$/.test(base)) {
+      return false;
+    }
+    const val = Number.parseInt(base, 10);
+    if (val < min || val > max) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 严格校验标准 5 段 Cron 表达式（分 时 日 月 周）。
+ */
+function isStrictFivePartCron(expr: string): boolean {
+  if (!isBasicFivePartCron(expr)) {
+    return false;
+  }
+  const [minute, hour, dayOfMonth, month, dayOfWeek] = expr.trim().split(/\s+/);
+  return (
+    isValidCronField(minute, 0, 59) &&
+    isValidCronField(hour, 0, 23) &&
+    isValidCronField(dayOfMonth, 1, 31) &&
+    isValidCronField(month, 1, 12) &&
+    isValidCronField(dayOfWeek, 0, 7)
+  );
+}
+
 function parseJsonObjectString(
   raw: string,
 ): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
@@ -218,6 +291,353 @@ function parseJsonObjectString(
       error: `JSON 语法错误：${err instanceof Error ? err.message : '请检查格式'}`,
     };
   }
+}
+
+/**
+ * 校验并解析自定义请求头 JSON，要求每个键值必须为 string 或 null，阻断非字符串值提交至后端。
+ */
+function parseExtraHeadersObjectString(
+  raw: string,
+):
+  | { ok: true; value: Record<string, string | null> }
+  | { ok: false; error: string } {
+  const base = parseJsonObjectString(raw);
+  if (!base.ok) {
+    return base;
+  }
+  const result: Record<string, string | null> = {};
+  for (const [key, val] of Object.entries(base.value)) {
+    if (val !== null && typeof val !== 'string') {
+      const actualType = Array.isArray(val) ? 'array' : typeof val;
+      return {
+        ok: false,
+        error: `请求头 "${key}" 的值必须为字符串或 null（当前类型为 ${actualType}）`,
+      };
+    }
+    result[key] = val;
+  }
+  return { ok: true, value: result };
+}
+
+/**
+ * 冲突槽位信息结构（用于解析删除供应商/模型触发 409 Conflict 时的后端 detail）。
+ */
+interface ConflictingSlotItem {
+  scope_id: string;
+  slot_name: string;
+  model_id?: string;
+}
+
+interface DeleteConflictDetail {
+  message: string;
+  slots: ConflictingSlotItem[];
+}
+
+const SLOT_NAME_LABELS: Record<string, string> = {
+  main: '主对话（main）',
+  back: '幕后导演（back）',
+  memory: '记忆与做梦（memory）',
+  compact: '上下文压缩（compact）',
+  heartbeat: '主动消息（heartbeat）',
+};
+
+/**
+ * 从 409 Conflict 响应的 ApiError 中提取冲突槽位清单与提示文案，兼容多种后端 detail 形态。
+ */
+function extractDeleteConflict(err: unknown): DeleteConflictDetail | null {
+  if (!(err instanceof ApiError) || err.status !== 409) {
+    return null;
+  }
+  const slots: ConflictingSlotItem[] = [];
+  let message = err.message || '该资源正被模型槽位引用，无法直接删除';
+
+  const detail = err.detail;
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    const obj = detail as Record<string, unknown>;
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      message = obj.message.trim();
+    }
+    const rawList =
+      (Array.isArray(obj.conflicting_slots) ? obj.conflicting_slots : null) ??
+      (Array.isArray(obj.slots) ? obj.slots : null) ??
+      (Array.isArray(obj.references) ? obj.references : null);
+    if (rawList) {
+      for (const item of rawList) {
+        if (typeof item === 'string' && item.trim()) {
+          const [scopePart, slotPart] = item.split(':');
+          slots.push({
+            scope_id: scopePart?.trim() || GLOBAL_SCOPE_ID,
+            slot_name: slotPart?.trim() || item.trim(),
+          });
+        } else if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          const scopeId =
+            typeof rec.scope_id === 'string' && rec.scope_id.trim()
+              ? rec.scope_id.trim()
+              : GLOBAL_SCOPE_ID;
+          const slotName =
+            typeof rec.slot_name === 'string' && rec.slot_name.trim()
+              ? rec.slot_name.trim()
+              : 'unknown';
+          const modelId =
+            typeof rec.model_id === 'string' && rec.model_id.trim()
+              ? rec.model_id.trim()
+              : undefined;
+          slots.push({ scope_id: scopeId, slot_name: slotName, model_id: modelId });
+        }
+      }
+    }
+  }
+
+  return { message, slots };
+}
+
+function formatConflictScopeLabel(scopeId: string): string {
+  return scopeId === GLOBAL_SCOPE_ID ? '全局默认槽位' : `角色卡 ${scopeId}`;
+}
+
+function formatConflictSlotLabel(slotName: string): string {
+  return SLOT_NAME_LABELS[slotName] ?? slotName;
+}
+
+// =============================================================================
+// OpenAI / 协议 compat_json 可视化矩阵元数据
+// =============================================================================
+
+type TriStateBoolValue = 'unset' | 'true' | 'false';
+
+interface CompatBoolOptionMeta {
+  key: string;
+  label: string;
+  description: string;
+  group: 'core' | 'ext';
+}
+
+interface CompatSelectOptionMeta {
+  key: string;
+  label: string;
+  description: string;
+  group: 'core' | 'ext';
+  options: ReadonlyArray<{ value: string; label: string }>;
+}
+
+const OPENAI_COMPAT_BOOL_FIELDS: ReadonlyArray<CompatBoolOptionMeta> = [
+  {
+    key: 'supports_developer_role',
+    label: 'supports_developer_role',
+    description: '支持 developer 角色（关闭则自动降级为 system）',
+    group: 'core',
+  },
+  {
+    key: 'supports_reasoning_effort',
+    label: 'supports_reasoning_effort',
+    description: '支持 reasoning_effort 参数调节思考强度',
+    group: 'core',
+  },
+  {
+    key: 'supports_stream_usage',
+    label: 'supports_stream_usage',
+    description: '流式响应支持 stream_options.include_usage 统计',
+    group: 'core',
+  },
+  {
+    key: 'supports_store',
+    label: 'supports_store',
+    description: '支持传递 store 参数（部分兼容中转不识别该字段）',
+    group: 'ext',
+  },
+  {
+    key: 'requires_tool_result_name',
+    label: 'requires_tool_result_name',
+    description: 'tool 角色消息要求显式附带 name 字段',
+    group: 'ext',
+  },
+];
+
+const OPENAI_COMPAT_SELECT_FIELDS: ReadonlyArray<CompatSelectOptionMeta> = [
+  {
+    key: 'max_tokens_field',
+    label: 'max_tokens_field',
+    description: '输出上限字段名（新模型多用 max_completion_tokens）',
+    group: 'core',
+    options: [
+      { value: '', label: '未设置 / 自动探测' },
+      { value: 'max_completion_tokens', label: 'max_completion_tokens' },
+      { value: 'max_tokens', label: 'max_tokens' },
+    ],
+  },
+  {
+    key: 'tool_call_id_format',
+    label: 'tool_call_id_format',
+    description: '工具调用 ID 规范化格式',
+    group: 'core',
+    options: [
+      { value: '', label: '未设置 / 默认（default）' },
+      { value: 'default', label: 'default（原样透传）' },
+      { value: 'openai_40', label: 'openai_40（最多 40 字符）' },
+      { value: 'alnum_64', label: 'alnum_64（字母数字最多 64 字符）' },
+    ],
+  },
+  {
+    key: 'thinking_format',
+    label: 'thinking_format',
+    description: '思考参数编码协议（适配 DeepSeek / ZAI / Qwen / OpenRouter 等）',
+    group: 'ext',
+    options: [
+      { value: '', label: '未设置 / 自动探测' },
+      { value: 'openai', label: 'openai' },
+      { value: 'openrouter', label: 'openrouter' },
+      { value: 'deepseek', label: 'deepseek' },
+      { value: 'zai', label: 'zai' },
+      { value: 'qwen', label: 'qwen' },
+      { value: 'qwen-chat-template', label: 'qwen-chat-template' },
+      { value: 'together', label: 'together' },
+      { value: 'chat-template', label: 'chat-template' },
+      { value: 'string-thinking', label: 'string-thinking' },
+    ],
+  },
+];
+
+const REASONING_CONTENT_FIELD_PRESETS: ReadonlyArray<{
+  value: string;
+  label: string;
+}> = [
+  { value: '', label: '未设置 / 自动识别' },
+  { value: 'reasoning_content', label: 'reasoning_content（DeepSeek / 主流）' },
+  { value: 'reasoning', label: 'reasoning（OpenRouter 等）' },
+  { value: 'reasoning_text', label: 'reasoning_text' },
+];
+
+const OPENAI_RESPONSES_COMPAT_BOOL_FIELDS: ReadonlyArray<CompatBoolOptionMeta> = [
+  {
+    key: 'supports_developer_role',
+    label: 'supports_developer_role',
+    description: '支持 developer 角色指令',
+    group: 'core',
+  },
+  {
+    key: 'supports_store',
+    label: 'supports_store',
+    description: '支持 Responses API store 字段',
+    group: 'core',
+  },
+  {
+    key: 'supports_long_cache_retention',
+    label: 'supports_long_cache_retention',
+    description: '支持长时 Prompt 缓存保留策略',
+    group: 'ext',
+  },
+];
+
+const ANTHROPIC_COMPAT_BOOL_FIELDS: ReadonlyArray<CompatBoolOptionMeta> = [
+  {
+    key: 'supports_cache_control_on_tools',
+    label: 'supports_cache_control_on_tools',
+    description: '支持在工具定义上附带 cache_control 断点',
+    group: 'core',
+  },
+  {
+    key: 'supports_long_cache_retention',
+    label: 'supports_long_cache_retention',
+    description: '支持 1 小时扩展缓存周期',
+    group: 'core',
+  },
+  {
+    key: 'interleaved_thinking',
+    label: 'interleaved_thinking',
+    description: '允许工具调用与思考交错输出',
+    group: 'core',
+  },
+  {
+    key: 'supports_native_json_schema',
+    label: 'supports_native_json_schema',
+    description: '支持原生 JSON Schema 结构化输出',
+    group: 'ext',
+  },
+];
+
+const GOOGLE_COMPAT_BOOL_FIELDS: ReadonlyArray<CompatBoolOptionMeta> = [
+  {
+    key: 'supports_thinking_level',
+    label: 'supports_thinking_level',
+    description: '支持思考档位参数（thinking_level）',
+    group: 'core',
+  },
+  {
+    key: 'supports_strict_mode',
+    label: 'supports_strict_mode',
+    description: '支持严格结构化 Schema 模式',
+    group: 'core',
+  },
+  {
+    key: 'requires_tool_call_id',
+    label: 'requires_tool_call_id',
+    description: '函数响应要求显式携带工具调用 ID',
+    group: 'ext',
+  },
+];
+
+function readTriStateBool(
+  obj: Record<string, unknown>,
+  key: string,
+): TriStateBoolValue {
+  const val = obj[key];
+  if (val === true) {
+    return 'true';
+  }
+  if (val === false) {
+    return 'false';
+  }
+  return 'unset';
+}
+
+function TriStateBoolControl({
+  value,
+  onChange,
+  disabled,
+  ariaLabel,
+}: {
+  value: TriStateBoolValue;
+  onChange: (next: TriStateBoolValue) => void;
+  disabled?: boolean;
+  ariaLabel: string;
+}) {
+  const options: ReadonlyArray<{ val: TriStateBoolValue; label: string }> = [
+    { val: 'unset', label: '未设置' },
+    { val: 'true', label: '启用' },
+    { val: 'false', label: '关闭' },
+  ];
+  return (
+    <div
+      role="group"
+      aria-label={ariaLabel}
+      className="inline-flex shrink-0 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5 text-[11px]"
+    >
+      {options.map((opt) => {
+        const active = value === opt.val;
+        return (
+          <button
+            key={opt.val}
+            type="button"
+            disabled={disabled}
+            onClick={() => onChange(opt.val)}
+            className={cn(
+              'rounded-md px-2 py-0.5 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+              active
+                ? opt.val === 'true'
+                  ? 'bg-[var(--accent)] text-white dark:text-[#131314]'
+                  : opt.val === 'false'
+                    ? 'bg-[var(--danger-bg)] text-[var(--danger)]'
+                    : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+            )}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 // =============================================================================
@@ -294,11 +714,23 @@ function createProviderFormSchema(isEdit: boolean) {
         '新增供应商时必须填写 API Key（支持明文或 env:VAR_NAME）',
       ),
     enabled: z.boolean(),
-    extra_headers_text: z.string().refine((val) => parseJsonObjectString(val).ok, {
-      message: '自定义请求头必须为合法的 JSON 对象',
+    extra_headers_text: z.string().superRefine((val, ctx) => {
+      const parsed = parseExtraHeadersObjectString(val);
+      if (!parsed.ok) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: parsed.error,
+        });
+      }
     }),
-    compat_json_text: z.string().refine((val) => parseJsonObjectString(val).ok, {
-      message: '兼容参数配置必须为合法的 JSON 对象',
+    compat_json_text: z.string().superRefine((val, ctx) => {
+      const parsed = parseJsonObjectString(val);
+      if (!parsed.ok) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: parsed.error,
+        });
+      }
     }),
   });
 }
@@ -365,12 +797,64 @@ function ProviderEditorCard({
   });
 
   const watchedApiType = watch('api_type');
+  const watchedCompatJsonText = watch('compat_json_text');
+
+  // 实时解析 compat_json_text 供可视化控件回显，保持与高级 JSON 文本框双向同步且保留未知键
+  const parsedCompatResult = useMemo(
+    () => parseJsonObjectString(watchedCompatJsonText),
+    [watchedCompatJsonText],
+  );
+  const compatObj: Record<string, unknown> = parsedCompatResult.ok
+    ? parsedCompatResult.value
+    : {};
+
+  const updateCompatField = (key: string, nextValue: unknown) => {
+    const current = parseJsonObjectString(watchedCompatJsonText);
+    if (!current.ok) {
+      toast.warning('当前高级 JSON 存在语法错误，请先修正后再操作可视化开关');
+      return;
+    }
+    const nextObj: Record<string, unknown> = { ...current.value };
+    if (nextValue === undefined || nextValue === '') {
+      delete nextObj[key];
+    } else {
+      nextObj[key] = nextValue;
+    }
+    const nextText =
+      Object.keys(nextObj).length > 0 ? safeJsonStringify(nextObj, 2) : '{}';
+    setValue('compat_json_text', nextText, {
+      shouldDirty: true,
+      shouldValidate: true,
+    });
+  };
+
+  const handleTriStateChange = (key: string, next: TriStateBoolValue) => {
+    if (next === 'unset') {
+      updateCompatField(key, undefined);
+    } else {
+      updateCompatField(key, next === 'true');
+    }
+  };
+
+  const currentReasoningField =
+    typeof compatObj.reasoning_content_field === 'string'
+      ? compatObj.reasoning_content_field
+      : '';
+  const isCustomReasoningField =
+    currentReasoningField !== '' &&
+    !REASONING_CONTENT_FIELD_PRESETS.some(
+      (opt) => opt.value === currentReasoningField,
+    );
 
   const onSubmit = async (values: ProviderFormValues) => {
-    const extraRes = parseJsonObjectString(values.extra_headers_text);
+    const extraRes = parseExtraHeadersObjectString(values.extra_headers_text);
     const compatRes = parseJsonObjectString(values.compat_json_text);
-    if (!extraRes.ok || !compatRes.ok) {
-      toast.error('高级 JSON 字段格式有误，请修正后保存');
+    if (!extraRes.ok) {
+      toast.error(extraRes.error);
+      return;
+    }
+    if (!compatRes.ok) {
+      toast.error(compatRes.error);
       return;
     }
 
@@ -591,41 +1075,295 @@ function ProviderEditorCard({
         </button>
 
         {showAdvanced && (
-          <div className="grid grid-cols-1 gap-3 border-t border-[var(--border-subtle)] p-3.5 sm:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                自定义请求头（extra_headers JSON）
-              </label>
-              <textarea
-                rows={4}
-                spellCheck={false}
-                placeholder='{"HTTP-Referer": "https://example.com"}'
-                {...register('extra_headers_text')}
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-              />
-              {errors.extra_headers_text && (
-                <p className="mt-1 text-xs text-[var(--danger)]">
-                  {errors.extra_headers_text.message}
-                </p>
+          <div className="space-y-4 border-t border-[var(--border-subtle)] p-3.5">
+            {/* 1. 按所选 api_type 展示 compat_json 可视化开关矩阵 */}
+            <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                    兼容开关可视化矩阵（{API_TYPE_META[watchedApiType]?.label ?? watchedApiType}）
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                    修改下方开关将实时写回底部 compat_json；手动编辑 JSON 合法后自动回显，未列出的扩展键会完整保留。
+                  </p>
+                </div>
+                {!parsedCompatResult.ok && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-[var(--danger-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--danger)]">
+                    <AlertTriangle className="h-3 w-3" />
+                    JSON 语法有误，已暂停联动
+                  </span>
+                )}
+              </div>
+
+              {watchedApiType === 'openai-completions' ? (
+                <div className="space-y-3">
+                  <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    核心 6 项开关（未设置时由后端按供应商与地址自动探测）
+                  </div>
+
+                  {/* 核心 3 项布尔三态开关 */}
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {OPENAI_COMPAT_BOOL_FIELDS.filter((f) => f.group === 'core').map(
+                      (field) => (
+                        <div
+                          key={field.key}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                              {field.label}
+                            </div>
+                            <div className="text-[10px] leading-snug text-[var(--text-secondary)]">
+                              {field.description}
+                            </div>
+                          </div>
+                          <TriStateBoolControl
+                            value={readTriStateBool(compatObj, field.key)}
+                            disabled={!parsedCompatResult.ok}
+                            onChange={(next) => handleTriStateChange(field.key, next)}
+                            ariaLabel={field.label}
+                          />
+                        </div>
+                      ),
+                    )}
+                  </div>
+
+                  {/* 核心 3 项下拉/字段配置：max_tokens_field、tool_call_id_format、reasoning_content_field */}
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    {OPENAI_COMPAT_SELECT_FIELDS.filter((f) => f.group === 'core').map(
+                      (field) => {
+                        const rawVal =
+                          typeof compatObj[field.key] === 'string'
+                            ? (compatObj[field.key] as string)
+                            : '';
+                        const hasUnknownVal =
+                          rawVal !== '' &&
+                          !field.options.some((opt) => opt.value === rawVal);
+                        return (
+                          <div
+                            key={field.key}
+                            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5"
+                          >
+                            <label className="mb-1 block font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                              {field.label}
+                            </label>
+                            <select
+                              value={rawVal}
+                              disabled={!parsedCompatResult.ok}
+                              onChange={(e) =>
+                                updateCompatField(field.key, e.target.value)
+                              }
+                              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+                            >
+                              {field.options.map((opt) => (
+                                <option key={opt.value || '__unset'} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                              {hasUnknownVal && (
+                                <option value={rawVal}>{rawVal}（自定义值）</option>
+                              )}
+                            </select>
+                            <p className="mt-1 text-[10px] text-[var(--text-secondary)]">
+                              {field.description}
+                            </p>
+                          </div>
+                        );
+                      },
+                    )}
+
+                    {/* reasoning_content_field 支持常用预设与自定义输入 */}
+                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+                      <label className="mb-1 block font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                        reasoning_content_field
+                      </label>
+                      <select
+                        value={
+                          isCustomReasoningField ? '__custom__' : currentReasoningField
+                        }
+                        disabled={!parsedCompatResult.ok}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === '__custom__') {
+                            updateCompatField(
+                              'reasoning_content_field',
+                              currentReasoningField || 'reasoning_content',
+                            );
+                          } else {
+                            updateCompatField('reasoning_content_field', val);
+                          }
+                        }}
+                        className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+                      >
+                        {REASONING_CONTENT_FIELD_PRESETS.map((opt) => (
+                          <option key={opt.value || '__unset'} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                        {isCustomReasoningField && (
+                          <option value="__custom__">
+                            自定义（{currentReasoningField}）
+                          </option>
+                        )}
+                      </select>
+                      <input
+                        type="text"
+                        value={currentReasoningField}
+                        disabled={!parsedCompatResult.ok}
+                        onChange={(e) =>
+                          updateCompatField(
+                            'reasoning_content_field',
+                            e.target.value.trim(),
+                          )
+                        }
+                        placeholder="留空自动识别，或输入自定义字段名"
+                        className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+                      />
+                    </div>
+                  </div>
+
+                  {/* 扩展兼容开关：thinking_format、supports_store、requires_tool_result_name */}
+                  <div className="pt-1 text-[11px] font-medium text-[var(--text-secondary)]">
+                    常用扩展开关
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {OPENAI_COMPAT_BOOL_FIELDS.filter((f) => f.group === 'ext').map(
+                      (field) => (
+                        <div
+                          key={field.key}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                              {field.label}
+                            </div>
+                            <div className="text-[10px] leading-snug text-[var(--text-secondary)]">
+                              {field.description}
+                            </div>
+                          </div>
+                          <TriStateBoolControl
+                            value={readTriStateBool(compatObj, field.key)}
+                            disabled={!parsedCompatResult.ok}
+                            onChange={(next) => handleTriStateChange(field.key, next)}
+                            ariaLabel={field.label}
+                          />
+                        </div>
+                      ),
+                    )}
+                    {OPENAI_COMPAT_SELECT_FIELDS.filter((f) => f.group === 'ext').map(
+                      (field) => {
+                        const rawVal =
+                          typeof compatObj[field.key] === 'string'
+                            ? (compatObj[field.key] as string)
+                            : '';
+                        const hasUnknownVal =
+                          rawVal !== '' &&
+                          !field.options.some((opt) => opt.value === rawVal);
+                        return (
+                          <div
+                            key={field.key}
+                            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 sm:col-span-2"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                                {field.label}
+                              </label>
+                              <span className="text-[10px] text-[var(--text-secondary)]">
+                                {field.description}
+                              </span>
+                            </div>
+                            <select
+                              value={rawVal}
+                              disabled={!parsedCompatResult.ok}
+                              onChange={(e) =>
+                                updateCompatField(field.key, e.target.value)
+                              }
+                              className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+                            >
+                              {field.options.map((opt) => (
+                                <option key={opt.value || '__unset'} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                              {hasUnknownVal && (
+                                <option value={rawVal}>{rawVal}（自定义值）</option>
+                              )}
+                            </select>
+                          </div>
+                        );
+                      },
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {(watchedApiType === 'openai-responses'
+                    ? OPENAI_RESPONSES_COMPAT_BOOL_FIELDS
+                    : watchedApiType === 'anthropic-messages'
+                      ? ANTHROPIC_COMPAT_BOOL_FIELDS
+                      : GOOGLE_COMPAT_BOOL_FIELDS
+                  ).map((field) => (
+                    <div
+                      key={field.key}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                          {field.label}
+                        </div>
+                        <div className="text-[10px] leading-snug text-[var(--text-secondary)]">
+                          {field.description}
+                        </div>
+                      </div>
+                      <TriStateBoolControl
+                        value={readTriStateBool(compatObj, field.key)}
+                        disabled={!parsedCompatResult.ok}
+                        onChange={(next) => handleTriStateChange(field.key, next)}
+                        ariaLabel={field.label}
+                      />
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                兼容开关配置（compat_json JSON）
-              </label>
-              <textarea
-                rows={4}
-                spellCheck={false}
-                placeholder='{"supports_developer_role": false}'
-                {...register('compat_json_text')}
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-              />
-              {errors.compat_json_text && (
-                <p className="mt-1 text-xs text-[var(--danger)]">
-                  {errors.compat_json_text.message}
-                </p>
-              )}
+            {/* 2. 高级 JSON 双向同步编辑区（extra_headers 与 compat_json） */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                  自定义请求头（extra_headers JSON，值须为字符串或 null）
+                </label>
+                <textarea
+                  rows={5}
+                  spellCheck={false}
+                  placeholder='{"HTTP-Referer": "https://example.com"}'
+                  {...register('extra_headers_text')}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                />
+                {errors.extra_headers_text && (
+                  <p className="mt-1 text-xs text-[var(--danger)]">
+                    {errors.extra_headers_text.message}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                  高级 JSON（compat_json，与上方矩阵双向同步）
+                </label>
+                <textarea
+                  rows={5}
+                  spellCheck={false}
+                  placeholder='{"supports_developer_role": false}'
+                  {...register('compat_json_text')}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                />
+                {errors.compat_json_text && (
+                  <p className="mt-1 text-xs text-[var(--danger)]">
+                    {errors.compat_json_text.message}
+                  </p>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -661,10 +1399,35 @@ function ProviderEditorCard({
 // 模型表单（React Hook Form + Zod）
 // =============================================================================
 
+// 禁止控制字符（0x00-0x1F 与 0x7F）以及空白字符
+// eslint-disable-next-line no-control-regex
+const MODEL_ID_FORBIDDEN_CHAR_RE = /[\s\u0000-\u001f\u007f]/;
+
 const modelFormSchema = z.object({
   provider_id: z.string().trim().min(1, '请选择所属供应商'),
   model_name: z.string().trim().min(1, '请输入上游模型名称'),
-  id: z.string().trim().optional(),
+  id: z
+    .string()
+    .optional()
+    .superRefine((raw, ctx) => {
+      if (!raw || raw.trim() === '') {
+        return;
+      }
+      const trimmed = raw.trim();
+      if (MODEL_ID_FORBIDDEN_CHAR_RE.test(trimmed)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: '自定义模型 ID 不能包含空白字符或控制字符',
+        });
+        return;
+      }
+      if (/\/probe-json$/i.test(trimmed)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: '自定义模型 ID 禁止以 /probe-json 结尾（与探测接口路径冲突）',
+        });
+      }
+    }),
   context_window: z
     .number({ invalid_type_error: '请输入有效的正整数' })
     .int('上下文窗口必须为整数')
@@ -944,6 +1707,9 @@ function ModelEditorCard({
               {...register('id')}
               className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
+            {errors.id && (
+              <p className="mt-1 text-xs text-[var(--danger)]">{errors.id.message}</p>
+            )}
           </div>
         )}
 
@@ -1546,7 +2312,19 @@ function ProvidersAndModelsTab() {
 
   const [deletingProvider, setDeletingProvider] =
     useState<ProviderSafeRecord | null>(null);
+  const [providerDeleteConflict, setProviderDeleteConflict] =
+    useState<DeleteConflictDetail | null>(null);
   const [deletingModel, setDeletingModel] = useState<ModelRecord | null>(null);
+  const [modelDeleteConflict, setModelDeleteConflict] =
+    useState<DeleteConflictDetail | null>(null);
+
+  // 顶部内嵌表单容器引用，供点击列表中的「编辑」或「手动添加」后自动滚动至可见区域
+  const topEditorRef = useRef<HTMLDivElement | null>(null);
+  const scrollToTopEditor = () => {
+    window.requestAnimationFrame(() => {
+      topEditorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
 
   // 各供应商上游拉取模型面板状态
   const [openFetchProviderId, setOpenFetchProviderId] = useState<string | null>(
@@ -1598,14 +2376,30 @@ function ProvidersAndModelsTab() {
     void queryClient.invalidateQueries({ queryKey: queryKeys.models() });
   };
 
+  const refreshCatalogAndSlots = () => {
+    refreshCatalog();
+    void queryClient.invalidateQueries({ queryKey: ['model-slots'] });
+  };
+
   const deleteProviderMutation = useMutation({
-    mutationFn: (providerId: string) => deleteProvider(providerId),
-    onSuccess: () => {
-      toast.success(`已删除供应商「${deletingProvider?.display_name ?? ''}」`);
+    mutationFn: ({ providerId, force }: { providerId: string; force?: boolean }) =>
+      deleteProvider(providerId, Boolean(force)),
+    onSuccess: (_res, variables) => {
+      toast.success(
+        variables.force
+          ? `已强制解除槽位绑定并删除供应商「${deletingProvider?.display_name ?? ''}」`
+          : `已删除供应商「${deletingProvider?.display_name ?? ''}」`,
+      );
       setDeletingProvider(null);
-      refreshCatalog();
+      setProviderDeleteConflict(null);
+      refreshCatalogAndSlots();
     },
     onError: (err) => {
+      const conflict = extractDeleteConflict(err);
+      if (conflict) {
+        setProviderDeleteConflict(conflict);
+        return;
+      }
       toast.error(err instanceof Error ? err.message : '删除供应商失败');
     },
   });
@@ -1716,13 +2510,24 @@ function ProvidersAndModelsTab() {
   });
 
   const deleteModelMutation = useMutation({
-    mutationFn: (modelId: string) => deleteModel(modelId),
-    onSuccess: () => {
-      toast.success(`已移除模型「${deletingModel?.model_name ?? ''}」`);
+    mutationFn: ({ modelId, force }: { modelId: string; force?: boolean }) =>
+      deleteModel(modelId, Boolean(force)),
+    onSuccess: (_res, variables) => {
+      toast.success(
+        variables.force
+          ? `已强制解除槽位绑定并移除模型「${deletingModel?.model_name ?? ''}」`
+          : `已移除模型「${deletingModel?.model_name ?? ''}」`,
+      );
       setDeletingModel(null);
-      refreshCatalog();
+      setModelDeleteConflict(null);
+      refreshCatalogAndSlots();
     },
     onError: (err) => {
+      const conflict = extractDeleteConflict(err);
+      if (conflict) {
+        setModelDeleteConflict(conflict);
+        return;
+      }
       toast.error(err instanceof Error ? err.message : '删除模型失败');
     },
   });
@@ -1826,33 +2631,36 @@ function ProvidersAndModelsTab() {
         </div>
       )}
 
-      {/* 内嵌供应商表单 */}
-      {providerFormState.open && (
-        <ProviderEditorCard
-          key={providerFormState.editing?.id ?? 'new-provider'}
-          editingProvider={providerFormState.editing}
-          onClose={() => setProviderFormState({ open: false })}
-          onSuccess={() => {
-            setProviderFormState({ open: false });
-            refreshCatalog();
-          }}
-        />
-      )}
+      {/* 顶部内嵌表单锚点：点击列表「编辑」或「手动添加」后自动滚动至此 */}
+      <div ref={topEditorRef} className="scroll-mt-4 space-y-4">
+        {/* 内嵌供应商表单 */}
+        {providerFormState.open && (
+          <ProviderEditorCard
+            key={providerFormState.editing?.id ?? 'new-provider'}
+            editingProvider={providerFormState.editing}
+            onClose={() => setProviderFormState({ open: false })}
+            onSuccess={() => {
+              setProviderFormState({ open: false });
+              refreshCatalog();
+            }}
+          />
+        )}
 
-      {/* 内嵌模型表单 */}
-      {modelFormState.open && (
-        <ModelEditorCard
-          key={modelFormState.editing?.id ?? `new-model-${modelFormState.providerId ?? ''}`}
-          providers={providers}
-          initialProviderId={modelFormState.providerId}
-          editingModel={modelFormState.editing}
-          onClose={() => setModelFormState({ open: false })}
-          onSuccess={() => {
-            setModelFormState({ open: false });
-            refreshCatalog();
-          }}
-        />
-      )}
+        {/* 内嵌模型表单 */}
+        {modelFormState.open && (
+          <ModelEditorCard
+            key={modelFormState.editing?.id ?? `new-model-${modelFormState.providerId ?? ''}`}
+            providers={providers}
+            initialProviderId={modelFormState.providerId}
+            editingModel={modelFormState.editing}
+            onClose={() => setModelFormState({ open: false })}
+            onSuccess={() => {
+              setModelFormState({ open: false });
+              refreshCatalog();
+            }}
+          />
+        )}
+      </div>
 
       {/* 供应商与模型卡片列表 */}
       {isLoading ? (
@@ -1987,6 +2795,7 @@ function ProvidersAndModelsTab() {
                           editing: null,
                           providerId: provider.id,
                         });
+                        scrollToTopEditor();
                       }}
                       className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                     >
@@ -1998,6 +2807,7 @@ function ProvidersAndModelsTab() {
                       onClick={() => {
                         setModelFormState({ open: false });
                         setProviderFormState({ open: true, editing: provider });
+                        scrollToTopEditor();
                       }}
                       aria-label={`编辑供应商 ${provider.display_name}`}
                       className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -2006,7 +2816,10 @@ function ProvidersAndModelsTab() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setDeletingProvider(provider)}
+                      onClick={() => {
+                        setProviderDeleteConflict(null);
+                        setDeletingProvider(provider);
+                      }}
                       aria-label={`删除供应商 ${provider.display_name}`}
                       className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
                     >
@@ -2056,6 +2869,7 @@ function ProvidersAndModelsTab() {
                               editing: null,
                               providerId: provider.id,
                             });
+                            scrollToTopEditor();
                           }}
                           className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                         >
@@ -2145,6 +2959,7 @@ function ProvidersAndModelsTab() {
                               onClick={() => {
                                 setProviderFormState({ open: false });
                                 setModelFormState({ open: true, editing: model });
+                                scrollToTopEditor();
                               }}
                               aria-label={`编辑模型 ${model.model_name}`}
                               className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -2153,7 +2968,10 @@ function ProvidersAndModelsTab() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => setDeletingModel(model)}
+                              onClick={() => {
+                                setModelDeleteConflict(null);
+                                setDeletingModel(model);
+                              }}
                               aria-label={`删除模型 ${model.model_name}`}
                               className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
                             >
@@ -2172,62 +2990,189 @@ function ProvidersAndModelsTab() {
         </div>
       )}
 
-      {/* 删除供应商二次确认 */}
+      {/* 删除供应商二次确认（兼容 409 Conflict 冲突槽位展示与 force=true 强制解绑删除） */}
       <ConfirmDialog
         open={Boolean(deletingProvider)}
         onOpenChange={(open) => {
           if (!open) {
             setDeletingProvider(null);
+            setProviderDeleteConflict(null);
           }
         }}
         variant="danger"
-        title="确认删除供应商"
+        title={
+          providerDeleteConflict
+            ? '供应商正被槽位引用，确认强制删除？'
+            : '确认删除供应商'
+        }
         description={
           deletingProvider
-            ? `确定要删除供应商「${deletingProvider.display_name}」（${deletingProvider.id}）吗？此操作不可撤销，依赖该供应商的模型槽位将无法正常调度。`
+            ? providerDeleteConflict
+              ? providerDeleteConflict.message
+              : `确定要删除供应商「${deletingProvider.display_name}」（${deletingProvider.id}）吗？此操作将级联删除其下所有模型且不可撤销。`
             : undefined
         }
-        confirmText="确认删除"
+        confirmText={
+          providerDeleteConflict
+            ? '强制解除槽位绑定并删除'
+            : '确认删除'
+        }
         loading={deleteProviderMutation.isPending}
         onConfirm={() => {
           if (deletingProvider) {
-            deleteProviderMutation.mutate(deletingProvider.id);
+            deleteProviderMutation.mutate({
+              providerId: deletingProvider.id,
+              force: Boolean(providerDeleteConflict),
+            });
           }
         }}
-      />
+      >
+        {providerDeleteConflict && (
+          <div className="space-y-2.5 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/45 p-3 text-xs">
+            <div className="font-medium text-[var(--danger)]">
+              以下模型槽位正在引用该供应商下的模型（点击强制删除将自动解除这些槽位绑定）：
+            </div>
+            {providerDeleteConflict.slots.length > 0 ? (
+              <ul className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
+                {providerDeleteConflict.slots.map((slot, idx) => (
+                  <li
+                    key={`${slot.scope_id}-${slot.slot_name}-${slot.model_id ?? idx}`}
+                    className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px]"
+                  >
+                    <span className="font-medium text-[var(--text-primary)]">
+                      {formatConflictScopeLabel(slot.scope_id)} ·{' '}
+                      {formatConflictSlotLabel(slot.slot_name)}
+                    </span>
+                    {slot.model_id && (
+                      <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+                        {slot.model_id}
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                存在活跃槽位引用，强制删除将一并清理相关槽位记录，随后请前往槽位配置重新指派模型。
+              </p>
+            )}
+          </div>
+        )}
+      </ConfirmDialog>
 
-      {/* 删除模型二次确认 */}
+      {/* 删除模型二次确认（兼容 409 Conflict 冲突槽位展示与 force=true 强制解绑删除） */}
       <ConfirmDialog
         open={Boolean(deletingModel)}
         onOpenChange={(open) => {
           if (!open) {
             setDeletingModel(null);
+            setModelDeleteConflict(null);
           }
         }}
         variant="danger"
-        title="确认删除模型"
+        title={
+          modelDeleteConflict
+            ? '模型正被槽位引用，确认强制删除？'
+            : '确认删除模型'
+        }
         description={
           deletingModel
-            ? `确定要移除已注册模型「${deletingModel.id}」吗？若全局或单卡槽位正在使用此模型，请随后重新分配槽位。`
+            ? modelDeleteConflict
+              ? modelDeleteConflict.message
+              : `确定要移除已注册模型「${deletingModel.id}」吗？若模型正在被槽位引用，系统将提示冲突槽位清单。`
             : undefined
         }
-        confirmText="确认删除"
+        confirmText={
+          modelDeleteConflict
+            ? '强制解除槽位绑定并删除'
+            : '确认删除'
+        }
         loading={deleteModelMutation.isPending}
         onConfirm={() => {
           if (deletingModel) {
-            deleteModelMutation.mutate(deletingModel.id);
+            deleteModelMutation.mutate({
+              modelId: deletingModel.id,
+              force: Boolean(modelDeleteConflict),
+            });
           }
         }}
-      />
+      >
+        {modelDeleteConflict && (
+          <div className="space-y-2.5 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/45 p-3 text-xs">
+            <div className="font-medium text-[var(--danger)]">
+              以下模型槽位正在引用此模型（点击强制删除将自动解除这些槽位绑定）：
+            </div>
+            {modelDeleteConflict.slots.length > 0 ? (
+              <ul className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
+                {modelDeleteConflict.slots.map((slot, idx) => (
+                  <li
+                    key={`${slot.scope_id}-${slot.slot_name}-${slot.model_id ?? idx}`}
+                    className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px]"
+                  >
+                    <span className="font-medium text-[var(--text-primary)]">
+                      {formatConflictScopeLabel(slot.scope_id)} ·{' '}
+                      {formatConflictSlotLabel(slot.slot_name)}
+                    </span>
+                    {slot.model_id && (
+                      <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+                        {slot.model_id}
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                存在活跃槽位引用，强制删除将一并清理相关槽位记录，随后请重新分配模型。
+              </p>
+            )}
+          </div>
+        )}
+      </ConfirmDialog>
     </div>
   );
 }
 
 // =============================================================================
-// Tab 3：全局默认运行策略
+// Tab 3：全局默认运行策略（React Hook Form + Zod）
 // =============================================================================
 
-function RuntimeSettingsTab() {
+const runtimeSettingsFormSchema = z.object({
+  default_dream_cron: z
+    .string()
+    .trim()
+    .min(1, '请输入 5 段标准 Cron 表达式（例如 0 2 * * *）')
+    .refine(
+      (val) => isStrictFivePartCron(val),
+      '请输入合法的 5 段标准 Cron 表达式（分 时 日 月 周，例如 0 2 * * * 或 30 3 * * 1,4）',
+    ),
+  compact_ratio_percent: z
+    .string()
+    .trim()
+    .min(1, '请输入上下文压缩比例（范围 0 < 比例 <= 100，建议 10–100%）')
+    .refine((val) => /^\d+(\.\d+)?$/.test(val), '请输入有效的正数百分比（例如 90 或 85.5）')
+    .refine((val) => {
+      const n = Number(val);
+      return Number.isFinite(n) && n > 0 && n <= 100;
+    }, '压缩比例必须大于 0 且不超过 100%（建议设置在 10%–100% 之间）'),
+});
+
+type RuntimeSettingsFormValues = z.infer<typeof runtimeSettingsFormSchema>;
+
+function ratioToPercentString(ratio: number | undefined | null): string {
+  const safe =
+    typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0 && ratio <= 1
+      ? ratio
+      : 0.9;
+  const pct = Number((safe * 100).toFixed(2));
+  return String(pct);
+}
+
+function RuntimeSettingsTab({
+  onDirtyChange,
+}: {
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
   const queryClient = useQueryClient();
 
   const { data: runtimeSettings, isLoading } = useQuery({
@@ -2236,49 +3181,86 @@ function RuntimeSettingsTab() {
     staleTime: 15_000,
   });
 
-  const [dreamCron, setDreamCron] = useState('0 2 * * *');
   const [dreamTime, setDreamTime] = useState('02:00');
   const [showRawCron, setShowRawCron] = useState(false);
-  const [compactRatioPercent, setCompactRatioPercent] = useState(90);
 
+  const {
+    register,
+    handleSubmit,
+    reset,
+    setValue,
+    watch,
+    formState: { errors, isDirty, isSubmitting },
+  } = useForm<RuntimeSettingsFormValues>({
+    resolver: zodResolver(runtimeSettingsFormSchema),
+    mode: 'onBlur',
+    reValidateMode: 'onChange',
+    defaultValues: {
+      default_dream_cron: '0 2 * * *',
+      compact_ratio_percent: '90',
+    },
+  });
+
+  // 向父弹窗同步未保存草稿状态，并在卸载时重置
   useEffect(() => {
-    if (!runtimeSettings) {
+    onDirtyChange?.(isDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [isDirty, onDirtyChange]);
+
+  // 仅在表单未处于脏草稿态时用服务端最新数据同步表单，防止后台 refetch 冲掉用户草稿
+  useEffect(() => {
+    if (!runtimeSettings || isDirty) {
       return;
     }
     const cron = runtimeSettings.default_dream_cron || '0 2 * * *';
-    setDreamCron(cron);
+    const pctStr = ratioToPercentString(runtimeSettings.default_compact_ratio);
+    reset({
+      default_dream_cron: cron,
+      compact_ratio_percent: pctStr,
+    });
     setDreamTime(cronToTime(cron, '02:00'));
     if (!isStandardDailyCron(cron)) {
       setShowRawCron(true);
     }
-    const pct = Math.round(
-      Math.min(1, Math.max(0.5, runtimeSettings.default_compact_ratio || 0.9)) *
-        100,
-    );
-    setCompactRatioPercent(pct);
-  }, [runtimeSettings]);
+  }, [runtimeSettings, isDirty, reset]);
 
-  const isDailyCron = isStandardDailyCron(dreamCron);
-  const isCronFormatValid = isBasicFivePartCron(dreamCron);
+  const watchedCron = watch('default_dream_cron');
+  const watchedPercentText = watch('compact_ratio_percent');
 
-  const isDirty = useMemo(() => {
-    if (!runtimeSettings) {
-      return false;
-    }
-    const currentRatio = Number((compactRatioPercent / 100).toFixed(2));
-    return (
-      dreamCron.trim() !== runtimeSettings.default_dream_cron.trim() ||
-      Math.abs(currentRatio - runtimeSettings.default_compact_ratio) > 0.004
-    );
-  }, [runtimeSettings, dreamCron, compactRatioPercent]);
+  const isDailyCron = isStandardDailyCron(watchedCron);
+  const parsedPercentNum = Number(watchedPercentText.trim());
+  const isPercentFinitePositive =
+    watchedPercentText.trim() !== '' &&
+    Number.isFinite(parsedPercentNum) &&
+    parsedPercentNum > 0 &&
+    parsedPercentNum <= 100;
+  const sliderValue = isPercentFinitePositive
+    ? Math.min(100, Math.max(10, Math.round(parsedPercentNum)))
+    : 90;
+  const previewRatioText = isPercentFinitePositive
+    ? (parsedPercentNum / 100).toFixed(4).replace(/\.?0+$/, '')
+    : '--';
+  const showLowRatioHint =
+    isPercentFinitePositive && parsedPercentNum < 10;
 
   const saveMutation = useMutation({
-    mutationFn: () =>
-      patchRuntimeSettings({
-        default_dream_cron: dreamCron.trim(),
-        default_compact_ratio: Number((compactRatioPercent / 100).toFixed(2)),
-      }),
+    mutationFn: (values: RuntimeSettingsFormValues) => {
+      const ratio = Number((Number(values.compact_ratio_percent.trim()) / 100).toFixed(4));
+      return patchRuntimeSettings({
+        default_dream_cron: values.default_dream_cron.trim(),
+        default_compact_ratio: ratio,
+      });
+    },
     onSuccess: (updated) => {
+      const nextCron = updated.default_dream_cron || '0 2 * * *';
+      const nextPctStr = ratioToPercentString(updated.default_compact_ratio);
+      reset({
+        default_dream_cron: nextCron,
+        compact_ratio_percent: nextPctStr,
+      });
+      setDreamTime(cronToTime(nextCron, '02:00'));
       queryClient.setQueryData(queryKeys.runtimeSettings, updated);
       void queryClient.invalidateQueries({ queryKey: queryKeys.runtimeSettings });
       void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
@@ -2288,6 +3270,10 @@ function RuntimeSettingsTab() {
       toast.error(err instanceof Error ? err.message : '保存全局运行策略失败');
     },
   });
+
+  const onSubmit = async (values: RuntimeSettingsFormValues) => {
+    await saveMutation.mutateAsync(values);
+  };
 
   if (isLoading) {
     return (
@@ -2299,14 +3285,21 @@ function RuntimeSettingsTab() {
   }
 
   return (
-    <div className="space-y-5">
-      <div>
-        <h3 className="text-base font-semibold text-[var(--text-primary)]">
-          全局默认运行策略
-        </h3>
-        <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-          作为全部角色卡的默认策略基准；可在单卡设置中对具体角色按需覆写。
-        </p>
+    <form onSubmit={handleSubmit(onSubmit)} className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-base font-semibold text-[var(--text-primary)]">
+            全局默认运行策略
+          </h3>
+          <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+            作为全部角色卡的默认策略基准；可在单卡设置中对具体角色按需覆写。
+          </p>
+        </div>
+        {isDirty && (
+          <span className="rounded-full bg-[var(--warning-bg)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--warning)]">
+            有未保存修改
+          </span>
+        )}
       </div>
 
       {/* 1. 全局默认每日做梦时间 */}
@@ -2339,7 +3332,11 @@ function RuntimeSettingsTab() {
                     const nextTime = e.target.value;
                     setDreamTime(nextTime);
                     if (nextTime) {
-                      setDreamCron(timeToCron(nextTime, dreamCron));
+                      setValue(
+                        'default_dream_cron',
+                        timeToCron(nextTime, watchedCron),
+                        { shouldDirty: true, shouldValidate: true },
+                      );
                     }
                   }}
                   className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/20"
@@ -2352,7 +3349,7 @@ function RuntimeSettingsTab() {
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 font-mono text-xs text-[var(--text-primary)]">
-                    {dreamCron}
+                    {watchedCron}
                   </span>
                   <span className="text-xs text-[var(--text-secondary)]">
                     {isDailyCron
@@ -2388,20 +3385,20 @@ function RuntimeSettingsTab() {
                   <input
                     id="global-dream-raw-cron"
                     type="text"
-                    value={dreamCron}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setDreamCron(val);
-                      if (isStandardDailyCron(val)) {
-                        setDreamTime(cronToTime(val, dreamTime));
-                      }
-                    }}
                     placeholder="0 2 * * *"
+                    {...register('default_dream_cron', {
+                      onChange: (e) => {
+                        const val = String(e.target.value ?? '');
+                        if (isStandardDailyCron(val)) {
+                          setDreamTime(cronToTime(val, dreamTime));
+                        }
+                      },
+                    })}
                     className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                   />
-                  {!isCronFormatValid ? (
+                  {errors.default_dream_cron ? (
                     <p className="mt-1 text-xs text-[var(--danger)]">
-                      请输入由空格分隔的 5 段标准 Cron 表达式（例如 0 2 * * *）
+                      {errors.default_dream_cron.message}
                     </p>
                   ) : (
                     <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
@@ -2410,6 +3407,11 @@ function RuntimeSettingsTab() {
                     </p>
                   )}
                 </div>
+              )}
+              {!showRawCron && errors.default_dream_cron && (
+                <p className="mt-1.5 text-xs text-[var(--danger)]">
+                  {errors.default_dream_cron.message}
+                </p>
               )}
             </div>
           </div>
@@ -2429,49 +3431,57 @@ function RuntimeSettingsTab() {
                   全局默认上下文压缩比例
                 </div>
                 <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                  当对话上下文估算 Token 超过模型窗口的该比例时自动触发前情摘要压缩（默认 90%）。
+                  当对话上下文估算 Token 超过模型窗口的该比例时自动触发前情摘要压缩（后端允许范围 (0, 100]%，建议 10%–100%，默认 90%）。
                 </p>
               </div>
               <div className="flex items-center gap-1.5">
                 <input
-                  type="number"
-                  min={50}
-                  max={100}
-                  step={1}
-                  value={compactRatioPercent}
-                  onChange={(e) => {
-                    const parsed = Number.parseInt(e.target.value, 10);
-                    if (!Number.isNaN(parsed)) {
-                      setCompactRatioPercent(Math.min(100, Math.max(50, parsed)));
-                    }
-                  }}
+                  type="text"
+                  inputMode="decimal"
+                  {...register('compact_ratio_percent')}
                   aria-label="全局默认上下文压缩百分比"
-                  className="w-16 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-right font-mono text-sm font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                  placeholder="90"
+                  className="w-20 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-right font-mono text-sm font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                 />
                 <span className="text-xs font-medium text-[var(--text-secondary)]">
-                  %（{(compactRatioPercent / 100).toFixed(2)}）
+                  %（{previewRatioText}）
                 </span>
               </div>
             </div>
 
+            {errors.compact_ratio_percent && (
+              <p className="mt-2 text-xs text-[var(--danger)]">
+                {errors.compact_ratio_percent.message}
+              </p>
+            )}
+            {!errors.compact_ratio_percent && showLowRatioHint && (
+              <p className="mt-2 text-xs text-[var(--warning)]">
+                提示：当前比例低于建议区间（10%–100%），可能导致对话非常频繁地触发上下文压缩。
+              </p>
+            )}
+
             <div className="mt-4">
               <input
                 type="range"
-                min={50}
+                min={10}
                 max={100}
                 step={1}
-                value={compactRatioPercent}
-                onChange={(e) =>
-                  setCompactRatioPercent(Number.parseInt(e.target.value, 10))
-                }
+                value={sliderValue}
+                onChange={(e) => {
+                  setValue('compact_ratio_percent', e.target.value, {
+                    shouldDirty: true,
+                    shouldValidate: true,
+                  });
+                }}
                 aria-label="调整全局默认上下文压缩比例"
                 className="h-1.5 w-full cursor-pointer accent-[var(--accent)]"
               />
               <div className="mt-1 flex justify-between text-[11px] text-[var(--text-secondary)]">
-                <span>50%（激进省 Token）</span>
+                <span>10%（建议下限）</span>
+                <span>50%（省 Token）</span>
                 <span>75%（平衡）</span>
                 <span>90%（推荐默认）</span>
-                <span>100%（极限窗口）</span>
+                <span>100%（极限）</span>
               </div>
             </div>
           </div>
@@ -2479,13 +3489,31 @@ function RuntimeSettingsTab() {
       </div>
 
       <div className="flex items-center justify-end gap-2">
+        {isDirty && runtimeSettings && (
+          <button
+            type="button"
+            disabled={isSubmitting || saveMutation.isPending}
+            onClick={() => {
+              const cron = runtimeSettings.default_dream_cron || '0 2 * * *';
+              reset({
+                default_dream_cron: cron,
+                compact_ratio_percent: ratioToPercentString(
+                  runtimeSettings.default_compact_ratio,
+                ),
+              });
+              setDreamTime(cronToTime(cron, '02:00'));
+            }}
+            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          >
+            撤销更改
+          </button>
+        )}
         <button
-          type="button"
-          disabled={!isDirty || !isCronFormatValid || saveMutation.isPending}
-          onClick={() => saveMutation.mutate()}
+          type="submit"
+          disabled={!isDirty || isSubmitting || saveMutation.isPending}
           className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white transition-opacity hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#131314]"
         >
-          {saveMutation.isPending ? (
+          {isSubmitting || saveMutation.isPending ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
           ) : (
             <Save className="h-3.5 w-3.5" />
@@ -2493,7 +3521,7 @@ function RuntimeSettingsTab() {
           保存运行策略
         </button>
       </div>
-    </div>
+    </form>
   );
 }
 
@@ -2575,6 +3603,7 @@ function AppearanceAndConnectionTab() {
   const wsStatus = useStreamStore((s) => s.wsStatus);
 
   const token = useAuthStore((s) => s.token);
+  const authMode = useAuthStore((s) => s.authMode);
   const setToken = useAuthStore((s) => s.setToken);
   const clearToken = useAuthStore((s) => s.clearToken);
 
@@ -2583,19 +3612,22 @@ function AppearanceAndConnectionTab() {
   const [verifying, setVerifying] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
+  const isOpenAuthMode = authMode === 'open';
   const originUrl =
     typeof window !== 'undefined' ? window.location.origin : '-';
   const wsMeta = WS_STATUS_META[wsStatus];
 
   const maskedToken = useMemo(() => {
     if (!token) {
-      return '未设置（本地免鉴权或等待配置）';
+      return isOpenAuthMode
+        ? '未设置（当前服务未启用鉴权）'
+        : '未设置（等待配置或自动探测中）';
     }
     if (token.length <= 8) {
       return `${token.slice(0, 2)}••••`;
     }
     return `${token.slice(0, 4)}••••••${token.slice(-4)}`;
-  }, [token]);
+  }, [token, isOpenAuthMode]);
 
   const handleSaveToken = async () => {
     const cleaned = tokenInput.trim();
@@ -2623,8 +3655,17 @@ function AppearanceAndConnectionTab() {
 
   const handleConfirmClearToken = () => {
     setConfirmClearOpen(false);
-    closeGlobalSettings();
+    if (isOpenAuthMode) {
+      // 免鉴权模式下仅清空本地缓存 Token，不关闭设置弹窗且不触发 AuthGate
+      clearToken({ requireAuth: false });
+      toast.info('已清除本地保存的 Token（当前服务未启用鉴权，无需重新验证）');
+      return;
+    }
+    // 未知或令牌鉴权模式下交由 useAuthStore 自动探测（仅在后端返回 401 时切入 AuthGate）
     clearToken();
+    if (authMode === 'token') {
+      closeGlobalSettings();
+    }
     toast.info('已清除本地访问令牌');
   };
 
@@ -2743,17 +3784,33 @@ function AppearanceAndConnectionTab() {
       {/* 本地访问令牌管理 */}
       <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <ShieldCheck className="h-4.5 w-4.5 text-[var(--accent)]" />
             <div className="text-sm font-semibold text-[var(--text-primary)]">
               本地访问令牌（Bearer Token）
             </div>
+            {isOpenAuthMode ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--success-bg)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--success)]">
+                当前服务未启用鉴权
+              </span>
+            ) : authMode === 'token' ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+                服务端已启用 Token 鉴权
+              </span>
+            ) : null}
           </div>
           <span className="font-mono text-xs text-[var(--text-secondary)]">
             {maskedToken}
           </span>
         </div>
-        <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
+
+        {isOpenAuthMode && (
+          <div className="mt-2.5 rounded-xl border border-[color-mix(in_srgb,var(--success)_35%,var(--border-subtle))] bg-[var(--success-bg)]/45 px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)]">
+            当前服务未启用鉴权（服务端未设置 <code className="font-mono">RP_AUTH_TOKEN</code>），可直接免令牌访问全部功能；若后续后端开启鉴权，可在此提前配置或更新令牌。
+          </div>
+        )}
+
+        <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
           仅存储于当前浏览器 localStorage。服务端开启 <code className="font-mono">RP_AUTH_TOKEN</code> 鉴权时，用于 REST API 与 WebSocket 身份认证。
         </p>
 
@@ -2769,7 +3826,11 @@ function AppearanceAndConnectionTab() {
                   void handleSaveToken();
                 }
               }}
-              placeholder="输入新的访问 Token 并校验保存"
+              placeholder={
+                isOpenAuthMode
+                  ? '当前服务免鉴权，可选填入 Token 备用'
+                  : '输入新的访问 Token 并校验保存'
+              }
               className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-2 pl-3 pr-10 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/20"
             />
             <button
@@ -2800,14 +3861,19 @@ function AppearanceAndConnectionTab() {
           </button>
         </div>
 
-        <div className="mt-4 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
           <span className="text-xs text-[var(--text-secondary)]">
-            清除后将退出当前浏览器鉴权态并弹出令牌验证门禁。
+            {isOpenAuthMode
+              ? token
+                ? '当前服务未启用鉴权，清除本地 Token 仅清理浏览器缓存，不会退出应用。'
+                : '当前服务未启用鉴权且本地未存储 Token。'
+              : '清除后将重新探测服务端鉴权状态；若服务端已启用鉴权则会弹出令牌验证门禁。'}
           </span>
           <button
             type="button"
+            disabled={isOpenAuthMode && !token}
             onClick={() => setConfirmClearOpen(true)}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/50 px-3 py-1.5 text-xs font-medium text-[var(--danger)] transition-colors hover:bg-[var(--danger-bg)]"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/50 px-3 py-1.5 text-xs font-medium text-[var(--danger)] transition-colors hover:bg-[var(--danger-bg)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <LogOut className="h-3.5 w-3.5" />
             清除本地 Token
@@ -2820,7 +3886,11 @@ function AppearanceAndConnectionTab() {
         onOpenChange={setConfirmClearOpen}
         variant="danger"
         title="确认清除本地访问令牌"
-        description="清除后将断开当前鉴权状态并切换至令牌验证界面。若后端开启了鉴权，需要重新输入 Token 方可访问。"
+        description={
+          isOpenAuthMode
+            ? '当前服务未启用鉴权，清除后仅移除浏览器本地缓存的 Token，不会中断使用或切出应用界面。'
+            : '清除后将移除浏览器本地保存的 Token；若服务端开启了鉴权，将自动切换至令牌验证界面要求重新输入。'
+        }
         confirmText="确认清除"
         onConfirm={handleConfirmClearToken}
       />
@@ -2843,70 +3913,87 @@ export function GlobalSettingsModal() {
   const openGlobalSettings = useUIStore((s) => s.openGlobalSettings);
   const closeGlobalSettings = useUIStore((s) => s.closeGlobalSettings);
 
+  // 跟踪运行策略 Tab 是否有未保存草稿，用于切换 Tab 或关闭弹窗时二次确认
+  const [runtimeDirty, setRuntimeDirty] = useState(false);
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<
+    { type: 'close' } | { type: 'tab'; tab: GlobalSettingsTab } | null
+  >(null);
+
+  useEffect(() => {
+    if (!open) {
+      setRuntimeDirty(false);
+      setPendingLeaveAction(null);
+    }
+  }, [open]);
+
+  const requestClose = () => {
+    if (activeTab === 'runtime' && runtimeDirty) {
+      setPendingLeaveAction({ type: 'close' });
+      return;
+    }
+    closeGlobalSettings();
+  };
+
+  const requestSwitchTab = (nextTab: GlobalSettingsTab) => {
+    if (nextTab === activeTab) {
+      return;
+    }
+    if (activeTab === 'runtime' && runtimeDirty) {
+      setPendingLeaveAction({ type: 'tab', tab: nextTab });
+      return;
+    }
+    openGlobalSettings(nextTab);
+  };
+
+  const handleConfirmDiscardDraft = () => {
+    const action = pendingLeaveAction;
+    setPendingLeaveAction(null);
+    setRuntimeDirty(false);
+    if (!action) {
+      return;
+    }
+    if (action.type === 'close') {
+      closeGlobalSettings();
+    } else {
+      openGlobalSettings(action.tab);
+    }
+  };
+
   return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) {
-          closeGlobalSettings();
-        }
-      }}
-    >
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/45 backdrop-blur-[1px]" />
-        <Dialog.Content
-          aria-describedby={undefined}
-          className="fixed inset-0 z-[61] flex h-[100dvh] w-full flex-col overflow-hidden bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-floating)] focus:outline-none md:inset-auto md:left-1/2 md:top-1/2 md:h-[84vh] md:max-h-[780px] md:w-[92vw] md:max-w-5xl md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-2xl md:border md:border-[var(--border-subtle)]"
-        >
-          {/* 顶部标题栏 */}
-          <div className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-4 sm:px-5">
-            <Dialog.Title className="text-base font-semibold text-[var(--text-primary)]">
-              全局设置
-            </Dialog.Title>
-            <Dialog.Close asChild>
+    <>
+      <Dialog.Root
+        open={open}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            requestClose();
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/45 backdrop-blur-[1px]" />
+          <Dialog.Content
+            aria-describedby={undefined}
+            className="fixed inset-0 z-[61] flex h-[100dvh] w-full flex-col overflow-hidden bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-floating)] focus:outline-none md:inset-auto md:left-1/2 md:top-1/2 md:h-[84vh] md:max-h-[780px] md:w-[92vw] md:max-w-5xl md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-2xl md:border md:border-[var(--border-subtle)]"
+          >
+            {/* 顶部标题栏 */}
+            <div className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-4 sm:px-5">
+              <Dialog.Title className="text-base font-semibold text-[var(--text-primary)]">
+                全局设置
+              </Dialog.Title>
               <button
                 type="button"
+                onClick={requestClose}
                 aria-label="关闭全局设置"
                 className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-4.5 w-4.5" />
               </button>
-            </Dialog.Close>
-          </div>
+            </div>
 
-          {/* 移动端顶栏横滑 Tab */}
-          <nav
-            aria-label="全局设置导航"
-            className="flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 md:hidden"
-          >
-            {NAV_TABS.map((tab) => {
-              const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => openGlobalSettings(tab.id)}
-                  className={cn(
-                    'inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors',
-                    isActive
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-                  )}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {tab.shortLabel}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* 主体：桌面端左右分栏 / 移动端单栏 */}
-          <div className="flex min-h-0 flex-1 overflow-hidden">
-            {/* 桌面端左侧垂直导航 */}
+            {/* 移动端顶栏横滑 Tab */}
             <nav
               aria-label="全局设置导航"
-              className="hidden w-[224px] shrink-0 flex-col gap-1 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/65 p-3 md:flex"
+              className="flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 md:hidden"
             >
               {NAV_TABS.map((tab) => {
                 const Icon = tab.icon;
@@ -2915,60 +4002,126 @@ export function GlobalSettingsModal() {
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => openGlobalSettings(tab.id)}
+                    onClick={() => requestSwitchTab(tab.id)}
                     className={cn(
-                      'flex w-full items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors',
+                      'inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors',
                       isActive
                         ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
                     )}
                   >
-                    <Icon className="mt-0.5 h-4 w-4 shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium leading-tight">
-                        {tab.label}
-                      </div>
-                      <div
-                        className={cn(
-                          'mt-0.5 line-clamp-2 text-[11px] leading-snug',
-                          isActive
-                            ? 'text-[var(--accent)]/85'
-                            : 'text-[var(--text-secondary)]/85',
-                        )}
-                      >
-                        {tab.description}
-                      </div>
-                    </div>
+                    <Icon className="h-3.5 w-3.5" />
+                    {tab.shortLabel}
                   </button>
                 );
               })}
             </nav>
 
-            {/* 右侧独立滚动内容区 */}
-            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
-              {activeTab === 'providers' && <ProvidersAndModelsTab />}
+            {/* 主体：桌面端左右分栏 / 移动端单栏 */}
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+              {/* 桌面端左侧垂直导航 */}
+              <nav
+                aria-label="全局设置导航"
+                className="hidden w-[224px] shrink-0 flex-col gap-1 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/65 p-3 md:flex"
+              >
+                {NAV_TABS.map((tab) => {
+                  const Icon = tab.icon;
+                  const isActive = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => requestSwitchTab(tab.id)}
+                      className={cn(
+                        'flex w-full items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors',
+                        isActive
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                      )}
+                    >
+                      <Icon className="mt-0.5 h-4 w-4 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium leading-tight">
+                          {tab.label}
+                        </div>
+                        <div
+                          className={cn(
+                            'mt-0.5 line-clamp-2 text-[11px] leading-snug',
+                            isActive
+                              ? 'text-[var(--accent)]/85'
+                              : 'text-[var(--text-secondary)]/85',
+                          )}
+                        >
+                          {tab.description}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </nav>
 
-              {activeTab === 'slots' && (
-                <div className="space-y-4">
-                  <div>
-                    <h3 className="text-base font-semibold text-[var(--text-primary)]">
-                      全局默认模型槽位
-                    </h3>
-                    <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                      所有未进行单卡覆写的角色卡将自动继承此处的 5 个模型槽位配置。
-                    </p>
+              {/* 右侧独立滚动内容区 */}
+              <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+                {activeTab === 'providers' && <ProvidersAndModelsTab />}
+
+                {activeTab === 'slots' && (
+                  <div className="space-y-4">
+                    <div>
+                      <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                        全局默认模型槽位
+                      </h3>
+                      <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                        所有未进行单卡覆写的角色卡将自动继承此处的 5 个模型槽位配置。
+                      </p>
+                    </div>
+                    <ModelSlotSelector mode="global" scopeId={GLOBAL_SCOPE_ID} />
                   </div>
-                  <ModelSlotSelector mode="global" scopeId={GLOBAL_SCOPE_ID} />
-                </div>
-              )}
+                )}
 
-              {activeTab === 'runtime' && <RuntimeSettingsTab />}
+                {activeTab === 'runtime' && (
+                  <RuntimeSettingsTab onDirtyChange={setRuntimeDirty} />
+                )}
 
-              {activeTab === 'appearance' && <AppearanceAndConnectionTab />}
+                {activeTab === 'appearance' && <AppearanceAndConnectionTab />}
+              </div>
             </div>
-          </div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+
+            {/* 弹窗底栏：补充安全区底部留白以适配移动端手势条 */}
+            <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/70 pb-[env(safe-area-inset-bottom)]">
+              <div className="flex items-center justify-between px-4 py-2.5 sm:px-6">
+                <span className="text-[11px] text-[var(--text-secondary)]">
+                  {activeTab === 'runtime' && runtimeDirty
+                    ? '运行策略有未保存更改，请记得点击保存。'
+                    : '配置变更将即时同步至本地运行池。'}
+                </span>
+                <button
+                  type="button"
+                  onClick={requestClose}
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                >
+                  完成
+                </button>
+              </div>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* 未保存草稿离开确认弹窗 */}
+      <ConfirmDialog
+        open={Boolean(pendingLeaveAction)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            setPendingLeaveAction(null);
+          }
+        }}
+        variant="danger"
+        title="放弃未保存的运行策略修改？"
+        description="当前「运行策略」标签页存在尚未保存的草稿，离开后这些修改将丢失。"
+        confirmText="放弃修改并离开"
+        cancelText="继续编辑"
+        onConfirm={handleConfirmDiscardDraft}
+      />
+    </>
   );
 }

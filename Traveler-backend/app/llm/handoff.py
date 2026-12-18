@@ -259,7 +259,8 @@ def prepare_messages_for_model(
             continue
 
         if isinstance(msg, ToolResultMessage):
-            mapped_id = tool_call_id_map.get(msg.tool_call_id, sanitize_surrogates(msg.tool_call_id))
+            clean_tr_id = sanitize_surrogates(msg.tool_call_id)
+            mapped_id = tool_call_id_map.get(clean_tr_id, clean_tr_id)
             blocks = _normalize_user_blocks(
                 msg.content,
                 supports_vision=target_model.supports_vision,
@@ -320,6 +321,8 @@ def prepare_messages_for_model(
                     raw_tc_id = sanitize_surrogates(block.id)
                     if same_model:
                         new_tc_id = raw_tc_id
+                        # 同源模型复用历史原始 ID 时主动清除早先异源映射，防止后续 ToolResult 串台
+                        tool_call_id_map.pop(raw_tc_id, None)
                     else:
                         candidate = id_normalizer(raw_tc_id)
                         if candidate in used_mapped_ids and tool_call_id_map.get(raw_tc_id) != candidate:
@@ -329,6 +332,8 @@ def prepare_messages_for_model(
                         new_tc_id = candidate
                         if new_tc_id != raw_tc_id:
                             tool_call_id_map[raw_tc_id] = new_tc_id
+                        else:
+                            tool_call_id_map.pop(raw_tc_id, None)
                     used_mapped_ids.add(new_tc_id)
 
                     cleaned_blocks.append(
@@ -416,6 +421,8 @@ def prepare_messages_for_model(
     _flush_orphan_tool_calls()
 
     if not strict_alternation:
+        if not second_pass:
+            return [UserMessage(content=_SESSION_RESUMED_PLACEHOLDER)]
         return second_pass
 
     # 第三遍：针对 Anthropic / Gemini 强制相邻同角色合并与首条必须为 user 兜底
@@ -428,13 +435,21 @@ def prepare_messages_for_model(
                 merged[-1] = UserMessage(content=combined_blocks)
                 continue
             if isinstance(prev, AssistantMessage) and isinstance(msg, AssistantMessage):
-                merged[-1] = prev.model_copy(
+                prev_same = is_same_model_origin(prev, target_model, target_api_type)
+                msg_same = is_same_model_origin(msg, target_model, target_api_type)
+                # 异源块已在第一遍剥离 Thinking 与全部签名；合并时优先保留最新同源块溯源，
+                # 避免前条异源元数据覆盖后条同源块导致合法签名或思考块被下游驱动误判剥离。
+                base_msg = msg if msg_same else (prev if prev_same else prev)
+                merged[-1] = base_msg.model_copy(
                     update={"content": [*prev.content, *msg.content]}
                 )
                 continue
         merged.append(msg)
 
-    if merged and isinstance(merged[0], AssistantMessage):
+    if not merged:
+        return [UserMessage(content=_SESSION_RESUMED_PLACEHOLDER)]
+
+    if isinstance(merged[0], AssistantMessage):
         merged.insert(0, UserMessage(content=_SESSION_RESUMED_PLACEHOLDER))
 
     return merged

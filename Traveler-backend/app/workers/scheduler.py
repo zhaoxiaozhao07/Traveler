@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import random
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, tzinfo
 from typing import Any, Literal, Protocol
 
@@ -41,6 +43,64 @@ logger = logging.getLogger(__name__)
 MAX_JOB_RETRIES = 3
 RETRY_BACKOFF_SECONDS: tuple[int, ...] = (60, 300, 900)
 MAX_ERROR_HISTORY_ENTRIES = 20
+# 周期性清理过期终态任务的默认间隔（1 小时）
+PRUNE_TERMINAL_JOBS_INTERVAL_SECONDS = 3600
+# Heartbeat 配图动态匹配 MCP 工具提示词参数名的优先候选序列
+_IMAGE_PROMPT_PARAM_CANDIDATES: tuple[str, ...] = (
+    "prompt",
+    "image_prompt",
+    "description",
+    "caption",
+    "text",
+    "query",
+    "input",
+)
+
+
+def build_image_tool_arguments(tool: Any, image_prompt: str) -> dict[str, Any]:
+    """根据 MCP 生图工具的 input_schema 动态匹配提示词参数名，避免硬编码 {'prompt': ...} 失效。"""
+    schema = getattr(tool, "input_schema", None)
+    if isinstance(schema, dict):
+        props = schema.get("properties")
+        if isinstance(props, dict) and props:
+            # 1. 优先匹配常见提示词字段名（保留 schema 原始大小写）
+            lower_to_orig = {str(k).lower(): str(k) for k in props.keys()}
+            for candidate in _IMAGE_PROMPT_PARAM_CANDIDATES:
+                if candidate in lower_to_orig:
+                    return {lower_to_orig[candidate]: image_prompt}
+
+            # 2. 次优匹配 required 中的首个字符串字段
+            required = schema.get("required")
+            if isinstance(required, list):
+                for req_key in required:
+                    if isinstance(req_key, str) and req_key in props:
+                        spec = props.get(req_key)
+                        if isinstance(spec, dict) and spec.get("type") in (None, "string"):
+                            return {req_key: image_prompt}
+
+            # 3. 兜底匹配任意首个字符串类型字段
+            for prop_name, spec in props.items():
+                if isinstance(spec, dict) and spec.get("type") == "string":
+                    return {str(prop_name): image_prompt}
+
+    return {"prompt": image_prompt}
+
+
+def _supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    """检查可调用对象是否支持指定关键字参数或 **kwargs。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def _append_error_history(
@@ -196,6 +256,9 @@ class IdleScheduler:
         self._loop_task: asyncio.Task[None] | None = None
         self._wakeup_event = asyncio.Event()
         self._in_flight_tasks: set[asyncio.Task[Any]] = set()
+        self._card_dispatch_locks: dict[str, asyncio.Lock] = {}
+        self._last_prune_at: int = 0
+        self._prune_interval_seconds: int = PRUNE_TERMINAL_JOBS_INTERVAL_SECONDS
 
     @property
     def is_running(self) -> bool:
@@ -231,6 +294,7 @@ class IdleScheduler:
             await self.ensure_heartbeat_job(card)
 
         await self._recover_critical_gaps(cards)
+        await self._maybe_prune_terminal_jobs(now_ts())
 
         self._running = True
         self._loop_task = asyncio.create_task(self._poll_loop(), name="idle-scheduler-loop")
@@ -487,18 +551,71 @@ class IdleScheduler:
     # 单步确定性调度分发（核心执行路径）
     # =========================================================================
 
+    def _get_card_dispatch_lock(self, group_key: str) -> asyncio.Lock:
+        """获取按卡片隔离的派发串行锁，保证同卡片任务不并发、不同卡片并行执行。"""
+        lock = self._card_dispatch_locks.get(group_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._card_dispatch_locks[group_key] = lock
+        return lock
+
+    async def _maybe_prune_terminal_jobs(self, now: int) -> int:
+        """按周期安全清理过期的终态调度任务，防止 scheduled_jobs 表长期膨胀。"""
+        if self._last_prune_at > 0 and (now - self._last_prune_at) < self._prune_interval_seconds:
+            return 0
+        prune_fn = getattr(self.repo, "prune_terminal_jobs", None)
+        if not callable(prune_fn):
+            return 0
+        self._last_prune_at = now
+        try:
+            pruned = await prune_fn()
+            if pruned:
+                logger.info("调度器周期清理：已移除 %d 条过期终态调度任务", pruned)
+            return int(pruned or 0)
+        except Exception as exc:
+            logger.warning("周期清理过期终态调度任务失败（跳过不影响调度）: %s", exc)
+            return 0
+
+    def _track_in_flight(self, coro: Awaitable[Any], *, name: str) -> asyncio.Task[Any]:
+        """创建并登记在途调度 Task 至 _in_flight_tasks，受 stop() 优雅排空保护。"""
+        task: asyncio.Task[Any] = asyncio.create_task(coro, name=name)  # type: ignore[arg-type]
+        self._in_flight_tasks.add(task)
+        task.add_done_callback(self._in_flight_tasks.discard)
+        return task
+
     async def tick_once(self, *, now_epoch: int | None = None) -> int:
-        """原子抢占并执行当前全部到期任务，返回本轮处理的任务数量（便于确定性单元测试）。"""
+        """原子抢占到期任务并按 card_id 隔离并发派发（同卡串行、异卡并行），受 _in_flight_tasks 追踪。"""
         if self._draining:
             return 0
 
+        explicit_now = now_epoch is not None
         now = now_epoch if now_epoch is not None else now_ts()
+        await self._maybe_prune_terminal_jobs(now)
+
         due_jobs = await self.repo.claim_due_jobs(now)
         if not due_jobs:
             return 0
 
+        # 按 card_id 分组：同卡片严格串行，不同卡片之间并发派发
+        grouped: dict[str, list[ScheduledJobRecord]] = {}
         for job in due_jobs:
-            await self._execute_job(job, now)
+            group_key = job.card_id if job.card_id else f"__global__:{job.id}"
+            grouped.setdefault(group_key, []).append(job)
+
+        async def _run_card_group(group_key: str, jobs: list[ScheduledJobRecord]) -> None:
+            dispatch_lock = self._get_card_dispatch_lock(group_key)
+            async with dispatch_lock:
+                for item in jobs:
+                    await self._execute_job(item, now, explicit_now=explicit_now)
+
+        tasks = [
+            self._track_in_flight(
+                _run_card_group(gkey, jobs),
+                name=f"sched-group-{gkey}",
+            )
+            for gkey, jobs in grouped.items()
+        ]
+        await asyncio.gather(*tasks)
         return len(due_jobs)
 
     async def _update_job_cron_expr(self, job_id: str, cron_expr: str) -> None:
@@ -695,27 +812,39 @@ class IdleScheduler:
         run_now: bool = False,
         now_epoch: int | None = None,
     ) -> ScheduledJobRecord:
-        """重置指定任务的重试计数并立即重新入队；若 run_now=True 则当场同步执行一次。"""
+        """重置指定任务的重试计数并立即重新入队；若 run_now=True 则原子抢占并同步执行一次。"""
         job = await self.repo.get_job(job_id)
         if job is None:
             raise LookupError(f"调度任务不存在: {job_id}")
         if job.status == "running":
             raise RuntimeError(f"任务 {job_id} 正在运行中，请稍候")
 
+        explicit_now = now_epoch is not None
         now = now_epoch if now_epoch is not None else now_ts()
         reset_payload = {**job.payload, "retry_count": 0, "manual_retry_at": now}
 
         if run_now:
-            # 立即同步执行时直接置为 running，避免唤醒后台循环导致双份并发执行
-            await self._finish_with_payload(
+            # 通过数据库事务原子抢占为 running，彻底消除与轮询循环双跑竞态
+            claimed = await self.repo.claim_job_for_immediate_retry(
                 job.id,
-                status="running",
-                payload=reset_payload,
-                last_error=job.last_error,
+                new_payload=reset_payload,
             )
-            refreshed = await self.repo.get_job(job.id)
-            if refreshed is not None:
-                await self._execute_job(refreshed, now)
+            if claimed is None:
+                refreshed_check = await self.repo.get_job(job.id)
+                if refreshed_check is None:
+                    raise LookupError(f"调度任务不存在: {job_id}")
+                raise RuntimeError(
+                    f"任务 {job_id} 当前状态为 {refreshed_check.status}，无法原子抢占立即重试"
+                )
+            group_key = claimed.card_id if claimed.card_id else f"__global__:{claimed.id}"
+
+            async def _run_immediate() -> None:
+                dispatch_lock = self._get_card_dispatch_lock(group_key)
+                async with dispatch_lock:
+                    await self._execute_job(claimed, now, explicit_now=explicit_now)
+
+            task = self._track_in_flight(_run_immediate(), name=f"sched-retry-{claimed.id}")
+            await task
         else:
             await self._reschedule_with_payload(
                 job.id,
@@ -757,7 +886,13 @@ class IdleScheduler:
             self._wakeup_event.set()
         return retried
 
-    async def _execute_job(self, job: ScheduledJobRecord, now: int) -> None:
+    async def _execute_job(
+        self,
+        job: ScheduledJobRecord,
+        now: int,
+        *,
+        explicit_now: bool = False,
+    ) -> None:
         """分发单个已抢占任务，并统一处理瞬态错误退避重试。"""
         try:
             if job.job_type == "memory_extract":
@@ -767,7 +902,7 @@ class IdleScheduler:
             elif job.job_type == "dream":
                 await self._run_dream_job(job, now)
             elif job.job_type == "heartbeat":
-                await self._run_heartbeat_job(job, now)
+                await self._run_heartbeat_job(job, now, explicit_now=explicit_now)
             else:
                 logger.warning("未知的调度任务类型 %s（job_id=%s），直接标记完成", job.job_type, job.id)
                 await self.repo.finish_job(job.id, status="done")
@@ -950,8 +1085,8 @@ class IdleScheduler:
             cron_expr=effective_cron,
         )
 
-    def _find_image_tool_name(self) -> str | None:
-        """从 MediaWorker 绑定的 MCPHub 查找可用的已连接生图工具名称。"""
+    def _find_image_tool(self) -> Any | None:
+        """从 MediaWorker 绑定的 MCPHub 查找可用的已连接生图工具定义对象。"""
         if self.media_worker is None:
             return None
         mcp_hub = getattr(self.media_worker, "mcp_hub", None)
@@ -960,11 +1095,103 @@ class IdleScheduler:
         for role in ("media_worker", "back", "main"):
             for tool in mcp_hub.list_tools_for_agent(role):
                 if getattr(tool, "is_image_tool", False):
-                    return str(tool.exposed_name)
+                    return tool
         return None
 
-    async def _run_heartbeat_job(self, job: ScheduledJobRecord, now: int) -> None:
-        """执行 Heartbeat 主动消息：严格通过 3 道门禁后在单卡锁内唤醒导演并决定 SKIP/SEND。"""
+    def _find_image_tool_name(self) -> str | None:
+        """从 MediaWorker 绑定的 MCPHub 查找可用的已连接生图工具名称。"""
+        tool = self._find_image_tool()
+        return str(tool.exposed_name) if tool is not None else None
+
+    async def _dispatch_proactive_send(
+        self,
+        *,
+        card_id: str,
+        director_note: str,
+        model_used_back: str | None,
+        allow_image: bool,
+        request_image: bool,
+        image_prompt: str,
+        log_prefix: str = "Heartbeat",
+    ) -> tuple[TurnRecord | None, str | None]:
+        """在已持有单卡锁的前提下派发主动消息与可选配图（优先先建 running Turn 再绑定真实 turn_id）。"""
+        should_enqueue_image = (
+            request_image
+            and allow_image
+            and bool(image_prompt)
+            and self.media_worker is not None
+        )
+        img_tool = self._find_image_tool() if should_enqueue_image else None
+
+        if self.proactive_runner is None:
+            logger.warning(
+                "%s 决策为 SEND 但未注入 proactive_runner，跳过消息发送（card_id=%s）",
+                log_prefix,
+                card_id,
+            )
+            return None, None
+
+        media_id_holder: list[str | None] = [None]
+
+        async def _enqueue_for_turn(real_turn_id: str | None) -> str | None:
+            if img_tool is None or self.media_worker is None:
+                return None
+            matched_args = build_image_tool_arguments(img_tool, image_prompt)
+            enqueue_res = await self.media_worker.enqueue_image_generation(
+                card_id=card_id,
+                turn_id=real_turn_id,
+                exposed_tool_name=str(img_tool.exposed_name),
+                arguments=matched_args,
+                prompt_summary=image_prompt,
+            )
+            if enqueue_res.get("status") == "queued":
+                mid = str(enqueue_res.get("media_id") or "") or None
+                media_id_holder[0] = mid
+                return mid
+            logger.info(
+                "%s 配图未入队（card_id=%s, status=%s）: %s",
+                log_prefix,
+                card_id,
+                enqueue_res.get("status"),
+                enqueue_res.get("message", ""),
+            )
+            return None
+
+        if _supports_kwarg(self.proactive_runner.run_proactive_turn, "on_turn_created"):
+            proactive_turn = await self.proactive_runner.run_proactive_turn(
+                card_id,
+                director_note=director_note,
+                model_used_back=model_used_back,
+                media_id=None,
+                lock_held=True,
+                on_turn_created=_enqueue_for_turn if img_tool is not None else None,  # type: ignore[call-arg]
+            )
+            return proactive_turn, media_id_holder[0]
+
+        # 向后兼容仅实现旧版 ProactiveTurnRunnerProtocol 的测试桩
+        pre_media_id = await _enqueue_for_turn(None) if img_tool is not None else None
+        proactive_turn = await self.proactive_runner.run_proactive_turn(
+            card_id,
+            director_note=director_note,
+            model_used_back=model_used_back,
+            media_id=pre_media_id,
+            lock_held=True,
+        )
+        if pre_media_id and proactive_turn is not None:
+            try:
+                await self.repo.update_media_asset(pre_media_id, turn_id=proactive_turn.id)
+            except Exception:
+                pass
+        return proactive_turn, pre_media_id
+
+    async def _run_heartbeat_job(
+        self,
+        job: ScheduledJobRecord,
+        now: int,
+        *,
+        explicit_now: bool = False,
+    ) -> None:
+        """执行 Heartbeat 主动消息：严格通过在线查看/空闲/勿扰/未读门禁并在锁内复核最新时钟与配置。"""
         if not job.card_id:
             await self.repo.finish_job(job.id, status="cancelled")
             return
@@ -977,8 +1204,18 @@ class IdleScheduler:
         cfg = card.heartbeat_config
         reset_payload = {**job.payload, "retry_count": 0}
 
-        # 门禁 1：空闲时长门禁（及前台持锁礼让）
+        # 门禁 0：WS 在线查看门禁（用户正在浏览该卡时不打扰）
         min_idle_sec = cfg.min_idle_min * 60
+        if self.ws_manager.is_card_actively_viewed(card.id):
+            await self._reschedule_with_payload(
+                job.id,
+                now + min(300, max(60, min_idle_sec)),
+                payload=reset_payload,
+                last_error=None,
+            )
+            return
+
+        # 门禁 1：空闲时长门禁（及前台持锁礼让）
         if card.last_user_activity_at > 0 and (now - card.last_user_activity_at) < min_idle_sec:
             target = max(now + 1, card.last_user_activity_at + min_idle_sec)
             await self._reschedule_with_payload(job.id, target, payload=reset_payload, last_error=None)
@@ -1029,8 +1266,11 @@ class IdleScheduler:
             )
             return
 
-        # 全部门禁通过 -> 在单卡互斥锁内二次复核并执行统一导演决策
+        # 全部门禁通过 -> 在单卡互斥锁内以最新 now 与最新配置二次复核全部门禁
+        latest_cfg = cfg
+        locked_now = now
         async with card_lock:
+            locked_now = now if explicit_now else now_ts()
             latest_card = await self.repo.get_card(card.id)
             if latest_card is None or not latest_card.heartbeat_config.enabled:
                 await self.repo.finish_job(job.id, status="cancelled")
@@ -1038,17 +1278,43 @@ class IdleScheduler:
 
             latest_cfg = latest_card.heartbeat_config
             latest_min_idle = latest_cfg.min_idle_min * 60
+
+            if self.ws_manager.is_card_actively_viewed(latest_card.id):
+                await self._reschedule_with_payload(
+                    job.id,
+                    locked_now + min(300, max(60, latest_min_idle)),
+                    payload=reset_payload,
+                    last_error=None,
+                )
+                return
+
             if (
                 latest_card.last_user_activity_at > 0
-                and (now - latest_card.last_user_activity_at) < latest_min_idle
+                and (locked_now - latest_card.last_user_activity_at) < latest_min_idle
             ):
-                target = max(now + 1, latest_card.last_user_activity_at + latest_min_idle)
+                target = max(locked_now + 1, latest_card.last_user_activity_at + latest_min_idle)
                 await self._reschedule_with_payload(job.id, target, payload=reset_payload, last_error=None)
                 return
+
+            dt_locked = self._epoch_to_datetime(locked_now)
+            if is_in_quiet_hours(dt_locked, latest_cfg.quiet_start, latest_cfg.quiet_end):
+                quiet_end_ts = next_quiet_end_timestamp(
+                    dt_locked, latest_cfg.quiet_start, latest_cfg.quiet_end
+                )
+                max_jitter = max(60, min(latest_min_idle, 1800))
+                jitter = random.randint(60, max_jitter)
+                await self._reschedule_with_payload(
+                    job.id,
+                    quiet_end_ts + jitter,
+                    payload=reset_payload,
+                    last_error=None,
+                )
+                return
+
             if latest_card.unread_proactive_count >= latest_cfg.max_unread:
                 await self._reschedule_with_payload(
                     job.id,
-                    now + self._sample_idle_seconds(latest_cfg),
+                    locked_now + self._sample_idle_seconds(latest_cfg),
                     payload=reset_payload,
                     last_error=None,
                 )
@@ -1070,48 +1336,18 @@ class IdleScheduler:
                 request_image = bool(getattr(decision, "request_image", False))
                 image_prompt = str(getattr(decision, "image_prompt", "") or "").strip()
 
-                media_id: str | None = None
-                if (
-                    request_image
-                    and latest_cfg.allow_image
-                    and image_prompt
-                    and self.media_worker is not None
-                ):
-                    img_tool_name = self._find_image_tool_name()
-                    if img_tool_name is not None:
-                        enqueue_res = await self.media_worker.enqueue_image_generation(
-                            card_id=latest_card.id,
-                            turn_id=None,
-                            exposed_tool_name=img_tool_name,
-                            arguments={"prompt": image_prompt},
-                            prompt_summary=image_prompt,
-                        )
-                        if enqueue_res.get("status") == "queued":
-                            media_id = str(enqueue_res.get("media_id") or "") or None
-                        else:
-                            logger.info(
-                                "Heartbeat 配图未入队（card_id=%s, status=%s）: %s",
-                                latest_card.id,
-                                enqueue_res.get("status"),
-                                enqueue_res.get("message", ""),
-                            )
+                await self._dispatch_proactive_send(
+                    card_id=latest_card.id,
+                    director_note=director_note,
+                    model_used_back=model_used_back,
+                    allow_image=latest_cfg.allow_image,
+                    request_image=request_image,
+                    image_prompt=image_prompt,
+                    log_prefix="Heartbeat",
+                )
 
-                if self.proactive_runner is not None:
-                    await self.proactive_runner.run_proactive_turn(
-                        latest_card.id,
-                        director_note=director_note,
-                        model_used_back=model_used_back,
-                        media_id=media_id,
-                        lock_held=True,
-                    )
-                else:
-                    logger.warning(
-                        "Heartbeat 决策为 SEND 但未注入 proactive_runner，跳过消息发送（card_id=%s）",
-                        latest_card.id,
-                    )
-
-        # 无论 SKIP 还是 SEND，统一在 [min_idle_min, max_idle_min] 随机重排下一次 Heartbeat
-        next_run_at = now + self._sample_idle_seconds(cfg)
+        # 无论 SKIP 还是 SEND，统一基于最新配置与最新时间在 [min_idle_min, max_idle_min] 随机重排
+        next_run_at = locked_now + self._sample_idle_seconds(latest_cfg)
         await self._reschedule_with_payload(
             job.id,
             next_run_at,
@@ -1158,44 +1394,15 @@ class IdleScheduler:
             image_prompt = str(getattr(decision, "image_prompt", "") or "").strip()
 
             if action == "SEND":
-                if (
-                    request_image
-                    and latest_cfg.allow_image
-                    and image_prompt
-                    and self.media_worker is not None
-                ):
-                    img_tool_name = self._find_image_tool_name()
-                    if img_tool_name is not None:
-                        enqueue_res = await self.media_worker.enqueue_image_generation(
-                            card_id=latest_card.id,
-                            turn_id=None,
-                            exposed_tool_name=img_tool_name,
-                            arguments={"prompt": image_prompt},
-                            prompt_summary=image_prompt,
-                        )
-                        if enqueue_res.get("status") == "queued":
-                            media_id = str(enqueue_res.get("media_id") or "") or None
-                        else:
-                            logger.info(
-                                "手动 Heartbeat 配图未入队（card_id=%s, status=%s）: %s",
-                                latest_card.id,
-                                enqueue_res.get("status"),
-                                enqueue_res.get("message", ""),
-                            )
-
-                if self.proactive_runner is not None:
-                    proactive_turn = await self.proactive_runner.run_proactive_turn(
-                        latest_card.id,
-                        director_note=director_note,
-                        model_used_back=model_used_back,
-                        media_id=media_id,
-                        lock_held=True,
-                    )
-                else:
-                    logger.warning(
-                        "手动 Heartbeat 决策为 SEND 但未注入 proactive_runner，跳过消息发送（card_id=%s）",
-                        latest_card.id,
-                    )
+                proactive_turn, media_id = await self._dispatch_proactive_send(
+                    card_id=latest_card.id,
+                    director_note=director_note,
+                    model_used_back=model_used_back,
+                    allow_image=latest_cfg.allow_image,
+                    request_image=request_image,
+                    image_prompt=image_prompt,
+                    log_prefix="手动 Heartbeat",
+                )
 
         refreshed_card = await self.repo.get_card(card.id)
         if refreshed_card is not None and refreshed_card.heartbeat_config.enabled:
@@ -1219,8 +1426,10 @@ __all__ = [
     "HeartbeatDeciderProtocol",
     "IdleScheduler",
     "MAX_JOB_RETRIES",
+    "PRUNE_TERMINAL_JOBS_INTERVAL_SECONDS",
     "ProactiveTurnRunnerProtocol",
     "RETRY_BACKOFF_SECONDS",
+    "build_image_tool_arguments",
     "is_in_quiet_hours",
     "next_quiet_end_timestamp",
 ]

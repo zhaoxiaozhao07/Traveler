@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping
@@ -22,6 +24,7 @@ from app.llm.types import (
     ApiType,
     AssistantContentBlock,
     AssistantMessage,
+    ImageBlock,
     LLMContext,
     ModelConfig,
     ProviderConfig,
@@ -33,7 +36,9 @@ from app.llm.types import (
     ThinkingBlock,
     ThinkingLevel,
     ToolCallBlock,
+    ToolResultMessage,
     Usage,
+    UserMessage,
 )
 from app.llm.utils import (
     AbortError,
@@ -43,10 +48,18 @@ from app.llm.utils import (
     anext_with_abort,
     calculate_usage_cost,
     check_abort,
+    get_default_ssl_context,
     merge_headers,
     parse_tool_call_arguments,
     retry_async,
 )
+
+logger = logging.getLogger(__name__)
+
+# 上下文安全裕度（15%）与动态收缩后的最小正整数输出保底
+_CONTEXT_SAFETY_RATIO = 0.15
+_MIN_CLAMPED_MAX_TOKENS = 256
+_ESTIMATED_IMAGE_TOKENS = 1000
 
 # 思考档位对应的默认预算 Token 表（供按 budget 计量的协议使用）
 DEFAULT_THINKING_BUDGETS: dict[ThinkingLevel, int] = {
@@ -58,6 +71,78 @@ DEFAULT_THINKING_BUDGETS: dict[ThinkingLevel, int] = {
     "xhigh": 24576,
     "max": 32768,
 }
+
+
+def _estimate_text_tokens(text: str) -> int:
+    """按中英文混合经验密度估算文本 Token 数（非 ASCII 字符按 1.5 字符/Token，ASCII 按 3.5 字符/Token）。"""
+    if not text:
+        return 0
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii_chars = len(text) - ascii_chars
+    return math.ceil(ascii_chars / 3.5 + non_ascii_chars / 1.5)
+
+
+def estimate_context_input_tokens(context: LLMContext) -> int:
+    """轻量估算单次 LLMContext（system_prompt + messages + tools）的输入 Token 数。"""
+    tokens = _estimate_text_tokens(context.system_prompt)
+    for msg in context.messages:
+        if isinstance(msg, UserMessage):
+            if isinstance(msg.content, str):
+                tokens += _estimate_text_tokens(msg.content)
+            else:
+                for block in msg.content:
+                    if isinstance(block, TextBlock):
+                        tokens += _estimate_text_tokens(block.text)
+                    elif isinstance(block, ImageBlock):
+                        tokens += _ESTIMATED_IMAGE_TOKENS
+        elif isinstance(msg, ToolResultMessage):
+            tokens += _estimate_text_tokens(msg.tool_name)
+            for block in msg.content:
+                if isinstance(block, TextBlock):
+                    tokens += _estimate_text_tokens(block.text)
+                elif isinstance(block, ImageBlock):
+                    tokens += _ESTIMATED_IMAGE_TOKENS
+        elif isinstance(msg, AssistantMessage):
+            for block in msg.content:
+                if isinstance(block, TextBlock):
+                    tokens += _estimate_text_tokens(block.text)
+                elif isinstance(block, ThinkingBlock):
+                    tokens += _estimate_text_tokens(block.thinking)
+                elif isinstance(block, ToolCallBlock):
+                    tokens += _estimate_text_tokens(block.name)
+                    try:
+                        args_text = json.dumps(block.arguments, ensure_ascii=False)
+                    except (TypeError, ValueError):
+                        args_text = str(block.arguments)
+                    tokens += _estimate_text_tokens(args_text)
+    if context.tools:
+        for tool in context.tools:
+            tokens += _estimate_text_tokens(tool.name) + _estimate_text_tokens(tool.description)
+            try:
+                schema_text = json.dumps(tool.parameters, ensure_ascii=False)
+            except (TypeError, ValueError):
+                schema_text = str(tool.parameters)
+            tokens += _estimate_text_tokens(schema_text)
+    return tokens
+
+
+def clamp_max_tokens_to_context(
+    requested: int | None,
+    model: ModelConfig,
+    estimated_input_tokens: int,
+) -> int:
+    """结合估算输入 Token 与 15% 安全裕度动态收缩 max_tokens，避免在路由前触发上下文超窗 400。
+
+    下限保留合理正整数（不超过请求目标上限，最大保底 256），绝不返回 0 或负数。
+    """
+    base_requested = model.max_output_tokens if requested is None else requested
+    target_max = max(1, min(base_requested, model.max_output_tokens))
+    if model.context_window <= 0 or estimated_input_tokens <= 0:
+        return target_max
+    buffered_input = math.ceil(estimated_input_tokens * (1.0 + _CONTEXT_SAFETY_RATIO))
+    available = model.context_window - buffered_input
+    floor_tokens = min(target_max, _MIN_CLAMPED_MAX_TOKENS)
+    return max(floor_tokens, min(target_max, available))
 
 
 @dataclass
@@ -385,7 +470,10 @@ class BaseDriver(ABC):
         """对外统一流式入口，保证所有网络/鉴权/协议/中断异常均收口为 StreamErrorEvent。"""
         opts = options or StreamOptions()
         own_client = client is None
-        active_client = client or httpx.AsyncClient(timeout=httpx.Timeout(opts.timeout))
+        active_client = client or httpx.AsyncClient(
+            timeout=httpx.Timeout(opts.timeout),
+            verify=get_default_ssl_context(),
+        )
         emitted_terminal = False
         try:
             async for event in self._stream_impl(provider, model, context, opts, active_client):
@@ -465,12 +553,23 @@ class BaseDriver(ABC):
 
     @staticmethod
     def resolve_api_key(provider: ProviderConfig) -> str:
-        """提取供应商已解析的明文 API Key。"""
+        """提取供应商已解析的明文 API Key，明确拒绝将未解密密文或未解析环境变量占位外发。"""
         if provider.api_key is not None:
             return provider.api_key
-        if provider.api_key_enc.startswith("plain:"):
-            return provider.api_key_enc[len("plain:") :]
-        return provider.api_key_enc
+        raw = (provider.api_key_enc or "").strip()
+        if not raw:
+            return ""
+        if raw.startswith("plain:"):
+            return raw[len("plain:") :]
+        if raw.startswith(("enc:", "env:", "gAAAAA")):
+            logger.error(
+                "拒绝直接外发未解密或未解析的 api_key_enc（provider=%s），请先经由 LLMRegistry 解析",
+                provider.id,
+            )
+            raise ValueError(
+                f"供应商 {provider.id!r} 的 api_key_enc 尚未解密或解析，禁止直接作为鉴权请求头外发"
+            )
+        return raw
 
     @staticmethod
     def resolve_cache_retention(
@@ -494,9 +593,29 @@ class BaseDriver(ABC):
 
     @staticmethod
     def clamp_max_tokens(model: ModelConfig, options: StreamOptions) -> int:
-        """计算受模型物理上限约束的最大输出 Token 数。"""
+        """计算受模型物理上限约束的最大输出 Token 数（静态兼容方法）。"""
         requested = options.max_tokens if options.max_tokens is not None else model.max_output_tokens
         return max(1, min(requested, model.max_output_tokens))
+
+    @staticmethod
+    def clamp_max_tokens_to_context(
+        requested: int | None,
+        model: ModelConfig,
+        estimated_input_tokens: int,
+    ) -> int:
+        """结合估算输入 Token 与 15% 安全裕度动态收缩 max_tokens。"""
+        return clamp_max_tokens_to_context(requested, model, estimated_input_tokens)
+
+    @classmethod
+    def resolve_clamped_max_tokens(
+        cls,
+        model: ModelConfig,
+        context: LLMContext,
+        options: StreamOptions,
+    ) -> int:
+        """估算上下文输入 Token 并结合模型物理上限与窗口安全裕度计算最终 max_tokens。"""
+        estimated_input = estimate_context_input_tokens(context)
+        return cls.clamp_max_tokens_to_context(options.max_tokens, model, estimated_input)
 
     @staticmethod
     def build_headers(

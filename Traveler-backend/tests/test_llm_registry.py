@@ -420,3 +420,199 @@ async def test_registry_stream_and_complete_for_slot_with_fake_driver_and_error_
         assert external_client.is_closed is False
     finally:
         await external_client.aclose()
+
+
+async def test_registry_reload_from_db_preserves_json_output_mode_and_legacy_fallback() -> None:
+    """验证 reload_from_db 完整读取 json_output_mode，并在旧库缺失该列时安全回退 'auto'。"""
+    db = Database(":memory:")
+    await db.connect()
+    try:
+        await db.execute_write(
+            "INSERT INTO providers (id, display_name, api_type, base_url, api_key_enc, extra_headers, compat_json, enabled, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "p_json",
+                "JSON Provider",
+                "openai-completions",
+                "https://api.example.com/v1",
+                "plain:sk-json",
+                "{}",
+                "{}",
+                1,
+                1700000000,
+            ),
+        )
+        await db.execute_write(
+            "INSERT INTO models (id, provider_id, model_name, context_window, max_output_tokens, supports_vision, supports_reasoning, default_thinking_level, cache_retention, json_output_mode, input_price_per_m, output_price_per_m) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "p_json/m_obj",
+                "p_json",
+                "m_obj",
+                128000,
+                4096,
+                0,
+                0,
+                "off",
+                "auto",
+                "json_object",
+                0.0,
+                0.0,
+            ),
+        )
+        await db.execute_write(
+            "INSERT INTO models (id, provider_id, model_name, context_window, max_output_tokens, supports_vision, supports_reasoning, default_thinking_level, cache_retention, json_output_mode, input_price_per_m, output_price_per_m) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "p_json/m_prompt",
+                "p_json",
+                "m_prompt",
+                128000,
+                4096,
+                0,
+                0,
+                "off",
+                "auto",
+                "prompt",
+                0.0,
+                0.0,
+            ),
+        )
+
+        registry = LLMRegistry()
+        await registry.reload_from_db(db)
+        m_obj = registry.get_model("p_json/m_obj")
+        m_prompt = registry.get_model("p_json/m_prompt")
+        assert m_obj is not None and m_obj.json_output_mode == "json_object"
+        assert m_prompt is not None and m_prompt.json_output_mode == "prompt"
+
+        # 原始 aiosqlite.Connection 路径同样保真
+        registry_conn = LLMRegistry()
+        await registry_conn.reload_from_db(db.conn)
+        m_obj2 = registry_conn.get_model("p_json/m_obj")
+        assert m_obj2 is not None and m_obj2.json_output_mode == "json_object"
+    finally:
+        await db.close()
+
+    # 模拟缺失 json_output_mode 列的旧库，回退 'auto'
+    async with aiosqlite.connect(":memory:") as legacy_conn:
+        await legacy_conn.executescript(
+            """
+            CREATE TABLE providers (id TEXT, display_name TEXT, api_type TEXT, base_url TEXT, api_key_enc TEXT, extra_headers TEXT, compat_json TEXT, enabled INTEGER);
+            CREATE TABLE models (id TEXT, provider_id TEXT, model_name TEXT, context_window INTEGER, max_output_tokens INTEGER, supports_vision INTEGER, supports_reasoning INTEGER, default_thinking_level TEXT, cache_retention TEXT, input_price_per_m REAL, output_price_per_m REAL);
+            CREATE TABLE model_slots (scope_id TEXT, slot_name TEXT, model_id TEXT, temperature REAL, thinking_level TEXT);
+            INSERT INTO providers VALUES ('old_p', 'Old', 'openai-completions', 'https://old.local/v1', 'plain:k', '{}', '{}', 1);
+            INSERT INTO models VALUES ('old_p/m1', 'old_p', 'm1', 32000, 4096, 0, 0, 'off', 'none', 0.0, 0.0);
+            """
+        )
+        legacy_registry = LLMRegistry()
+        await legacy_registry.reload_from_db(legacy_conn)
+        old_m = legacy_registry.get_model("old_p/m1")
+        assert old_m is not None
+        assert old_m.json_output_mode == "auto"
+
+
+def test_registry_cross_model_switch_and_iter_decrypted_api_keys() -> None:
+    """验证同聚合商模型级切换检测、previous_api_type 判定与 iter_decrypted_api_keys 脱敏密钥提取。"""
+    fernet = build_fernet_from_secret("registry-keys-secret")
+    enc_openrouter = encrypt_api_key("sk-or-secret-key", fernet)
+    enc_dup = encrypt_api_key("sk-or-secret-key", fernet)
+
+    registry = LLMRegistry(
+        fernet=fernet,
+        environ={"TEST_ENV_API_KEY": "sk-env-secret-key"},
+    )
+    registry.reload_from_records(
+        providers=[
+            ProviderConfig(
+                id="openrouter",
+                api_type="openai-completions",
+                base_url="https://openrouter.ai/api/v1",
+                api_key_enc=f"enc:{enc_openrouter}",
+            ),
+            ProviderConfig(
+                id="openrouter_mirror",
+                api_type="openai-completions",
+                base_url="https://openrouter.ai/api/v1",
+                api_key_enc=enc_dup,
+            ),
+            ProviderConfig(
+                id="env_p",
+                api_type="anthropic-messages",
+                base_url="https://api.anthropic.com",
+                api_key_enc="env:TEST_ENV_API_KEY",
+            ),
+            ProviderConfig(
+                id="broken_p",
+                api_type="google-genai",
+                base_url="https://generativelanguage.googleapis.com",
+                api_key_enc="env:MISSING_SECRET_VAR",
+            ),
+            ProviderConfig(
+                id="empty_p",
+                api_type="openai-completions",
+                base_url="http://127.0.0.1:8000/v1",
+                api_key_enc="plain:   ",
+            ),
+        ],
+        models=[
+            ModelConfig(
+                id="openrouter/anthropic/claude-sonnet-4",
+                provider_id="openrouter",
+                model_name="anthropic/claude-sonnet-4",
+            ),
+            ModelConfig(
+                id="openrouter/openai/gpt-4o",
+                provider_id="openrouter",
+                model_name="openai/gpt-4o",
+            ),
+        ],
+        slots=[],
+    )
+
+    # 同聚合商不同底层模型必须判为切换（支持 str 与 ModelConfig 两种形态）
+    gpt_model = registry.get_model("openrouter/openai/gpt-4o")
+    assert gpt_model is not None
+    assert (
+        registry.is_cross_provider_switch(
+            "openrouter/anthropic/claude-sonnet-4",
+            "openrouter/openai/gpt-4o",
+        )
+        is True
+    )
+    assert (
+        registry.is_cross_provider_switch(
+            "openrouter/anthropic/claude-sonnet-4",
+            gpt_model,
+        )
+        is True
+    )
+    assert (
+        registry.is_cross_model_switch(
+            "openrouter/anthropic/claude-sonnet-4",
+            gpt_model,
+        )
+        is True
+    )
+
+    # 同模型同协议为 False；若历史 api_type 不同则为 True
+    assert (
+        registry.is_cross_provider_switch(
+            "openrouter/openai/gpt-4o",
+            "openrouter/openai/gpt-4o",
+            previous_api_type="openai-completions",
+        )
+        is False
+    )
+    assert (
+        registry.is_cross_provider_switch(
+            "openrouter/openai/gpt-4o",
+            "openrouter/openai/gpt-4o",
+            previous_api_type="anthropic-messages",
+        )
+        is True
+    )
+
+    # iter_decrypted_api_keys 保序去重、跳过不可解密项与空白项
+    decrypted_keys = registry.iter_decrypted_api_keys()
+    assert decrypted_keys == ["sk-or-secret-key", "sk-env-secret-key"]

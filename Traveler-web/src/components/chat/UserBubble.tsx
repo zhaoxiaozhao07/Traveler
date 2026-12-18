@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, ZoomIn } from 'lucide-react';
 import type {
   ImageContentBlock,
@@ -27,7 +27,7 @@ export interface UserBubbleProps {
  * - 靠右胶囊气泡（--bg-user-bubble），渲染文字与图片并支持大图灯箱预览；
  * - 长文超过 12 行或 600 字符时默认自动折叠，提供「展开全文 / 收起」切换按钮。
  */
-export function UserBubble({
+export const UserBubble = memo(function UserBubble({
   content,
   createdAt,
   isOptimistic = false,
@@ -201,4 +201,4 @@ export function UserBubble({
       )}
     </div>
   );
-}
+});

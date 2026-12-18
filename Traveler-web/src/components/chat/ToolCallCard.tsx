@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -10,8 +10,11 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
+import { ApiError, apiFetchBlob } from '@/api/client';
+import { getMediaUrl, listMedia } from '@/api/endpoints';
 import type {
   AgentToolTraceEntry,
+  MediaAssetWithUrl,
   MediaRefContentBlock,
   MediaStatus,
 } from '@/api/types';
@@ -19,12 +22,36 @@ import { AuthImage } from '@/components/common/AuthImage';
 import { cn, safeJsonStringify } from '@/lib/utils';
 import { useStreamStore, type StreamToolItem } from '@/stores/useStreamStore';
 
+// 历史 pending 态媒体状态兜底校验去重表（避免同卡多图重复刷接口）
+const checkedPendingMediaMap = new Map<string, number>();
+const inFlightCardMediaChecks = new Map<string, Promise<MediaAssetWithUrl[]>>();
+const PENDING_CHECK_COOLDOWN_MS = 10_000;
+
+function fetchCardMediaListDeduped(cardId?: string): Promise<MediaAssetWithUrl[]> {
+  const key = cardId || '__all__';
+  const existing = inFlightCardMediaChecks.get(key);
+  if (existing) {
+    return existing;
+  }
+  const req = listMedia({
+    card_id: cardId || undefined,
+    limit: 200,
+  }).finally(() => {
+    if (inFlightCardMediaChecks.get(key) === req) {
+      inFlightCardMediaChecks.delete(key);
+    }
+  });
+  inFlightCardMediaChecks.set(key, req);
+  return req;
+}
+
 // =============================================================================
 // 工具与生图归一化数据模型
 // =============================================================================
 
 export interface NormalizedToolCallItem {
   key: string;
+  cardId?: string;
   toolName: string;
   agent: 'main' | 'back';
   status: 'running' | 'done' | 'error';
@@ -33,6 +60,7 @@ export interface NormalizedToolCallItem {
   isImageTool: boolean;
   mediaId?: string | null;
   initialMediaStatus?: MediaStatus;
+  mediaError?: string | null;
   promptSummary?: string | null;
 }
 
@@ -172,6 +200,88 @@ function AsyncImageCard({ item, className }: AsyncImageCardProps) {
   const effectiveStatus: MediaStatus =
     liveMedia?.status ?? item.initialMediaStatus ?? 'pending';
 
+  // 历史 pending 态媒体在挂载时兜底向服务端校验真实状态，消除刷新后永久卡骨架屏的问题
+  useEffect(() => {
+    if (effectiveStatus !== 'pending' || !mediaId) {
+      return;
+    }
+    if (liveMedia && Date.now() - liveMedia.updatedAt < 5000) {
+      return;
+    }
+    const lastChecked = checkedPendingMediaMap.get(mediaId) ?? 0;
+    if (Date.now() - lastChecked < PENDING_CHECK_COOLDOWN_MS) {
+      return;
+    }
+    checkedPendingMediaMap.set(mediaId, Date.now());
+
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const assets = await fetchCardMediaListDeduped(item.cardId);
+        if (cancelled) {
+          return;
+        }
+        const matched = assets.find((asset) => asset.id === mediaId);
+        if (matched) {
+          if (matched.status !== 'pending') {
+            useStreamStore.getState().setMediaStatus(mediaId, {
+              cardId: matched.card_id,
+              turnId: matched.turn_id,
+              status: matched.status,
+              promptUsed: matched.prompt_used,
+              mimeType: matched.mime_type,
+              url: matched.url,
+              error:
+                matched.status === 'failed'
+                  ? item.mediaError || '配图生成失败，请稍后重试'
+                  : undefined,
+            });
+          }
+          return;
+        }
+
+        // 若该媒体不在最近一页列表中，直接探测媒体下载接口确认终态
+        try {
+          await apiFetchBlob(getMediaUrl(mediaId), { skipAuthRedirect: true });
+          if (!cancelled) {
+            useStreamStore.getState().setMediaStatus(mediaId, {
+              cardId: item.cardId ?? null,
+              turnId: null,
+              status: 'ready',
+              url: getMediaUrl(mediaId),
+            });
+          }
+        } catch (err) {
+          if (cancelled || !(err instanceof ApiError)) {
+            return;
+          }
+          if (
+            err.status === 404 ||
+            (err.status === 409 && /failed/i.test(err.message))
+          ) {
+            useStreamStore.getState().setMediaStatus(mediaId, {
+              cardId: item.cardId ?? null,
+              turnId: null,
+              status: 'failed',
+              error:
+                err.status === 404
+                  ? '配图资源不存在或已被清理'
+                  : err.message,
+            });
+          }
+        }
+      } catch {
+        // 网络抖动时清除冷却标记，允许后续再次校验
+        checkedPendingMediaMap.delete(mediaId);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveStatus, item.cardId, item.mediaError, liveMedia, mediaId]);
+
   const promptText =
     liveMedia?.promptUsed?.trim() ||
     item.promptSummary?.trim() ||
@@ -221,7 +331,10 @@ function AsyncImageCard({ item, className }: AsyncImageCardProps) {
 
   if (effectiveStatus === 'failed') {
     const errorMessage =
-      liveMedia?.error || item.resultPreview || '配图生成服务暂时不可用';
+      liveMedia?.error ||
+      item.mediaError ||
+      item.resultPreview ||
+      '配图生成服务暂时不可用';
     return (
       <div
         className={cn(
@@ -316,7 +429,7 @@ function AsyncImageCard({ item, className }: AsyncImageCardProps) {
  * - 兼容实时流式 StreamToolItem、历史持久化 AgentToolTraceEntry 与 MediaRefContentBlock；
  * - 生图任务实时订阅 useStreamStore.mediaStatusMap 自动完成 pending -> ready / failed 切换。
  */
-export function ToolCallCard(props: ToolCallCardProps) {
+export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps) {
   const [expanded, setExpanded] = useState(false);
 
   const item = useMemo(() => normalizePropsToItem(props), [
@@ -459,4 +572,4 @@ export function ToolCallCard(props: ToolCallCardProps) {
       )}
     </div>
   );
-}
+});

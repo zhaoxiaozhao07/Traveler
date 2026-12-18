@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from app.config import Settings
 from app.db.database import Database
@@ -230,6 +231,7 @@ async def _setup_test_env(
     *,
     mcp_hub: Any = None,
     on_turn_completed: Any = None,
+    on_card_rewound: Any = None,
 ) -> tuple[Settings, Database, Repository, LLMRegistry, WSManager, FakeChannel, MediaWorker, TurnOrchestrator, ScriptedDriver]:
     """初始化完整临时工作区、SQLite 数据库、FakeDriver 注册表与 TurnOrchestrator。"""
     settings = Settings(workspace_dir=tmp_path / "MainWorkSpace")
@@ -323,6 +325,7 @@ async def _setup_test_env(
         ws_manager=ws_manager,
         script_runner=script_runner,
         on_turn_completed=on_turn_completed,
+        on_card_rewound=on_card_rewound,
     )
 
     # 预置一张标准角色卡目录
@@ -1020,9 +1023,11 @@ async def test_rewind_to_turn_restores_files_db_fts_and_emits_event(tmp_path: Pa
     assert await repo.search_fts_docs("Card_001", "ERA2TOKEN", scopes=["main_worldbook"]) == []
     assert await repo.search_fts_docs("Card_001", "ERA3TOKEN", scopes=["main_worldbook"]) == []
 
-    # prefix_dirty=1 与 rewound 同步事件校验
+    # Rewind 后应立即重建 frozen_system_prompt 消除未来记忆残留，清零 prefix_dirty 并广播 rewound
     card_now = await repo.get_card("Card_001")
-    assert card_now is not None and card_now.prefix_dirty is True
+    assert card_now is not None
+    assert card_now.prefix_dirty is False
+    assert card_now.frozen_prompt_version > 1
     rewound_events = [m for m in channel.messages if m["kind"] == "sync" and m["event_type"] == "rewound"]
     assert len(rewound_events) == 1
     assert rewound_events[0]["payload"]["target_turn_index"] == 1
@@ -1135,3 +1140,321 @@ async def test_proactive_turn_heartbeat_and_cross_provider_prefix_rebuild(tmp_pa
     assert "跨供应商后更新的全新角色灵魂设定" in card_after_user.frozen_system_prompt
 
     await db.close()
+
+
+async def test_back_agent_vibe_dirty_rollback_and_invalid_tool_json_recovery(tmp_path: Path) -> None:
+    """测试 9：导演返回 VIBE 却越权改盘时强制回滚至 pre_turn_commit，以及工具非法 JSON 不短路恢复。"""
+    director_step = {"n": 0}
+    mode = {"case": "vibe_dirty"}
+
+    async def _handler(
+        provider: ProviderConfig,
+        model: ModelConfig,
+        context: LLMContext,
+        options: StreamOptions,
+    ) -> AsyncIterator[StreamEvent]:
+        _ = (context, options)
+        if model.model_name == "director-v1":
+            director_step["n"] += 1
+            if mode["case"] == "vibe_dirty":
+                if director_step["n"] == 1:
+                    # 导演第 1 步偷偷写盘
+                    tc = ToolCallBlock(
+                        id="tc_sneak",
+                        name="write_file",
+                        arguments={
+                            "path": "MainAgentWorkSpace/Worldbook/sneaky.md",
+                            "content": "越权写入的秘密内容",
+                        },
+                    )
+                    async for ev in _emit_simple_response(provider, model, tool_calls=[tc]):
+                        yield ev
+                    return
+                # 第 2 步却宣称自己是 VIBE（不可改盘）
+                payload = {"tier": "VIBE", "note": "仅描写窗外微风。", "state_changed": False}
+                async for ev in _emit_simple_response(
+                    provider,
+                    model,
+                    text=json.dumps(payload, ensure_ascii=False),
+                ):
+                    yield ev
+                return
+
+            # case == "invalid_json"：先返回一个带 arguments_error 的非法工具调用，验证循环不短路并继续收敛
+            if director_step["n"] == 1:
+                bad_tc = ToolCallBlock(
+                    id="tc_bad_json",
+                    name="read_file",
+                    arguments={},
+                    arguments_error="Invalid JSON: Expecting property name",
+                )
+                async for ev in _emit_simple_response(provider, model, tool_calls=[bad_tc]):
+                    yield ev
+                return
+            payload = {"tier": "NUDGE", "note": "修正后给出温和剧情微调。", "state_changed": False}
+            async for ev in _emit_simple_response(
+                provider,
+                model,
+                text=json.dumps(payload, ensure_ascii=False),
+            ):
+                yield ev
+            return
+
+        async for ev in _emit_simple_response(provider, model, text="窗外的微风轻轻吹过。"):
+            yield ev
+
+    settings, db, repo, _, _, _, _, orchestrator, _ = await _setup_test_env(tmp_path, _handler)
+    try:
+        await orchestrator.rescan_cards()
+        await repo.update_card_fields(
+            "Card_001",
+            trigger_config=TriggerConfig(mode="fixed", min_turns=1, max_turns=1),
+            next_back_threshold=1,
+        )
+
+        # 场景 1：VIBE 越权写盘被强制回滚
+        t1 = await orchestrator.submit_user_turn("Card_001", "今天风好大", force_director=True)
+        assert t1.director_tier == "VIBE"
+        sneaky_file = settings.cards_dir / "Card_001" / "MainAgentWorkSpace" / "Worldbook" / "sneaky.md"
+        assert not sneaky_file.exists(), "VIBE 档位不允许保留磁盘改动，必须强制回滚至 pre_turn_commit"
+        assert t1.post_back_commit == t1.pre_turn_commit
+
+        # 场景 2：工具调用含 arguments_error 时不短路，模型收到工具报错后继续收尾返回合法 NUDGE
+        mode["case"] = "invalid_json"
+        director_step["n"] = 0
+        t2 = await orchestrator.submit_user_turn("Card_001", "接下来去哪儿", force_director=True)
+        assert t2.status == "completed"
+        assert t2.director_tier == "NUDGE"
+        assert director_step["n"] == 2
+        assert any(
+            item.get("agent") == "back" and item.get("is_error") is True
+            for item in t2.tool_trace
+        )
+    finally:
+        await db.close()
+
+
+async def test_rewind_regen_job_preservation_proactive_origin_and_error_sync_event(
+    tmp_path: Path,
+) -> None:
+    """测试 10：Rewind 保活 dream 触发 on_card_rewound、main_only 递增代际、proactive 重生成保语义、异常发 error 同步事件。"""
+    raise_in_main = {"flag": False}
+    rewound_callbacks: list[str] = []
+
+    async def _on_rewound(cid: str) -> None:
+        rewound_callbacks.append(cid)
+
+    async def _handler(
+        provider: ProviderConfig,
+        model: ModelConfig,
+        context: LLMContext,
+        options: StreamOptions,
+    ) -> AsyncIterator[StreamEvent]:
+        _ = (context, options)
+        if model.model_name == "director-v1":
+            async for ev in _emit_simple_response(
+                provider,
+                model,
+                text=json.dumps({"tier": "PASS", "note": "", "state_changed": False}, ensure_ascii=False),
+            ):
+                yield ev
+            return
+        if raise_in_main["flag"]:
+            raise RuntimeError("模拟 MainAgent 内部意外崩溃")
+        async for ev in _emit_simple_response(provider, model, text="这是一段稳健的角色回应。"):
+            yield ev
+
+    _, db, repo, _, _, channel, _, orchestrator, _ = await _setup_test_env(
+        tmp_path,
+        _handler,
+        on_card_rewound=_on_rewound,
+    )
+    try:
+        await orchestrator.rescan_cards()
+        await repo.update_card_fields(
+            "Card_001",
+            trigger_config=TriggerConfig(mode="fixed", min_turns=10, max_turns=10),
+            next_back_threshold=10,
+        )
+
+        # 1) 先跑 2 轮普通对话，再造 dream / heartbeat / memory_extract 三个待办任务
+        await orchestrator.submit_user_turn("Card_001", "第一轮")
+        await orchestrator.submit_user_turn("Card_001", "第二轮")
+        dream_job = await repo.create_job(
+            ScheduledJobRecord(
+                card_id="Card_001",
+                job_type="dream",
+                run_at=now_ts() + 3600,
+                cron_expr="0 2 * * *",
+                status="pending",
+            )
+        )
+        hb_job = await repo.create_job(
+            ScheduledJobRecord(
+                card_id="Card_001",
+                job_type="heartbeat",
+                run_at=now_ts() + 600,
+                status="pending",
+            )
+        )
+
+        # Rewind 到第 1 轮：取消 heartbeat，但绝不误杀 dream，且回调 on_card_rewound
+        await orchestrator.rewind_to_turn("Card_001", 1)
+        dream_after = await repo.get_job(dream_job.id)
+        hb_after = await repo.get_job(hb_job.id)
+        assert dream_after is not None and dream_after.status == "pending"
+        assert hb_after is not None and hb_after.status == "cancelled"
+        assert rewound_callbacks == ["Card_001"]
+
+        # 2) main_only 重生成：递增 generation 并取消旧 memory_extract 任务
+        mem_job = await repo.create_job(
+            ScheduledJobRecord(
+                card_id="Card_001",
+                job_type="memory_extract",
+                run_at=now_ts() + 60,
+                status="pending",
+            )
+        )
+        gen_before = orchestrator.get_card_generation("Card_001")
+        await orchestrator.regenerate_last_turn("Card_001", mode="main_only")
+        assert orchestrator.get_card_generation("Card_001") == gen_before + 1
+        mem_after = await repo.get_job(mem_job.id)
+        assert mem_after is not None and mem_after.status == "cancelled"
+
+        # 3) 对 proactive 轮次执行 full_turn 重生成：严格保留 origin == "proactive" 且不递增 unread_proactive_count
+        p_turn = await orchestrator.run_proactive_turn("Card_001", director_note="夜深问候")
+        assert p_turn.origin == "proactive"
+        card_before_regen = await repo.get_card("Card_001")
+        assert card_before_regen is not None and card_before_regen.unread_proactive_count == 1
+
+        p_regen = await orchestrator.regenerate_last_turn("Card_001", mode="full_turn", hint="语气更温柔")
+        assert p_regen.origin == "proactive"
+        assert p_regen.user_content == []
+        card_after_regen = await repo.get_card("Card_001")
+        # regenerate_turn 会先记录用户活跃度（清空熔断未读），且重跑 proactive 时 increment_unread=False 不会加回
+        assert card_after_regen is not None and card_after_regen.unread_proactive_count == 0
+
+        # 4) Main 阶段未捕获异常分支：补发 turn_completed(status="error") 同步事件防止前端永久锁死
+        channel.messages.clear()
+
+        async def _boom_run_turn(*args: Any, **kwargs: Any) -> Any:
+            _ = (args, kwargs)
+            raise RuntimeError("模拟 MainAgent 内部意外崩溃")
+
+        orchestrator.main_agent.run_turn = _boom_run_turn  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="模拟 MainAgent 内部意外崩溃"):
+            await orchestrator.submit_user_turn("Card_001", "触发异常")
+        err_events = [
+            m
+            for m in channel.messages
+            if m["kind"] == "sync"
+            and m["event_type"] == "turn_completed"
+            and m["payload"]["status"] == "error"
+        ]
+        assert len(err_events) == 1
+    finally:
+        await db.close()
+
+
+async def test_heartbeat_phase_events_skill_dynamic_enum_and_same_provider_model_switch(
+    tmp_path: Path,
+) -> None:
+    """测试 11：Heartbeat 阶段事件不误锁前台、Skill 动态 enum 隐藏/暴露、api_type_used_main 与同商跨模型切换。"""
+
+    async def _handler(
+        provider: ProviderConfig,
+        model: ModelConfig,
+        context: LLMContext,
+        options: StreamOptions,
+    ) -> AsyncIterator[StreamEvent]:
+        _ = (context, options)
+        if model.model_name == "director-v1":
+            async for ev in _emit_simple_response(
+                provider,
+                model,
+                text=json.dumps({"action": "SKIP", "note": ""}, ensure_ascii=False),
+            ):
+                yield ev
+            return
+        async for ev in _emit_simple_response(provider, model, text="好的，我记住了。"):
+            yield ev
+
+    settings, db, repo, llm_registry, _, channel, _, orchestrator, _ = await _setup_test_env(
+        tmp_path,
+        _handler,
+    )
+    try:
+        await orchestrator.rescan_cards()
+        await repo.update_card_fields(
+            "Card_001",
+            trigger_config=TriggerConfig(mode="fixed", min_turns=10, max_turns=10),
+            next_back_threshold=10,
+        )
+        card = await repo.get_card("Card_001")
+        assert card is not None
+        vfs = orchestrator.get_card_vfs("Card_001")
+
+        # 1) Heartbeat 阶段发出 heartbeat_checking 与 idle，不发 director_thinking
+        channel.messages.clear()
+        await orchestrator.back_agent.run_heartbeat_decision(card, vfs, [], allow_image=False)
+        phases = [
+            m["payload"]["phase"]
+            for m in channel.messages
+            if m.get("kind") == "transient" and m.get("event_type") == "phase"
+        ]
+        assert "heartbeat_checking" in phases
+        assert phases[-1] == "idle"
+        assert "director_thinking" not in phases
+
+        # 2) 无技能时隐藏 read_skill / run_skill_script；存在技能时动态注入 enum
+        tools_empty = orchestrator.main_agent.build_tool_defs(vfs=vfs)
+        empty_names = {t.name for t in tools_empty}
+        assert "read_skill" not in empty_names
+        assert "run_skill_script" not in empty_names
+
+        skill_dir = settings.cards_dir / "Card_001" / "MainAgentWorkSpace" / "Skills" / "dice_roller"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: dice_roller\ndescription: 掷骰子判定\n---\n# 掷骰指南\n",
+            encoding="utf-8",
+        )
+        tools_with_skill = {t.name: t for t in orchestrator.main_agent.build_tool_defs(vfs=vfs)}
+        assert "read_skill" in tools_with_skill
+        assert "run_skill_script" in tools_with_skill
+        assert tools_with_skill["read_skill"].parameters["properties"]["name"]["enum"] == ["dice_roller"]
+        assert tools_with_skill["run_skill_script"].parameters["properties"]["skill_name"]["enum"] == [
+            "dice_roller"
+        ]
+
+        # 3) api_type_used_main 持久化与同聚合供应商下跨模型切换触发前缀重建
+        t1 = await orchestrator.submit_user_turn("Card_001", "第一句")
+        assert t1.api_type_used_main == "openai-completions"
+        card_v1 = await repo.get_card("Card_001")
+        assert card_v1 is not None
+        ver_before = card_v1.frozen_prompt_version
+
+        # 在同一个 mock_openai 供应商下注册第二个底层模型并切换 main 槽位
+        await repo.upsert_model(
+            ModelRecord(
+                id="mock_openai/actor-v1-alt",
+                provider_id="mock_openai",
+                model_name="actor-v1-alt",
+                context_window=128000,
+            )
+        )
+        await repo.upsert_model_slot(
+            ModelSlotRecord(scope_id="__global__", slot_name="main", model_id="mock_openai/actor-v1-alt")
+        )
+        await llm_registry.reload_from_db(db)
+
+        await vfs.write_file(AgentRole.MAIN, "SOUL.md", "同商跨模型切换后的新灵魂设定。")
+        t2 = await orchestrator.submit_user_turn("Card_001", "第二句")
+        assert t2.model_used_main == "mock_openai/actor-v1-alt"
+        card_v2 = await repo.get_card("Card_001")
+        assert card_v2 is not None
+        assert card_v2.frozen_prompt_version > ver_before
+        assert card_v2.frozen_system_prompt is not None
+        assert "同商跨模型切换后的新灵魂设定" in card_v2.frozen_system_prompt
+    finally:
+        await db.close()
+

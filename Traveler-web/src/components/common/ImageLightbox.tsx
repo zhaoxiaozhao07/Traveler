@@ -4,19 +4,32 @@ import { downloadAuthImage, useAuthImage } from '@/hooks/useAuthImage';
 import { toast } from '@/components/common/Toast';
 import { useUIStore } from '@/stores/useUIStore';
 
+export interface ImageLightboxProps {
+  /** 可选外部指定媒体 ID（与全局 lightbox 状态协同复用引用计数） */
+  mediaId?: string;
+}
+
 /**
  * 全局大图灯箱预览组件：支持 ESC 关闭、点击遮罩关闭与原图下载。
+ * 只要存在 mediaId 即直接通过 useAuthImage 复用 retainEntry/releaseEntry 引用计数，
+ * 防止背景列表卸载 30s 后原 Blob URL 被回收导致灯箱图片失效。
  */
-export function ImageLightbox() {
+export function ImageLightbox({ mediaId: propMediaId }: ImageLightboxProps = {}) {
   const lightbox = useUIStore((s) => s.lightbox);
   const closeLightbox = useUIStore((s) => s.closeLightbox);
   const [downloading, setDownloading] = useState(false);
 
+  const effectiveMediaId = propMediaId ?? lightbox?.mediaId;
+
   const { src: resolvedSrc, isLoading } = useAuthImage({
-    mediaId: lightbox?.mediaId && !lightbox.src.startsWith('blob:') ? lightbox.mediaId : undefined,
-    src: lightbox?.src,
+    mediaId: effectiveMediaId,
+    src: effectiveMediaId ? undefined : lightbox?.src,
     disabled: !lightbox,
   });
+
+  const displaySrc =
+    resolvedSrc ||
+    (lightbox?.src && lightbox.src.startsWith('blob:') ? lightbox.src : null);
 
   useEffect(() => {
     if (!lightbox) {
@@ -45,8 +58,8 @@ export function ImageLightbox() {
     try {
       await downloadAuthImage(
         {
-          mediaId: lightbox.mediaId,
-          src: resolvedSrc ?? lightbox.src,
+          mediaId: effectiveMediaId,
+          src: displaySrc ?? lightbox.src,
         },
         lightbox.filename,
       );
@@ -100,18 +113,20 @@ export function ImageLightbox() {
 
       {/* 中央图片视口 */}
       <div className="flex min-h-0 flex-1 items-center justify-center p-4 sm:p-8">
-        {isLoading || !resolvedSrc ? (
+        {isLoading && !displaySrc ? (
           <div className="flex items-center gap-2 text-sm text-white/80">
             <Loader2 className="h-5 w-5 animate-spin" />
             <span>正在加载原图…</span>
           </div>
-        ) : (
+        ) : displaySrc ? (
           <img
-            src={resolvedSrc}
+            src={displaySrc}
             alt={lightbox.alt || '大图预览'}
             onClick={(e) => e.stopPropagation()}
             className="max-h-full max-w-full rounded-lg object-contain shadow-2xl"
           />
+        ) : (
+          <div className="text-sm text-white/75">图片加载失败或暂不可用</div>
         )}
       </div>
 

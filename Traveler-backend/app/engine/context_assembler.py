@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import inspect
+import logging
 import math
 import mimetypes
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -26,11 +30,25 @@ from app.llm.types import (
     UserContentBlock,
     UserMessage,
 )
+from app.sandbox import vfs as vfs_module
 from app.sandbox.skill_loader import discover_skills, render_l1_catalog
 from app.sandbox.vfs import AgentRole, CardVFS
 
+logger = logging.getLogger(__name__)
+
 # 单个人设/记忆文件最大字符保护（70% 头部 + 20% 尾部截断）
 DEFAULT_PROMPT_FILE_MAX_CHARS = 12000
+# 多模态单图文件最大体积限制（20MB）
+MAX_IMAGE_FILE_BYTES = 20 * 1024 * 1024
+# 多模态图片块保守 Token 估算值（每张图按 1000 tokens 计入上下文估算）
+ESTIMATED_TOKENS_PER_IMAGE = 1000
+# 历史压缩摘要默认占用上下文窗口的最大预算比例（20%）
+DEFAULT_SUMMARY_BUDGET_RATIO = 0.20
+# 匹配用户输入中可能伪造的内部协议标签（防闭合标签逃逸与系统标签伪造）
+_SPOOFED_INTERNAL_TAG_RE = re.compile(
+    r"<(?=\s*/?\s*(?:user_input|director_note|world_recall|conversation_summary)\b)",
+    re.IGNORECASE,
+)
 
 # MainAgent 协议级静默约束（写死在 Static 层，保证前缀恒定）
 MAIN_PROTOCOL_RULES = (
@@ -99,6 +117,34 @@ def truncate_head_tail_chars(text: str, max_chars: int) -> str:
     return f"{text[:head_len]}\n\n[... 已省略中间 {omitted} 字符 ...]\n\n{text[-tail_len:]}"
 
 
+async def _apply_prompt_file_sanitizer(vfs: CardVFS, content: str, rel_path: str) -> str:
+    """兼容调用 vfs 或模块级提供的 sanitize_prompt_file_content 隔离潜在提示词注入威胁。"""
+    sanitizer = getattr(vfs, "sanitize_prompt_file_content", None)
+    if not callable(sanitizer):
+        sanitizer = getattr(vfs_module, "sanitize_prompt_file_content", None)
+    if not callable(sanitizer):
+        return content
+
+    try:
+        sig = inspect.signature(sanitizer)
+        positional_params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+        if len(positional_params) >= 2 or has_varargs:
+            result = sanitizer(content, rel_path)
+        else:
+            result = sanitizer(content)
+        if inspect.isawaitable(result):
+            result = await result
+        return result if isinstance(result, str) else content
+    except Exception as exc:
+        logger.warning("调用 sanitize_prompt_file_content 清洗 %s 失败，保留原始内容: %s", rel_path, exc)
+        return content
+
+
 async def _read_optional_file(
     vfs: CardVFS,
     role: AgentRole,
@@ -111,6 +157,7 @@ async def _read_optional_file(
         content = await vfs.read_file(role, rel_path)
     except FileNotFoundError:
         return ""
+    content = await _apply_prompt_file_sanitizer(vfs, content, rel_path)
     text = content.strip()
     if not text:
         return ""
@@ -334,19 +381,29 @@ def extract_world_recall_snapshot(tool_trace: list[dict[str, Any]] | None) -> st
     return None
 
 
+def sanitize_user_input_for_xml(user_text: str) -> str:
+    """防范用户输入伪造内部 XML 标签或提前闭合 </user_input>，将敏感标签左尖括号转义为实体。"""
+    if not user_text:
+        return ""
+    return _SPOOFED_INTERNAL_TAG_RE.sub("&lt;", user_text)
+
+
 def format_user_turn_xml(
     user_text: str,
     *,
     world_recall: str | None = None,
     director_note: str | None = None,
+    include_user_input: bool = True,
 ) -> str:
-    """按规格书 6.3 节精确拼装缓存安全的尾部 XML 文本块。"""
+    """按规格书 6.3 节精确拼装缓存安全的尾部 XML 文本块，并隔离用户输入中的伪造闭合标签。"""
     parts: list[str] = []
     if world_recall and world_recall.strip():
         parts.append(f'<world_recall visibility="internal">\n{world_recall.strip()}\n</world_recall>')
     if director_note and director_note.strip():
         parts.append(f'<director_note visibility="internal">\n{director_note.strip()}\n</director_note>')
-    parts.append(f"<user_input>\n{user_text}\n</user_input>")
+    if include_user_input:
+        safe_user_text = sanitize_user_input_for_xml(user_text)
+        parts.append(f"<user_input>\n{safe_user_text}\n</user_input>")
     return "\n".join(parts)
 
 
@@ -359,13 +416,43 @@ _EXT_MIME_MAP: dict[str, str] = {
 }
 
 
-def _resolve_media_ref_to_image_block(
+def _read_bounded_image_bytes_sync(target: Path, max_bytes: int) -> bytes | None:
+    """同步检查文件存在性与 20MB 体积上限后读取图片原始字节（供 asyncio.to_thread 调用）。"""
+    if not target.is_file():
+        return None
+    try:
+        file_size = target.stat().st_size
+    except OSError:
+        return None
+    if file_size <= 0 or file_size > max_bytes:
+        logger.warning("忽略超限或空图片文件 %s（大小=%d 字节，上限=%d 字节）", target.name, file_size, max_bytes)
+        return None
+    try:
+        with target.open("rb") as fp:
+            data = fp.read(max_bytes + 1)
+    except OSError:
+        return None
+    if not data or len(data) > max_bytes:
+        return None
+    return data
+
+
+async def _resolve_media_ref_to_image_block(
     raw: dict[str, Any],
     *,
     media_dir: Path,
+    card_id: str,
+    repo: Repository | None = None,
     media_assets_map: dict[str, MediaAssetRecord] | None = None,
+    max_bytes: int = MAX_IMAGE_FILE_BYTES,
 ) -> ImageBlock | None:
-    """将 media_ref 块解析为多模态 ImageBlock；文件不存在或路径非法时安全返回 None。"""
+    """仅通过数据库记录将 media_ref 安全解析为多模态 ImageBlock。
+
+    安全契约：
+    - 严禁信任客户端传入的 rel_path，彻底杜绝目录扫描与 rglob 回退；
+    - 强制校验 asset.card_id == card_id 且 asset.status == "ready"；
+    - 限制单图 <= 20MB，并通过 asyncio.to_thread 异步读取避免阻塞事件循环。
+    """
     media_id = str(raw.get("media_id") or "").strip()
     if not media_id or "/" in media_id or "\\" in media_id or ".." in media_id or "\x00" in media_id:
         return None
@@ -374,52 +461,35 @@ def _resolve_media_ref_to_image_block(
     if not media_root.is_dir():
         return None
 
-    target: Path | None = None
-    mime_type = str(raw.get("mime_type") or "").strip()
+    asset: MediaAssetRecord | None = None
+    if media_assets_map is not None and media_id in media_assets_map:
+        asset = media_assets_map[media_id]
+    elif repo is not None:
+        asset = await repo.get_media_asset(media_id)
 
-    asset = media_assets_map.get(media_id) if media_assets_map else None
-    if asset is not None and asset.rel_path:
-        target = (media_root / asset.rel_path).resolve()
-        if asset.mime_type:
-            mime_type = asset.mime_type.strip()
-    elif raw.get("rel_path"):
-        rel = str(raw["rel_path"]).strip()
-        if rel and "\\" not in rel and "\x00" not in rel:
-            target = (media_root / rel).resolve()
-    else:
-        direct = (media_root / media_id).resolve()
-        if direct.is_file():
-            target = direct
-        else:
-            for candidate in media_root.glob(f"{media_id}.*"):
-                if candidate.is_file():
-                    target = candidate.resolve()
-                    break
-            if target is None:
-                for candidate in media_root.rglob(f"{media_id}.*"):
-                    if candidate.is_file():
-                        target = candidate.resolve()
-                        break
-
-    if target is None:
+    if asset is None:
+        return None
+    if asset.card_id != card_id or asset.status != "ready":
         return None
 
+    rel = (asset.rel_path or "").strip()
+    if not rel or "\\" in rel or "\x00" in rel:
+        return None
+
+    target = (media_root / rel).resolve()
     try:
         target.relative_to(media_root)
     except ValueError:
         return None
 
-    if not target.is_file():
-        return None
-
+    mime_type = (asset.mime_type or "").strip()
     if not mime_type:
         guessed = _EXT_MIME_MAP.get(target.suffix.lower()) or mimetypes.guess_type(target.name)[0]
         mime_type = guessed or "image/png"
-
     if not mime_type.lower().startswith("image/"):
         return None
 
-    raw_bytes = target.read_bytes()
+    raw_bytes = await asyncio.to_thread(_read_bounded_image_bytes_sync, target, max_bytes)
     if not raw_bytes:
         return None
 
@@ -429,15 +499,18 @@ def _resolve_media_ref_to_image_block(
     )
 
 
-def build_user_message_from_blocks(
+async def build_user_message_from_blocks(
     user_blocks: list[dict[str, Any]],
     *,
     world_recall: str | None = None,
     director_note: str | None = None,
     media_dir: Path | None = None,
+    card_id: str = "",
+    repo: Repository | None = None,
     media_assets_map: dict[str, MediaAssetRecord] | None = None,
-) -> UserMessage:
-    """将用户原话块列表（含可选图片或 media_ref）与内部 XML 拼装为 LLM UserMessage。"""
+    include_user_input: bool = True,
+) -> UserMessage | None:
+    """将用户原话块列表（含可选图片或 media_ref）与内部 XML 异步拼装为 LLM UserMessage。"""
     text_parts: list[str] = []
     images: list[ImageBlock] = []
     for raw in user_blocks:
@@ -448,10 +521,12 @@ def build_user_message_from_blocks(
             text_parts.append(str(raw.get("text", "")))
         elif btype == "image" and raw.get("data") and raw.get("mime_type"):
             images.append(ImageBlock(data=str(raw["data"]), mime_type=str(raw["mime_type"])))
-        elif btype == "media_ref" and media_dir is not None:
-            resolved_img = _resolve_media_ref_to_image_block(
+        elif btype == "media_ref" and media_dir is not None and card_id:
+            resolved_img = await _resolve_media_ref_to_image_block(
                 raw,
                 media_dir=media_dir,
+                card_id=card_id,
+                repo=repo,
                 media_assets_map=media_assets_map,
             )
             if resolved_img is not None:
@@ -462,11 +537,17 @@ def build_user_message_from_blocks(
         combined_text,
         world_recall=world_recall,
         director_note=director_note,
+        include_user_input=include_user_input,
     )
+    if not xml_text and not images:
+        return None
     if not images:
         return UserMessage(content=xml_text)
 
-    content_list: list[UserContentBlock] = [TextBlock(text=xml_text), *images]
+    content_list: list[UserContentBlock] = []
+    if xml_text:
+        content_list.append(TextBlock(text=xml_text))
+    content_list.extend(images)
     return UserMessage(content=content_list)
 
 
@@ -520,7 +601,9 @@ def _turn_to_assistant_message(
         provider_id, model_name = "", model_used
 
     api_type: ApiType = "openai-completions"
-    if provider_api_map and provider_id in provider_api_map:
+    if turn.api_type_used_main is not None:
+        api_type = turn.api_type_used_main
+    elif provider_api_map and provider_id in provider_api_map:
         api_type = provider_api_map[provider_id]
 
     stop_reason = "stop"
@@ -538,18 +621,155 @@ def _turn_to_assistant_message(
     )
 
 
-def format_compactions_summary_block(compactions: list[CompactionRecord]) -> str:
-    """稳定格式化所有历史压缩摘要（按 from_turn_index 升序，保证前缀字节确定性）。"""
+_COMPACTION_LEVEL_ORDER: tuple[str, ...] = ("p1_detailed", "p2_compact", "p3_milestone")
+
+
+def _resolve_compaction_variant_text(item: CompactionRecord, level: str) -> str:
+    """按期望变体级别获取历史压缩摘要文本；缺失对应变体或旧记录时无缝回退。"""
+    variants = item.variants or {}
+    if not variants:
+        return item.summary_text.strip()
+
+    if level == "p3_milestone":
+        fallback_chain = ("p3_milestone", "p2_compact", "p1_detailed")
+    elif level == "p2_compact":
+        fallback_chain = ("p2_compact", "p1_detailed", "p3_milestone")
+    else:
+        fallback_chain = ("p1_detailed", "p2_compact", "p3_milestone")
+
+    for key in fallback_chain:
+        val = variants.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return item.summary_text.strip()
+
+
+def _compute_compaction_retention_score(item: CompactionRecord, latest_turn_index: int) -> float:
+    """计算单条压缩记录的零 LLM 确定性保真权重（综合 importance 与轮次年龄）。"""
+    importance_norm = max(1, min(100, int(item.importance))) / 100.0
+    age_turns = max(0, latest_turn_index - item.to_turn_index)
+    recency_decay = 1.0 / (1.0 + age_turns / 40.0)
+    return importance_norm * 0.65 + recency_decay * 0.35
+
+
+def select_compaction_variants(
+    compactions: list[CompactionRecord],
+    *,
+    latest_turn_index: int | None = None,
+    summary_token_budget: int | None = None,
+) -> list[tuple[CompactionRecord, str, str]]:
+    """零 LLM 确定性衰减选择器：结合 importance、轮次年龄与总预算在 p1 -> p2 -> p3 间平滑降级。
+
+    返回按 (from_turn_index, to_turn_index) 升序排列的 (CompactionRecord, chosen_level, chosen_text)。
+    """
     if not compactions:
-        return ""
+        return []
+
     ordered = sorted(compactions, key=lambda c: (c.from_turn_index, c.to_turn_index))
-    chunks: list[str] = ["<conversation_summary visibility=\"internal\">"]
+    ref_turn_index = (
+        latest_turn_index
+        if latest_turn_index is not None
+        else max(c.to_turn_index for c in ordered)
+    )
+
+    chosen_levels: list[str] = []
+    chosen_texts: list[str] = []
+    chosen_tokens: list[int] = []
+    scores: list[float] = []
+
+    # 阶段 1：根据轮次年龄与重要度确定初始自然衰减档位（无 variants 旧记录直接回退 summary_text）
     for item in ordered:
+        score = _compute_compaction_retention_score(item, ref_turn_index)
+        scores.append(score)
+        if not item.variants:
+            level = "summary"
+        else:
+            age_turns = max(0, ref_turn_index - item.to_turn_index)
+            imp = max(1, min(100, int(item.importance)))
+            if age_turns >= 100 and imp < 50:
+                level = "p3_milestone"
+            elif age_turns >= 50 and imp < 70:
+                level = "p2_compact"
+            else:
+                level = "p1_detailed"
+        text = _resolve_compaction_variant_text(item, level)
+        chosen_levels.append(level)
+        chosen_texts.append(text)
+        chosen_tokens.append(estimate_tokens(text))
+
+    # 阶段 2：若显式提供总摘要预算且超出预算，按 (保真得分, 起始轮次) 升序确定性逐级降级
+    if summary_token_budget is not None and summary_token_budget > 0:
+        total_tokens = sum(chosen_tokens)
+        if total_tokens > summary_token_budget:
+            # 优先由得分最低的条目开始从 p1 -> p2，再从 p2 -> p3 平滑降级
+            for target_level in ("p2_compact", "p3_milestone"):
+                if total_tokens <= summary_token_budget:
+                    break
+                target_rank = _COMPACTION_LEVEL_ORDER.index(target_level)
+                ranked_indices = sorted(
+                    range(len(ordered)),
+                    key=lambda idx: (
+                        scores[idx],
+                        ordered[idx].from_turn_index,
+                        ordered[idx].to_turn_index,
+                    ),
+                )
+                for idx in ranked_indices:
+                    if total_tokens <= summary_token_budget:
+                        break
+                    item = ordered[idx]
+                    cur_level = chosen_levels[idx]
+                    if not item.variants or cur_level not in _COMPACTION_LEVEL_ORDER:
+                        continue
+                    cur_rank = _COMPACTION_LEVEL_ORDER.index(cur_level)
+                    if cur_rank >= target_rank:
+                        continue
+                    candidate_text = _resolve_compaction_variant_text(item, target_level)
+                    candidate_tokens = estimate_tokens(candidate_text)
+                    if candidate_tokens < chosen_tokens[idx]:
+                        total_tokens -= chosen_tokens[idx] - candidate_tokens
+                        chosen_levels[idx] = target_level
+                        chosen_texts[idx] = candidate_text
+                        chosen_tokens[idx] = candidate_tokens
+
+    return [
+        (ordered[idx], chosen_levels[idx], chosen_texts[idx])
+        for idx in range(len(ordered))
+    ]
+
+
+def format_compactions_summary_block(
+    compactions: list[CompactionRecord],
+    *,
+    latest_turn_index: int | None = None,
+    summary_token_budget: int | None = None,
+) -> str:
+    """稳定格式化所有历史压缩摘要（确定性衰减选档，保护前缀字节稳定性）。"""
+    selected = select_compaction_variants(
+        compactions,
+        latest_turn_index=latest_turn_index,
+        summary_token_budget=summary_token_budget,
+    )
+    if not selected:
+        return ""
+    chunks: list[str] = ['<conversation_summary visibility="internal">']
+    for item, _level, text in selected:
         chunks.append(
-            f"[第 {item.from_turn_index}–{item.to_turn_index} 轮历史摘要]\n{item.summary_text.strip()}"
+            f"[第 {item.from_turn_index}–{item.to_turn_index} 轮历史摘要]\n{text}"
         )
     chunks.append("</conversation_summary>")
     return "\n\n".join(chunks)
+
+
+def _count_image_blocks(blocks: list[dict[str, Any]] | None) -> int:
+    """统计用户内容块中的多模态图片块（image 与 media_ref）数量。"""
+    if not blocks:
+        return 0
+    count = 0
+    for item in blocks:
+        if isinstance(item, dict) and item.get("type") in ("image", "media_ref"):
+            count += 1
+    return count
 
 
 def estimate_active_context_tokens(
@@ -558,19 +778,35 @@ def estimate_active_context_tokens(
     compactions: list[CompactionRecord],
     active_turns: list[TurnRecord],
     current_user_text: str = "",
+    retain_director_notes: bool = True,
+    current_user_blocks: list[dict[str, Any]] | None = None,
+    summary_token_budget: int | None = None,
+    latest_turn_index: int | None = None,
 ) -> int:
-    """估算当前活跃上下文总 Token（用于 Compactor 判定 90% 阈值）。"""
+    """估算当前活跃上下文总 Token（适配 retain_director_notes 与 ImageBlock 估算）。"""
     total = estimate_tokens(system_prompt)
     if compactions:
-        total += estimate_tokens(format_compactions_summary_block(compactions))
+        ref_turn_idx = latest_turn_index
+        if ref_turn_idx is None:
+            turn_indices = [t.turn_index for t in active_turns] + [c.to_turn_index for c in compactions]
+            ref_turn_idx = max(turn_indices) if turn_indices else 0
+        total += estimate_tokens(
+            format_compactions_summary_block(
+                compactions,
+                latest_turn_index=ref_turn_idx,
+                summary_token_budget=summary_token_budget,
+            )
+        )
 
     for turn in active_turns:
         total += estimate_tokens(extract_plain_text_from_blocks(turn.user_content))
-        if turn.director_note:
-            total += estimate_tokens(turn.director_note)
-        wr = extract_world_recall_snapshot(turn.tool_trace)
-        if wr:
-            total += estimate_tokens(wr)
+        total += _count_image_blocks(turn.user_content) * ESTIMATED_TOKENS_PER_IMAGE
+        if retain_director_notes:
+            if turn.director_note:
+                total += estimate_tokens(turn.director_note)
+            wr = extract_world_recall_snapshot(turn.tool_trace)
+            if wr:
+                total += estimate_tokens(wr)
         if turn.assistant_content:
             for block in turn.assistant_content:
                 if isinstance(block, dict):
@@ -578,6 +814,8 @@ def estimate_active_context_tokens(
 
     if current_user_text:
         total += estimate_tokens(current_user_text)
+    if current_user_blocks:
+        total += _count_image_blocks(current_user_blocks) * ESTIMATED_TOKENS_PER_IMAGE
     return total
 
 
@@ -597,8 +835,10 @@ async def assemble_main_context(
     precomputed_world_recall: str | None = None,
     exclude_turn_id: str | None = None,
     media_dir: Path | None = None,
+    summary_token_budget: int | None = None,
+    context_window: int | None = None,
 ) -> AssembledMainContext:
-    """装配 MainAgent 完整 LLMContext：Frozen Prefix + 压缩摘要 + 活跃历史 + 尾部 XML。"""
+    """装配 MainAgent 完整 LLMContext：Frozen Prefix + 衰减压缩摘要 + 活跃历史 + 尾部 XML。"""
     frozen_prompt, updated_card = await ensure_frozen_system_prompt(
         repo=repo,
         card=card,
@@ -613,7 +853,7 @@ async def assemble_main_context(
     if exclude_turn_id is not None:
         active_turns = [t for t in active_turns if t.id != exclude_turn_id]
 
-    # 预加载所有用户消息中引用的 media_ref 元数据，供构造多模态 ImageBlock 使用
+    # 预加载所有用户消息中引用的 media_ref 元数据（严格校验 card_id 归属与 ready 状态）
     media_assets_map: dict[str, MediaAssetRecord] = {}
     if media_dir is not None:
         referenced_ids: set[str] = set()
@@ -625,13 +865,24 @@ async def assemble_main_context(
                         referenced_ids.add(mid)
         for mid in referenced_ids:
             asset = await repo.get_media_asset(mid)
-            if asset is not None and asset.status == "ready":
+            if asset is not None and asset.card_id == card.id and asset.status == "ready":
                 media_assets_map[mid] = asset
+
+    # 计算历史压缩摘要的确定性动态预算（不超过上下文窗口 20%）与最新轮次锚点
+    effective_summary_budget = summary_token_budget
+    if effective_summary_budget is None and context_window is not None and context_window > 0:
+        effective_summary_budget = max(256, int(context_window * DEFAULT_SUMMARY_BUDGET_RATIO))
+    turn_indices = [t.turn_index for t in active_turns] + [c.to_turn_index for c in compactions]
+    latest_turn_index = max(turn_indices) if turn_indices else 0
 
     messages: list[Message] = []
 
-    # 1. 历史压缩摘要稳定基线
-    summary_block = format_compactions_summary_block(compactions)
+    # 1. 历史压缩摘要稳定基线（零 LLM 确定性衰减选档）
+    summary_block = format_compactions_summary_block(
+        compactions,
+        latest_turn_index=latest_turn_index,
+        summary_token_budget=effective_summary_budget,
+    )
     if summary_block:
         messages.append(UserMessage(content=summary_block))
         messages.append(
@@ -649,15 +900,19 @@ async def assemble_main_context(
     for turn in active_turns:
         hist_recall = extract_world_recall_snapshot(turn.tool_trace) if retain else None
         hist_note = turn.director_note if retain else None
-        messages.append(
-            build_user_message_from_blocks(
-                turn.user_content,
-                world_recall=hist_recall,
-                director_note=hist_note,
-                media_dir=media_dir,
-                media_assets_map=media_assets_map,
-            )
+        is_empty_proactive = turn.origin == "proactive" and not turn.user_content
+        user_msg = await build_user_message_from_blocks(
+            turn.user_content,
+            world_recall=hist_recall,
+            director_note=hist_note,
+            media_dir=media_dir,
+            card_id=card.id,
+            repo=repo,
+            media_assets_map=media_assets_map,
+            include_user_input=not is_empty_proactive,
         )
+        if user_msg is not None:
+            messages.append(user_msg)
         asst_msg = _turn_to_assistant_message(turn, provider_api_map=provider_api_map)
         if asst_msg is not None:
             messages.append(asst_msg)
@@ -674,21 +929,30 @@ async def assemble_main_context(
             max_tokens=max_recall_tokens,
         )
 
-    messages.append(
-        build_user_message_from_blocks(
-            current_user_blocks,
-            world_recall=world_recall_text,
-            director_note=director_note,
-            media_dir=media_dir,
-            media_assets_map=media_assets_map,
-        )
+    has_current_user_blocks = bool(current_user_blocks)
+    has_internal_context = bool((world_recall_text or "").strip() or (director_note or "").strip())
+    current_msg = await build_user_message_from_blocks(
+        current_user_blocks,
+        world_recall=world_recall_text,
+        director_note=director_note,
+        media_dir=media_dir,
+        card_id=card.id,
+        repo=repo,
+        media_assets_map=media_assets_map,
+        include_user_input=has_current_user_blocks or not has_internal_context,
     )
+    if current_msg is not None:
+        messages.append(current_msg)
 
     est_tokens = estimate_active_context_tokens(
         system_prompt=frozen_prompt,
         compactions=compactions,
         active_turns=active_turns,
         current_user_text=f"{world_recall_text}\n{director_note or ''}\n{current_user_text}",
+        retain_director_notes=retain,
+        current_user_blocks=current_user_blocks,
+        summary_token_budget=effective_summary_budget,
+        latest_turn_index=latest_turn_index,
     )
 
     return AssembledMainContext(

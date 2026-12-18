@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Brain, ChevronDown, ChevronRight, Lock } from 'lucide-react';
 import { cn, formatDurationMs } from '@/lib/utils';
 
@@ -20,6 +20,8 @@ export interface ThinkingBlockProps {
   durationMs?: number | null;
   /** 流式思考开始时间戳（毫秒），用于实时跳动计时 */
   startedAt?: number | null;
+  /** 多步 ReAct 中前序步骤已累计的思考耗时（毫秒） */
+  baseElapsedMs?: number;
   /** 是否为服务商脱敏隐藏的思考块 */
   redacted?: boolean;
   /** 初始默认展开状态（默认流式且未开始正文时展开，历史记录折叠） */
@@ -34,13 +36,14 @@ export interface ThinkingBlockProps {
  * - 一旦用户手动点击展开/收起，严格尊重用户选择不再强制覆盖；
  * - 支持历史持久化 ThinkingContentBlock 与 redacted 脱敏思考提示。
  */
-export function ThinkingBlock({
+export const ThinkingBlock = memo(function ThinkingBlock({
   content = '',
   segments,
   isThinking = false,
   hasResponseStarted = false,
   durationMs = null,
   startedAt = null,
+  baseElapsedMs = 0,
   redacted = false,
   defaultExpanded,
   className,
@@ -54,22 +57,23 @@ export function ThinkingBlock({
   const userToggledRef = useRef(false);
   const prevHasResponseRef = useRef(hasResponseStarted);
   const [liveElapsedMs, setLiveElapsedMs] = useState<number>(() =>
-    startedAt ? Math.max(0, Date.now() - startedAt) : 0,
+    startedAt ? baseElapsedMs + Math.max(0, Date.now() - startedAt) : baseElapsedMs,
   );
 
-  // 流式思考期间刷新耗时显示
+  // 流式思考期间刷新耗时显示（多步 ReAct 自动叠加前序步骤累计耗时）
   useEffect(() => {
     if (!isThinking || !startedAt) {
       return;
     }
-    setLiveElapsedMs(Math.max(0, Date.now() - startedAt));
-    const timer = window.setInterval(() => {
-      setLiveElapsedMs(Math.max(0, Date.now() - startedAt));
-    }, 250);
+    const updateElapsed = () => {
+      setLiveElapsedMs(baseElapsedMs + Math.max(0, Date.now() - startedAt));
+    };
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 250);
     return () => {
       window.clearInterval(timer);
     };
-  }, [isThinking, startedAt]);
+  }, [baseElapsedMs, isThinking, startedAt]);
 
   // 正文尚未开始且处于流式思考时自动保持展开；正文开始输出后默认自动折叠（严格尊重用户手动切换）
   useEffect(() => {
@@ -228,4 +232,4 @@ export function ThinkingBlock({
       )}
     </div>
   );
-}
+});

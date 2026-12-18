@@ -7,13 +7,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import httpx
+import pytest
+
 from app.config import Settings
 from app.db.database import Database
 from app.db.models import CardRecord, TurnRecord, now_ts
 from app.db.repositories import Repository
-from app.sandbox.mcp_hub import MCPHub
+from app.sandbox.mcp_hub import MCPCallResult, MCPHub, MCPServerConfig
 from app.transport.ws_manager import WSManager
-from app.workers.media_worker import MediaWorker
+from app.workers.media_worker import MAX_MEDIA_IMAGE_BYTES, MediaWorker
 
 # 1x1 透明合法 PNG 二进制（用于测试真实 ImageContent 落盘）
 MINI_PNG_BYTES = (
@@ -211,3 +214,250 @@ async def test_mcp_hub_stdio_reload_and_media_worker_backfill(tmp_path: Path) ->
         await worker.shutdown()
         await hub.stop()
         await db.close()
+
+
+class _FakeMediaMCPHub:
+    """可控返回载荷的假 MCPHub，用于 MediaWorker 安全防护与状态回写测试。"""
+
+    def __init__(self, handler: Any) -> None:
+        self._handler = handler
+
+    async def call_exposed_tool(
+        self,
+        exposed_name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+        abort_event: Any = None,
+    ) -> MCPCallResult:
+        _ = (timeout, abort_event)
+        return self._handler(exposed_name, arguments or {})
+
+
+async def test_media_worker_blocks_lfi_file_path_ssrf_and_oversize(tmp_path: Path) -> None:
+    """验证 MediaWorker 彻底拦截 MCP 返回本地 file_path（LFI）、私网/IMDS SSRF 与 >20MB 远程图片。"""
+    settings = Settings(workspace_dir=tmp_path / "MainWorkSpace")
+    settings.ensure_workspace_layout()
+    secret_png = tmp_path / "host_secret.png"
+    secret_png.write_bytes(MINI_PNG_BYTES)
+
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        repo = Repository(db)
+        ws_manager = WSManager()
+        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
+
+        # 模拟远程返回超过 20MB Content-Length 的响应（使用公网测试 IP 避免真实 DNS）
+        def _oversize_handler(request: httpx.Request) -> httpx.Response:
+            _ = request
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "image/png",
+                    "content-length": str(MAX_MEDIA_IMAGE_BYTES + 1024),
+                },
+                content=MINI_PNG_BYTES,
+            )
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_oversize_handler))
+        try:
+            fake_hub = _FakeMediaMCPHub(lambda name, args: MCPCallResult())
+            worker = MediaWorker(
+                settings=settings,
+                repo=repo,
+                mcp_hub=fake_hub,  # type: ignore[arg-type]
+                ws_manager=ws_manager,
+                http_client=mock_client,
+                max_retries=0,
+            )
+
+            # 1. LFI 拦截：structured_content 中包含指向宿主机合法 PNG 的 file_path / path 必须被忽略并报错
+            with pytest.raises(RuntimeError, match="未包含有效图片数据"):
+                await worker._resolve_image_payload(
+                    images=[],
+                    structured_content={"file_path": str(secret_png), "path": str(secret_png)},
+                    text="",
+                )
+
+            # 2. SSRF 拦截：回环地址、云元数据 169.254.169.254、localhost 全部拒绝
+            for bad_url in (
+                "http://127.0.0.1:8080/internal.png",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://localhost/secret.png",
+                "http://10.0.0.1/private.png",
+            ):
+                with pytest.raises((PermissionError, RuntimeError)):
+                    await worker._download_image_url(bad_url)
+
+            # 3. 20MB 体积上限拦截（93.184.216.34 为 RFC 保留公网示例 IP）
+            with pytest.raises(RuntimeError, match="20MB"):
+                await worker._download_image_url("https://93.184.216.34/huge.png")
+        finally:
+            await mock_client.aclose()
+    finally:
+        await db.close()
+
+
+async def test_media_worker_syncs_turn_media_ref_status_and_error(tmp_path: Path) -> None:
+    """验证 MediaWorker 在生图成功/失败时异步回写 turns.assistant_content 中的 media_ref.status 与 media_error。"""
+    settings = Settings(workspace_dir=tmp_path / "MainWorkSpace")
+    settings.ensure_workspace_layout()
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        repo = Repository(db)
+        ws_manager = WSManager()
+        ch = _MemChannel()
+        await ws_manager.register(ch)
+        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
+
+        # 场景 1：成功落盘 -> 回写 media_ref.status == "ready"
+        turn_ok = await repo.create_turn(
+            TurnRecord(
+                card_id="Card_001",
+                turn_index=1,
+                user_content=[{"type": "text", "text": "画张图"}],
+                assistant_content=[{"type": "text", "text": "好的，马上画给你。"}],
+                pre_turn_commit="a" * 40,
+                post_back_commit="a" * 40,
+                post_turn_commit="a" * 40,
+                status="completed",
+            )
+        )
+        ok_hub = _FakeMediaMCPHub(
+            lambda name, args: MCPCallResult(images=[(MINI_PNG_BYTES, "image/png")])
+        )
+        worker_ok = MediaWorker(
+            settings=settings,
+            repo=repo,
+            mcp_hub=ok_hub,  # type: ignore[arg-type]
+            ws_manager=ws_manager,
+            max_retries=0,
+            retry_delays=(),
+        )
+        queued_ok = await worker_ok.enqueue_image_generation(
+            card_id="Card_001",
+            turn_id=turn_ok.id,
+            exposed_tool_name="studio__generate_image",
+            arguments={"prompt": "星空"},
+            prompt_summary="星空",
+            bypass_cooldown=True,
+        )
+        mid_ok = queued_ok["media_id"]
+        # 模拟 MainAgent 把 media_ref(status=pending) 写入 assistant_content
+        await repo.update_turn(
+            turn_ok.id,
+            assistant_content=[
+                {"type": "text", "text": "好的，马上画给你。"},
+                {"type": "media_ref", "media_id": mid_ok, "status": "pending"},
+            ],
+        )
+        await worker_ok.wait_all(timeout=10.0)
+
+        refreshed_ok = await repo.get_turn(turn_ok.id)
+        assert refreshed_ok is not None and refreshed_ok.assistant_content is not None
+        ok_refs = [b for b in refreshed_ok.assistant_content if b.get("type") == "media_ref"]
+        assert len(ok_refs) == 1 and ok_refs[0]["status"] == "ready"
+
+        # 场景 2：生图失败 -> 回写 media_ref.status == "failed" 且写入 media_error trace
+        turn_fail = await repo.create_turn(
+            TurnRecord(
+                card_id="Card_001",
+                turn_index=2,
+                user_content=[{"type": "text", "text": "再画一张"}],
+                assistant_content=[{"type": "text", "text": "我试试看。"}],
+                pre_turn_commit="a" * 40,
+                post_back_commit="a" * 40,
+                post_turn_commit="a" * 40,
+                status="completed",
+            )
+        )
+        fail_hub = _FakeMediaMCPHub(
+            lambda name, args: MCPCallResult(text="后端算力不足", is_error=True)
+        )
+        worker_fail = MediaWorker(
+            settings=settings,
+            repo=repo,
+            mcp_hub=fail_hub,  # type: ignore[arg-type]
+            ws_manager=ws_manager,
+            max_retries=0,
+            retry_delays=(),
+        )
+        queued_fail = await worker_fail.enqueue_image_generation(
+            card_id="Card_001",
+            turn_id=turn_fail.id,
+            exposed_tool_name="studio__generate_image",
+            arguments={"prompt": "失败测试"},
+            prompt_summary="失败测试",
+            bypass_cooldown=True,
+        )
+        mid_fail = queued_fail["media_id"]
+        await repo.update_turn(
+            turn_fail.id,
+            assistant_content=[
+                {"type": "text", "text": "我试试看。"},
+                {"type": "media_ref", "media_id": mid_fail, "status": "pending"},
+            ],
+        )
+        await worker_fail.wait_all(timeout=10.0)
+
+        refreshed_fail = await repo.get_turn(turn_fail.id)
+        assert refreshed_fail is not None and refreshed_fail.assistant_content is not None
+        fail_refs = [b for b in refreshed_fail.assistant_content if b.get("type") == "media_ref"]
+        assert len(fail_refs) == 1 and fail_refs[0]["status"] == "failed"
+        assert any(t.get("type") == "media_error" and t.get("media_id") == mid_fail for t in refreshed_fail.tool_trace)
+    finally:
+        await db.close()
+
+
+async def test_mcp_hub_secret_redaction_and_preserve_on_save(tmp_path: Path) -> None:
+    """验证 MCPHub 序列化输出对敏感 env/headers 做 *** 脱敏，回传 *** 时保留原密钥不覆写。"""
+    cfg_path = tmp_path / "mcp_servers.json"
+    hub = MCPHub(cfg_path)
+    try:
+        # 1. 写入含敏感密钥的禁用配置（无需真正拉起子进程）
+        initial = MCPServerConfig(
+            transport="streamable_http",
+            enabled=False,
+            url="https://mcp.example.com/sse",
+            headers={
+                "Authorization": "Bearer super-secret-token-123",
+                "X-Custom-Mode": "normal-value",
+            },
+            env={
+                "OPENAI_API_KEY": "sk-secret-abc",
+                "LOG_LEVEL": "info",
+            },
+        )
+        serialized = await hub.upsert_server("remote_demo", initial)
+        assert serialized["has_secret"] is True
+        assert serialized["config"]["headers"]["Authorization"] == "***"
+        assert serialized["config"]["headers"]["X-Custom-Mode"] == "normal-value"
+        assert serialized["config"]["env"]["OPENAI_API_KEY"] == "***"
+        assert serialized["config"]["env"]["LOG_LEVEL"] == "info"
+
+        # 2. 客户端提交表单时原样回传 "***"，必须保留磁盘中原明文密钥不被覆写
+        updated = MCPServerConfig(
+            transport="streamable_http",
+            enabled=False,
+            url="https://mcp.example.com/sse",
+            headers={
+                "Authorization": "***",
+                "X-Custom-Mode": "updated-mode",
+            },
+            env={
+                "OPENAI_API_KEY": "***",
+                "LOG_LEVEL": "debug",
+            },
+        )
+        await hub.upsert_server("remote_demo", updated)
+        saved_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        srv_disk = saved_disk["mcpServers"]["remote_demo"]
+        assert srv_disk["headers"]["Authorization"] == "Bearer super-secret-token-123"
+        assert srv_disk["headers"]["X-Custom-Mode"] == "updated-mode"
+        assert srv_disk["env"]["OPENAI_API_KEY"] == "sk-secret-abc"
+        assert srv_disk["env"]["LOG_LEVEL"] == "debug"
+    finally:
+        await hub.stop()
+

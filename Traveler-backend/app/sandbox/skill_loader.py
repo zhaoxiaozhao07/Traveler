@@ -8,7 +8,7 @@ import logging
 import os
 import re
 import shutil
-import subprocess
+import sys
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -16,6 +16,11 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 import yaml
+
+if sys.platform == "win32":
+    import _winapi
+else:
+    _winapi = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -121,38 +126,37 @@ def _is_within(path: Path, root: Path) -> bool:
 
 
 def _create_directory_link(target_dir: Path, link_path: Path) -> bool:
-    """将 target_dir 链接至 link_path；Windows 无符号链接权限时自动降级为 Directory Junction。"""
+    """将 target_dir 链接至 link_path；Windows 无符号链接权限时通过 _winapi.CreateJunction 安全降级。"""
     resolved_target = target_dir.resolve()
     try:
         os.symlink(str(resolved_target), str(link_path), target_is_directory=True)
         return True
     except OSError as exc:
-        if os.name != "nt":
+        if os.name != "nt" or _winapi is None:
             logger.warning("创建共享技能软链接失败 (%s -> %s): %s", link_path, resolved_target, exc)
             return False
 
-        # Windows 非开发者模式常见 WinError 1314：回退尝试 NTFS Directory Junction (mklink /J)
+        # Windows 非开发者模式常见 WinError 1314：使用标准库 _winapi.CreateJunction(src_dir, dst_dir)
+        # 彻底避免调用 cmd /c mklink /J 带来的命令解析与注入面
         logger.debug(
-            "Windows os.symlink 权限不足或失败 (winerror=%s)，回退尝试 Directory Junction: %s -> %s",
+            "Windows os.symlink 权限不足或失败 (winerror=%s)，改用 _winapi.CreateJunction: %s -> %s",
             getattr(exc, "winerror", None),
             link_path,
             resolved_target,
         )
-        proc = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link_path), str(resolved_target)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0 and _is_link_or_junction(link_path):
+        try:
+            _winapi.CreateJunction(str(resolved_target), str(link_path))
+        except OSError as junc_exc:
+            logger.warning(
+                "Windows Directory Junction 创建降级同样失败 (%s -> %s): %s",
+                link_path,
+                resolved_target,
+                junc_exc,
+            )
+            return False
+        if _is_link_or_junction(link_path):
             return True
-        logger.warning(
-            "Windows Directory Junction 创建降级同样失败 (%s -> %s): rc=%s stderr=%s",
-            link_path,
-            resolved_target,
-            proc.returncode,
-            (proc.stderr or proc.stdout).strip(),
-        )
+        logger.warning("Windows Directory Junction 创建后状态校验未通过: %s -> %s", link_path, resolved_target)
         return False
 
 
@@ -493,11 +497,12 @@ def discover_skills(
     agent_skills_dir: Path,
     global_skills_dir: Path | None = None,
 ) -> dict[str, SkillMeta]:
-    """扫描 Agent 的 Skills/ 目录（兼容 SKILL.md / skill.md），按技能名称稳定排序返回映射。"""
+    """扫描 Agent 的 Skills/ 目录（兼容 SKILL.md / skill.md），按技能名称稳定排序返回映射并阻断外指逃逸链接。"""
     agent_root = Path(agent_skills_dir)
     if not agent_root.exists() or not agent_root.is_dir():
         return {}
 
+    agent_root_resolved = agent_root.resolve()
     global_root = Path(global_skills_dir).resolve() if global_skills_dir is not None else None
     discovered: dict[str, SkillMeta] = {}
 
@@ -507,17 +512,36 @@ def discover_skills(
         if not child.is_dir():
             continue
 
+        try:
+            child_resolved = child.resolve(strict=True)
+        except OSError:
+            continue
+
+        is_shared = global_root is not None and _is_within(child_resolved, global_root)
+        # 安全校验：非全局共享技能目录的物理路径必须严格落于 agent_skills_dir 内，拒绝恶意外指软链接逃逸
+        if not is_shared and not _is_within(child_resolved, agent_root_resolved):
+            logger.warning(
+                "安全拦截：技能目录 '%s' 真实物理路径 (%s) 越出当前技能根目录 (%s)，已拒绝加载",
+                child.name,
+                child_resolved,
+                agent_root_resolved,
+            )
+            continue
+
         skill_md = find_skill_md(child)
         if skill_md is None:
             continue
 
-        is_shared = False
-        if global_root is not None:
-            try:
-                if _is_within(child.resolve(strict=True), global_root):
-                    is_shared = True
-            except OSError:
-                continue
+        try:
+            skill_md_resolved = skill_md.resolve(strict=True)
+        except OSError:
+            continue
+        if not _is_within(skill_md_resolved, child_resolved):
+            logger.warning(
+                "安全拦截：技能 '%s' 的 SKILL.md 符号链接越出技能目录边界，已拒绝加载",
+                child.name,
+            )
+            continue
 
         try:
             meta, _ = parse_skill_md(skill_md, is_shared=is_shared)
@@ -589,9 +613,10 @@ def _list_l2_resources(skill_dir: Path, max_entries: int = MAX_L2_RESOURCE_ENTRI
 
 
 def load_l2_skill(skill: SkillMeta) -> str:
-    """加载 L2 完整技能指令正文并附带受限 <skill_resources> 相对路径清单（不预读资源内容）。"""
+    """加载 L2 完整技能指令正文并附带可直接传给 read_file 的 Skills/<skill_name>/<rel> 资源清单。"""
     _, body = parse_skill_md(skill.skill_md_path, is_shared=skill.is_shared)
     resources = _list_l2_resources(skill.skill_dir, max_entries=MAX_L2_RESOURCE_ENTRIES)
+    skill_dir_name = skill.skill_dir.name or skill.name
 
     escaped_name = html.escape(skill.name, quote=True)
     parts: list[str] = [f'<skill_content name="{escaped_name}">']
@@ -600,7 +625,8 @@ def load_l2_skill(skill: SkillMeta) -> str:
     if resources:
         parts.append("<skill_resources>")
         for rel in resources:
-            parts.append(html.escape(rel))
+            workspace_rel = f"Skills/{skill_dir_name}/{rel}"
+            parts.append(html.escape(workspace_rel))
         parts.append("</skill_resources>")
     parts.append("</skill_content>")
     return "\n".join(parts)
@@ -676,7 +702,82 @@ _IMPORT_IGNORED_SEGMENTS: frozenset[str] = frozenset(
         "desktop.ini",
     }
 )
-_SAFE_SKILL_DIR_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+# Windows 保留设备名集合，避免导入恶意技能名在 Windows 落盘时触发设备句柄异常
+_WINDOWS_RESERVED_SKILL_NAMES: frozenset[str] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _validate_import_skill_dir_name(raw_name: str) -> str:
+    """按 validate_skill_dir 同源规则校验技能目录名（支持 Unicode 小写字母/数字/连字符，拒绝大写与下划线）。"""
+    norm_name = unicodedata.normalize("NFKC", (raw_name or "").strip())
+    if not norm_name:
+        raise ValueError("技能文件夹名称不能为空")
+    if len(norm_name) > MAX_SKILL_NAME_LENGTH:
+        raise ValueError(
+            f"技能文件夹名称不合法: {raw_name!r}（超过 {MAX_SKILL_NAME_LENGTH} 字符上限）"
+        )
+    if norm_name != norm_name.lower():
+        raise ValueError(
+            f"技能文件夹名称不合法: {raw_name!r}（仅允许小写字母、数字与连字符 '-'，禁止大写字母）"
+        )
+    if norm_name.startswith("-") or norm_name.endswith("-") or "--" in norm_name:
+        raise ValueError(
+            f"技能文件夹名称不合法: {raw_name!r}（不能以连字符 '-' 开头/结尾，且不能包含 '--'）"
+        )
+    if not all(ch.isalnum() or ch == "-" for ch in norm_name):
+        raise ValueError(
+            f"技能文件夹名称不合法: {raw_name!r}（仅允许 Unicode 小写字母、数字与连字符 '-'，禁止下划线或点号）"
+        )
+    if norm_name.lower() in _WINDOWS_RESERVED_SKILL_NAMES:
+        raise ValueError(f"技能文件夹名称不合法: {raw_name!r}（命中 Windows 保留设备名）")
+    return norm_name
+
+
+def _audit_import_bundle_scripts(
+    dir_name: str,
+    bundle_files: Sequence[tuple[tuple[str, ...], bytes]],
+) -> None:
+    """在技能导入落盘前对 scripts/ 下的 .sh 与 .py 脚本执行安全静态检查，高危脚本直接拒绝导入。"""
+    # 延迟导入避免与 script_runner 产生模块级循环依赖
+    from app.sandbox.script_runner import (
+        DangerousCommandError,
+        audit_python_script,
+        validate_shell_command,
+    )
+    from app.sandbox.vfs import AgentRole
+
+    for inner_parts, data in bundle_files:
+        if len(inner_parts) < 2 or inner_parts[0].lower() != "scripts":
+            continue
+        rel_display = f"{dir_name}/{'/'.join(inner_parts)}"
+        suffix = Path(inner_parts[-1]).suffix.lower()
+        if suffix not in (".sh", ".py"):
+            continue
+        if b"\x00" in data:
+            raise ValueError(f"安全拦截：技能脚本 '{rel_display}' 包含非法 NUL 字节，已拒绝导入")
+        try:
+            script_text = data.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"安全拦截：技能脚本 '{rel_display}' 不是合法 UTF-8 文本，无法通过安全审计，已拒绝导入"
+            ) from exc
+
+        try:
+            if suffix == ".sh":
+                validate_shell_command(script_text, caller_role=AgentRole.MAIN)
+            elif suffix == ".py":
+                audit_python_script(script_text, caller_role=AgentRole.MAIN)
+        except DangerousCommandError as exc:
+            raise ValueError(f"安全拦截：技能脚本 '{rel_display}' 未通过静态安全审计（{exc}），已拒绝导入") from exc
 
 
 def _normalize_import_rel_parts(raw_path: str) -> tuple[str, ...] | None:
@@ -773,20 +874,21 @@ def import_skill_files(
             continue
 
         # 确定落盘目录名：优先使用选中文件夹原名；散文件无外层目录时从 SKILL.md Frontmatter name 提取
-        dir_name = root_prefix[-1] if root_prefix else ""
-        if not dir_name and skill_md_bytes is not None:
+        raw_dir_name = root_prefix[-1] if root_prefix else ""
+        if not raw_dir_name and skill_md_bytes is not None:
             try:
                 frontmatter, _ = parse_frontmatter(skill_md_bytes.decode("utf-8", errors="replace"))
-                dir_name = str(frontmatter.get("name") or "").strip()
+                raw_dir_name = str(frontmatter.get("name") or "").strip()
             except Exception:
-                dir_name = ""
+                raw_dir_name = ""
 
-        if not dir_name or not _SAFE_SKILL_DIR_NAME_RE.match(dir_name):
-            raise ValueError(
-                f"技能文件夹名称不合法: {dir_name!r}（仅允许字母/数字开头，包含字母、数字、连字符、下划线或点，且不超过 64 字符）"
-            )
+        dir_name = _validate_import_skill_dir_name(raw_dir_name)
         if dir_name in seen_dir_names:
             raise ValueError(f"上传文件夹中存在同名技能目录冲突: {dir_name}")
+
+        # 落盘前执行 scripts/ 下 .sh/.py 脚本安全静态检查（不合规立即阻断整包导入）
+        _audit_import_bundle_scripts(dir_name, bundle_files)
+
         seen_dir_names.add(dir_name)
         grouped_bundles.append((dir_name, bundle_files))
 

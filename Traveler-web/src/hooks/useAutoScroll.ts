@@ -23,7 +23,9 @@ export interface UseAutoScrollReturn {
 
 /**
  * 智能贴底滚动 Hook。
- * 距底 < threshold(默认 80px) 时自动跟随最新流式内容；用户主动上翻历史时绝不抢夺滚动条。
+ * - 距底 < threshold(默认 80px) 时自动跟随最新流式内容；
+ * - 内置 ResizeObserver 感知异步图片加载与折叠面板展开引发的内容撑高，防止被误推出贴底态；
+ * - 用户主动上翻历史时绝不抢夺滚动条。
  */
 export function useAutoScroll(
   options: UseAutoScrollOptions = {},
@@ -32,7 +34,12 @@ export function useAutoScroll(
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
+  const enabledRef = useRef(enabled);
+  const lastScrollTopRef = useRef(0);
+  const lastScrollHeightRef = useRef(0);
   const [isNearBottom, setIsNearBottom] = useState(true);
+
+  enabledRef.current = enabled;
 
   const checkNearBottom = useCallback(() => {
     const el = containerRef.current;
@@ -52,6 +59,8 @@ export function useAutoScroll(
       top: el.scrollHeight,
       behavior,
     });
+    lastScrollTopRef.current = el.scrollHeight;
+    lastScrollHeightRef.current = el.scrollHeight;
     isNearBottomRef.current = true;
     setIsNearBottom(true);
   }, []);
@@ -62,8 +71,31 @@ export function useAutoScroll(
       return;
     }
 
+    lastScrollTopRef.current = el.scrollTop;
+    lastScrollHeightRef.current = el.scrollHeight;
+
     const onScroll = () => {
+      const currentTop = el.scrollTop;
+      const currentHeight = el.scrollHeight;
       const near = checkNearBottom();
+
+      // 若并非用户主动向上滚动，而是下方异步图片撑高导致 scrollHeight 瞬增，继续维持贴底跟随
+      const grewWithoutScrollUp =
+        enabledRef.current &&
+        isNearBottomRef.current &&
+        currentHeight > lastScrollHeightRef.current &&
+        currentTop >= lastScrollTopRef.current - 2;
+
+      if (grewWithoutScrollUp && !near) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+        lastScrollHeightRef.current = el.scrollHeight;
+        return;
+      }
+
+      lastScrollTopRef.current = currentTop;
+      lastScrollHeightRef.current = currentHeight;
+
       if (near !== isNearBottomRef.current) {
         isNearBottomRef.current = near;
         setIsNearBottom(near);
@@ -77,6 +109,58 @@ export function useAutoScroll(
     };
   }, [checkNearBottom]);
 
+  // 监听滚动容器及其内部内容区尺寸变化（应对异步图片加载撑高与移动端视口变化）
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') {
+      return;
+    }
+
+    let rafId: number | null = null;
+    const schedulePinToBottom = () => {
+      if (!enabledRef.current || !isNearBottomRef.current) {
+        return;
+      }
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        const target = containerRef.current;
+        if (target && enabledRef.current && isNearBottomRef.current) {
+          target.scrollTop = target.scrollHeight;
+          lastScrollTopRef.current = target.scrollTop;
+          lastScrollHeightRef.current = target.scrollHeight;
+        }
+      });
+    };
+
+    const observer = new ResizeObserver(() => {
+      const target = containerRef.current;
+      if (!target) {
+        return;
+      }
+      if (enabledRef.current && isNearBottomRef.current) {
+        schedulePinToBottom();
+      } else {
+        lastScrollHeightRef.current = target.scrollHeight;
+      }
+    });
+
+    observer.observe(el);
+    const contentNode = el.firstElementChild;
+    if (contentNode) {
+      observer.observe(contentNode);
+    }
+
+    return () => {
+      observer.disconnect();
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (!enabled || !isNearBottomRef.current) {
       return;
@@ -85,6 +169,8 @@ export function useAutoScroll(
       const el = containerRef.current;
       if (el && isNearBottomRef.current) {
         el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+        lastScrollHeightRef.current = el.scrollHeight;
       }
     });
     return () => {

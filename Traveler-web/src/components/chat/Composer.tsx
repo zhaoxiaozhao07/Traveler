@@ -133,6 +133,23 @@ export function Composer({
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [isAborting, setIsAborting] = useState(false);
+  const [isDesktopEnterSend, setIsDesktopEnterSend] = useState<boolean>(() =>
+    isDesktopEnterSendEnv(),
+  );
+
+  // 监听视口尺寸变化以同步输入框虚拟键盘 enterKeyHint 提示
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    const handleResize = () => {
+      setIsDesktopEnterSend(isDesktopEnterSendEnv());
+    };
+    window.addEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+    };
+  }, []);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -229,7 +246,7 @@ export function Composer({
         {
           slot_name: 'main',
           model_id: targetModelId,
-          temperature: existingSlot?.temperature ?? 1.0,
+          temperature: existingSlot?.temperature ?? 0.8,
           thinking_level: existingSlot?.thinking_level ?? null,
         },
       ]);
@@ -506,6 +523,7 @@ export function Composer({
       return;
     }
 
+    const submitCardId = cardId;
     const currentForceDirector = forceDirector;
     const prevText = text;
     const prevAttachments = attachments;
@@ -524,14 +542,19 @@ export function Composer({
       for (const att of prevAttachments) {
         URL.revokeObjectURL(att.previewUrl);
       }
-    } else {
-      // 提交被拦截或立即失败时恢复草稿与附件，避免用户输入丢失
+    } else if (activeCardIdRef.current === submitCardId) {
+      // 仅在仍停留在同一张角色卡时恢复草稿与附件，避免跨卡串台与失效 Blob URL 泄漏
       setText(prevText);
       setForceDirector(currentForceDirector);
       setAttachments(prevAttachments);
+    } else {
+      for (const att of prevAttachments) {
+        URL.revokeObjectURL(att.previewUrl);
+      }
     }
   }, [
     attachments,
+    cardId,
     forceDirector,
     hasUploadingAttachment,
     isBusy,
@@ -687,6 +710,7 @@ export function Composer({
               ref={textareaRef}
               rows={1}
               value={text}
+              enterKeyHint={isDesktopEnterSend ? 'send' : 'enter'}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
@@ -752,7 +776,7 @@ export function Composer({
                         : `当前跟随全局默认主模型：${effectiveModelLabel}`
                     }
                     className={cn(
-                      'inline-flex max-w-[140px] items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-colors sm:max-w-[210px]',
+                      'inline-flex max-w-[126px] items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-colors min-[400px]:max-w-[156px] sm:max-w-[210px]',
                       isMainOverridden
                         ? 'border-[var(--accent)]/35 bg-[var(--bg-surface-subtle)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
@@ -849,13 +873,13 @@ export function Composer({
                                       {formatTokenCount(model.context_window)} 上下文
                                     </span>
                                     {model.supports_vision && (
-                                      <span className="inline-flex items-center gap-0.5 rounded bg-[var(--bg-surface-subtle)] px-1 py-0.2">
+                                      <span className="inline-flex items-center gap-0.5 rounded bg-[var(--bg-surface-subtle)] px-1 py-0.5">
                                         <Eye className="h-2.5 w-2.5" />
                                         视觉
                                       </span>
                                     )}
                                     {model.supports_reasoning && (
-                                      <span className="rounded bg-[var(--bg-surface-subtle)] px-1 py-0.2">
+                                      <span className="rounded bg-[var(--bg-surface-subtle)] px-1 py-0.5">
                                         推理
                                       </span>
                                     )}

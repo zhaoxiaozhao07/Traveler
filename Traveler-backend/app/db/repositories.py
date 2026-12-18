@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from typing import Any
 
 import aiosqlite
@@ -79,6 +80,11 @@ def _json_loads(raw: str | None, default: Any) -> Any:
         return default
 
 
+def _escape_like(term: str) -> str:
+    """转义 SQLite LIKE 通配符，配合 ESCAPE '\\' 防止意外宽泛匹配。"""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class Repository:
     """面向业务层与传输层的统一异步数据访问对象。"""
 
@@ -152,8 +158,32 @@ class Repository:
         )
         return updated
 
-    async def delete_provider(self, provider_id: str) -> bool:
-        """删除供应商（级联删除其关联模型）。"""
+    async def find_slots_referencing_provider(self, provider_id: str) -> list[ModelSlotRecord]:
+        """查询所有引用了指定供应商下任意模型的槽位记录。"""
+        rows = await self.db.fetchall(
+            """
+            SELECT ms.* FROM model_slots ms
+            INNER JOIN models m ON m.id = ms.model_id
+            WHERE m.provider_id = ?
+            ORDER BY ms.scope_id ASC, ms.slot_name ASC
+            """,
+            (provider_id,),
+        )
+        return [self._row_to_slot(r) for r in rows]
+
+    async def delete_provider(self, provider_id: str, *, force: bool = False) -> bool:
+        """删除供应商（级联删除其关联模型；force=True 时在事务内同步解除关联槽位绑定）。"""
+        if force:
+            async with self.db.transaction() as conn:
+                await conn.execute(
+                    """
+                    DELETE FROM model_slots
+                    WHERE model_id IN (SELECT id FROM models WHERE provider_id = ?)
+                    """,
+                    (provider_id,),
+                )
+                cursor = await conn.execute("DELETE FROM providers WHERE id = ?", (provider_id,))
+                return cursor.rowcount > 0
         cursor = await self.db.execute_write("DELETE FROM providers WHERE id = ?", (provider_id,))
         return cursor.rowcount > 0
 
@@ -235,8 +265,25 @@ class Repository:
         )
         return model
 
-    async def delete_model(self, model_id: str) -> bool:
-        """删除模型记录。"""
+    async def find_slots_referencing_model(self, model_id: str) -> list[ModelSlotRecord]:
+        """查询所有正在引用指定模型的槽位记录。"""
+        rows = await self.db.fetchall(
+            """
+            SELECT * FROM model_slots
+            WHERE model_id = ?
+            ORDER BY scope_id ASC, slot_name ASC
+            """,
+            (model_id,),
+        )
+        return [self._row_to_slot(r) for r in rows]
+
+    async def delete_model(self, model_id: str, *, force: bool = False) -> bool:
+        """删除模型记录（force=True 时在事务内同步清除引用该模型的槽位）。"""
+        if force:
+            async with self.db.transaction() as conn:
+                await conn.execute("DELETE FROM model_slots WHERE model_id = ?", (model_id,))
+                cursor = await conn.execute("DELETE FROM models WHERE id = ?", (model_id,))
+                return cursor.rowcount > 0
         cursor = await self.db.execute_write("DELETE FROM models WHERE id = ?", (model_id,))
         return cursor.rowcount > 0
 
@@ -317,13 +364,62 @@ class Repository:
         )
         return cursor.rowcount > 0
 
+    async def replace_scope_model_slots(
+        self,
+        scope_id: str,
+        *,
+        upserts: list[ModelSlotRecord],
+        deletes: list[SlotName],
+    ) -> list[ModelSlotRecord]:
+        """在单个写事务内批量写入与清除同一作用域下的多个模型槽位。"""
+        ts = now_ts()
+        async with self.db.transaction() as conn:
+            for slot_name in deletes:
+                await conn.execute(
+                    "DELETE FROM model_slots WHERE scope_id = ? AND slot_name = ?",
+                    (scope_id, slot_name),
+                )
+            for slot in upserts:
+                await conn.execute(
+                    """
+                    INSERT INTO model_slots (
+                        scope_id, slot_name, model_id, temperature, thinking_level, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scope_id, slot_name) DO UPDATE SET
+                        model_id = excluded.model_id,
+                        temperature = excluded.temperature,
+                        thinking_level = excluded.thinking_level,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        scope_id,
+                        slot.slot_name,
+                        slot.model_id,
+                        slot.temperature,
+                        slot.thinking_level,
+                        ts,
+                    ),
+                )
+        return await self.list_model_slots(scope_id=scope_id)
+
     # =========================================================================
     # 4. Cards
     # =========================================================================
 
     @staticmethod
     def _row_to_card(row: aiosqlite.Row) -> CardRecord:
-        dream_raw = row["dream_config_json"] if "dream_config_json" in row.keys() else None
+        keys = row.keys()
+        dream_raw = row["dream_config_json"] if "dream_config_json" in keys else None
+        ui_unread = (
+            int(row["ui_unread_proactive_count"])
+            if "ui_unread_proactive_count" in keys and row["ui_unread_proactive_count"] is not None
+            else int(row["unread_proactive_count"] or 0)
+        )
+        last_dream_at = (
+            int(row["last_dream_at"])
+            if "last_dream_at" in keys and row["last_dream_at"] is not None
+            else 0
+        )
         return CardRecord(
             id=row["id"],
             name=row["name"],
@@ -337,7 +433,9 @@ class Repository:
             turns_since_back=row["turns_since_back"],
             next_back_threshold=row["next_back_threshold"],
             unread_proactive_count=row["unread_proactive_count"],
+            ui_unread_proactive_count=ui_unread,
             last_user_activity_at=row["last_user_activity_at"],
+            last_dream_at=last_dream_at,
             frozen_system_prompt=row["frozen_system_prompt"],
             frozen_prompt_version=row["frozen_prompt_version"],
             prefix_dirty=bool(row["prefix_dirty"]),
@@ -365,9 +463,10 @@ class Repository:
                 id, name, avatar_media_id, trigger_config_json, heartbeat_config_json,
                 dream_config_json, compact_ratio, compact_max_tokens, retain_director_notes,
                 turns_since_back, next_back_threshold, unread_proactive_count,
-                last_user_activity_at, frozen_system_prompt, frozen_prompt_version,
+                ui_unread_proactive_count, last_user_activity_at, last_dream_at,
+                frozen_system_prompt, frozen_prompt_version,
                 prefix_dirty, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 avatar_media_id = excluded.avatar_media_id,
@@ -380,7 +479,9 @@ class Repository:
                 turns_since_back = excluded.turns_since_back,
                 next_back_threshold = excluded.next_back_threshold,
                 unread_proactive_count = excluded.unread_proactive_count,
+                ui_unread_proactive_count = excluded.ui_unread_proactive_count,
                 last_user_activity_at = excluded.last_user_activity_at,
+                last_dream_at = excluded.last_dream_at,
                 frozen_system_prompt = excluded.frozen_system_prompt,
                 frozen_prompt_version = excluded.frozen_prompt_version,
                 prefix_dirty = excluded.prefix_dirty,
@@ -399,7 +500,9 @@ class Repository:
                 updated.turns_since_back,
                 updated.next_back_threshold,
                 updated.unread_proactive_count,
+                updated.ui_unread_proactive_count,
                 updated.last_user_activity_at,
+                updated.last_dream_at,
                 updated.frozen_system_prompt,
                 updated.frozen_prompt_version,
                 1 if updated.prefix_dirty else 0,
@@ -426,7 +529,9 @@ class Repository:
             "turns_since_back": "turns_since_back",
             "next_back_threshold": "next_back_threshold",
             "unread_proactive_count": "unread_proactive_count",
+            "ui_unread_proactive_count": "ui_unread_proactive_count",
             "last_user_activity_at": "last_user_activity_at",
+            "last_dream_at": "last_dream_at",
             "frozen_system_prompt": "frozen_system_prompt",
             "frozen_prompt_version": "frozen_prompt_version",
             "prefix_dirty": "prefix_dirty",
@@ -479,13 +584,14 @@ class Repository:
         return await self.get_card(card_id)
 
     async def record_user_activity(self, card_id: str, ts: int | None = None) -> None:
-        """记录用户活跃时间并清零连续未读主动消息计数。"""
+        """记录用户活跃时间并同时清零熔断计数与 UI 未读红点计数。"""
         activity_ts = ts if ts is not None else now_ts()
         await self.db.execute_write(
             """
             UPDATE cards
             SET last_user_activity_at = ?,
                 unread_proactive_count = 0,
+                ui_unread_proactive_count = 0,
                 updated_at = ?
             WHERE id = ?
             """,
@@ -493,16 +599,44 @@ class Repository:
         )
 
     async def increment_unread_proactive(self, card_id: str) -> None:
-        """递增连续未读主动消息计数（防刷屏熔断依据）。"""
+        """递增连续未读主动消息计数（防刷屏熔断计数与 UI 红点计数同步递增）。"""
         await self.db.execute_write(
             """
             UPDATE cards
             SET unread_proactive_count = unread_proactive_count + 1,
+                ui_unread_proactive_count = ui_unread_proactive_count + 1,
                 updated_at = ?
             WHERE id = ?
             """,
             (now_ts(), card_id),
         )
+
+    async def mark_card_ui_read(self, card_id: str) -> tuple[CardRecord | None, bool]:
+        """仅清除前端 UI 未读红点计数，严格保留 unread_proactive_count 用于后台心跳熔断。"""
+        cursor = await self.db.execute_write(
+            """
+            UPDATE cards
+            SET ui_unread_proactive_count = 0,
+                updated_at = ?
+            WHERE id = ? AND ui_unread_proactive_count > 0
+            """,
+            (now_ts(), card_id),
+        )
+        card = await self.get_card(card_id)
+        return card, cursor.rowcount > 0
+
+    async def get_default_compact_ratio(self) -> float:
+        """获取全局默认上下文压缩比例（默认 0.90）。"""
+        raw = await self.get_app_setting("default_compact_ratio")
+        if isinstance(raw, (int, float)) and 0.0 < float(raw) <= 1.0:
+            return float(raw)
+        return 0.90
+
+    async def resolve_effective_compact_ratio(self, card: CardRecord) -> float:
+        """解析单卡实际生效的压缩比例：单卡非空则用单卡值，否则继承全局默认。"""
+        if card.compact_ratio is not None and 0.0 < float(card.compact_ratio) <= 1.0:
+            return float(card.compact_ratio)
+        return await self.get_default_compact_ratio()
 
     async def delete_card(self, card_id: str) -> bool:
         """删除角色卡及其级联数据。"""
@@ -516,6 +650,8 @@ class Repository:
 
     @staticmethod
     def _row_to_turn(row: aiosqlite.Row) -> TurnRecord:
+        keys = row.keys()
+        api_type_main = row["api_type_used_main"] if "api_type_used_main" in keys else None
         return TurnRecord(
             id=row["id"],
             card_id=row["card_id"],
@@ -532,6 +668,7 @@ class Repository:
             status=row["status"],
             is_compacted=bool(row["is_compacted"]),
             model_used_main=row["model_used_main"],
+            api_type_used_main=api_type_main,
             model_used_back=row["model_used_back"],
             usage=_json_loads(row["usage_json"], {}),
             created_at=row["created_at"],
@@ -617,9 +754,9 @@ class Repository:
                 id, card_id, turn_index, origin, user_content,
                 director_tier, director_note, assistant_content, tool_trace_json,
                 pre_turn_commit, post_back_commit, post_turn_commit,
-                status, is_compacted, model_used_main, model_used_back,
+                status, is_compacted, model_used_main, api_type_used_main, model_used_back,
                 usage_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 turn.id,
@@ -637,6 +774,7 @@ class Repository:
                 turn.status,
                 1 if turn.is_compacted else 0,
                 turn.model_used_main,
+                turn.api_type_used_main,
                 turn.model_used_back,
                 _json_dumps(turn.usage),
                 turn.created_at,
@@ -661,6 +799,7 @@ class Repository:
             "status": "status",
             "is_compacted": "is_compacted",
             "model_used_main": "model_used_main",
+            "api_type_used_main": "api_type_used_main",
             "model_used_back": "model_used_back",
             "usage": "usage_json",
         }
@@ -743,12 +882,35 @@ class Repository:
         )
         return cursor.rowcount
 
+    async def recover_stale_running_turns(self) -> int:
+        """服务启动时将遗留的 running 僵尸对话轮次收敛为 aborted。"""
+        cursor = await self.db.execute_write(
+            "UPDATE turns SET status = 'aborted' WHERE status = 'running'"
+        )
+        return cursor.rowcount
+
     # =========================================================================
     # 6. Compactions
     # =========================================================================
 
     @staticmethod
     def _row_to_compaction(row: aiosqlite.Row) -> CompactionRecord:
+        keys = row.keys()
+        importance = (
+            int(row["importance"])
+            if "importance" in keys and row["importance"] is not None
+            else 50
+        )
+        raw_variants = (
+            _json_loads(row["variants_json"], {})
+            if "variants_json" in keys
+            else {}
+        )
+        variants = (
+            {str(k): str(v) for k, v in raw_variants.items() if isinstance(v, str) and v.strip()}
+            if isinstance(raw_variants, dict)
+            else {}
+        )
         return CompactionRecord(
             id=row["id"],
             card_id=row["card_id"],
@@ -756,6 +918,8 @@ class Repository:
             to_turn_index=row["to_turn_index"],
             summary_text=row["summary_text"],
             token_estimate=row["token_estimate"],
+            importance=max(1, min(100, importance)),
+            variants=variants,
             created_at=row["created_at"],
         )
 
@@ -774,8 +938,8 @@ class Repository:
                 """
                 INSERT INTO compactions (
                     id, card_id, from_turn_index, to_turn_index,
-                    summary_text, token_estimate, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    summary_text, token_estimate, importance, variants_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     compaction.id,
@@ -784,6 +948,8 @@ class Repository:
                     compaction.to_turn_index,
                     compaction.summary_text,
                     compaction.token_estimate,
+                    compaction.importance,
+                    _json_dumps(compaction.variants),
                     compaction.created_at,
                 ),
             )
@@ -850,8 +1016,10 @@ class Repository:
         card_id: str | None = None,
         status: JobStatus | None = None,
         job_type: JobType | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[ScheduledJobRecord]:
-        """按条件过滤查询调度任务列表。"""
+        """按条件过滤查询调度任务列表，支持可选分页。"""
         clauses: list[str] = []
         params: list[Any] = []
         if card_id is not None:
@@ -864,11 +1032,80 @@ class Repository:
             clauses.append("job_type = ?")
             params.append(job_type)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = ""
+        if limit is not None:
+            safe_limit = max(1, min(1000, int(limit)))
+            safe_offset = max(0, int(offset))
+            limit_sql = " LIMIT ? OFFSET ?"
+            params.extend([safe_limit, safe_offset])
         rows = await self.db.fetchall(
-            f"SELECT * FROM scheduled_jobs {where} ORDER BY run_at ASC",
+            f"SELECT * FROM scheduled_jobs {where} ORDER BY run_at ASC, updated_at DESC{limit_sql}",
             params,
         )
         return [self._row_to_job(r) for r in rows]
+
+    async def claim_job_for_immediate_retry(
+        self,
+        job_id: str,
+        *,
+        new_payload: dict[str, Any] | None = None,
+    ) -> ScheduledJobRecord | None:
+        """原子抢占指定非运行态任务为 running（供立即重试使用，避免与轮询双跑）。"""
+        ts = now_ts()
+        async with self.db.transaction() as conn:
+            async with conn.execute(
+                """
+                SELECT * FROM scheduled_jobs
+                WHERE id = ? AND status IN ('failed', 'cancelled', 'pending')
+                """,
+                (job_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row is None:
+                return None
+            payload_val = (
+                _json_dumps(new_payload)
+                if new_payload is not None
+                else row["payload_json"]
+            )
+            await conn.execute(
+                """
+                UPDATE scheduled_jobs
+                SET status = 'running', run_at = ?, payload_json = ?, last_error = NULL, updated_at = ?
+                WHERE id = ? AND status IN ('failed', 'cancelled', 'pending')
+                """,
+                (ts, payload_val, ts, job_id),
+            )
+            async with conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE id = ?",
+                (job_id,),
+            ) as verify_cur:
+                updated_row = await verify_cur.fetchone()
+            return self._row_to_job(updated_row) if updated_row else None
+
+    async def prune_terminal_jobs(
+        self,
+        *,
+        max_age_seconds: int = 30 * 86400,
+        keep_recent: int = 500,
+    ) -> int:
+        """清理过期且超出保留窗口的终态调度任务，防止 scheduled_jobs 无限膨胀。"""
+        cutoff = now_ts() - max(60, int(max_age_seconds))
+        cursor = await self.db.execute_write(
+            """
+            DELETE FROM scheduled_jobs
+            WHERE status IN ('done', 'cancelled', 'failed')
+              AND updated_at < ?
+              AND id NOT IN (
+                  SELECT id FROM scheduled_jobs
+                  WHERE status IN ('done', 'cancelled', 'failed')
+                  ORDER BY updated_at DESC
+                  LIMIT ?
+              )
+            """,
+            (cutoff, max(0, int(keep_recent))),
+        )
+        return cursor.rowcount
 
     async def claim_due_jobs(self, now_epoch: int, *, limit: int = 20) -> list[ScheduledJobRecord]:
         """原子抢占已到期的 pending 调度任务并置为 running，防止并发重复执行。"""
@@ -1018,9 +1255,11 @@ class Repository:
         *,
         card_id: str | None = None,
         status: str | None = None,
+        source: str | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> list[MediaAssetRecord]:
-        """按条件查询多媒体资产列表（按 created_at DESC 倒序）。"""
+        """按条件查询多媒体资产列表（按 created_at DESC 倒序，支持分页与来源过滤）。"""
         clauses: list[str] = []
         params: list[Any] = []
         if card_id is not None:
@@ -1029,14 +1268,46 @@ class Repository:
         if status is not None:
             clauses.append("status = ?")
             params.append(status)
+        if source == "generated":
+            clauses.append("prompt_used IS NOT NULL AND TRIM(prompt_used) != ''")
+        elif source == "uploaded":
+            clauses.append("(prompt_used IS NULL OR TRIM(prompt_used) = '')")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         safe_limit = max(1, min(500, int(limit)))
-        params.append(safe_limit)
+        safe_offset = max(0, int(offset))
+        params.extend([safe_limit, safe_offset])
         rows = await self.db.fetchall(
-            f"SELECT * FROM media_assets {where} ORDER BY created_at DESC, id DESC LIMIT ?",
+            f"SELECT * FROM media_assets {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
             params,
         )
         return [self._row_to_media(r) for r in rows]
+
+    async def count_media_assets(
+        self,
+        *,
+        card_id: str | None = None,
+        status: str | None = None,
+        source: str | None = None,
+    ) -> int:
+        """按条件统计多媒体资产总数。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if card_id is not None:
+            clauses.append("card_id = ?")
+            params.append(card_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if source == "generated":
+            clauses.append("prompt_used IS NOT NULL AND TRIM(prompt_used) != ''")
+        elif source == "uploaded":
+            clauses.append("(prompt_used IS NULL OR TRIM(prompt_used) = '')")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        row = await self.db.fetchone(
+            f"SELECT COUNT(*) AS cnt FROM media_assets {where}",
+            params,
+        )
+        return int(row["cnt"]) if row else 0
 
     async def update_media_asset(
         self,
@@ -1045,8 +1316,9 @@ class Repository:
         status: str | None = None,
         rel_path: str | None = None,
         mime_type: str | None = None,
+        turn_id: str | None = None,
     ) -> MediaAssetRecord | None:
-        """更新多媒体资产状态与落盘路径。"""
+        """更新多媒体资产状态、落盘路径或关联轮次。"""
         assignments: list[str] = []
         values: list[Any] = []
         if status is not None:
@@ -1058,6 +1330,9 @@ class Repository:
         if mime_type is not None:
             assignments.append("mime_type = ?")
             values.append(mime_type)
+        if turn_id is not None:
+            assignments.append("turn_id = ?")
+            values.append(turn_id)
         if not assignments:
             return await self.get_media_asset(media_id)
         values.append(media_id)
@@ -1066,6 +1341,52 @@ class Repository:
             values,
         )
         return await self.get_media_asset(media_id)
+
+    async def fail_stale_pending_media(self) -> list[MediaAssetRecord]:
+        """服务重启时将遗留的 pending 僵尸媒体资产置为 failed 并返回受影响列表。"""
+        async with self.db.transaction() as conn:
+            async with conn.execute(
+                "SELECT * FROM media_assets WHERE status = 'pending'"
+            ) as cursor:
+                rows = list(await cursor.fetchall())
+            if not rows:
+                return []
+            await conn.execute(
+                "UPDATE media_assets SET status = 'failed' WHERE status = 'pending'"
+            )
+            return [
+                self._row_to_media(r).model_copy(update={"status": "failed"})
+                for r in rows
+            ]
+
+    async def fail_media_for_rewound_turns(
+        self,
+        card_id: str,
+        target_turn_index: int,
+    ) -> list[MediaAssetRecord]:
+        """在 Rewind 前将属于被回退轮次的未完成生图资产标记为 failed，避免幽灵回填与冷却污染。"""
+        async with self.db.transaction() as conn:
+            async with conn.execute(
+                """
+                SELECT m.* FROM media_assets m
+                INNER JOIN turns t ON t.id = m.turn_id
+                WHERE m.card_id = ? AND t.turn_index > ? AND m.status = 'pending'
+                """,
+                (card_id, target_turn_index),
+            ) as cursor:
+                rows = list(await cursor.fetchall())
+            if not rows:
+                return []
+            ids = [str(r["id"]) for r in rows]
+            placeholders = ",".join("?" for _ in ids)
+            await conn.execute(
+                f"UPDATE media_assets SET status = 'failed' WHERE id IN ({placeholders})",
+                ids,
+            )
+            return [
+                self._row_to_media(r).model_copy(update={"status": "failed"})
+                for r in rows
+            ]
 
     async def get_latest_generated_media(self, card_id: str) -> MediaAssetRecord | None:
         """获取该卡最近一次由生图工具产生的媒体记录（prompt_used 非空，用于冷却校验）。"""
@@ -1081,9 +1402,12 @@ class Repository:
         return self._row_to_media(row) if row else None
 
     async def count_turns_after_timestamp(self, card_id: str, after_ts: int) -> int:
-        """统计某时间戳之后该卡新增的对话轮次数（用于生图轮次冷却判断）。"""
+        """统计某时间戳之后该卡新增的有效已完成对话轮次数（用于生图轮次冷却判断）。"""
         row = await self.db.fetchone(
-            "SELECT COUNT(*) AS cnt FROM turns WHERE card_id = ? AND created_at > ?",
+            """
+            SELECT COUNT(*) AS cnt FROM turns
+            WHERE card_id = ? AND created_at > ? AND status = 'completed'
+            """,
             (card_id, after_ts),
         )
         return int(row["cnt"]) if row else 0
@@ -1194,8 +1518,11 @@ class Repository:
             like_clauses: list[str] = []
             like_params: list[Any] = []
             for tok in fallback_tokens[:8]:
-                pat = f"%{tok}%"
-                like_clauses.append("(title LIKE ? OR keywords LIKE ? OR content LIKE ?)")
+                escaped = _escape_like(tok)
+                pat = f"%{escaped}%"
+                like_clauses.append(
+                    "(title LIKE ? ESCAPE '\\' OR keywords LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')"
+                )
                 like_params.extend([pat, pat, pat])
             rows = await self.db.fetchall(
                 f"""
@@ -1280,6 +1607,20 @@ class Repository:
             )
             for row in rows
         ]
+
+    async def get_latest_sync_seq(self) -> int:
+        """获取当前 sync_events 表最新 seq_id。"""
+        row = await self.db.fetchone("SELECT COALESCE(MAX(seq_id), 0) AS max_seq FROM sync_events")
+        return int(row["max_seq"]) if row else 0
+
+    async def get_or_create_sync_epoch(self) -> str:
+        """获取或初始化当前数据库同步纪元标识，用于前端识别清库或备份还原。"""
+        existing = await self.get_app_setting("sync_epoch")
+        if isinstance(existing, str) and existing.strip():
+            return existing.strip()
+        epoch = uuid.uuid4().hex
+        await self.set_app_setting("sync_epoch", epoch)
+        return epoch
 
     # =========================================================================
     # 11. App Settings

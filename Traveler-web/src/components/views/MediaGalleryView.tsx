@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery } from '@tanstack/react-query';
 import {
   AlertCircle,
   Clock,
@@ -9,10 +9,11 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import { listMedia, queryKeys } from '@/api/endpoints';
+import { listMediaPage, queryKeys } from '@/api/endpoints';
 import type {
   CardRecord,
   MediaAssetWithUrl,
+  MediaSourceFilter,
   MediaStatus,
 } from '@/api/types';
 import { AuthImage } from '@/components/common/AuthImage';
@@ -26,6 +27,9 @@ export interface MediaGalleryViewProps {
 
 type MediaFilterKind = 'all' | 'ai' | 'upload' | 'pending';
 
+/** 单页加载的媒体资产条数（突破原 200 条硬上限，按页增量拉取） */
+const MEDIA_PAGE_SIZE = 48;
+
 const FILTER_OPTIONS: ReadonlyArray<{
   id: MediaFilterKind;
   label: string;
@@ -35,6 +39,40 @@ const FILTER_OPTIONS: ReadonlyArray<{
   { id: 'upload', label: '用户上传' },
   { id: 'pending', label: '待生成中' },
 ];
+
+/** 常见图片 MIME 类型到标准文件扩展名的映射表 */
+const MIME_TYPE_EXT_MAP: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/avif': '.avif',
+  'image/bmp': '.bmp',
+  'image/svg+xml': '.svg',
+};
+
+/**
+ * 按媒体资产的 mime_type 推导下载文件扩展名，未知类型时尝试回退路径后缀或默认 .png。
+ */
+function resolveDownloadExtension(
+  mimeType?: string | null,
+  relPath?: string | null,
+): string {
+  const normalizedMime = (mimeType ?? '').split(';')[0].trim().toLowerCase();
+  if (normalizedMime && MIME_TYPE_EXT_MAP[normalizedMime]) {
+    return MIME_TYPE_EXT_MAP[normalizedMime];
+  }
+  const pathMatch = /\.([a-zA-Z0-9]{2,5})$/.exec((relPath ?? '').trim());
+  if (pathMatch) {
+    const ext = `.${pathMatch[1].toLowerCase()}`;
+    if (ext === '.jpeg') {
+      return '.jpg';
+    }
+    return ext;
+  }
+  return '.png';
+}
 
 /**
  * 判断媒体资产来源：有 prompt_used 或处于 pending/failed 态视为 AI 生成，其余视为用户上传。
@@ -49,7 +87,8 @@ function isAiGeneratedAsset(
 /**
  * 媒体库视图：
  * - 集中展示全部角色卡的 AI 配图与用户上传图片；
- * - 支持按角色卡与来源/状态筛选，点击任意已就绪图片进入全局大图灯箱预览。
+ * - 对接后端分页接口支持按角色卡、来源与状态筛选以及增量加载更多；
+ * - 点击任意已就绪图片进入全局大图灯箱预览并按真实 MIME 类型命名下载。
  */
 export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
   const [selectedCardId, setSelectedCardId] = useState<string>('');
@@ -58,26 +97,89 @@ export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
   const mediaStatusMap = useStreamStore((s) => s.mediaStatusMap);
   const openLightbox = useUIStore((s) => s.openLightbox);
 
-  const queryParams = useMemo(
-    () => ({
+  const queryParams = useMemo(() => {
+    const source: MediaSourceFilter | undefined =
+      filterKind === 'ai'
+        ? 'generated'
+        : filterKind === 'upload'
+          ? 'uploaded'
+          : undefined;
+    const status: MediaStatus | undefined =
+      filterKind === 'pending'
+        ? 'pending'
+        : filterKind === 'upload'
+          ? 'ready'
+          : undefined;
+    return {
       card_id: selectedCardId || undefined,
-      status: filterKind === 'pending' ? ('pending' as MediaStatus) : undefined,
-      limit: 200,
-    }),
-    [selectedCardId, filterKind],
-  );
+      status,
+      source,
+      limit: MEDIA_PAGE_SIZE,
+    };
+  }, [selectedCardId, filterKind]);
 
   const {
-    data: assets = [],
+    data,
     isLoading,
     isFetching,
+    isFetchingNextPage,
+    hasNextPage,
+    fetchNextPage,
     error,
     refetch,
-  } = useQuery({
+  } = useInfiniteQuery({
     queryKey: queryKeys.media(queryParams),
-    queryFn: () => listMedia(queryParams),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) =>
+      listMediaPage({
+        ...queryParams,
+        offset: pageParam,
+      }),
+    getNextPageParam: (lastPage, allPages) => {
+      const loadedCount = allPages.reduce(
+        (sum, page) => sum + page.items.length,
+        0,
+      );
+      if (lastPage.items.length === 0) {
+        return undefined;
+      }
+      if (typeof lastPage.has_more === 'boolean') {
+        return lastPage.has_more ? loadedCount : undefined;
+      }
+      if (typeof lastPage.total === 'number') {
+        return loadedCount < lastPage.total ? loadedCount : undefined;
+      }
+      return lastPage.items.length >= MEDIA_PAGE_SIZE ? loadedCount : undefined;
+    },
     staleTime: 15_000,
   });
+
+  // 展平多页结果并按 ID 去重，防止翻页期间新增媒体导致偏移重复
+  const assets = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: MediaAssetWithUrl[] = [];
+    for (const page of data?.pages ?? []) {
+      for (const item of page.items) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          merged.push(item);
+        }
+      }
+    }
+    return merged;
+  }, [data]);
+
+  // 后端返回的总数（兼容旧版不返回 total 的接口）
+  const totalCount = useMemo(() => {
+    const pages = data?.pages ?? [];
+    for (let i = pages.length - 1; i >= 0; i -= 1) {
+      const total = pages[i]?.total;
+      if (typeof total === 'number') {
+        return total;
+      }
+    }
+    return undefined;
+  }, [data]);
 
   const cardNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -87,7 +189,7 @@ export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
     return map;
   }, [cards]);
 
-  // 合并 WebSocket 实时媒体状态并执行来源筛选
+  // 合并 WebSocket 实时媒体状态并执行兜底来源筛选（兼容旧版未支持 source 参数的后端）
   const displayedAssets = useMemo(() => {
     return assets
       .map((item) => {
@@ -164,16 +266,21 @@ export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
 
           <div className="flex items-center gap-2.5">
             <span className="text-xs text-[var(--text-secondary)]">
-              共 {displayedAssets.length} 项媒体
+              {typeof totalCount === 'number'
+                ? `已加载 ${displayedAssets.length} / 共 ${totalCount} 项媒体`
+                : `已加载 ${displayedAssets.length} 项媒体`}
             </span>
             <button
               type="button"
               onClick={() => void refetch()}
-              disabled={isFetching}
+              disabled={isFetching && !isFetchingNextPage}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
             >
               <RefreshCw
-                className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')}
+                className={cn(
+                  'h-3.5 w-3.5',
+                  isFetching && !isFetchingNextPage && 'animate-spin',
+                )}
               />
               刷新
             </button>
@@ -267,7 +374,7 @@ export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
                               alt: `${cardName} · ${typeLabel}`,
                               caption: item.prompt_used ?? undefined,
                               mediaId: item.id,
-                              filename: `${cardName}-${item.id.slice(0, 8)}.png`,
+                              filename: `${cardName}-${item.id.slice(0, 8)}${resolveDownloadExtension(item.mime_type, item.rel_path)}`,
                             })
                           }
                         />
@@ -326,6 +433,29 @@ export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
                   </article>
                 );
               })}
+            </div>
+          )}
+
+          {/* 分页加载更多控制区 */}
+          {!isLoading && !error && displayedAssets.length > 0 && (
+            <div className="mt-6 flex flex-col items-center justify-center gap-2 pb-2">
+              {hasNextPage ? (
+                <button
+                  type="button"
+                  disabled={isFetchingNextPage}
+                  onClick={() => void fetchNextPage()}
+                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-55"
+                >
+                  {isFetchingNextPage && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                  )}
+                  {isFetchingNextPage ? '正在加载更多媒体…' : '加载更多'}
+                </button>
+              ) : (
+                <span className="text-[11px] text-[var(--text-secondary)]/75">
+                  已展示全部媒体资产
+                </span>
+              )}
             </div>
           )}
         </div>

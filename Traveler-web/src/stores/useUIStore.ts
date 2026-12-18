@@ -92,12 +92,22 @@ export function applyThemeToDom(mode: ThemeMode): ResolvedTheme {
   return resolved;
 }
 
+/**
+ * 提取角色卡面向前端界面的未读红点计数（优先取 ui_unread_proactive_count，向后兼容旧字段）。
+ */
+export function getCardUiUnreadCount(card: CardRecord): number {
+  const count = card.ui_unread_proactive_count ?? card.unread_proactive_count ?? 0;
+  return Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+}
+
 export interface UIStoreState {
   theme: ThemeMode;
   resolvedTheme: ResolvedTheme;
   sidebarOpen: boolean;
   mobileSidebarOpen: boolean;
   workspaceDrawerOpen: boolean;
+  /** 右侧工作区文件编辑器是否存在未保存修改 */
+  workspaceDirty: boolean;
   directorDebugMode: boolean;
   activeView: ActiveView;
   activeCardId: string | null;
@@ -117,6 +127,7 @@ export interface UIStoreState {
 
   setWorkspaceDrawerOpen: (open: boolean) => void;
   toggleWorkspaceDrawer: () => void;
+  setWorkspaceDirty: (dirty: boolean) => void;
 
   setDirectorDebugMode: (enabled: boolean) => void;
   toggleDirectorDebugMode: () => void;
@@ -149,6 +160,7 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
   sidebarOpen: readStoredSidebarOpen(),
   mobileSidebarOpen: false,
   workspaceDrawerOpen: false,
+  workspaceDirty: false,
   directorDebugMode: false,
   activeView: 'chat',
   activeCardId: readStoredActiveCardId(),
@@ -199,11 +211,24 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
   },
 
   setWorkspaceDrawerOpen: (workspaceDrawerOpen) => {
-    set({ workspaceDrawerOpen });
+    set((state) => ({
+      workspaceDrawerOpen,
+      workspaceDirty: workspaceDrawerOpen ? state.workspaceDirty : false,
+    }));
   },
 
   toggleWorkspaceDrawer: () => {
-    set((state) => ({ workspaceDrawerOpen: !state.workspaceDrawerOpen }));
+    set((state) => {
+      const nextOpen = !state.workspaceDrawerOpen;
+      return {
+        workspaceDrawerOpen: nextOpen,
+        workspaceDirty: nextOpen ? state.workspaceDirty : false,
+      };
+    });
+  },
+
+  setWorkspaceDirty: (workspaceDirty) => {
+    set((state) => (state.workspaceDirty === workspaceDirty ? state : { workspaceDirty }));
   },
 
   setDirectorDebugMode: (directorDebugMode) => {
@@ -240,18 +265,15 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
     } catch {
       // 忽略存储异常
     }
-    set((state) => {
-      const nextUnread = { ...state.unreadCounts };
-      if (cardId in nextUnread) {
-        nextUnread[cardId] = 0;
-      }
-      return {
-        activeView: 'chat',
-        activeCardId: cardId,
-        mobileSidebarOpen: false,
-        unreadCounts: nextUnread,
-      };
-    });
+    set((state) => ({
+      activeView: 'chat',
+      activeCardId: cardId,
+      mobileSidebarOpen: false,
+      unreadCounts: {
+        ...state.unreadCounts,
+        [cardId]: 0,
+      },
+    }));
   },
 
   openGlobalSettings: (tab) => {
@@ -321,14 +343,30 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
   syncUnreadFromCards: (cards) => {
     set((state) => {
       const next: Record<string, number> = {};
+      const pageVisible =
+        typeof document === 'undefined' || document.visibilityState === 'visible';
       for (const card of cards) {
+        const serverUnread = getCardUiUnreadCount(card);
+        const hasLocalRecord = card.id in state.unreadCounts;
         const localCount = state.unreadCounts[card.id] ?? 0;
         const isCurrentlyViewing =
           state.activeView === 'chat' && state.activeCardId === card.id;
-        // 当前正在查看且服务端清零时以服务端为准，其余取二者较大值防丢红点
-        next[card.id] = isCurrentlyViewing
-          ? card.unread_proactive_count
-          : Math.max(card.unread_proactive_count, localCount);
+
+        if (card.ui_unread_proactive_count !== undefined) {
+          // 后端已提供独立 UI 未读计数时，优先以服务端权威值为准；
+          // 若当前卡片正在前台查看且已被乐观清零，保持 0 防止在途请求返回前红点闪烁
+          next[card.id] =
+            isCurrentlyViewing && pageVisible && hasLocalRecord && localCount === 0
+              ? 0
+              : serverUnread;
+        } else {
+          // 兼容旧版后端回退逻辑
+          next[card.id] = isCurrentlyViewing
+            ? hasLocalRecord && localCount === 0
+              ? 0
+              : serverUnread
+            : Math.max(serverUnread, localCount);
+        }
       }
       return { unreadCounts: next };
     });

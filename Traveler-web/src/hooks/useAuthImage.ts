@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiFetchBlob } from '@/api/client';
 import { getMediaUrl } from '@/api/endpoints';
-import { useAuthStore } from '@/stores/useAuthStore';
+import { onAuthTokenChange, useAuthStore } from '@/stores/useAuthStore';
 
 interface BlobCacheEntry {
   blobUrl: string;
@@ -16,6 +16,8 @@ const REVOKE_GRACE_MS = 30_000;
 
 const blobCache = new Map<string, BlobCacheEntry>();
 const inflightRequests = new Map<string, Promise<string>>();
+// 缓存代际号：令牌变更清空缓存时递增，阻断旧在途请求回写陈旧 Blob
+let cacheEpoch = 0;
 
 function isDirectUrl(src: string): boolean {
   return (
@@ -28,6 +30,20 @@ function isDirectUrl(src: string): boolean {
 
 function buildCacheKey(url: string, token: string): string {
   return `${token ? `t:${token.length}:${token.slice(-6)}` : 'anon'}::${url}`;
+}
+
+function scheduleRevokeIfUnused(key: string): void {
+  const entry = blobCache.get(key);
+  if (!entry || entry.refCount > 0 || entry.revokeTimer !== null) {
+    return;
+  }
+  entry.revokeTimer = window.setTimeout(() => {
+    const latest = blobCache.get(key);
+    if (latest && latest.refCount <= 0) {
+      URL.revokeObjectURL(latest.blobUrl);
+      blobCache.delete(key);
+    }
+  }, REVOKE_GRACE_MS);
 }
 
 function evictOverflowEntries(): void {
@@ -72,17 +88,31 @@ function releaseEntry(key: string): void {
   entry.refCount = Math.max(0, entry.refCount - 1);
   entry.lastUsedAt = Date.now();
 
-  if (entry.refCount === 0 && entry.revokeTimer === null) {
-    entry.revokeTimer = window.setTimeout(() => {
-      const latest = blobCache.get(key);
-      if (latest && latest.refCount <= 0) {
-        URL.revokeObjectURL(latest.blobUrl);
-        blobCache.delete(key);
-      }
-    }, REVOKE_GRACE_MS);
+  if (entry.refCount === 0) {
+    scheduleRevokeIfUnused(key);
   }
   evictOverflowEntries();
 }
+
+/**
+ * 立即清空并释放全部受鉴权图片的 Blob URL 缓存（在更换或清除访问 Token 时自动调用）。
+ */
+export function clearAuthImageCache(): void {
+  cacheEpoch += 1;
+  for (const entry of blobCache.values()) {
+    if (entry.revokeTimer !== null) {
+      window.clearTimeout(entry.revokeTimer);
+    }
+    URL.revokeObjectURL(entry.blobUrl);
+  }
+  blobCache.clear();
+  inflightRequests.clear();
+}
+
+// 绑定鉴权令牌变更事件，更换或清除 Token 时立即释放旧图片缓存
+onAuthTokenChange(() => {
+  clearAuthImageCache();
+});
 
 async function loadBlobUrl(url: string, key: string): Promise<string> {
   const cached = blobCache.get(key);
@@ -93,8 +123,12 @@ async function loadBlobUrl(url: string, key: string): Promise<string> {
 
   let promise = inflightRequests.get(key);
   if (!promise) {
+    const startEpoch = cacheEpoch;
     promise = apiFetchBlob(url)
       .then((blob) => {
+        if (startEpoch !== cacheEpoch) {
+          throw new Error('访问令牌已变更，已放弃陈旧图片缓存');
+        }
         const blobUrl = URL.createObjectURL(blob);
         blobCache.set(key, {
           blobUrl,
@@ -102,11 +136,17 @@ async function loadBlobUrl(url: string, key: string): Promise<string> {
           lastUsedAt: Date.now(),
           revokeTimer: null,
         });
+        // 若所有订阅组件均在加载完成前卸载，微任务结束后立即启动 30s 回收定时器，杜绝孤儿 Blob 泄漏
+        queueMicrotask(() => {
+          scheduleRevokeIfUnused(key);
+        });
         evictOverflowEntries();
         return blobUrl;
       })
       .finally(() => {
-        inflightRequests.delete(key);
+        if (inflightRequests.get(key) === promise) {
+          inflightRequests.delete(key);
+        }
       });
     inflightRequests.set(key, promise);
   }
@@ -138,7 +178,8 @@ export async function downloadAuthImage(
 
   const link = document.createElement('a');
   link.href = href;
-  link.download = filename || (source.mediaId ? `${source.mediaId}.png` : 'traveler-image.png');
+  link.download =
+    filename || (source.mediaId ? `${source.mediaId}.png` : 'traveler-image.png');
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
@@ -166,7 +207,7 @@ export interface UseAuthImageReturn {
 
 /**
  * 带 Bearer Token 鉴权的图片加载 Hook。
- * 自动通过 fetch 拉取图片转 Blob URL，内置内存缓存与引用计数延迟回收机制。
+ * 自动通过 fetch 拉取图片转 Blob URL，内置内存缓存、引用计数延迟回收与 Token 变更自动清理机制。
  */
 export function useAuthImage(options: UseAuthImageOptions): UseAuthImageReturn {
   const { mediaId, src: rawSrc, disabled = false } = options;
@@ -249,6 +290,7 @@ export function useAuthImage(options: UseAuthImageOptions): UseAuthImageReturn {
     loadBlobUrl(resolvedTarget, cacheKey)
       .then((url) => {
         if (cancelled) {
+          scheduleRevokeIfUnused(cacheKey);
           return;
         }
         retainEntry(cacheKey);

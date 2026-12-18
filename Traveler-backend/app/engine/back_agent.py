@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
+import inspect
 import json
 import logging
+import re
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -32,7 +37,7 @@ from app.llm.types import (
 from app.llm.utils import AbortError, check_abort, parse_json_with_repair
 from app.sandbox.mcp_hub import MCPExposedTool, MCPHub
 from app.sandbox.script_runner import ScriptRunner
-from app.sandbox.skill_loader import discover_skills, load_l2_skill
+from app.sandbox.skill_loader import SkillMeta, discover_skills, load_l2_skill
 from app.sandbox.vfs import AgentRole, CardVFS
 from app.transport.ws_manager import WSManager
 
@@ -57,6 +62,14 @@ _ALL_BACK_FTS_SCOPES: tuple[FtsScope, ...] = (
     "main_memory",
 )
 _VALID_FTS_SCOPE_SET: frozenset[str] = frozenset(_ALL_BACK_FTS_SCOPES)
+# FTS5 作用域与角色卡双工作区前缀映射（确保 search_docs 返回完整路径防 read_file 误读）
+_FTS_SCOPE_WORKSPACE_PREFIX: dict[str, str] = {
+    "main_worldbook": "MainAgentWorkSpace/",
+    "main_memory": "MainAgentWorkSpace/",
+    "back_worldbook": "BackAgentWorkSpace/",
+    "back_memory": "BackAgentWorkSpace/",
+}
+_ALLOWED_TOOL_TOKEN_RE = re.compile(r"[\s,]+")
 
 # 导演 4 档分级微干预 Structured Output JSON Schema
 BACK_DECISION_JSON_SCHEMA: dict[str, Any] = {
@@ -238,9 +251,180 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
-def _build_builtin_back_tools() -> list[ToolDef]:
-    """构造 BackAgent 专属内置工具定义列表。"""
-    return [
+def _parse_allowed_tools_patterns(raw_spec: str | None) -> list[str]:
+    """解析技能 Frontmatter 的 allowed-tools 声明为工具名匹配模式列表。"""
+    if not raw_spec or not isinstance(raw_spec, str):
+        return []
+    patterns: list[str] = []
+    seen: set[str] = set()
+    for raw_token in _ALLOWED_TOOL_TOKEN_RE.split(raw_spec.strip()):
+        token = raw_token.strip()
+        if not token:
+            continue
+        # 兼容 ToolName(arg_pattern) 语法，提取基础工具名
+        if "(" in token and token.endswith(")"):
+            token = token.split("(", 1)[0].strip()
+        if token and token not in seen:
+            seen.add(token)
+            patterns.append(token)
+    return patterns
+
+
+def _check_activated_skills_tool_policy(
+    tool_name: str,
+    activated_skills: Sequence[SkillMeta],
+) -> tuple[bool, list[str]]:
+    """校验当前待调用工具是否满足已激活技能的 allowed-tools 白名单约束。"""
+    constrained_patterns: list[str] = []
+    seen: set[str] = set()
+    for skill in activated_skills:
+        for pat in _parse_allowed_tools_patterns(skill.allowed_tools):
+            if pat not in seen:
+                seen.add(pat)
+                constrained_patterns.append(pat)
+
+    if not constrained_patterns or tool_name == "read_skill":
+        return True, constrained_patterns
+
+    for pat in constrained_patterns:
+        if tool_name == pat or fnmatch.fnmatchcase(tool_name, pat):
+            return True, constrained_patterns
+    return False, constrained_patterns
+
+
+def _qualify_fts_rel_path(scope: str, rel_path: str) -> str:
+    """为 FTS5 检索结果的 rel_path 补全工作区前缀，避免导演调用 read_file 误读另一侧工作区。"""
+    cleaned = (rel_path or "").strip().lstrip("/")
+    if cleaned.startswith(("MainAgentWorkSpace/", "BackAgentWorkSpace/")):
+        return cleaned
+    prefix = _FTS_SCOPE_WORKSPACE_PREFIX.get(scope, "")
+    return f"{prefix}{cleaned}" if prefix else cleaned
+
+
+def _accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    """检查目标可调用对象是否支持指定关键字参数或 **kwargs。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+async def _await_with_abort(
+    coro: Awaitable[Any],
+    abort_event: asyncio.Event | None,
+    *,
+    abort_message: str,
+) -> Any:
+    """在支持 abort_event 的情况下等待协程执行，一旦触发中断立刻取消子任务并抛 AbortError。"""
+    if abort_event is None:
+        return await coro
+    if abort_event.is_set():
+        task_to_close = asyncio.ensure_future(coro)
+        task_to_close.cancel()
+        try:
+            await task_to_close
+        except BaseException:
+            pass
+        raise AbortError(abort_message)
+
+    exec_task = asyncio.ensure_future(coro)
+    abort_task = asyncio.create_task(abort_event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {exec_task, abort_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for p in pending:
+            p.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if abort_task in done and not exec_task.done():
+            raise AbortError(abort_message)
+        if exec_task.cancelled():
+            raise AbortError(abort_message)
+        return exec_task.result()
+    except BaseException:
+        for task in (exec_task, abort_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(exec_task, abort_task, return_exceptions=True)
+        raise
+
+
+def _validate_back_decision_payload(raw: dict[str, Any]) -> bool:
+    """严格通过 BackAgentDecision Pydantic 校验原始 JSON 字典，禁止残缺或非法字典短路返回。"""
+    if not isinstance(raw, dict):
+        return False
+    raw_tier = raw.get("tier")
+    if not isinstance(raw_tier, str):
+        return False
+    norm_tier = raw_tier.strip().upper()
+    if norm_tier not in TIER_NOTE_LIMITS:
+        return False
+    raw_note = raw.get("note", "")
+    if raw_note is not None and not isinstance(raw_note, str):
+        return False
+    raw_changed = raw.get("state_changed", False)
+    if not isinstance(raw_changed, bool):
+        return False
+    try:
+        BackAgentDecision.model_validate(
+            {
+                "tier": norm_tier,
+                "note": "" if raw_note is None else raw_note,
+                "state_changed": raw_changed,
+            }
+        )
+    except Exception:
+        return False
+    return True
+
+
+def _validate_heartbeat_decision_payload(raw: dict[str, Any]) -> bool:
+    """严格通过 HeartbeatDecision Pydantic 校验原始 JSON 字典。"""
+    if not isinstance(raw, dict):
+        return False
+    raw_action = raw.get("action")
+    if not isinstance(raw_action, str):
+        return False
+    norm_action = raw_action.strip().upper()
+    if norm_action not in ("SKIP", "SEND"):
+        return False
+    raw_note = raw.get("note", "")
+    if raw_note is not None and not isinstance(raw_note, str):
+        return False
+    raw_req_img = raw.get("request_image", False)
+    if not isinstance(raw_req_img, bool):
+        return False
+    raw_img_prompt = raw.get("image_prompt", "")
+    if raw_img_prompt is not None and not isinstance(raw_img_prompt, str):
+        return False
+    try:
+        HeartbeatDecision.model_validate(
+            {
+                "action": norm_action,
+                "note": "" if raw_note is None else raw_note,
+                "request_image": raw_req_img,
+                "image_prompt": "" if raw_img_prompt is None else raw_img_prompt,
+            }
+        )
+    except Exception:
+        return False
+    return True
+
+
+def _build_builtin_back_tools(skill_names: Sequence[str] | None = None) -> list[ToolDef]:
+    """动态构造 BackAgent 专属内置工具定义列表（无可用技能时不注册技能工具，有技能时注入 enum）。"""
+    tools: list[ToolDef] = [
         ToolDef(
             name="read_file",
             description="读取角色卡双工作区（BackAgentWorkSpace 或 MainAgentWorkSpace）内的文本文件。",
@@ -329,36 +513,56 @@ def _build_builtin_back_tools() -> list[ToolDef]:
                 "required": ["query"],
             },
         ),
-        ToolDef(
-            name="read_skill",
-            description="按需加载指定技能的 L2 完整 SKILL.md 指南及附属资源清单。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "技能名称。"},
-                },
-                "required": ["name"],
-            },
-        ),
-        ToolDef(
-            name="run_skill_script",
-            description="在沙箱隔离环境下运行指定技能的 L3 脚本（工作目录锁定在 BackAgentWorkSpace）。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "skill_name": {"type": "string", "description": "技能名称。"},
-                    "script_rel_path": {"type": "string", "description": "技能 scripts/ 下的脚本相对路径。"},
-                    "args": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "传递给脚本的命令行参数列表。",
-                        "default": [],
-                    },
-                },
-                "required": ["skill_name", "script_rel_path"],
-            },
-        ),
     ]
+
+    valid_skill_names = sorted({s.strip() for s in (skill_names or ()) if s and s.strip()})
+    if valid_skill_names:
+        tools.extend(
+            [
+                ToolDef(
+                    name="read_skill",
+                    description="按需加载指定技能的 L2 完整 SKILL.md 指南及附属资源清单。",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": "技能名称。",
+                                "enum": valid_skill_names,
+                            },
+                        },
+                        "required": ["name"],
+                    },
+                ),
+                ToolDef(
+                    name="run_skill_script",
+                    description="在沙箱隔离环境下运行指定技能的 L3 脚本（工作目录锁定在 BackAgentWorkSpace）。",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "skill_name": {
+                                "type": "string",
+                                "description": "技能名称。",
+                                "enum": valid_skill_names,
+                            },
+                            "script_rel_path": {
+                                "type": "string",
+                                "description": "技能 scripts/ 下的脚本相对路径。",
+                            },
+                            "args": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "传递给脚本的命令行参数列表。",
+                                "default": [],
+                            },
+                        },
+                        "required": ["skill_name", "script_rel_path"],
+                    },
+                ),
+            ]
+        )
+
+    return tools
 
 
 def _format_recent_turns_for_director(active_turns: list[TurnRecord], *, limit: int = 12) -> str:
@@ -402,12 +606,29 @@ class BackAgentExecutor:
         self.script_runner = script_runner
         self.ws_manager = ws_manager
 
-    def _collect_tools(self) -> tuple[list[ToolDef], dict[str, MCPExposedTool]]:
-        """收集 BackAgent 全部内置工具及 MCP 暴露工具。"""
-        tool_defs = _build_builtin_back_tools()
+    def _discover_back_skills(self, card_dir: Path | None = None) -> dict[str, SkillMeta]:
+        """发现当前角色卡导演侧可用技能列表（含全局共享技能）。"""
+        if card_dir is not None:
+            return discover_skills(
+                card_dir / "BackAgentWorkSpace" / "Skills",
+                self.settings.global_skills_dir,
+            )
+        return discover_skills(self.settings.global_skills_dir, self.settings.global_skills_dir)
+
+    def _collect_tools(
+        self,
+        *,
+        card_dir: Path | None = None,
+    ) -> tuple[list[ToolDef], dict[str, MCPExposedTool]]:
+        """收集 BackAgent 动态内置工具及非生图类 MCP 暴露工具（严禁暴露 is_image_tool）。"""
+        skills = self._discover_back_skills(card_dir)
+        tool_defs = _build_builtin_back_tools(list(skills.keys()))
         mcp_map: dict[str, MCPExposedTool] = {}
         if self.mcp_hub is not None:
             for mcp_tool in self.mcp_hub.list_tools_for_agent("back"):
+                # 安全护栏：禁止 BackAgent 绕过 MediaWorker 直接同步调用生图工具
+                if getattr(mcp_tool, "is_image_tool", False):
+                    continue
                 mcp_map[mcp_tool.exposed_name] = mcp_tool
                 tool_defs.append(
                     ToolDef(
@@ -425,6 +646,8 @@ class BackAgentExecutor:
         vfs: CardVFS,
         tool_call: ToolCallBlock,
         mcp_map: dict[str, MCPExposedTool],
+        activated_skills: list[SkillMeta],
+        abort_event: asyncio.Event | None = None,
     ) -> tuple[ToolResultMessage, bool, dict[str, Any]]:
         """执行单个 BackAgent 工具调用，返回 (ToolResultMessage, 是否写了磁盘文件, trace 条目)。"""
         name = tool_call.name
@@ -450,6 +673,35 @@ class BackAgentExecutor:
                     "result_preview": err_text[:300],
                 },
             )
+
+        # Skill 运行时契约：若已激活技能声明了 allowed-tools，强制校验当前工具是否在允许范围内
+        allowed, allowed_patterns = _check_activated_skills_tool_policy(name, activated_skills)
+        if not allowed:
+            err_text = (
+                f"工具 '{name}' 被已激活技能的 allowed-tools 策略拦截"
+                f"（仅允许: {', '.join(allowed_patterns)}）"
+            )
+            return (
+                ToolResultMessage(
+                    tool_call_id=tool_call.id,
+                    tool_name=name,
+                    content=[TextBlock(text=err_text)],
+                    is_error=True,
+                ),
+                False,
+                {
+                    "agent": "back",
+                    "tool_call_id": tool_call.id,
+                    "tool_name": name,
+                    "arguments": args,
+                    "is_error": True,
+                    "blocked_by_skill_allowed_tools": True,
+                    "allowed_tools": allowed_patterns,
+                    "result_preview": err_text[:300],
+                },
+            )
+
+        extra_trace: dict[str, Any] = {}
 
         try:
             if name == "read_file":
@@ -502,7 +754,7 @@ class BackAgentExecutor:
                 payload = [
                     {
                         "scope": h.scope,
-                        "rel_path": h.rel_path,
+                        "rel_path": _qualify_fts_rel_path(h.scope, h.rel_path),
                         "title": h.title,
                         "keywords": h.keywords,
                         "content": h.content[:1500],
@@ -521,6 +773,11 @@ class BackAgentExecutor:
                 if skill is None:
                     raise FileNotFoundError(f"未找到名为 '{skill_name}' 的导演可用技能")
                 result_text = load_l2_skill(skill)
+                if all(existing.name != skill.name for existing in activated_skills):
+                    activated_skills.append(skill)
+                extra_trace["activated_skill"] = skill.name
+                if skill.allowed_tools:
+                    extra_trace["allowed_tools"] = _parse_allowed_tools_patterns(skill.allowed_tools)
 
             elif name == "run_skill_script":
                 skill_name = str(args.get("skill_name", "")).strip()
@@ -534,12 +791,21 @@ class BackAgentExecutor:
                 skill = skills.get(skill_name)
                 if skill is None:
                     raise FileNotFoundError(f"未找到名为 '{skill_name}' 的导演可用技能")
-                run_res = await self.script_runner.run_skill_script(
-                    skill=skill,
-                    script_rel_path=script_rel_path,
-                    args=script_args,
-                    cwd=vfs.get_workspace_dir(AgentRole.BACK),
-                    caller_role=AgentRole.BACK,
+                run_kwargs: dict[str, Any] = {
+                    "skill": skill,
+                    "script_rel_path": script_rel_path,
+                    "args": script_args,
+                    "cwd": vfs.get_workspace_dir(AgentRole.BACK),
+                    "caller_role": AgentRole.BACK,
+                }
+                if abort_event is not None and _accepts_kwarg(
+                    self.script_runner.run_skill_script, "abort_event"
+                ):
+                    run_kwargs["abort_event"] = abort_event
+                run_res = await _await_with_abort(
+                    self.script_runner.run_skill_script(**run_kwargs),
+                    abort_event,
+                    abort_message="BackAgent 技能脚本执行被中断",
                 )
                 result_text = json.dumps(
                     {
@@ -553,7 +819,19 @@ class BackAgentExecutor:
                 )
 
             elif name in mcp_map and self.mcp_hub is not None:
-                mcp_res = await self.mcp_hub.call_exposed_tool(name, args)
+                mcp_tool = mcp_map[name]
+                if getattr(mcp_tool, "is_image_tool", False):
+                    raise PermissionError("BackAgent 禁止绕过 MediaWorker 直接同步调用生图工具")
+                call_kwargs: dict[str, Any] = {}
+                if abort_event is not None and _accepts_kwarg(
+                    self.mcp_hub.call_exposed_tool, "abort_event"
+                ):
+                    call_kwargs["abort_event"] = abort_event
+                mcp_res = await _await_with_abort(
+                    self.mcp_hub.call_exposed_tool(name, args, **call_kwargs),
+                    abort_event,
+                    abort_message="BackAgent MCP 工具执行被中断",
+                )
                 if mcp_res.is_error:
                     return (
                         ToolResultMessage(
@@ -575,6 +853,11 @@ class BackAgentExecutor:
                 result_text = mcp_res.text or json.dumps({"status": "ok"}, ensure_ascii=False)
 
             else:
+                if self.mcp_hub is not None:
+                    getter = getattr(self.mcp_hub, "get_exposed_tool", None)
+                    exposed = getter(name) if callable(getter) else None
+                    if exposed is not None and getattr(exposed, "is_image_tool", False):
+                        raise PermissionError("BackAgent 禁止绕过 MediaWorker 直接同步调用生图工具")
                 raise ValueError(f"未知或未授权的 BackAgent 工具: {name}")
 
             return (
@@ -593,6 +876,7 @@ class BackAgentExecutor:
                     "is_error": False,
                     "wrote_file": wrote_file,
                     "result_preview": result_text[:300],
+                    **extra_trace,
                 },
             )
 
@@ -630,8 +914,9 @@ class BackAgentExecutor:
         json_schema_name: str,
         session_suffix: str,
         abort_event: asyncio.Event | None,
+        payload_validator: Callable[[dict[str, Any]], bool] | None = None,
     ) -> tuple[dict[str, Any] | None, bool, str, dict[str, Any], list[dict[str, Any]]]:
-        """执行通用 BackAgent 多轮工具循环，并在结束时解析结构化 JSON。
+        """执行通用 BackAgent 多轮工具循环，并在结束时通过严格校验解析结构化 JSON。
 
         返回：(parsed_dict_or_none, wrote_files, model_used, total_usage, tool_trace)。
         """
@@ -639,10 +924,11 @@ class BackAgentExecutor:
         resolved = self.llm_registry.resolve_slot(card.id, slot_name)
         model_used = resolved.model.id
 
-        tool_defs, mcp_map = self._collect_tools()
+        tool_defs, mcp_map = self._collect_tools(card_dir=vfs.card_dir)
         messages: list[Message] = [UserMessage(content=initial_user_prompt)]
         total_usage = _empty_usage_dict()
         tool_trace: list[dict[str, Any]] = []
+        activated_skills: list[SkillMeta] = []
         wrote_files = False
         parsed_obj: dict[str, Any] | None = None
         last_had_tool_calls = False
@@ -692,9 +978,11 @@ class BackAgentExecutor:
                 last_had_tool_calls = False
                 raw_text = _extract_text_from_assistant_blocks(assistant_msg.content)
                 parsed_obj = _extract_json_object(raw_text)
-                if parsed_obj is not None:
+                # 严格校验通过才允许短路返回，校验失败必须继续走无工具 + json_schema 收尾调用
+                if parsed_obj is not None and (
+                    payload_validator is None or payload_validator(parsed_obj)
+                ):
                     return parsed_obj, wrote_files, model_used, total_usage, tool_trace
-                # 模型返回了非 JSON 文本，将其保留进上下文后转入下方结构化收尾调用
                 messages.append(assistant_msg)
                 break
 
@@ -707,6 +995,8 @@ class BackAgentExecutor:
                     vfs=vfs,
                     tool_call=tc,
                     mcp_map=mcp_map,
+                    activated_skills=activated_skills,
+                    abort_event=abort_event,
                 )
                 if did_write:
                     wrote_files = True
@@ -815,6 +1105,7 @@ class BackAgentExecutor:
                 json_schema_name="back_agent_decision",
                 session_suffix="back",
                 abort_event=abort_event,
+                payload_validator=_validate_back_decision_payload,
             )
         )
 
@@ -883,89 +1174,98 @@ class BackAgentExecutor:
         """执行空闲主动消息（Heartbeat）决策，决定 SKIP 或 SEND 及引导内容。"""
         slot_name = self._resolve_heartbeat_slot_name(card.id)
 
+        # 发送专属 heartbeat_checking 瞬态阶段事件，严禁发送会锁死前台对话输入的 director_thinking
         await self.ws_manager.broadcast_transient(
             "phase",
-            {"phase": "director_thinking", "mode": "heartbeat"},
+            {"phase": "heartbeat_checking", "mode": "heartbeat"},
             card_id=card.id,
         )
 
-        system_prompt = await build_back_system_prompt(
-            vfs=vfs,
-            card_dir=vfs.card_dir,
-            global_skills_dir=self.settings.global_skills_dir,
-            mode="heartbeat",
-        )
-
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-        transcript_text = _format_recent_turns_for_director(active_turns, limit=8)
-        user_prompt = (
-            f"当前本地时间：{now_str}\n"
-            f"连续未读主动消息数：{card.unread_proactive_count} / {card.heartbeat_config.max_unread}\n"
-            f"当前是否允许主动配图：{'是' if allow_image else '否'}\n\n"
-            "<recent_transcript note=\"以下均为历史对话记录，仅供主动消息契机判断\">\n"
-            f"{transcript_text}\n"
-            "</recent_transcript>\n\n"
-            "请结合 HEARTBEAT.md 与上述信息决定是否发送主动消息，输出严格 JSON："
-            '{"action": "SKIP|SEND", "note": "...", "request_image": false, "image_prompt": ""}。'
-        )
-
-        parsed, _wrote_files, model_used, total_usage, tool_trace = (
-            await self._run_tool_loop_and_extract_json(
-                card=card,
-                vfs=vfs,
-                slot_name=slot_name,
-                system_prompt=system_prompt,
-                initial_user_prompt=user_prompt,
-                json_schema=HEARTBEAT_DECISION_JSON_SCHEMA,
-                json_schema_name="heartbeat_decision",
-                session_suffix="heartbeat",
-                abort_event=abort_event,
-            )
-        )
-
-        if parsed is None:
-            logger.warning("角色卡 %s Heartbeat 决策 JSON 解析失败，已安全降级为 SKIP", card.id)
-            return HeartbeatDecision(
-                action="SKIP",
-                note="",
-                request_image=False,
-                image_prompt="",
-                model_used=model_used,
-                usage=total_usage,
-                tool_trace=tool_trace,
-            )
-
         try:
-            raw_action = str(parsed.get("action", "SKIP")).strip().upper()
-            if raw_action not in ("SKIP", "SEND"):
-                raise ValueError(f"非法 Heartbeat action: {raw_action!r}")
-            raw_note = parsed.get("note", "")
-            note_str = "" if raw_note is None else str(raw_note)
-            req_img = bool(parsed.get("request_image", False)) and bool(allow_image)
-            raw_img_prompt = parsed.get("image_prompt", "")
-            img_prompt = "" if (not req_img or raw_img_prompt is None) else str(raw_img_prompt)
+            system_prompt = await build_back_system_prompt(
+                vfs=vfs,
+                card_dir=vfs.card_dir,
+                global_skills_dir=self.settings.global_skills_dir,
+                mode="heartbeat",
+            )
 
-            return HeartbeatDecision(
-                action=raw_action,  # type: ignore[arg-type]
-                note=note_str,
-                request_image=req_img,
-                image_prompt=img_prompt,
-                model_used=model_used,
-                usage=total_usage,
-                tool_trace=tool_trace,
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+            transcript_text = _format_recent_turns_for_director(active_turns, limit=8)
+            user_prompt = (
+                f"当前本地时间：{now_str}\n"
+                f"连续未读主动消息数：{card.unread_proactive_count} / {card.heartbeat_config.max_unread}\n"
+                f"当前是否允许主动配图：{'是' if allow_image else '否'}\n\n"
+                '<recent_transcript note="以下均为历史对话记录，仅供主动消息契机判断">\n'
+                f"{transcript_text}\n"
+                "</recent_transcript>\n\n"
+                "请结合 HEARTBEAT.md 与上述信息决定是否发送主动消息，输出严格 JSON："
+                '{"action": "SKIP|SEND", "note": "...", "request_image": false, "image_prompt": ""}。'
             )
-        except Exception as exc:
-            logger.warning(
-                "角色卡 %s Heartbeat 决策校验失败 (%s)，已安全降级为 SKIP",
-                card.id,
-                exc,
+
+            parsed, _wrote_files, model_used, total_usage, tool_trace = (
+                await self._run_tool_loop_and_extract_json(
+                    card=card,
+                    vfs=vfs,
+                    slot_name=slot_name,
+                    system_prompt=system_prompt,
+                    initial_user_prompt=user_prompt,
+                    json_schema=HEARTBEAT_DECISION_JSON_SCHEMA,
+                    json_schema_name="heartbeat_decision",
+                    session_suffix="heartbeat",
+                    abort_event=abort_event,
+                    payload_validator=_validate_heartbeat_decision_payload,
+                )
             )
-            return HeartbeatDecision(
-                action="SKIP",
-                note="",
-                request_image=False,
-                image_prompt="",
-                model_used=model_used,
-                usage=total_usage,
-                tool_trace=tool_trace,
+
+            if parsed is None:
+                logger.warning("角色卡 %s Heartbeat 决策 JSON 解析失败，已安全降级为 SKIP", card.id)
+                return HeartbeatDecision(
+                    action="SKIP",
+                    note="",
+                    request_image=False,
+                    image_prompt="",
+                    model_used=model_used,
+                    usage=total_usage,
+                    tool_trace=tool_trace,
+                )
+
+            try:
+                raw_action = str(parsed.get("action", "SKIP")).strip().upper()
+                if raw_action not in ("SKIP", "SEND"):
+                    raise ValueError(f"非法 Heartbeat action: {raw_action!r}")
+                raw_note = parsed.get("note", "")
+                note_str = "" if raw_note is None else str(raw_note)
+                req_img = bool(parsed.get("request_image", False)) and bool(allow_image)
+                raw_img_prompt = parsed.get("image_prompt", "")
+                img_prompt = "" if (not req_img or raw_img_prompt is None) else str(raw_img_prompt)
+
+                return HeartbeatDecision(
+                    action=raw_action,  # type: ignore[arg-type]
+                    note=note_str,
+                    request_image=req_img,
+                    image_prompt=img_prompt,
+                    model_used=model_used,
+                    usage=total_usage,
+                    tool_trace=tool_trace,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "角色卡 %s Heartbeat 决策校验失败 (%s)，已安全降级为 SKIP",
+                    card.id,
+                    exc,
+                )
+                return HeartbeatDecision(
+                    action="SKIP",
+                    note="",
+                    request_image=False,
+                    image_prompt="",
+                    model_used=model_used,
+                    usage=total_usage,
+                    tool_trace=tool_trace,
+                )
+        finally:
+            await self.ws_manager.broadcast_transient(
+                "phase",
+                {"phase": "idle", "mode": "heartbeat"},
+                card_id=card.id,
             )

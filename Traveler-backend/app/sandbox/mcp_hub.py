@@ -7,19 +7,207 @@ import base64
 import json
 import logging
 import os
-from contextlib import AsyncExitStack
+import re
+import threading
+from collections import deque
+from collections.abc import Callable, Mapping
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TextIO
 
 import httpx2
 from mcp import Client, MCPError, StdioServerParameters, types
+from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared._httpx_utils import create_mcp_http_client
 from mcp.types.jsonrpc import CONNECTION_CLOSED, INVALID_REQUEST, REQUEST_TIMEOUT
 from pydantic import BaseModel, Field
 
+from app.sandbox.script_runner import is_sensitive_env_var, truncate_output_head_tail
+
 logger = logging.getLogger(__name__)
+
+# 序列化返回给前端时的敏感凭据脱敏占位符
+REDACTED_SECRET_PLACEHOLDER = "***"
+
+# 单次 MCP 工具文本返回默认最大字节数（32KB，超出执行 40/60 头尾截断保护）
+DEFAULT_MAX_TOOL_RESULT_BYTES = 32 * 1024
+
+# 连续超时触发自动重连的默认阈值
+DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD = 3
+
+# stdio 子进程独立 errlog 环形缓冲上限（最多保留 200 行，单行截断 2048 字符）
+_STDIO_ERRLOG_MAX_LINES = 200
+_STDIO_ERRLOG_MAX_LINE_CHARS = 2048
+
+# 判定 env / headers 键名是否属于敏感凭据的特征片段（全大写匹配）
+_SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
+    "TOKEN",
+    "SECRET",
+    "KEY",
+    "PASS",
+    "AUTH",
+    "CREDENTIAL",
+    "COOKIE",
+    "JWT",
+    "BEARER",
+    "PRIVATE",
+    "SIGNATURE",
+)
+
+# 判定 HTTP 请求头是否明确携带认证凭据的小写键名集合
+_SENSITIVE_HEADER_NAMES_LOWER: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "api-key",
+        "apikey",
+        "x-auth-token",
+    }
+)
+
+# 判定明文值本身呈现凭据形态的正则
+_SENSITIVE_VALUE_RE = re.compile(
+    r"(?i)(?:^\s*(?:Bearer|Basic|Token)\s+\S+"
+    r"|\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}"
+    r"|\bAIza[0-9A-Za-z_-]{12,}"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}"
+    r"|\bAKIA[0-9A-Z]{12,})"
+)
+
+
+def _is_sensitive_env_entry(key: str, value: str) -> bool:
+    """判断单个 MCP env 配置项是否包含需脱敏的明文敏感凭据（保留空串与 env: 引用占位）。"""
+    val = str(value or "")
+    stripped = val.strip()
+    if not stripped or stripped.startswith("env:"):
+        return False
+    upper_key = key.strip().upper()
+    if is_sensitive_env_var(upper_key):
+        return True
+    if any(tok in upper_key for tok in _SENSITIVE_KEY_TOKENS):
+        return True
+    return bool(_SENSITIVE_VALUE_RE.search(stripped))
+
+
+def _is_sensitive_header_entry(key: str, value: str) -> bool:
+    """判断单个 MCP HTTP 请求头是否包含需脱敏的明文敏感凭据（保留空串与 env: 引用占位）。"""
+    val = str(value or "")
+    stripped = val.strip()
+    if not stripped or stripped.startswith("env:"):
+        return False
+    lower_key = key.strip().lower()
+    if lower_key in _SENSITIVE_HEADER_NAMES_LOWER:
+        return True
+    upper_key = key.strip().upper()
+    if any(tok in upper_key for tok in _SENSITIVE_KEY_TOKENS):
+        return True
+    return bool(_SENSITIVE_VALUE_RE.search(stripped))
+
+
+def _mask_secret_mapping(
+    raw_map: Mapping[str, str],
+    checker: Callable[[str, str], bool],
+) -> tuple[dict[str, str], bool]:
+    """对字典中的敏感值做掩码脱敏，保留键名并返回 (脱敏后字典, 是否存在敏感项)。"""
+    masked: dict[str, str] = {}
+    has_secret = False
+    for k, v in raw_map.items():
+        if checker(k, v):
+            masked[k] = REDACTED_SECRET_PLACEHOLDER
+            has_secret = True
+        else:
+            masked[k] = str(v)
+    return masked, has_secret
+
+
+def _create_http_client(
+    *,
+    headers: dict[str, str] | None,
+    timeout: float,
+    sse_read_timeout: float,
+) -> httpx2.AsyncClient:
+    """构造 MCP Streamable HTTP 客户端，优先兼容官方辅助工厂并在缺失私有模块时安全回退。"""
+    timeout_obj = httpx2.Timeout(timeout, read=sse_read_timeout)
+    try:
+        from mcp.shared._httpx_utils import create_mcp_http_client  # type: ignore[import-not-found]
+
+        return create_mcp_http_client(headers=headers, timeout=timeout_obj)
+    except Exception as exc:
+        logger.debug("回退使用 httpx2.AsyncClient 构造 MCP HTTP 客户端（未依赖 mcp 私有工具）: %s", exc)
+        kwargs: dict[str, Any] = {"timeout": timeout_obj}
+        if headers is not None:
+            kwargs["headers"] = headers
+        return httpx2.AsyncClient(**kwargs)
+
+
+class _BoundedStdioErrlog:
+    """基于匿名管道与有界环形缓冲的 stdio 子进程独立 stderr 捕获器，杜绝污染主进程 sys.stderr。"""
+
+    def __init__(self, server_id: str, ring_buffer: deque[str]) -> None:
+        self.server_id = server_id
+        self._ring = ring_buffer
+        self._stderr_logger = logging.getLogger(f"app.sandbox.mcp.stderr.{server_id}")
+        self._read_file: TextIO | None = None
+        self._write_file: TextIO | None = None
+        self._thread: threading.Thread | None = None
+
+    def open(self) -> TextIO:
+        """创建 OS 管道与后台排空守护线程，返回可传给 stdio_client(errlog=...) 的写端文件对象。"""
+        r_fd, w_fd = os.pipe()
+        try:
+            self._read_file = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace")
+            self._write_file = os.fdopen(w_fd, "w", encoding="utf-8", errors="replace")
+        except Exception:
+            with suppress(OSError):
+                os.close(r_fd)
+            with suppress(OSError):
+                os.close(w_fd)
+            raise
+
+        self._thread = threading.Thread(
+            target=self._drain_loop,
+            name=f"mcp-errlog-{self.server_id}",
+            daemon=True,
+        )
+        self._thread.start()
+        return self._write_file
+
+    def _drain_loop(self) -> None:
+        """持续排空子进程 stderr 管道写入有界环形缓冲与独立日志器，防止管道写满死锁。"""
+        read_fp = self._read_file
+        if read_fp is None:
+            return
+        try:
+            for raw_line in read_fp:
+                line = raw_line.rstrip("\r\n")
+                if len(line) > _STDIO_ERRLOG_MAX_LINE_CHARS:
+                    line = line[:_STDIO_ERRLOG_MAX_LINE_CHARS] + "...[truncated]"
+                if line:
+                    self._ring.append(line)
+                    self._stderr_logger.debug("[%s] %s", self.server_id, line)
+        except Exception:
+            pass
+        finally:
+            with suppress(Exception):
+                read_fp.close()
+
+    def close(self) -> None:
+        """关闭写端触发读端 EOF 并回收排空线程与文件句柄。"""
+        if self._write_file is not None:
+            with suppress(Exception):
+                self._write_file.close()
+            self._write_file = None
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self._thread = None
+        if self._read_file is not None:
+            with suppress(Exception):
+                self._read_file.close()
+            self._read_file = None
 
 
 def _format_exception_detail(exc: BaseException) -> str:
@@ -91,19 +279,31 @@ class _ServerConnectionActor:
     本类确保 AsyncExitStack 与 Client 的进入与退出永远发生在同一个 Owner Task 内。
     """
 
-    def __init__(self, server_id: str, config: MCPServerConfig) -> None:
+    def __init__(
+        self,
+        server_id: str,
+        config: MCPServerConfig,
+        *,
+        max_consecutive_timeouts: int = DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD,
+        max_tool_result_bytes: int = DEFAULT_MAX_TOOL_RESULT_BYTES,
+    ) -> None:
         self.server_id = server_id
         self.config = config
         self.status: Literal["stopped", "connecting", "connected", "degraded", "failed"] = "stopped"
         self.last_error: str | None = None
         self.tools: list[MCPExposedTool] = []
+        self.recent_stderr: deque[str] = deque(maxlen=_STDIO_ERRLOG_MAX_LINES)
 
         self._client: Client | None = None
         self._stop_event = asyncio.Event()
         self._reconnect_event = asyncio.Event()
+        self._tools_refresh_event = asyncio.Event()
         self._initial_attempt_done = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._call_semaphore = asyncio.Semaphore(16)
+        self._consecutive_timeouts = 0
+        self._max_consecutive_timeouts = max(1, int(max_consecutive_timeouts))
+        self._max_tool_result_bytes = max(256, int(max_tool_result_bytes))
 
     def start(self) -> None:
         """拉起该 Server 的专属 Owner Task。"""
@@ -111,6 +311,7 @@ class _ServerConnectionActor:
             return
         self._stop_event.clear()
         self._reconnect_event.clear()
+        self._tools_refresh_event.clear()
         self._initial_attempt_done.clear()
         self._task = asyncio.create_task(self._owner_loop(), name=f"mcp-actor-{self.server_id}")
 
@@ -125,6 +326,7 @@ class _ServerConnectionActor:
         """向 Owner Task 发送停止信号并等待其在同一协程内安全关闭连接。"""
         self._stop_event.set()
         self._reconnect_event.set()
+        self._tools_refresh_event.set()
         if self._task is None:
             self.status = "stopped"
             return
@@ -147,6 +349,27 @@ class _ServerConnectionActor:
     def trigger_reconnect(self) -> None:
         """通知 Owner Task 销毁当前故障会话并立刻重建。"""
         self._reconnect_event.set()
+
+    async def _handle_server_message(self, message: Any) -> None:
+        """监听服务端主动通知：收到 notifications/tools/list_changed 时唤醒 Owner Task 刷新工具快照。"""
+        is_tools_changed = False
+        tool_notif_cls = getattr(types, "ToolListChangedNotification", None)
+        server_notif_cls = getattr(types, "ServerNotification", None)
+
+        if tool_notif_cls is not None and isinstance(message, tool_notif_cls):
+            is_tools_changed = True
+        elif server_notif_cls is not None and isinstance(message, server_notif_cls):
+            root = getattr(message, "root", None)
+            if (tool_notif_cls is not None and isinstance(root, tool_notif_cls)) or (
+                getattr(root, "method", None) == "notifications/tools/list_changed"
+            ):
+                is_tools_changed = True
+        elif getattr(message, "method", None) == "notifications/tools/list_changed":
+            is_tools_changed = True
+
+        if is_tools_changed:
+            logger.info("收到 MCP Server '%s' 的 notifications/tools/list_changed，调度刷新工具快照", self.server_id)
+            self._tools_refresh_event.set()
 
     async def _fetch_all_tools(self, client: Client) -> list[MCPExposedTool]:
         """分页拉取该 Server 的全部工具并包装命名空间。"""
@@ -178,13 +401,14 @@ class _ServerConnectionActor:
         return result
 
     async def _owner_loop(self) -> None:
-        """独占 AsyncExitStack 的连接保活与指数退避重连循环。"""
+        """独占 AsyncExitStack 的连接保活、工具热刷新与指数退避重连循环。"""
         backoff_steps = (1.0, 2.0, 5.0, 15.0)
         attempt = 0
 
         while not self._stop_event.is_set():
             self.status = "connecting"
             self._reconnect_event.clear()
+            self._tools_refresh_event.clear()
             stack = AsyncExitStack()
             try:
                 async with stack:
@@ -193,22 +417,43 @@ class _ServerConnectionActor:
                     self.tools = await self._fetch_all_tools(client)
                     self.status = "connected"
                     self.last_error = None
+                    self._consecutive_timeouts = 0
                     attempt = 0
                     self._initial_attempt_done.set()
 
-                    # 阻塞直至收到停机或故障重连指令
-                    stop_waiter = asyncio.create_task(self._stop_event.wait())
-                    reconnect_waiter = asyncio.create_task(self._reconnect_event.wait())
-                    done, pending = await asyncio.wait(
-                        {stop_waiter, reconnect_waiter},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for p in pending:
-                        p.cancel()
-                        try:
-                            await p
-                        except BaseException:
-                            pass
+                    # 保活循环：响应停机、故障重连或服务端 tools/list_changed 通知刷新
+                    while not self._stop_event.is_set() and not self._reconnect_event.is_set():
+                        stop_waiter = asyncio.create_task(self._stop_event.wait())
+                        reconnect_waiter = asyncio.create_task(self._reconnect_event.wait())
+                        refresh_waiter = asyncio.create_task(self._tools_refresh_event.wait())
+                        done, pending = await asyncio.wait(
+                            {stop_waiter, reconnect_waiter, refresh_waiter},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                            try:
+                                await p
+                            except BaseException:
+                                pass
+
+                        if stop_waiter in done or reconnect_waiter in done:
+                            break
+                        if refresh_waiter in done:
+                            self._tools_refresh_event.clear()
+                            try:
+                                self.tools = await self._fetch_all_tools(client)
+                                logger.info(
+                                    "MCP Server '%s' 工具快照已刷新（当前 %d 个工具）",
+                                    self.server_id,
+                                    len(self.tools),
+                                )
+                            except Exception as refresh_exc:
+                                logger.warning(
+                                    "MCP Server '%s' 刷新工具快照失败: %s",
+                                    self.server_id,
+                                    _format_exception_detail(refresh_exc),
+                                )
             except asyncio.CancelledError:
                 self._client = None
                 self.status = "stopped"
@@ -248,19 +493,26 @@ class _ServerConnectionActor:
                 env=dict(self.config.env) if self.config.env else None,
                 cwd=self.config.cwd,
             )
+            # 先将独立 errlog 管道登记到 ExitStack，确保退出时先关子进程再关管道写端
+            errlog_capture = _BoundedStdioErrlog(self.server_id, self.recent_stderr)
+            errlog_fp = errlog_capture.open()
+            stack.callback(errlog_capture.close)
+            transport = stdio_client(params, errlog=errlog_fp)
             client = Client(
-                params,
+                transport,
                 mode=self.config.mode,
                 read_timeout_seconds=self.config.read_timeout_seconds,
+                message_handler=self._handle_server_message,
             )
             return await stack.enter_async_context(client)
 
         if self.config.transport == "streamable_http":
             if not self.config.url:
                 raise ValueError(f"MCP Server {self.server_id} 缺少 streamable_http url 配置")
-            http_client = create_mcp_http_client(
+            http_client = _create_http_client(
                 headers=self.config.headers or None,
-                timeout=httpx2.Timeout(self.config.timeout, read=self.config.sse_read_timeout),
+                timeout=self.config.timeout,
+                sse_read_timeout=self.config.sse_read_timeout,
             )
             await stack.enter_async_context(http_client)
             transport = streamable_http_client(
@@ -272,10 +524,28 @@ class _ServerConnectionActor:
                 transport,
                 mode=self.config.mode,
                 read_timeout_seconds=self.config.read_timeout_seconds,
+                message_handler=self._handle_server_message,
             )
             return await stack.enter_async_context(client)
 
         raise ValueError(f"不支持的 MCP 传输协议: {self.config.transport}")
+
+    def _record_timeout_and_maybe_reconnect(self, raw_name: str, effective_timeout: float) -> MCPCallResult:
+        """累计连续超时次数，达到阈值时自动降级并触发重连。"""
+        self._consecutive_timeouts += 1
+        if self._consecutive_timeouts >= self._max_consecutive_timeouts:
+            logger.warning(
+                "MCP Server '%s' 连续超时达到 %d 次，自动触发重连",
+                self.server_id,
+                self._consecutive_timeouts,
+            )
+            self._consecutive_timeouts = 0
+            self.status = "degraded"
+            self.trigger_reconnect()
+        return MCPCallResult(
+            text=f"MCP 工具 '{raw_name}' 调用超时 ({effective_timeout}s)",
+            is_error=True,
+        )
 
     async def call_tool(
         self,
@@ -283,8 +553,12 @@ class _ServerConnectionActor:
         arguments: dict[str, Any] | None = None,
         *,
         timeout: float | None = None,
+        abort_event: asyncio.Event | None = None,
     ) -> MCPCallResult:
-        """经由活跃 Client 调用指定工具，并根据 mcp 2.3.0 错误码执行断连感知。"""
+        """经由活跃 Client 调用指定工具，支持 abort_event 即时取消、连续超时自动重连与结果截断保护。"""
+        if abort_event is not None and abort_event.is_set():
+            raise asyncio.CancelledError(f"MCP 工具 '{raw_name}' 在调用前已收到中止信号")
+
         client = self._client
         if client is None or self.status != "connected":
             return MCPCallResult(
@@ -294,34 +568,70 @@ class _ServerConnectionActor:
 
         effective_timeout = timeout or self.config.read_timeout_seconds
         async with self._call_semaphore:
+            if abort_event is not None and abort_event.is_set():
+                raise asyncio.CancelledError(f"MCP 工具 '{raw_name}' 已收到中止信号")
+
             try:
-                res = await client.call_tool(
+                coro = client.call_tool(
                     name=raw_name,
                     arguments=arguments or {},
                     read_timeout_seconds=effective_timeout,
                 )
+                if abort_event is None:
+                    res = await coro
+                else:
+                    call_task = asyncio.create_task(coro)
+                    abort_task = asyncio.create_task(abort_event.wait())
+                    try:
+                        done, pending = await asyncio.wait(
+                            {call_task, abort_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+
+                        if abort_task in done and call_task not in done:
+                            raise asyncio.CancelledError(f"MCP 工具 '{raw_name}' 调用已中止")
+                        res = await call_task
+                    except BaseException:
+                        for t in (call_task, abort_task):
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(call_task, abort_task, return_exceptions=True)
+                        raise
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError as exc:
+                self.last_error = str(exc) or f"调用超时 ({effective_timeout}s)"
+                return self._record_timeout_and_maybe_reconnect(raw_name, effective_timeout)
             except MCPError as exc:
                 self.last_error = str(exc)
                 if exc.code in (CONNECTION_CLOSED, INVALID_REQUEST):
+                    self._consecutive_timeouts = 0
                     self.status = "degraded"
                     self.trigger_reconnect()
                 elif exc.code == REQUEST_TIMEOUT:
-                    return MCPCallResult(
-                        text=f"MCP 工具 '{raw_name}' 调用超时 ({effective_timeout}s)",
-                        is_error=True,
-                    )
+                    return self._record_timeout_and_maybe_reconnect(raw_name, effective_timeout)
                 return MCPCallResult(text=f"MCP 协议错误 (code={exc.code}): {exc}", is_error=True)
             except Exception as exc:
                 self.last_error = str(exc)
+                self._consecutive_timeouts = 0
                 self.status = "degraded"
                 self.trigger_reconnect()
                 return MCPCallResult(text=f"MCP 调用失败: {exc}", is_error=True)
 
-        return _parse_call_tool_result(res)
+        self._consecutive_timeouts = 0
+        return _parse_call_tool_result(res, max_text_bytes=self._max_tool_result_bytes)
 
 
-def _parse_call_tool_result(res: types.CallToolResult) -> MCPCallResult:
-    """将 mcp 2.3.0 的 CallToolResult 统一解析为文本 + 解码后的图片字节列表。"""
+def _parse_call_tool_result(
+    res: types.CallToolResult,
+    *,
+    max_text_bytes: int = DEFAULT_MAX_TOOL_RESULT_BYTES,
+) -> MCPCallResult:
+    """将 mcp 2.3.0 的 CallToolResult 统一解析为文本（带 32KB 头尾截断保护）+ 解码后的图片字节列表。"""
     text_parts: list[str] = []
     images: list[tuple[bytes, str]] = []
 
@@ -351,8 +661,12 @@ def _parse_call_tool_result(res: types.CallToolResult) -> MCPCallResult:
     if not text_parts and res.structured_content is not None:
         text_parts.append(json.dumps(res.structured_content, ensure_ascii=False))
 
+    joined_text = "\n".join(text_parts)
+    if max_text_bytes > 0 and len(joined_text.encode("utf-8")) > max_text_bytes:
+        joined_text, _ = truncate_output_head_tail(joined_text, max_bytes=max_text_bytes)
+
     return MCPCallResult(
-        text="\n".join(text_parts),
+        text=joined_text,
         images=images,
         structured_content=res.structured_content,
         is_error=bool(res.is_error),
@@ -393,22 +707,62 @@ class MCPHub:
 
     @staticmethod
     def _resolve_runtime_config(cfg: MCPServerConfig) -> MCPServerConfig:
-        """解析运行态环境变量/请求头占位符（env:VAR_NAME），不改写原始持久化配置。"""
-        resolved_env: dict[str, str] = {}
-        for k, v in cfg.env.items():
-            if isinstance(v, str) and v.startswith("env:"):
-                resolved_env[k] = os.environ.get(v[4:], "")
-            else:
-                resolved_env[k] = str(v)
+        """解析运行态环境变量/请求头占位符（env:VAR_NAME），叠加敏感环境变量黑名单防止宿主机凭据外泄。"""
+        def _resolve_env_placeholder(raw_value: Any, *, field_label: str, key_name: str) -> str:
+            if isinstance(raw_value, str) and raw_value.startswith("env:"):
+                var_name = raw_value[4:].strip()
+                if not var_name or is_sensitive_env_var(var_name):
+                    logger.warning(
+                        "安全拦截：MCP 配置 %s[%s] 引用的 env:%s 命中宿主机敏感环境变量黑名单，已拒绝读取",
+                        field_label,
+                        key_name,
+                        var_name,
+                    )
+                    return ""
+                return os.environ.get(var_name, "")
+            return str(raw_value)
 
-        resolved_headers: dict[str, str] = {}
-        for k, v in cfg.headers.items():
-            if isinstance(v, str) and v.startswith("env:"):
-                resolved_headers[k] = os.environ.get(v[4:], "")
-            else:
-                resolved_headers[k] = str(v)
+        resolved_env: dict[str, str] = {
+            k: _resolve_env_placeholder(v, field_label="env", key_name=k)
+            for k, v in cfg.env.items()
+        }
+        resolved_headers: dict[str, str] = {
+            k: _resolve_env_placeholder(v, field_label="headers", key_name=k)
+            for k, v in cfg.headers.items()
+        }
 
         return cfg.model_copy(update={"env": resolved_env, "headers": resolved_headers})
+
+    @staticmethod
+    def _preserve_redacted_secrets(
+        incoming: MCPServerConfig,
+        existing: MCPServerConfig | None,
+    ) -> MCPServerConfig:
+        """当 upsert_server 收到脱敏占位符（***）时，保留已有配置中的原始明文值不被覆写。"""
+        if existing is None:
+            return incoming
+
+        merged_env: dict[str, str] = {}
+        for k, v in incoming.env.items():
+            if isinstance(v, str) and v.strip() == REDACTED_SECRET_PLACEHOLDER and k in existing.env:
+                merged_env[k] = existing.env[k]
+            else:
+                merged_env[k] = str(v)
+
+        existing_headers_lower = {ek.lower(): ev for ek, ev in existing.headers.items()}
+        merged_headers: dict[str, str] = {}
+        for k, v in incoming.headers.items():
+            if isinstance(v, str) and v.strip() == REDACTED_SECRET_PLACEHOLDER:
+                if k in existing.headers:
+                    merged_headers[k] = existing.headers[k]
+                elif k.lower() in existing_headers_lower:
+                    merged_headers[k] = existing_headers_lower[k.lower()]
+                else:
+                    merged_headers[k] = str(v)
+            else:
+                merged_headers[k] = str(v)
+
+        return incoming.model_copy(update={"env": merged_env, "headers": merged_headers})
 
     def _load_raw_configs(self) -> dict[str, MCPServerConfig]:
         """读取并校验 MainWorkSpace/mcp_servers.json 中的原始配置（保留 env: 占位）。"""
@@ -493,7 +847,7 @@ class MCPHub:
         *,
         wait_ready_timeout: float = 10.0,
     ) -> dict[str, Any]:
-        """新增或修改单台 MCP Server 配置，写入 mcp_servers.json 并立即热连接/停用。"""
+        """新增或修改单台 MCP Server 配置，保留脱敏占位符对应原明文，写入 mcp_servers.json 并立即热连接/停用。"""
         sid = self._validate_server_id(server_id)
         self._validate_server_config(sid, config)
 
@@ -502,7 +856,9 @@ class MCPHub:
 
         async with self._lock:
             raw_configs = self._load_raw_configs()
-            raw_configs[sid] = config
+            existing_cfg = raw_configs.get(sid) or self._configs.get(sid)
+            effective_cfg = self._preserve_redacted_secrets(config, existing_cfg)
+            raw_configs[sid] = effective_cfg
             self._save_raw_configs(raw_configs)
             self._configs = dict(raw_configs)
             old_actor = self._actors.pop(sid, None)
@@ -510,8 +866,8 @@ class MCPHub:
         if old_actor is not None:
             await old_actor.stop()
 
-        if config.enabled:
-            runtime_cfg = self._resolve_runtime_config(config)
+        if effective_cfg.enabled:
+            runtime_cfg = self._resolve_runtime_config(effective_cfg)
             new_actor = _ServerConnectionActor(sid, runtime_cfg)
             async with self._lock:
                 self._actors[sid] = new_actor
@@ -569,11 +925,17 @@ class MCPHub:
         return self._serialize_server(sid)
 
     def _serialize_server(self, server_id: str) -> dict[str, Any]:
-        """将单台受管 MCP Server 的配置与运行态序列化为前端展示字典。"""
+        """将单台受管 MCP Server 的配置与运行态序列化为前端展示字典（对敏感 env/headers 做脱敏掩码）。"""
         actor = self._actors.get(server_id)
         cfg = self._configs.get(server_id) or (actor.config if actor is not None else None)
         if cfg is None:
             raise KeyError(f"MCP Server 不存在: {server_id}")
+
+        masked_env, env_has_secret = _mask_secret_mapping(cfg.env, _is_sensitive_env_entry)
+        masked_headers, headers_has_secret = _mask_secret_mapping(
+            cfg.headers, _is_sensitive_header_entry
+        )
+        has_secret = env_has_secret or headers_has_secret
 
         return {
             "id": server_id,
@@ -582,16 +944,17 @@ class MCPHub:
             "status": actor.status if actor is not None else "stopped",
             "last_error": actor.last_error if actor is not None else None,
             "expose_to": list(cfg.expose_to),
+            "has_secret": has_secret,
             "config": {
                 "transport": cfg.transport,
                 "enabled": cfg.enabled,
                 "mode": cfg.mode,
                 "command": cfg.command,
                 "args": list(cfg.args),
-                "env": dict(cfg.env),
+                "env": masked_env,
                 "cwd": cfg.cwd,
                 "url": cfg.url,
-                "headers": dict(cfg.headers),
+                "headers": masked_headers,
                 "timeout": cfg.timeout,
                 "sse_read_timeout": cfg.sse_read_timeout,
                 "expose_to": list(cfg.expose_to),
@@ -640,12 +1003,15 @@ class MCPHub:
         arguments: dict[str, Any] | None = None,
         *,
         timeout: float | None = None,
+        abort_event: asyncio.Event | None = None,
     ) -> MCPCallResult:
-        """按 <server_id>__<raw_name> 路由调用对应的常驻 MCP Server 工具。"""
+        """按 <server_id>__<raw_name> 路由调用对应的常驻 MCP Server 工具，支持 abort_event 取消传播。"""
+        if abort_event is not None and abort_event.is_set():
+            raise asyncio.CancelledError(f"MCP 工具 '{exposed_name}' 调用已中止")
         if "__" not in exposed_name:
             return MCPCallResult(text=f"无效的 MCP 工具名称格式: {exposed_name}", is_error=True)
         server_id, raw_name = exposed_name.split("__", 1)
         actor = self._actors.get(server_id)
         if actor is None:
             return MCPCallResult(text=f"未找到 MCP Server: {server_id}", is_error=True)
-        return await actor.call_tool(raw_name, arguments, timeout=timeout)
+        return await actor.call_tool(raw_name, arguments, timeout=timeout, abort_event=abort_event)

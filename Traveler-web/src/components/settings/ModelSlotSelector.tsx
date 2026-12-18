@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Brain,
@@ -109,7 +109,7 @@ export const THINKING_LEVEL_OPTIONS: ReadonlyArray<{
 
 interface SlotDraft {
   modelId: string | null;
-  temperature: number;
+  temperatureText: string;
   thinkingLevel: ThinkingLevel | null;
 }
 
@@ -122,7 +122,42 @@ export interface ModelSlotSelectorProps {
   scopeId: string;
   /** 保存成功后的可选回调 */
   onSaved?: (slots: ModelSlotRecord[]) => void;
+  /** 草稿脏状态变化时的可选回调（用于抽屉/弹窗拦截未保存切换） */
+  onDirtyChange?: (dirty: boolean) => void;
   className?: string;
+}
+
+/**
+ * 格式化温度数值为简洁字符串，用于文本输入框初始值展示。
+ */
+function formatTemperatureText(value: number): string {
+  if (!Number.isFinite(value)) {
+    return '0.7';
+  }
+  return String(Number(value.toFixed(2)));
+}
+
+/**
+ * 校验采样温度字符串输入是否合法（范围 0 ~ 2）。
+ */
+function parseTemperatureText(
+  text: string,
+): { valid: true; value: number } | { valid: false; error: string } {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { valid: false, error: '请输入 0 到 2 之间的采样温度' };
+  }
+  if (!/^-?\d*(\.\d+)?$/.test(trimmed)) {
+    return { valid: false, error: '请输入有效的数字（例如 0.7）' };
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) {
+    return { valid: false, error: '请输入有效的数字' };
+  }
+  if (num < 0 || num > 2) {
+    return { valid: false, error: '采样温度必须在 0 到 2 之间' };
+  }
+  return { valid: true, value: Number(num.toFixed(2)) };
 }
 
 function buildDraftMap(records: ModelSlotRecord[] | undefined): DraftMap {
@@ -134,17 +169,18 @@ function buildDraftMap(records: ModelSlotRecord[] | undefined): DraftMap {
   for (const slot of ALL_SLOT_NAMES) {
     const rec = bySlot.get(slot);
     if (rec && rec.model_id) {
+      const temp = Number.isFinite(rec.temperature)
+        ? rec.temperature
+        : SLOT_META[slot].defaultTemperature;
       result[slot] = {
         modelId: rec.model_id,
-        temperature: Number.isFinite(rec.temperature)
-          ? rec.temperature
-          : SLOT_META[slot].defaultTemperature,
+        temperatureText: formatTemperatureText(temp),
         thinkingLevel: rec.thinking_level ?? null,
       };
     } else {
       result[slot] = {
         modelId: null,
-        temperature: SLOT_META[slot].defaultTemperature,
+        temperatureText: formatTemperatureText(SLOT_META[slot].defaultTemperature),
         thinkingLevel: null,
       };
     }
@@ -153,11 +189,19 @@ function buildDraftMap(records: ModelSlotRecord[] | undefined): DraftMap {
 }
 
 function isSlotDraftEqual(a: SlotDraft, b: SlotDraft): boolean {
-  return (
-    a.modelId === b.modelId &&
-    Math.abs(a.temperature - b.temperature) < 0.001 &&
-    a.thinkingLevel === b.thinkingLevel
-  );
+  if (a.modelId !== b.modelId || a.thinkingLevel !== b.thinkingLevel) {
+    return false;
+  }
+  // 两个均未指定模型时，不比较隐藏的温度草稿
+  if (!a.modelId && !b.modelId) {
+    return true;
+  }
+  const parsedA = parseTemperatureText(a.temperatureText);
+  const parsedB = parseTemperatureText(b.temperatureText);
+  if (!parsedA.valid || !parsedB.valid) {
+    return a.temperatureText.trim() === b.temperatureText.trim();
+  }
+  return Math.abs(parsedA.value - parsedB.value) < 0.001;
 }
 
 function formatThinkingLevelLabel(level: ThinkingLevel | null | undefined): string {
@@ -188,6 +232,7 @@ export function ModelSlotSelector({
   mode,
   scopeId,
   onSaved,
+  onDirtyChange,
   className,
 }: ModelSlotSelectorProps) {
   const queryClient = useQueryClient();
@@ -228,11 +273,12 @@ export function ModelSlotSelector({
 
   const [drafts, setDrafts] = useState<DraftMap>(() => buildDraftMap(activeRemoteSlots));
   const [revertingSlot, setRevertingSlot] = useState<SlotName | null>(null);
+  const lastScopeIdRef = useRef<string>(scopeId);
+  const initializedRef = useRef<boolean>(false);
+  const hasDirtyRef = useRef<boolean>(false);
 
-  // 当作用域切换或远端槽位更新时重置本地草稿
-  useEffect(() => {
-    setDrafts(buildDraftMap(activeRemoteSlots));
-  }, [scopeId, activeRemoteSlots]);
+  const isSlotsLoading =
+    mode === 'global' ? loadingGlobalSlots : loadingScopedSlots;
 
   const providerMap = useMemo(() => {
     const map = new Map<string, ProviderSafeRecord>();
@@ -250,7 +296,7 @@ export function ModelSlotSelector({
     return map;
   }, [models]);
 
-  // 按供应商分组展示模型列表
+  // 按供应商分组展示模型列表（记录供应商启用状态，供选项禁用与标注使用）
   const groupedModels = useMemo(() => {
     const groups = new Map<string, { label: string; enabled: boolean; items: ModelRecord[] }>();
     for (const model of models) {
@@ -266,7 +312,8 @@ export function ModelSlotSelector({
     }
     return Array.from(groups.entries()).map(([providerId, info]) => ({
       providerId,
-      label: info.enabled ? info.label : `${info.label}（已停用）`,
+      enabled: info.enabled,
+      label: info.enabled ? info.label : `${info.label}（供应商已停用）`,
       items: info.items,
     }));
   }, [models, providerMap]);
@@ -286,11 +333,35 @@ export function ModelSlotSelector({
   }, [drafts, remoteDrafts]);
 
   const hasDirty = dirtySlots.length > 0;
+  hasDirtyRef.current = hasDirty;
+
+  // 向上级容器通知草稿脏状态
+  useEffect(() => {
+    onDirtyChange?.(hasDirty);
+  }, [hasDirty, onDirtyChange]);
+
+  // 仅在切换作用域、首次加载完成或当前无未保存修改时，用远端槽位同步本地草稿，防止后台刷新冲掉草稿
+  useEffect(() => {
+    if (lastScopeIdRef.current !== scopeId) {
+      lastScopeIdRef.current = scopeId;
+      initializedRef.current = !isSlotsLoading;
+      setDrafts(buildDraftMap(activeRemoteSlots));
+      return;
+    }
+    if (isSlotsLoading) {
+      return;
+    }
+    if (!initializedRef.current || !hasDirtyRef.current) {
+      initializedRef.current = true;
+      setDrafts(buildDraftMap(activeRemoteSlots));
+    }
+  }, [scopeId, activeRemoteSlots, isSlotsLoading]);
 
   const saveMutation = useMutation({
     mutationFn: (items: ModelSlotItemRequest[]) => putModelSlots(scopeId, items),
     onSuccess: (updated) => {
       queryClient.setQueryData(queryKeys.modelSlots(scopeId), updated);
+      setDrafts(buildDraftMap(updated));
       void queryClient.invalidateQueries({ queryKey: queryKeys.modelSlots(scopeId) });
       toast.success(
         mode === 'global'
@@ -320,7 +391,7 @@ export function ModelSlotSelector({
     if (nextModelId === null) {
       handleSlotChange(slot, {
         modelId: null,
-        temperature: SLOT_META[slot].defaultTemperature,
+        temperatureText: formatTemperatureText(SLOT_META[slot].defaultTemperature),
         thinkingLevel: null,
       });
       return;
@@ -331,9 +402,9 @@ export function ModelSlotSelector({
     const shouldInheritParams = prevDraft.modelId === null && Boolean(globalRef);
     handleSlotChange(slot, {
       modelId: nextModelId,
-      temperature: shouldInheritParams
-        ? globalRef!.temperature
-        : prevDraft.temperature,
+      temperatureText: shouldInheritParams
+        ? formatTemperatureText(globalRef!.temperature)
+        : prevDraft.temperatureText,
       thinkingLevel: shouldInheritParams
         ? globalRef!.thinking_level ?? null
         : prevDraft.thinkingLevel,
@@ -345,7 +416,7 @@ export function ModelSlotSelector({
     if (!isSavedOverride) {
       handleSlotChange(slot, {
         modelId: null,
-        temperature: SLOT_META[slot].defaultTemperature,
+        temperatureText: formatTemperatureText(SLOT_META[slot].defaultTemperature),
         thinkingLevel: null,
       });
       return;
@@ -365,7 +436,7 @@ export function ModelSlotSelector({
         ...prev,
         [slot]: {
           modelId: null,
-          temperature: SLOT_META[slot].defaultTemperature,
+          temperatureText: formatTemperatureText(SLOT_META[slot].defaultTemperature),
           thinkingLevel: null,
         },
       }));
@@ -378,24 +449,60 @@ export function ModelSlotSelector({
     }
   };
 
-  const handleSaveAll = () => {
-    const targetSlots = dirtySlots.length > 0 ? dirtySlots : [...ALL_SLOT_NAMES];
-    const items: ModelSlotItemRequest[] = targetSlots.map((slot) => {
+  // 计算各槽位的温度与供应商启用校验错误
+  const slotValidationErrors = useMemo(() => {
+    const errMap: Partial<Record<SlotName, { tempError?: string; disabledProviderError?: string }>> = {};
+    for (const slot of ALL_SLOT_NAMES) {
       const d = drafts[slot];
       if (!d.modelId) {
-        return {
+        continue;
+      }
+      const parsedTemp = parseTemperatureText(d.temperatureText);
+      const modelRec = modelMap.get(d.modelId);
+      const providerRec = modelRec ? providerMap.get(modelRec.provider_id) : undefined;
+      const tempError = parsedTemp.valid ? undefined : parsedTemp.error;
+      const disabledProviderError =
+        providerRec && !providerRec.enabled
+          ? `所属供应商「${providerRec.display_name}」已停用，请改选其他模型或先启用该供应商`
+          : undefined;
+      if (tempError || disabledProviderError) {
+        errMap[slot] = { tempError, disabledProviderError };
+      }
+    }
+    return errMap;
+  }, [drafts, modelMap, providerMap]);
+
+  const handleSaveAll = () => {
+    const targetSlots = dirtySlots.length > 0 ? dirtySlots : [...ALL_SLOT_NAMES];
+    const items: ModelSlotItemRequest[] = [];
+
+    for (const slot of targetSlots) {
+      const d = drafts[slot];
+      if (!d.modelId) {
+        items.push({
           slot_name: slot,
           model_id: null,
-        };
+        });
+        continue;
       }
-      const clampedTemp = Math.min(2, Math.max(0, Number(d.temperature) || 0));
-      return {
+      const err = slotValidationErrors[slot];
+      if (err?.disabledProviderError) {
+        toast.error(`「${SLOT_META[slot].label}」${err.disabledProviderError}`);
+        return;
+      }
+      const parsedTemp = parseTemperatureText(d.temperatureText);
+      if (!parsedTemp.valid) {
+        toast.error(`「${SLOT_META[slot].label}」${parsedTemp.error}`);
+        return;
+      }
+      items.push({
         slot_name: slot,
         model_id: d.modelId,
-        temperature: Number(clampedTemp.toFixed(2)),
+        temperature: parsedTemp.value,
         thinking_level: d.thinkingLevel,
-      };
-    });
+      });
+    }
+
     saveMutation.mutate(items);
   };
 
@@ -575,13 +682,24 @@ export function ModelSlotSelector({
                   {groupedModels.map((group) => (
                     <optgroup key={group.providerId} label={group.label}>
                       {group.items.map((model) => (
-                        <option key={model.id} value={model.id}>
-                          {formatModelOptionText(model)}
+                        <option
+                          key={model.id}
+                          value={model.id}
+                          disabled={!group.enabled}
+                        >
+                          {group.enabled
+                            ? formatModelOptionText(model)
+                            : `${formatModelOptionText(model)} · 供应商已停用`}
                         </option>
                       ))}
                     </optgroup>
                   ))}
                 </select>
+                {slotValidationErrors[slot]?.disabledProviderError && (
+                  <p className="mt-1.5 text-xs text-[var(--danger)]">
+                    {slotValidationErrors[slot]?.disabledProviderError}
+                  </p>
+                )}
               </div>
 
               {/* 生效模型能力标签摘要 */}
@@ -612,7 +730,7 @@ export function ModelSlotSelector({
               {/* 温度与思考档位参数区 */}
               {draft.modelId ? (
                 <div className="mt-3 grid grid-cols-1 gap-3 border-t border-[var(--border-subtle)]/70 pt-3 sm:grid-cols-2">
-                  {/* Temperature 温度控制 */}
+                  {/* Temperature 温度控制（字符串态受控输入，不实时夹断，提交校验） */}
                   <div>
                     <div className="mb-1.5 flex items-center justify-between text-xs">
                       <label
@@ -623,42 +741,66 @@ export function ModelSlotSelector({
                         采样温度（Temperature）
                       </label>
                       <input
-                        type="number"
-                        min={0}
-                        max={2}
-                        step={0.05}
-                        value={draft.temperature}
-                        onChange={(e) => {
-                          const parsed = Number.parseFloat(e.target.value);
-                          if (!Number.isNaN(parsed)) {
-                            handleSlotChange(slot, {
-                              temperature: Math.min(2, Math.max(0, parsed)),
-                            });
-                          }
-                        }}
+                        type="text"
+                        inputMode="decimal"
+                        value={draft.temperatureText}
+                        onChange={(e) =>
+                          handleSlotChange(slot, {
+                            temperatureText: e.target.value,
+                          })
+                        }
                         aria-label={`${meta.label}采样温度数值`}
-                        className="w-16 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-right font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                        placeholder="0.0 ~ 2.0"
+                        className={cn(
+                          'w-16 rounded-lg border bg-[var(--bg-surface)] px-2 py-0.5 text-right font-mono text-xs text-[var(--text-primary)] focus:outline-none',
+                          slotValidationErrors[slot]?.tempError
+                            ? 'border-[var(--danger)] focus:border-[var(--danger)]'
+                            : 'border-[var(--border-subtle)] focus:border-[var(--accent)]',
+                        )}
                       />
                     </div>
-                    <input
-                      id={`slot-temp-${mode}-${scopeId}-${slot}`}
-                      type="range"
-                      min={0}
-                      max={2}
-                      step={0.05}
-                      value={draft.temperature}
-                      onChange={(e) =>
-                        handleSlotChange(slot, {
-                          temperature: Number.parseFloat(e.target.value),
-                        })
-                      }
-                      className="h-1.5 w-full cursor-pointer accent-[var(--accent)]"
-                    />
+                    {(() => {
+                      const parsedTemp = parseTemperatureText(draft.temperatureText);
+                      const sliderTemp = parsedTemp.valid
+                        ? parsedTemp.value
+                        : Math.min(
+                            2,
+                            Math.max(
+                              0,
+                              Number.isFinite(Number(draft.temperatureText))
+                                ? Number(draft.temperatureText)
+                                : meta.defaultTemperature,
+                            ),
+                          );
+                      return (
+                        <input
+                          id={`slot-temp-${mode}-${scopeId}-${slot}`}
+                          type="range"
+                          min={0}
+                          max={2}
+                          step={0.05}
+                          value={sliderTemp}
+                          onChange={(e) =>
+                            handleSlotChange(slot, {
+                              temperatureText: formatTemperatureText(
+                                Number.parseFloat(e.target.value),
+                              ),
+                            })
+                          }
+                          className="h-1.5 w-full cursor-pointer accent-[var(--accent)]"
+                        />
+                      );
+                    })()}
                     <div className="mt-0.5 flex justify-between text-[10px] text-[var(--text-secondary)]/80">
                       <span>0.0 严谨</span>
                       <span>1.0 均衡</span>
                       <span>2.0 发散</span>
                     </div>
+                    {slotValidationErrors[slot]?.tempError && (
+                      <p className="mt-1 text-xs text-[var(--danger)]">
+                        {slotValidationErrors[slot]?.tempError}
+                      </p>
+                    )}
                   </div>
 
                   {/* Thinking Level 思考档位 */}
@@ -720,44 +862,46 @@ export function ModelSlotSelector({
         })}
       </div>
 
-      {/* 底部保存操作栏 */}
-      <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-4 py-3 backdrop-blur">
-        <div className="text-xs text-[var(--text-secondary)]">
-          {hasDirty ? (
-            <span className="font-medium text-[var(--warning)]">
-              有 {dirtySlots.length} 个槽位已修改，尚未保存
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]">
-              <Check className="h-3.5 w-3.5 text-[var(--success)]" />
-              所有槽位已与服务端同步，保存后下一轮立即热生效
-            </span>
-          )}
-        </div>
-        <div className="flex items-center gap-2">
-          {hasDirty && (
+      {/* 底部保存操作栏（适配移动端底部安全区） */}
+      <div className="sticky bottom-0 pb-[env(safe-area-inset-bottom)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-4 py-3 backdrop-blur">
+          <div className="text-xs text-[var(--text-secondary)]">
+            {hasDirty ? (
+              <span className="font-medium text-[var(--warning)]">
+                有 {dirtySlots.length} 个槽位已修改，尚未保存
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]">
+                <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                所有槽位已与服务端同步，保存后下一轮立即热生效
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {hasDirty && (
+              <button
+                type="button"
+                disabled={saveMutation.isPending}
+                onClick={handleResetAll}
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                放弃更改
+              </button>
+            )}
             <button
               type="button"
-              disabled={saveMutation.isPending}
-              onClick={handleResetAll}
-              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              disabled={!hasDirty || saveMutation.isPending}
+              onClick={handleSaveAll}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#131314]"
             >
-              放弃更改
+              {saveMutation.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              保存槽位配置
             </button>
-          )}
-          <button
-            type="button"
-            disabled={!hasDirty || saveMutation.isPending}
-            onClick={handleSaveAll}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#131314]"
-          >
-            {saveMutation.isPending ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Save className="h-3.5 w-3.5" />
-            )}
-            保存槽位配置
-          </button>
+          </div>
         </div>
       </div>
     </div>

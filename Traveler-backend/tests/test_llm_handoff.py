@@ -387,3 +387,185 @@ def test_tool_call_id_normalization_and_surrogate_cleanup() -> None:
     assert cleaned[0].content == "测试代理"
     assert cleaned[1].content[0].arguments == {"nested": ["值串"]}
     assert cleaned[2].content[0].text == "结果好"
+
+
+def test_handoff_surrogate_tool_id_mapping_and_same_model_clears_stale_map() -> None:
+    """验证 tool_call_id 先清理代理项再查映射表，以及同源模型复用 ID 时清除旧映射防串台。"""
+    target = _model("anthropic", "claude-sonnet-4-6")
+
+    # 1. 异源工具调用与结果均含孤立代理项与非法字符：统一先清洗代理项再查表，确保精确配对
+    dirty_id = "bad\ud800+call/id"
+    cleaned_surrogate = prepare_messages_for_model(
+        [
+            UserMessage(content="执行"),
+            AssistantMessage(
+                provider_id="openai",
+                api_type="openai-completions",
+                model_name="gpt-4o",
+                stop_reason="tool_use",
+                content=[ToolCallBlock(id=dirty_id, name="lookup", arguments={})],
+            ),
+            ToolResultMessage(
+                tool_call_id=dirty_id,
+                tool_name="lookup",
+                content=[TextBlock(text="查询成功")],
+            ),
+        ],
+        target,
+        "anthropic-messages",
+    )
+    assert len(cleaned_surrogate) == 3
+    tc_block = cleaned_surrogate[1].content[0]
+    tr_msg = cleaned_surrogate[2]
+    assert isinstance(tc_block, ToolCallBlock)
+    assert isinstance(tr_msg, ToolResultMessage)
+    assert tr_msg.tool_call_id == tc_block.id
+    assert tr_msg.is_error is False
+    assert tr_msg.content[0].text == "查询成功"
+
+    # 2. 异源模型先产生被重写的 ID（通过自定义 normalizer 模拟改写），随后同源模型复用相同原始 ID
+    cleaned_mixed = prepare_messages_for_model(
+        [
+            UserMessage(content="第一轮"),
+            AssistantMessage(
+                provider_id="openai",
+                api_type="openai-completions",
+                model_name="gpt-4o",
+                stop_reason="tool_use",
+                content=[ToolCallBlock(id="call_0", name="tool_a", arguments={})],
+            ),
+            ToolResultMessage(
+                tool_call_id="call_0",
+                tool_name="tool_a",
+                content=[TextBlock(text="第一轮结果")],
+            ),
+            UserMessage(content="第二轮"),
+            AssistantMessage(
+                provider_id="anthropic",
+                api_type="anthropic-messages",
+                model_name="claude-sonnet-4-6",
+                stop_reason="tool_use",
+                content=[ToolCallBlock(id="call_0", name="tool_b", arguments={})],
+            ),
+            ToolResultMessage(
+                tool_call_id="call_0",
+                tool_name="tool_b",
+                content=[TextBlock(text="第二轮同源结果")],
+            ),
+        ],
+        target,
+        "anthropic-messages",
+        normalize_tool_call_id=lambda raw: f"norm_{raw}",
+    )
+    # 两轮工具结果都必须完整保留且精确配对，第二轮绝不能被串台到 norm_call_0
+    assert len(cleaned_mixed) == 6
+    assert isinstance(cleaned_mixed[1], AssistantMessage)
+    assert isinstance(cleaned_mixed[2], ToolResultMessage)
+    assert cleaned_mixed[1].content[0].id == "norm_call_0"
+    assert cleaned_mixed[2].tool_call_id == "norm_call_0"
+    assert cleaned_mixed[2].content[0].text == "第一轮结果"
+
+    assert isinstance(cleaned_mixed[4], AssistantMessage)
+    assert isinstance(cleaned_mixed[5], ToolResultMessage)
+    assert cleaned_mixed[4].content[0].id == "call_0"
+    assert cleaned_mixed[5].tool_call_id == "call_0"
+    assert cleaned_mixed[5].is_error is False
+    assert cleaned_mixed[5].content[0].text == "第二轮同源结果"
+
+
+def test_handoff_adjacent_assistant_merge_preserves_same_origin_metadata() -> None:
+    """验证相邻异源与同源 AssistantMessage 合并时不丢失同源三元组与合法签名/思考块。"""
+    target = _model("google", "gemini-3-pro")
+    cleaned = prepare_messages_for_model(
+        [
+            UserMessage(content="继续"),
+            # 前条为异源模型（Thinking 与签名应在第一遍被剥离）
+            AssistantMessage(
+                provider_id="openai",
+                api_type="openai-completions",
+                model_name="gpt-4o",
+                stop_reason="stop",
+                content=[
+                    ThinkingBlock(thinking="异源旧思考", thinking_signature="old_sig"),
+                    TextBlock(text="异源回复", text_signature="old_txt_sig"),
+                ],
+            ),
+            # 中间夹杂一条 error 轮次被跳过，使两条 assistant 相邻
+            AssistantMessage(
+                provider_id="google",
+                api_type="google-genai",
+                model_name="gemini-3-pro",
+                stop_reason="error",
+                content=[TextBlock(text="报错片段")],
+            ),
+            # 后条为同源目标模型（带合法 base64 签名与思考块）
+            AssistantMessage(
+                provider_id="google",
+                api_type="google-genai",
+                model_name="gemini-3-pro",
+                response_id="gem_latest",
+                stop_reason="stop",
+                content=[
+                    ThinkingBlock(thinking="同源思考", thinking_signature="QUJDRA=="),
+                    TextBlock(text="同源回复", text_signature="WVlZWQ=="),
+                ],
+            ),
+        ],
+        target,
+        "google-genai",
+    )
+    assert [m.role for m in cleaned] == ["user", "assistant"]
+    merged_asst = cleaned[1]
+    assert isinstance(merged_asst, AssistantMessage)
+    # 必须保留同源目标模型三元组，避免下游驱动误判为异源剥离合法签名
+    assert is_same_model_origin(merged_asst, target, "google-genai") is True
+    assert merged_asst.response_id == "gem_latest"
+    # 异源思考已剥离、异源文本签名已清空、同源思考与签名完整保留
+    assert len(merged_asst.content) == 3
+    assert isinstance(merged_asst.content[0], TextBlock)
+    assert merged_asst.content[0].text == "异源回复"
+    assert merged_asst.content[0].text_signature is None
+    assert isinstance(merged_asst.content[1], ThinkingBlock)
+    assert merged_asst.content[1].thinking == "同源思考"
+    assert merged_asst.content[1].thinking_signature == "QUJDRA=="
+    assert isinstance(merged_asst.content[2], TextBlock)
+    assert merged_asst.content[2].text == "同源回复"
+    assert merged_asst.content[2].text_signature == "WVlZWQ=="
+
+
+def test_handoff_empty_history_fallback_placeholder() -> None:
+    """验证空历史或全被过滤后的消息序列兜底补齐占位 UserMessage 防上游 400。"""
+    target_ant = _model("anthropic", "claude-sonnet-4-6")
+    target_oai = _model("openai", "gpt-4o")
+
+    # 完全空输入
+    res_empty_ant = prepare_messages_for_model([], target_ant, "anthropic-messages")
+    assert len(res_empty_ant) == 1
+    assert isinstance(res_empty_ant[0], UserMessage)
+    assert res_empty_ant[0].content == "[Session resumed]"
+
+    # 全是空白/error/反向孤儿，清洗后为空
+    garbage = [
+        UserMessage(content="   "),
+        AssistantMessage(
+            provider_id="openai",
+            api_type="openai-completions",
+            model_name="gpt-4o",
+            stop_reason="error",
+            content=[TextBlock(text="failed")],
+        ),
+        ToolResultMessage(
+            tool_call_id="orphan_id",
+            tool_name="t",
+            content=[TextBlock(text="orphan")],
+        ),
+    ]
+    res_oai = prepare_messages_for_model(garbage, target_oai, "openai-completions")
+    assert len(res_oai) == 1
+    assert isinstance(res_oai[0], UserMessage)
+    assert res_oai[0].content == "[Session resumed]"
+
+    res_ant = prepare_messages_for_model(garbage, target_ant, "anthropic-messages")
+    assert len(res_ant) == 1
+    assert isinstance(res_ant[0], UserMessage)
+    assert res_ant[0].content == "[Session resumed]"

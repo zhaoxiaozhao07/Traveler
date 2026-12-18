@@ -7,11 +7,14 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from app.config import Settings
+from app.db.models import MediaAssetRecord, ScheduledJobRecord
 from app.llm.providers.base import BaseDriver
-from app.llm.registry import LLMRegistry
+from app.llm.registry import LLMRegistry, encrypt_api_key
 from app.llm.types import (
     AssistantMessage,
     LLMContext,
@@ -239,13 +242,16 @@ def test_full_daemon_rest_and_websocket_e2e(tmp_path: Path) -> None:
 
             # 收取本轮 WS 推送直至见到 turn_completed 持久化同步事件
             received_types: list[str] = []
+            ws_sync_epoch: str | None = None
             for _ in range(20):
                 ev = ws.receive_json()
                 received_types.append(ev["event_type"])
                 if ev.get("kind") == "sync" and ev.get("event_type") == "turn_completed":
+                    ws_sync_epoch = ev.get("epoch")
                     break
             assert "text_delta" in received_types
             assert "turn_completed" in received_types
+            assert isinstance(ws_sync_epoch, str) and len(ws_sync_epoch) > 0
 
         t2 = client.post(
             "/api/v1/cards/Card_001/turns",
@@ -295,6 +301,12 @@ def test_full_daemon_rest_and_websocket_e2e(tmp_path: Path) -> None:
         assert "turn_completed" in sync_types
         assert "rewound" in sync_types
         assert sync_resp["head_seq"] >= len(sync_resp["events"])
+        assert sync_resp["epoch"] == ws_sync_epoch
+
+        card_detail = client.get("/api/v1/cards/Card_001", headers=headers).json()
+        assert "ui_unread_proactive_count" in card_detail
+        assert "last_dream_at" in card_detail
+        assert card_detail["effective_compact_ratio"] == 0.85
 
         upload_resp = client.post(
             "/api/v1/media/upload",
@@ -307,3 +319,495 @@ def test_full_daemon_rest_and_websocket_e2e(tmp_path: Path) -> None:
         download_resp = client.get(f"/api/v1/media/{media_id}", headers=headers)
         assert download_resp.status_code == 200
         assert download_resp.content == b"\x89PNG\r\n\x1a\nDEMO"
+
+
+def test_rest_security_contracts_delete_conflict_read_and_pagination(tmp_path: Path) -> None:
+    """全面覆盖 P0/P1 安全加固、删除冲突 409/force、红点分离、嵌套合并、媒体上传校验、WS 1008 与分页。"""
+    workspace = tmp_path / "MainWorkSpace"
+    settings = Settings(
+        workspace_dir=workspace,
+        auth_token="sec-token-123",
+        enable_scheduler=False,
+    )
+    settings.ensure_workspace_layout()
+
+    for cid, name, extra_yaml in (
+        (
+            "Card_Alpha",
+            "阿尔法",
+            "dream_config:\n  enabled: true\n  cron_expr: '20 3 * * *'\n",
+        ),
+        ("Card_Beta", "贝塔", ""),
+    ):
+        cdir = settings.cards_dir / cid
+        (cdir / "MainAgentWorkSpace" / "Worldbook").mkdir(parents=True)
+        (cdir / "card.yaml").write_text(f"id: {cid}\nname: {name}\n{extra_yaml}", encoding="utf-8")
+        (cdir / "MainAgentWorkSpace" / "SOUL.md").write_text("初始灵魂设定。", encoding="utf-8")
+
+    fake_driver = _ScriptedFakeDriver()
+    registry = LLMRegistry(
+        fernet=settings.get_fernet(),
+        drivers={"openai-completions": fake_driver},
+    )
+    app = create_app(settings=settings, llm_registry=registry)
+    headers = {"Authorization": "Bearer sec-token-123"}
+
+    with TestClient(app) as client:
+        assert client.post("/api/v1/cards/rescan", headers=headers).status_code == 200
+
+        # 1. GET /api/v1/skills 路径穿越与不存在卡片防护
+        assert client.get("/api/v1/skills?card_id=../escape", headers=headers).status_code == 400
+        assert client.get("/api/v1/skills?card_id=NoSuchCard", headers=headers).status_code == 404
+        assert client.get("/api/v1/skills?card_id=Card_Alpha", headers=headers).status_code == 200
+
+        # 2. Provider 安全校验：禁止 plain:、拦截非法 enc: 与毒 extra_headers，支持合法 enc:/env:
+        assert (
+            client.post(
+                "/api/v1/providers",
+                headers=headers,
+                json={
+                    "id": "p_plain",
+                    "display_name": "PlainBad",
+                    "api_type": "openai-completions",
+                    "base_url": "https://api.example.com/v1",
+                    "api_key": "plain:secret-should-fail",
+                },
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/v1/providers",
+                headers=headers,
+                json={
+                    "id": "p_bad_enc",
+                    "display_name": "EncBad",
+                    "api_type": "openai-completions",
+                    "base_url": "https://api.example.com/v1",
+                    "api_key": "enc:not-a-valid-fernet-token",
+                },
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/v1/providers",
+                headers=headers,
+                json={
+                    "id": "p_bad_headers",
+                    "display_name": "HeadersBad",
+                    "api_type": "openai-completions",
+                    "base_url": "https://api.example.com/v1",
+                    "api_key": "sk-good-raw",
+                    "extra_headers": {"X-Count": 12345},
+                },
+            ).status_code
+            == 422
+        )
+
+        valid_enc = f"enc:{encrypt_api_key('sk-pre-encrypted', settings.get_fernet())}"
+        assert (
+            client.post(
+                "/api/v1/providers",
+                headers=headers,
+                json={
+                    "id": "p_active",
+                    "display_name": "ActiveVendor",
+                    "api_type": "openai-completions",
+                    "base_url": "https://api.example.com/v1",
+                    "api_key": valid_enc,
+                    "extra_headers": {"X-Custom": "ok", "X-Remove": None},
+                },
+            ).status_code
+            == 201
+        )
+        assert (
+            client.post(
+                "/api/v1/providers",
+                headers=headers,
+                json={
+                    "id": "p_disabled",
+                    "display_name": "DisabledVendor",
+                    "api_type": "openai-completions",
+                    "base_url": "https://disabled.example.com/v1",
+                    "api_key": "env:DEMO_API_KEY",
+                    "enabled": False,
+                },
+            ).status_code
+            == 201
+        )
+        # PATCH 禁止传入 plain:
+        assert (
+            client.patch(
+                "/api/v1/providers/p_active",
+                headers=headers,
+                json={"api_key": "plain:oops"},
+            ).status_code
+            == 400
+        )
+
+        # 3. Model 与 Slot 校验：scope 存在性、禁用供应商拒绝、单事务替换
+        assert (
+            client.post(
+                "/api/v1/models",
+                headers=headers,
+                json={"provider_id": "p_active", "model_name": "m-act", "context_window": 32000},
+            ).status_code
+            == 201
+        )
+        assert (
+            client.post(
+                "/api/v1/models",
+                headers=headers,
+                json={"provider_id": "p_disabled", "model_name": "m-dis", "context_window": 32000},
+            ).status_code
+            == 201
+        )
+        assert (
+            client.put(
+                "/api/v1/model-slots/NonExistCard",
+                headers=headers,
+                json={"slots": [{"slot_name": "main", "model_id": "p_active/m-act"}]},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.put(
+                "/api/v1/model-slots/__global__",
+                headers=headers,
+                json={"slots": [{"slot_name": "main", "model_id": "p_disabled/m-dis"}]},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.put(
+                "/api/v1/model-slots/__global__",
+                headers=headers,
+                json={
+                    "slots": [
+                        {"slot_name": "main", "model_id": "p_active/m-act"},
+                        {"slot_name": "back", "model_id": "p_active/m-act"},
+                    ]
+                },
+            ).status_code
+            == 200
+        )
+
+        # 4. DELETE model/provider：被引用时返回 409 与 conflicting_slots，force=true 强制清理
+        del_m_conflict = client.delete("/api/v1/models/p_active/m-act", headers=headers)
+        assert del_m_conflict.status_code == 409
+        m_detail = del_m_conflict.json()["detail"]
+        assert len(m_detail["conflicting_slots"]) == 2
+
+        del_p_conflict = client.delete("/api/v1/providers/p_active", headers=headers)
+        assert del_p_conflict.status_code == 409
+        assert len(del_p_conflict.json()["detail"]["conflicting_slots"]) == 2
+
+        # 再建一个临时模型测试 force=true 强制删除模型，随后测试 force=true 强制删除供应商
+        assert (
+            client.post(
+                "/api/v1/models",
+                headers=headers,
+                json={"provider_id": "p_active", "model_name": "m-temp", "context_window": 16000},
+            ).status_code
+            == 201
+        )
+        assert (
+            client.put(
+                "/api/v1/model-slots/Card_Alpha",
+                headers=headers,
+                json={"slots": [{"slot_name": "memory", "model_id": "p_active/m-temp"}]},
+            ).status_code
+            == 200
+        )
+        del_m_force = client.delete("/api/v1/models/p_active/m-temp?force=true", headers=headers)
+        assert del_m_force.status_code == 200
+        assert del_m_force.json()["deleted"] is True
+        assert client.get("/api/v1/model-slots/Card_Alpha", headers=headers).json() == []
+
+        # 5. 红点与熔断分离：POST /api/v1/cards/{id}/read
+        rt = app.state.runtime
+        assert client.portal is not None
+        client.portal.call(rt.repo.increment_unread_proactive, "Card_Alpha")
+        client.portal.call(rt.repo.increment_unread_proactive, "Card_Alpha")
+
+        before_read = client.get("/api/v1/cards/Card_Alpha", headers=headers).json()
+        assert before_read["unread_proactive_count"] == 2
+        assert before_read["ui_unread_proactive_count"] == 2
+
+        read_resp = client.post("/api/v1/cards/Card_Alpha/read", headers=headers)
+        assert read_resp.status_code == 200
+        read_data = read_resp.json()
+        assert read_data["ui_unread_proactive_count"] == 0
+        assert read_data["unread_proactive_count"] == 2
+        assert read_data["changed"] is True
+
+        # 校验同步事件广播了 card_updated(reason="read")
+        sync_after_read = client.get("/api/v1/sync?after_seq=0&limit=50", headers=headers).json()
+        read_events = [
+            e
+            for e in sync_after_read["events"]
+            if e["event_type"] == "card_updated" and e["payload"].get("reason") == "read"
+        ]
+        assert len(read_events) == 1
+        assert read_events[0]["payload"]["ui_unread_proactive_count"] == 0
+
+        # 再次调用 /read 幂等且不重复发事件
+        read_again = client.post("/api/v1/cards/Card_Alpha/read", headers=headers)
+        assert read_again.status_code == 200
+        assert read_again.json()["changed"] is False
+
+        # 6. PATCH /cards/{id}/config：嵌套局部合并、正则严格校验、next_back_threshold 重算、compact_ratio=null 继承与心跳重排
+        # 仅修改 dream_config.enabled=false，应保留原有的 cron_expr ('20 3 * * *')
+        p_dream = client.patch(
+            "/api/v1/cards/Card_Alpha/config",
+            headers=headers,
+            json={"dream_config": {"enabled": False}},
+        )
+        assert p_dream.status_code == 200
+        assert p_dream.json()["dream_config"] == {"enabled": False, "cron_expr": "20 3 * * *"}
+
+        # 非法正则、超长正则、ReDoS 正则均拦截返回 422
+        assert (
+            client.patch(
+                "/api/v1/cards/Card_Alpha/config",
+                headers=headers,
+                json={"trigger_config": {"regexes": ["[unclosed"]}},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.patch(
+                "/api/v1/cards/Card_Alpha/config",
+                headers=headers,
+                json={"trigger_config": {"regexes": ["a" * 257]}},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.patch(
+                "/api/v1/cards/Card_Alpha/config",
+                headers=headers,
+                json={"trigger_config": {"regexes": ["(a+)+$"]}},
+            ).status_code
+            == 422
+        )
+
+        # 合法更新 trigger_config 局部字段 -> 同步重算 next_back_threshold
+        p_trig = client.patch(
+            "/api/v1/cards/Card_Alpha/config",
+            headers=headers,
+            json={"trigger_config": {"mode": "fixed", "min_turns": 7, "max_turns": 7, "regexes": ["雨夜"]}},
+        )
+        assert p_trig.status_code == 200
+        assert p_trig.json()["next_back_threshold"] == 7
+
+        # heartbeat_config 局部更新并验证 reset_existing=True 立刻按新空闲区间重建 pending heartbeat 任务
+        p_hb1 = client.patch(
+            "/api/v1/cards/Card_Alpha/config",
+            headers=headers,
+            json={"heartbeat_config": {"enabled": True, "min_idle_min": 120, "max_idle_min": 120}},
+        )
+        assert p_hb1.status_code == 200
+        hb_jobs_1 = client.get(
+            "/api/v1/jobs?card_id=Card_Alpha&job_type=heartbeat&status=pending",
+            headers=headers,
+        ).json()
+        assert len(hb_jobs_1) == 1
+        first_hb_id = hb_jobs_1[0]["id"]
+        first_run_at = hb_jobs_1[0]["run_at"]
+
+        p_hb2 = client.patch(
+            "/api/v1/cards/Card_Alpha/config",
+            headers=headers,
+            json={"heartbeat_config": {"min_idle_min": 1, "max_idle_min": 1}},
+        )
+        assert p_hb2.status_code == 200
+        assert p_hb2.json()["heartbeat_config"]["enabled"] is True
+        hb_jobs_2 = client.get(
+            "/api/v1/jobs?card_id=Card_Alpha&job_type=heartbeat&status=pending",
+            headers=headers,
+        ).json()
+        assert len(hb_jobs_2) == 1
+        assert hb_jobs_2[0]["id"] != first_hb_id
+        assert hb_jobs_2[0]["run_at"] < first_run_at
+
+        # compact_ratio 单卡自定义 -> 再显式传 null 恢复继承全局默认（0.82）
+        assert (
+            client.patch(
+                "/api/v1/settings/runtime",
+                headers=headers,
+                json={"default_compact_ratio": 0.82},
+            ).status_code
+            == 200
+        )
+        p_ratio_custom = client.patch(
+            "/api/v1/cards/Card_Alpha/config",
+            headers=headers,
+            json={"compact_ratio": 0.75},
+        )
+        assert p_ratio_custom.status_code == 200
+        assert p_ratio_custom.json()["compact_ratio"] == 0.75
+        assert p_ratio_custom.json()["effective_compact_ratio"] == 0.75
+
+        p_ratio_reset = client.patch(
+            "/api/v1/cards/Card_Alpha/config",
+            headers=headers,
+            json={"compact_ratio": None},
+        )
+        assert p_ratio_reset.status_code == 200
+        assert p_ratio_reset.json()["compact_ratio"] is None
+        assert p_ratio_reset.json()["effective_compact_ratio"] == 0.82
+
+        # 7. VFS 目录/文件错位映射为 400 + PUT 文件立即刷新 frozen_system_prompt
+        assert (
+            client.get(
+                "/api/v1/cards/Card_Alpha/files?path=MainAgentWorkSpace/SOUL.md",
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                "/api/v1/cards/Card_Alpha/files/MainAgentWorkSpace",
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        before_ver = client.get("/api/v1/cards/Card_Alpha", headers=headers).json()["frozen_prompt_version"]
+        put_soul = client.put(
+            "/api/v1/cards/Card_Alpha/files/MainAgentWorkSpace/SOUL.md",
+            headers=headers,
+            json={"content": "全新编辑的银钟塔守望者灵魂。"},
+        )
+        assert put_soul.status_code == 200
+        after_soul = client.get("/api/v1/cards/Card_Alpha", headers=headers).json()
+        assert after_soul["prefix_dirty"] is False
+        assert after_soul["frozen_prompt_version"] > before_ver
+        assert "全新编辑的银钟塔守望者灵魂" in (after_soul["frozen_system_prompt"] or "")
+
+        # 8. 媒体上传安全校验（MIME/魔数/体积 413/turn_id 归属）与 GET /media 分页及 source 过滤
+        t_beta = client.post(
+            "/api/v1/cards/Card_Beta/turns",
+            headers=headers,
+            json={"content": "你好贝塔"},
+        )
+        assert t_beta.status_code == 200
+        beta_turn_id = t_beta.json()["id"]
+
+        # 非图片 MIME 与伪造魔数均返回 400
+        assert (
+            client.post(
+                "/api/v1/media/upload",
+                headers=headers,
+                data={"card_id": "Card_Alpha"},
+                files={"file": ("note.txt", b"hello plain text", "text/plain")},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/v1/media/upload",
+                headers=headers,
+                data={"card_id": "Card_Alpha"},
+                files={"file": ("fake.png", b"NOT_A_REAL_PNG_HEADER", "image/png")},
+            ).status_code
+            == 400
+        )
+        # 超过 20MB 返回 413
+        oversized = b"\x89PNG\r\n\x1a\n" + (b"\x00" * (20 * 1024 * 1024 + 16))
+        assert (
+            client.post(
+                "/api/v1/media/upload",
+                headers=headers,
+                data={"card_id": "Card_Alpha"},
+                files={"file": ("huge.png", oversized, "image/png")},
+            ).status_code
+            == 413
+        )
+        # turn_id 不存在返回 404，跨卡 turn_id 返回 400
+        assert (
+            client.post(
+                "/api/v1/media/upload",
+                headers=headers,
+                data={"card_id": "Card_Alpha", "turn_id": "missing-turn-id"},
+                files={"file": ("ok.png", b"\x89PNG\r\n\x1a\nOK", "image/png")},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                "/api/v1/media/upload",
+                headers=headers,
+                data={"card_id": "Card_Alpha", "turn_id": beta_turn_id},
+                files={"file": ("ok.png", b"\x89PNG\r\n\x1a\nOK", "image/png")},
+            ).status_code
+            == 400
+        )
+        # 合法上传两张图片并写入一条 generated 媒体，测试 source 与分页
+        assert (
+            client.post(
+                "/api/v1/media/upload",
+                headers=headers,
+                data={"card_id": "Card_Beta", "turn_id": beta_turn_id},
+                files={"file": ("u1.jpg", b"\xff\xd8\xff\xe0JFIF", "image/jpeg")},
+            ).status_code
+            == 201
+        )
+        assert (
+            client.post(
+                "/api/v1/media/upload",
+                headers=headers,
+                data={"card_id": "Card_Beta"},
+                files={"file": ("u2.webp", b"RIFF\x10\x00\x00\x00WEBPVP8 ", "image/webp")},
+            ).status_code
+            == 201
+        )
+        client.portal.call(
+            rt.repo.create_media_asset,
+            MediaAssetRecord(
+                id="gen-media-1",
+                card_id="Card_Beta",
+                mime_type="image/png",
+                rel_path="Card_Beta/202612/gen-media-1.png",
+                prompt_used="雨夜的灯塔",
+                status="ready",
+            ),
+        )
+
+        page1 = client.get("/api/v1/media?card_id=Card_Beta&limit=2&offset=0", headers=headers).json()
+        assert page1["total"] == 3
+        assert len(page1["items"]) == 2
+        assert page1["has_more"] is True
+        page2 = client.get("/api/v1/media?card_id=Card_Beta&limit=2&offset=2", headers=headers).json()
+        assert len(page2["items"]) == 1
+        assert page2["has_more"] is False
+
+        gen_only = client.get("/api/v1/media?card_id=Card_Beta&source=generated", headers=headers).json()
+        assert gen_only["total"] == 1
+        assert gen_only["items"][0]["id"] == "gen-media-1"
+        up_only = client.get("/api/v1/media?card_id=Card_Beta&source=uploaded", headers=headers).json()
+        assert up_only["total"] == 2
+
+        # 9. GET /api/v1/jobs 分页参数生效
+        for i in range(3):
+            client.portal.call(
+                rt.repo.create_job,
+                ScheduledJobRecord(card_id="Card_Beta", job_type="compact", run_at=100 + i, status="pending"),
+            )
+        jobs_p1 = client.get("/api/v1/jobs?card_id=Card_Beta&job_type=compact&limit=2&offset=0", headers=headers).json()
+        jobs_p2 = client.get("/api/v1/jobs?card_id=Card_Beta&job_type=compact&limit=2&offset=2", headers=headers).json()
+        assert len(jobs_p1) == 2
+        assert len(jobs_p2) == 1
+
+        # 10. WS 鉴权失败必须先 accept 再以标准 1008 关闭
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect("/ws?token=wrong-token") as ws_bad:
+                ws_bad.receive_json()
+        assert exc_info.value.code == 1008
+
+        # 11. 强制删除供应商（一并解除剩余全局槽位）
+        del_p_force = client.delete("/api/v1/providers/p_active?force=true", headers=headers)
+        assert del_p_force.status_code == 200
+        assert del_p_force.json()["deleted"] is True
+        assert client.get("/api/v1/model-slots/__global__", headers=headers).json() == []

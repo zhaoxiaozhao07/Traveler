@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -7,12 +8,16 @@ import {
   useState,
 } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import * as Dialog from '@radix-ui/react-dialog';
 import {
   AlertCircle,
   ArrowDown,
   Loader2,
   MessageSquare,
   RefreshCw,
+  RotateCw,
+  Sparkles,
+  X,
 } from 'lucide-react';
 import { listTurns, queryKeys } from '@/api/endpoints';
 import type {
@@ -21,9 +26,11 @@ import type {
   UserContentBlock,
 } from '@/api/types';
 import { AuthImage } from '@/components/common/AuthImage';
+import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { useAutoScroll } from '@/hooks/useAutoScroll';
 import { cn, getInitials } from '@/lib/utils';
 import {
+  createEmptyCardStream,
   useStreamStore,
   type CardStreamState,
 } from '@/stores/useStreamStore';
@@ -74,25 +81,69 @@ interface PendingScrollAnchor {
 
 function createPendingStreamPlaceholder(cardId: string): CardStreamState {
   return {
-    cardId,
-    phase: null,
-    turnId: null,
-    thinkingText: '',
-    responseText: '',
-    thinkingStartedAt: null,
-    thinkingDurationMs: null,
-    tools: [],
+    ...createEmptyCardStream(cardId),
     isStreaming: true,
-    updatedAt: Date.now(),
   };
 }
+
+interface TurnRowProps {
+  cardId: string;
+  cardName: string;
+  turn: TurnRecord;
+  stream?: CardStreamState;
+  isLatestTurn: boolean;
+  isBusy: boolean;
+  onRegenerate: (
+    mode: 'main_only' | 'full_turn',
+    hint?: string | null,
+  ) => Promise<void>;
+  onRequestFullRegenerate: (turn: TurnRecord) => void;
+  onRequestRewind: (turn: TurnRecord) => void;
+}
+
+/**
+ * 单条对话轮次记忆化行组件：
+ * 在流式吐字期间，所有未绑定活跃流式的历史轮次均被 React.memo 跳过，避免全列表 60fps 重复 diff。
+ */
+const TurnRow = memo(function TurnRow({
+  cardId,
+  cardName,
+  turn,
+  stream,
+  isLatestTurn,
+  isBusy,
+  onRegenerate,
+  onRequestFullRegenerate,
+  onRequestRewind,
+}: TurnRowProps) {
+  return (
+    <div data-turn-index={turn.turn_index} className="flex flex-col gap-4">
+      {/* 主动消息（proactive）不展示用户气泡 */}
+      {turn.origin !== 'proactive' && turn.user_content.length > 0 && (
+        <UserBubble content={turn.user_content} createdAt={turn.created_at} />
+      )}
+
+      <AssistantTurn
+        cardId={cardId}
+        cardName={cardName}
+        turn={turn}
+        stream={stream}
+        isLatestTurn={isLatestTurn}
+        isBusy={isBusy}
+        onRegenerate={onRegenerate}
+        onRequestFullRegenerate={onRequestFullRegenerate}
+        onRequestRewind={onRequestRewind}
+      />
+    </div>
+  );
+});
 
 /**
  * 对话列表、分页加载与智能滚动容器：
  * - 居中 max-w-[820px] 高留白文档流；
- * - 初始拉取最新 50 条，上滑触顶自动加载更早历史并补偿 scrollHeight 保持锚点不跳动；
- * - 复用 useAutoScroll 智能贴底与底部「回到底部」悬浮按钮；
- * - 无缝衔接乐观用户气泡、实时流式状态与持久化记录，杜绝重复渲染。
+ * - 初始拉取最新 50 条，上滑触顶自动加载更早历史并补偿 scrollHeight（配合 overflow-anchor: none）保持锚点不跳动；
+ * - 复用 useAutoScroll 智能贴底（含 ResizeObserver）与底部「回到底部」悬浮按钮；
+ * - 单条轮次 React.memo 隔离，回退确认与重生成引导弹窗全局单例复用，流式期零历史项 diff 开销。
  */
 export function MessageList({
   card,
@@ -128,16 +179,26 @@ export function MessageList({
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState<string | null>(null);
 
+  // 提升至 MessageList 的单例弹窗状态（彻底消除每条历史轮次重复挂载 Radix Dialog 的开销）
+  const [fullRegenTarget, setFullRegenTarget] = useState<TurnRecord | null>(null);
+  const [directorHint, setDirectorHint] = useState('');
+  const [rewindTarget, setRewindTarget] = useState<TurnRecord | null>(null);
+  const [isConfirmingRewind, setIsConfirmingRewind] = useState(false);
+
   const initialScrolledCardRef = useRef<string | null>(null);
   const loadingOlderRef = useRef(false);
   const pendingAnchorRef = useRef<PendingScrollAnchor | null>(null);
 
-  // 切换角色卡或执行回退后重置更早分页状态
+  // 切换角色卡或执行回退后重置更早分页与弹窗状态
   useEffect(() => {
     setOlderTurns([]);
     setHasMoreOlder(true);
     setIsLoadingOlder(false);
     setOlderError(null);
+    setFullRegenTarget(null);
+    setDirectorHint('');
+    setRewindTarget(null);
+    setIsConfirmingRewind(false);
     loadingOlderRef.current = false;
     pendingAnchorRef.current = null;
   }, [card.id, rewindVersion]);
@@ -339,6 +400,37 @@ export function MessageList({
     mergedTurns.length,
   ]);
 
+  // 单例弹窗稳定回调，保证历史 TurnRow 的 memo 引用不抖动
+  const handleRequestFullRegenerate = useCallback((turn: TurnRecord) => {
+    setDirectorHint('');
+    setFullRegenTarget(turn);
+  }, []);
+
+  const handleRequestRewind = useCallback((turn: TurnRecord) => {
+    setRewindTarget(turn);
+  }, []);
+
+  const handleConfirmFullRegenerate = useCallback(async () => {
+    const trimmedHint = directorHint.trim();
+    setFullRegenTarget(null);
+    setDirectorHint('');
+    await onRegenerate('full_turn', trimmedHint || null);
+  }, [directorHint, onRegenerate]);
+
+  const handleConfirmRewind = useCallback(async () => {
+    if (!rewindTarget) {
+      return;
+    }
+    const targetIndex = rewindTarget.turn_index;
+    setIsConfirmingRewind(true);
+    try {
+      await onRewind(targetIndex);
+      setRewindTarget(null);
+    } finally {
+      setIsConfirmingRewind(false);
+    }
+  }, [onRewind, rewindTarget]);
+
   // 判定活跃流式状态是否已绑定到列表中的某一条持久化轮次（避免重复渲染）
   const activeLiveStream = stream?.isStreaming ? stream : undefined;
 
@@ -383,12 +475,17 @@ export function MessageList({
     !isRegenerating &&
     (Boolean(activeLiveStream) || (isSubmitting && !isOptimisticFulfilled));
 
+  const pendingPlaceholder = useMemo(
+    () => createPendingStreamPlaceholder(card.id),
+    [card.id],
+  );
+
   const tailStreamForRender = useMemo<CardStreamState | undefined>(() => {
     if (!shouldRenderTailLiveAssistant) {
       return undefined;
     }
-    return activeLiveStream ?? createPendingStreamPlaceholder(card.id);
-  }, [activeLiveStream, card.id, shouldRenderTailLiveAssistant]);
+    return activeLiveStream ?? pendingPlaceholder;
+  }, [activeLiveStream, pendingPlaceholder, shouldRenderTailLiveAssistant]);
 
   const hasAnyContent =
     mergedTurns.length > 0 ||
@@ -397,12 +494,13 @@ export function MessageList({
 
   const latestPersistedTurnId =
     mergedTurns.length > 0 ? mergedTurns[mergedTurns.length - 1].id : null;
+  const effectiveBusy = isBusy || Boolean(activeLiveStream);
 
   return (
     <div className={cn('relative flex min-h-0 flex-1 flex-col', className)}>
       <div
         ref={containerRef}
-        className="flex-1 overflow-y-auto px-4 pb-6 pt-4 sm:px-6"
+        className="flex-1 overflow-y-auto px-4 pb-6 pt-4 [overflow-anchor:none] sm:px-6"
       >
         <div className="mx-auto flex min-h-full w-full max-w-[820px] flex-col">
           {/* 顶部更早历史加载条 */}
@@ -507,7 +605,7 @@ export function MessageList({
               {mergedTurns.map((turn) => {
                 const isBoundToLiveStream = matchedTurnIdInList === turn.id;
                 const boundStream = isBoundToLiveStream
-                  ? activeLiveStream ?? createPendingStreamPlaceholder(card.id)
+                  ? activeLiveStream ?? pendingPlaceholder
                   : undefined;
                 const isLatest =
                   turn.id === latestPersistedTurnId &&
@@ -515,31 +613,18 @@ export function MessageList({
                   !shouldRenderTailLiveAssistant;
 
                 return (
-                  <div
+                  <TurnRow
                     key={turn.id}
-                    data-turn-index={turn.turn_index}
-                    className="flex flex-col gap-4"
-                  >
-                    {/* 主动消息（proactive）不展示用户气泡 */}
-                    {turn.origin !== 'proactive' &&
-                      turn.user_content.length > 0 && (
-                        <UserBubble
-                          content={turn.user_content}
-                          createdAt={turn.created_at}
-                        />
-                      )}
-
-                    <AssistantTurn
-                      cardId={card.id}
-                      cardName={card.name}
-                      turn={turn}
-                      stream={boundStream}
-                      isLatestTurn={isLatest}
-                      isBusy={isBusy || Boolean(activeLiveStream)}
-                      onRegenerate={onRegenerate}
-                      onRewind={onRewind}
-                    />
-                  </div>
+                    cardId={card.id}
+                    cardName={card.name}
+                    turn={turn}
+                    stream={boundStream}
+                    isLatestTurn={isLatest}
+                    isBusy={effectiveBusy}
+                    onRegenerate={onRegenerate}
+                    onRequestFullRegenerate={handleRequestFullRegenerate}
+                    onRequestRewind={handleRequestRewind}
+                  />
                 );
               })}
 
@@ -584,6 +669,103 @@ export function MessageList({
           </button>
         </div>
       )}
+
+      {/* 单例：连同导演重生成（full_turn）临时引导弹窗 */}
+      <Dialog.Root
+        open={Boolean(fullRegenTarget)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setFullRegenTarget(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/45 backdrop-blur-[1px]" />
+          <Dialog.Content className="fixed left-1/2 top-1/2 z-[71] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-floating)] focus:outline-none sm:p-6">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <Dialog.Title className="flex items-center gap-2 text-base font-semibold text-[var(--text-primary)]">
+                  <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                  <span>连同导演重生成</span>
+                </Dialog.Title>
+                <Dialog.Description className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                  将先回退本轮的导演工作区改动，再重新触发幕后导演与角色演绎。可填写临时剧情引导，留空则由导演自由判定。
+                </Dialog.Description>
+              </div>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  aria-label="关闭弹窗"
+                  className="rounded-lg p-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </Dialog.Close>
+            </div>
+
+            <div className="mt-4">
+              <label
+                htmlFor="director-hint-singleton"
+                className="mb-1.5 block text-xs font-medium text-[var(--text-primary)]"
+              >
+                临时剧情引导（可选）
+              </label>
+              <textarea
+                id="director-hint-singleton"
+                value={directorHint}
+                onChange={(e) => setDirectorHint(e.target.value)}
+                rows={3}
+                placeholder="例如：希望角色态度更细腻一些，或者顺着刚才提到的线索展开对话…"
+                className="w-full resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/70 focus:border-[var(--accent)] focus:outline-none"
+              />
+            </div>
+
+            <div className="mt-5 flex items-center justify-end gap-2.5">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 text-sm font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                >
+                  取消
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                onClick={() => void handleConfirmFullRegenerate()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-92 dark:text-[#131314]"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+                <span>开始重生成</span>
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* 单例：回退到此轮二次确认弹窗 */}
+      <ConfirmDialog
+        open={Boolean(rewindTarget)}
+        onOpenChange={(open) => {
+          if (!open && !isConfirmingRewind) {
+            setRewindTarget(null);
+          }
+        }}
+        variant="danger"
+        title={
+          rewindTarget
+            ? `确认回退到第 ${rewindTarget.turn_index} 轮？`
+            : '确认回退？'
+        }
+        description={
+          rewindTarget
+            ? `此操作将通过 Git 同步回档该角色卡的工作区记忆与世界书快照至第 ${rewindTarget.turn_index} 轮结束时的状态。第 ${rewindTarget.turn_index} 轮之后的全部对话记录、失效的上下文压缩与待执行后台任务将被永久清除，无法撤销。`
+            : undefined
+        }
+        confirmText="确认回退"
+        cancelText="取消"
+        loading={isConfirmingRewind}
+        onConfirm={handleConfirmRewind}
+      />
     </div>
   );
 }

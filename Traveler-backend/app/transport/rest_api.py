@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import inspect
 import json
 import logging
+import re
 from typing import Any, Literal
 
 from croniter import croniter
+from cryptography.fernet import InvalidToken
 from fastapi import (
     APIRouter,
     Depends,
@@ -20,15 +23,15 @@ from fastapi import (
     Request,
     UploadFile,
     WebSocket,
-    WebSocketDisconnect,
     status,
 )
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.db.models import (
     ApiType,
     CacheRetention,
+    CardRecord,
     DreamConfig,
     HeartbeatConfig,
     JobStatus,
@@ -42,13 +45,26 @@ from app.db.models import (
     TriggerConfig,
     now_ts,
 )
-from app.engine.orchestrator import CardNotFoundError, OrchestratorError, TurnNotFoundError
+from app.engine.context_assembler import ensure_frozen_system_prompt
+from app.engine.orchestrator import (
+    CardLockTimeoutError,
+    CardNotFoundError,
+    OrchestratorError,
+    TurnNotFoundError,
+    _validate_card_id,
+)
+from app.engine.trigger import (
+    MAX_TRIGGER_REGEX_LENGTH,
+    is_safe_trigger_regex,
+    sample_next_threshold,
+)
 from app.llm.registry import (
     ApiKeyResolutionError,
     LLMRegistryError,
     SlotResolutionError,
     encrypt_api_key,
 )
+from app.llm.types import ProviderConfig
 from app.sandbox.mcp_hub import MCPServerConfig
 from app.sandbox.skill_loader import (
     SkillPathViolationError,
@@ -63,9 +79,27 @@ from app.sandbox.vfs import (
     VFSReadOnlyError,
     VFSThreatDetectedError,
 )
-from app.transport.ws_manager import FastAPIWebSocketChannel
+from app.transport.ws_manager import ChannelSessionHandler, FastAPIWebSocketChannel
 
 logger = logging.getLogger(__name__)
+
+# 媒体上传最大体积上限（20MB）与分块读取尺寸
+MAX_MEDIA_UPLOAD_BYTES = 20 * 1024 * 1024
+_UPLOAD_READ_CHUNK_BYTES = 256 * 1024
+
+# 允许的环境变量名正则
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# 允许的图片声明 MIME 白名单
+_ALLOWED_IMAGE_DECLARED_MIMES: frozenset[str] = frozenset(
+    {
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/webp",
+        "image/gif",
+    }
+)
 
 
 # =============================================================================
@@ -74,13 +108,13 @@ logger = logging.getLogger(__name__)
 
 
 class CardConfigPatchRequest(BaseModel):
-    """局部更新角色卡配置的请求体。"""
+    """局部更新角色卡配置的请求体（支持嵌套配置局部合并与 compact_ratio=null 恢复继承）。"""
 
     name: str | None = None
     avatar_media_id: str | None = None
-    trigger_config: TriggerConfig | None = None
-    heartbeat_config: HeartbeatConfig | None = None
-    dream_config: DreamConfig | None = None
+    trigger_config: dict[str, Any] | None = None
+    heartbeat_config: dict[str, Any] | None = None
+    dream_config: dict[str, Any] | None = None
     compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     compact_max_tokens: int | None = Field(default=None, ge=1000)
     retain_director_notes: bool | None = None
@@ -128,9 +162,9 @@ class ProviderCreateRequest(BaseModel):
     api_type: ApiType
     base_url: str = Field(min_length=1)
     api_key: str = Field(
-        description="支持明文密钥（自动 Fernet 加密落库）、env:VAR_NAME 环境变量引用或 plain:... 前缀"
+        description="支持原始密钥（自动 Fernet 加密落库）、env:VAR_NAME 环境变量引用或合法 enc:... 密文，禁止 plain: 明文入库"
     )
-    extra_headers: dict[str, Any] = Field(default_factory=dict)
+    extra_headers: dict[str, str | None] = Field(default_factory=dict)
     compat_json: dict[str, Any] = Field(default_factory=dict)
     enabled: bool = True
 
@@ -142,7 +176,7 @@ class ProviderPatchRequest(BaseModel):
     api_type: ApiType | None = None
     base_url: str | None = None
     api_key: str | None = None
-    extra_headers: dict[str, Any] | None = None
+    extra_headers: dict[str, str | None] | None = None
     compat_json: dict[str, Any] | None = None
     enabled: bool | None = None
 
@@ -237,17 +271,162 @@ def _verify_auth(
     elif token:
         provided = token.strip()
 
-    if provided != expected:
+    if not hmac.compare_digest(provided, expected):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="鉴权令牌无效或缺失")
 
 
 def _encode_api_key_for_storage(raw_key: str, runtime: Any) -> str:
-    """将请求传入的 api_key 规范化为落库格式：env:/plain: 原样保留，其余自动 Fernet 加密。"""
-    val = raw_key.strip()
-    if val.startswith(("env:", "plain:", "enc:")):
-        return val
+    """将请求传入的 api_key 规范化为安全落库格式：禁止 plain: 明文入库，校验 env:/enc: 合法性，其余自动 Fernet 加密。"""
+    val = (raw_key or "").strip()
+    if not val:
+        raise HTTPException(status_code=400, detail="api_key 不能为空")
+
+    lowered = val.lower()
+    if lowered.startswith("plain:"):
+        raise HTTPException(
+            status_code=400,
+            detail="禁止通过接口传入 plain: 明文前缀落库，请直接传入密钥（将自动加密存储）或使用 env:VAR_NAME 引用",
+        )
+
+    if val.startswith("env:"):
+        var_name = val[4:].strip()
+        if not var_name or not _ENV_VAR_NAME_RE.match(var_name):
+            raise HTTPException(status_code=400, detail=f"非法的环境变量引用格式: {val!r}")
+        return f"env:{var_name}"
+
     fernet = runtime.settings.get_fernet()
+    if val.startswith("enc:"):
+        token_str = val[4:].strip()
+        if not token_str:
+            raise HTTPException(status_code=400, detail="enc: 密文内容不能为空")
+        try:
+            decrypted = fernet.decrypt(token_str.encode("utf-8")).decode("utf-8")
+        except (InvalidToken, UnicodeDecodeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="无效的 enc: 密文格式或与当前主密钥不匹配",
+            ) from exc
+        if not decrypted.strip():
+            raise HTTPException(status_code=400, detail="enc: 解密后的密钥内容为空")
+        return f"enc:{token_str}"
+
     return f"enc:{encrypt_api_key(val, fernet)}"
+
+
+def _validate_provider_candidate(record: ProviderRecord) -> ProviderRecord:
+    """在写入数据库前使用 ProviderConfig 执行严格预校验，杜绝毒数据入库破坏热重载。"""
+    base_url = (record.base_url or "").strip()
+    if not base_url or not base_url.lower().startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="供应商 base_url 必须为合法的 http:// 或 https:// 地址")
+
+    cleaned_headers: dict[str, str | None] = {}
+    for k, v in (record.extra_headers or {}).items():
+        if not isinstance(k, str) or not k.strip() or "\r" in k or "\n" in k:
+            raise HTTPException(status_code=400, detail=f"extra_headers 包含非法请求头名称: {k!r}")
+        if v is not None:
+            if not isinstance(v, str) or "\r" in v or "\n" in v:
+                raise HTTPException(status_code=400, detail=f"extra_headers[{k!r}] 必须为不含换行符的字符串或 null")
+        cleaned_headers[k] = v
+
+    candidate = record.model_copy(
+        update={
+            "display_name": record.display_name.strip() or record.id,
+            "base_url": base_url,
+            "extra_headers": cleaned_headers,
+        }
+    )
+    try:
+        ProviderConfig.model_validate(candidate.model_dump())
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=f"供应商配置校验失败: {exc}") from exc
+    return candidate
+
+
+def _validate_trigger_regexes(regexes: list[str]) -> None:
+    """在 API 写入层校验触发器正则的长度上限、静态 ReDoS 安全性与正则可编译性。"""
+    for idx, pattern in enumerate(regexes):
+        if not isinstance(pattern, str):
+            raise HTTPException(status_code=422, detail=f"trigger_config.regexes[{idx}] 必须为字符串")
+        if not pattern:
+            continue
+        if len(pattern) > MAX_TRIGGER_REGEX_LENGTH:
+            raise HTTPException(
+                status_code=422,
+                detail=f"trigger_config.regexes[{idx}] 长度超过 {MAX_TRIGGER_REGEX_LENGTH} 字符上限",
+            )
+        safe, reason = is_safe_trigger_regex(pattern)
+        if not safe:
+            raise HTTPException(
+                status_code=422,
+                detail=f"trigger_config.regexes[{idx}] 未通过安全检查: {reason}",
+            )
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"trigger_config.regexes[{idx}] 正则编译失败: {exc}",
+            ) from exc
+
+
+def _detect_allowed_image_mime(raw_bytes: bytes) -> str | None:
+    """基于文件魔数识别允许上传的图片类型（PNG/JPEG/WEBP/GIF）。"""
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _serialize_card(card: CardRecord, default_compact_ratio: float) -> dict[str, Any]:
+    """序列化角色卡响应，确保附带 ui_unread_proactive_count、last_dream_at 与 effective_compact_ratio。"""
+    data = card.model_dump()
+    if card.compact_ratio is not None and 0.0 < float(card.compact_ratio) <= 1.0:
+        effective_ratio = float(card.compact_ratio)
+    else:
+        effective_ratio = float(default_compact_ratio)
+    data["effective_compact_ratio"] = effective_ratio
+    return data
+
+
+async def _refresh_card_frozen_prefix(
+    rt: Any,
+    card_id: str,
+    *,
+    lock_held: bool = False,
+    reason: str = "prefix_rebuilt",
+) -> CardRecord | None:
+    """立即重建角色卡 Frozen System Prompt，兼容具备或未具备 rebuild_card_frozen_prefix 的编排器。"""
+    rebuild_fn = getattr(rt.orchestrator, "rebuild_card_frozen_prefix", None)
+    if callable(rebuild_fn):
+        try:
+            sig = inspect.signature(rebuild_fn)
+            kwargs: dict[str, Any] = {}
+            if "lock_held" in sig.parameters:
+                kwargs["lock_held"] = lock_held
+            if "reason" in sig.parameters:
+                kwargs["reason"] = reason
+            return await rebuild_fn(card_id, **kwargs)
+        except (TypeError, ValueError):
+            return await rebuild_fn(card_id)
+
+    card = await rt.repo.get_card(card_id)
+    if card is None:
+        return None
+    vfs = rt.orchestrator.get_card_vfs(card_id)
+    _, updated_card = await ensure_frozen_system_prompt(
+        repo=rt.repo,
+        card=card,
+        vfs=vfs,
+        card_dir=vfs.card_dir,
+        global_skills_dir=rt.settings.global_skills_dir,
+        force_rebuild=True,
+    )
+    return updated_card
 
 
 def _serialize_provider_safe(provider: ProviderRecord) -> dict[str, Any]:
@@ -284,9 +463,12 @@ def _map_domain_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, (VFSPathViolationError, VFSReadOnlyError)):
         return HTTPException(status_code=403, detail=str(exc))
-    if isinstance(exc, (VFSThreatDetectedError, ValueError, SlotResolutionError)):
+    if isinstance(
+        exc,
+        (VFSThreatDetectedError, ValueError, SlotResolutionError, IsADirectoryError, NotADirectoryError),
+    ):
         return HTTPException(status_code=400, detail=str(exc))
-    if isinstance(exc, OrchestratorError):
+    if isinstance(exc, (OrchestratorError, CardLockTimeoutError)):
         return HTTPException(status_code=409, detail=str(exc))
     return HTTPException(status_code=500, detail=str(exc))
 
@@ -306,7 +488,8 @@ def build_api_router() -> APIRouter:
     async def list_cards(request: Request) -> list[dict[str, Any]]:
         rt = _get_runtime(request)
         cards = await rt.repo.list_cards()
-        return [c.model_dump() for c in cards]
+        default_ratio = await rt.repo.get_default_compact_ratio()
+        return [_serialize_card(c, default_ratio) for c in cards]
 
     @router.post("/cards/rescan")
     async def rescan_cards(request: Request) -> dict[str, Any]:
@@ -315,7 +498,8 @@ def build_api_router() -> APIRouter:
         for card in cards:
             await rt.scheduler.ensure_dream_job(card.id)
             await rt.scheduler.ensure_heartbeat_job(card)
-        return {"count": len(cards), "cards": [c.model_dump() for c in cards]}
+        default_ratio = await rt.repo.get_default_compact_ratio()
+        return {"count": len(cards), "cards": [_serialize_card(c, default_ratio) for c in cards]}
 
     @router.get("/cards/{card_id}")
     async def get_card(card_id: str, request: Request) -> dict[str, Any]:
@@ -323,7 +507,32 @@ def build_api_router() -> APIRouter:
         card = await rt.repo.get_card(card_id)
         if card is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
-        return card.model_dump()
+        default_ratio = await rt.repo.get_default_compact_ratio()
+        return _serialize_card(card, default_ratio)
+
+    @router.post("/cards/{card_id}/read")
+    async def mark_card_read(card_id: str, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        card, changed = await rt.repo.mark_card_ui_read(card_id)
+        if card is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+        if changed:
+            await rt.ws_manager.emit_sync_event(
+                rt.repo,
+                "card_updated",
+                {
+                    "card_id": card_id,
+                    "reason": "read",
+                    "ui_unread_proactive_count": 0,
+                },
+                card_id=card_id,
+            )
+        return {
+            "card_id": card.id,
+            "ui_unread_proactive_count": card.ui_unread_proactive_count,
+            "unread_proactive_count": card.unread_proactive_count,
+            "changed": changed,
+        }
 
     @router.patch("/cards/{card_id}/config")
     async def patch_card_config(
@@ -336,17 +545,61 @@ def build_api_router() -> APIRouter:
         if existing is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
 
-        updates = body.model_dump(exclude_unset=True)
-        for non_null_key in ("trigger_config", "heartbeat_config", "dream_config"):
-            if non_null_key in updates and updates[non_null_key] is None:
-                updates.pop(non_null_key)
+        fields_set = body.model_fields_set
+        updates: dict[str, Any] = {}
+
+        if "name" in fields_set:
+            if body.name is None or not body.name.strip():
+                raise HTTPException(status_code=422, detail="角色卡名称不能为空")
+            updates["name"] = body.name.strip()
+
+        if "avatar_media_id" in fields_set:
+            updates["avatar_media_id"] = body.avatar_media_id
+
+        if "compact_ratio" in fields_set:
+            # 显式传入 null 时将 compact_ratio 置空以恢复继承全局默认压缩比例
+            updates["compact_ratio"] = body.compact_ratio
+
+        if "compact_max_tokens" in fields_set:
+            updates["compact_max_tokens"] = body.compact_max_tokens
+
+        if "retain_director_notes" in fields_set:
+            if body.retain_director_notes is None:
+                raise HTTPException(status_code=422, detail="retain_director_notes 必须为布尔值")
+            updates["retain_director_notes"] = body.retain_director_notes
+
+        if "trigger_config" in fields_set and body.trigger_config is not None:
+            merged_trigger_raw = {**existing.trigger_config.model_dump(), **body.trigger_config}
+            try:
+                merged_trigger = TriggerConfig.model_validate(merged_trigger_raw)
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=f"trigger_config 配置非法: {exc}") from exc
+            _validate_trigger_regexes(merged_trigger.regexes)
+            updates["trigger_config"] = merged_trigger
+            updates["next_back_threshold"] = sample_next_threshold(merged_trigger)
+
+        if "heartbeat_config" in fields_set and body.heartbeat_config is not None:
+            merged_hb_raw = {**existing.heartbeat_config.model_dump(), **body.heartbeat_config}
+            try:
+                merged_hb = HeartbeatConfig.model_validate(merged_hb_raw)
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=f"heartbeat_config 配置非法: {exc}") from exc
+            updates["heartbeat_config"] = merged_hb
+
+        if "dream_config" in fields_set and body.dream_config is not None:
+            merged_dream_raw = {**existing.dream_config.model_dump(), **body.dream_config}
+            try:
+                merged_dream = DreamConfig.model_validate(merged_dream_raw)
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=f"dream_config 配置非法: {exc}") from exc
+            updates["dream_config"] = merged_dream
 
         updated = await rt.repo.update_card_fields(card_id, **updates)
         if updated is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
 
         if "heartbeat_config" in updates:
-            await rt.scheduler.ensure_heartbeat_job(updated)
+            await rt.scheduler.ensure_heartbeat_job(updated, reset_existing=True)
         if "dream_config" in updates:
             await rt.scheduler.ensure_dream_job(card_id)
 
@@ -356,7 +609,8 @@ def build_api_router() -> APIRouter:
             {"card_id": card_id, "updated_fields": sorted(updates.keys())},
             card_id=card_id,
         )
-        return updated.model_dump()
+        default_ratio = await rt.repo.get_default_compact_ratio()
+        return _serialize_card(updated, default_ratio)
 
     @router.get("/cards/{card_id}/files")
     async def list_card_files(
@@ -402,10 +656,23 @@ def build_api_router() -> APIRouter:
                 tracker = rt.orchestrator.get_git_tracker(card_id)
                 commit_sha = await tracker.commit_snapshot(f"chore(file): 更新 {written_rel}")
                 await rt.repo.mark_prefix_dirty(card_id)
+                refreshed = await _refresh_card_frozen_prefix(
+                    rt,
+                    card_id,
+                    lock_held=True,
+                    reason="file_updated",
+                )
+            event_payload: dict[str, Any] = {
+                "card_id": card_id,
+                "file_updated": written_rel,
+                "commit": commit_sha,
+            }
+            if refreshed is not None:
+                event_payload["frozen_prompt_version"] = refreshed.frozen_prompt_version
             await rt.ws_manager.emit_sync_event(
                 rt.repo,
                 "card_updated",
-                {"card_id": card_id, "file_updated": written_rel, "commit": commit_sha},
+                event_payload,
                 card_id=card_id,
             )
             return {"card_id": card_id, "path": written_rel, "commit": commit_sha}
@@ -496,9 +763,9 @@ def build_api_router() -> APIRouter:
     async def create_provider(body: ProviderCreateRequest, request: Request) -> dict[str, Any]:
         rt = _get_runtime(request)
         encoded_key = _encode_api_key_for_storage(body.api_key, rt)
-        rec = await rt.repo.upsert_provider(
+        candidate = _validate_provider_candidate(
             ProviderRecord(
-                id=body.id,
+                id=body.id.strip(),
                 display_name=body.display_name,
                 api_type=body.api_type,
                 base_url=body.base_url,
@@ -509,6 +776,7 @@ def build_api_router() -> APIRouter:
                 updated_at=now_ts(),
             )
         )
+        rec = await rt.repo.upsert_provider(candidate)
         await rt.llm_registry.reload_from_db(rt.db)
         return _serialize_provider_safe(rec)
 
@@ -529,19 +797,46 @@ def build_api_router() -> APIRouter:
             if raw_key is not None:
                 updates["api_key_enc"] = _encode_api_key_for_storage(raw_key, rt)
 
-        merged = existing.model_copy(update=updates)
+        merged = _validate_provider_candidate(existing.model_copy(update=updates))
         saved = await rt.repo.upsert_provider(merged)
         await rt.llm_registry.reload_from_db(rt.db)
         return _serialize_provider_safe(saved)
 
     @router.delete("/providers/{provider_id}")
-    async def delete_provider(provider_id: str, request: Request) -> dict[str, Any]:
+    async def delete_provider(
+        provider_id: str,
+        request: Request,
+        force: bool = Query(default=False),
+    ) -> dict[str, Any]:
         rt = _get_runtime(request)
-        deleted = await rt.repo.delete_provider(provider_id)
+        if await rt.repo.get_provider(provider_id) is None:
+            raise HTTPException(status_code=404, detail=f"供应商不存在: {provider_id}")
+        referencing_slots = await rt.repo.find_slots_referencing_provider(provider_id)
+        if referencing_slots and not force:
+            conflicting_slots = [
+                {
+                    "scope_id": s.scope_id,
+                    "slot_name": s.slot_name,
+                    "model_id": s.model_id,
+                }
+                for s in referencing_slots
+            ]
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "message": f"供应商 {provider_id} 下的模型仍被 {len(conflicting_slots)} 个槽位引用，无法直接删除；如需强制解除绑定并删除请传 force=true",
+                    "conflicting_slots": conflicting_slots,
+                },
+            )
+        deleted = await rt.repo.delete_provider(provider_id, force=force)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"供应商不存在: {provider_id}")
         await rt.llm_registry.reload_from_db(rt.db)
-        return {"deleted": True, "id": provider_id}
+        return {
+            "deleted": True,
+            "id": provider_id,
+            "cleared_slots": len(referencing_slots) if force else 0,
+        }
 
     @router.post("/providers/{provider_id}/fetch-models")
     async def fetch_provider_models(provider_id: str, request: Request) -> dict[str, Any]:
@@ -701,13 +996,40 @@ def build_api_router() -> APIRouter:
         return saved.model_dump()
 
     @router.delete("/models/{model_id:path}")
-    async def delete_model(model_id: str, request: Request) -> dict[str, Any]:
+    async def delete_model(
+        model_id: str,
+        request: Request,
+        force: bool = Query(default=False),
+    ) -> dict[str, Any]:
         rt = _get_runtime(request)
-        deleted = await rt.repo.delete_model(model_id)
+        if await rt.repo.get_model(model_id) is None:
+            raise HTTPException(status_code=404, detail=f"模型不存在: {model_id}")
+        referencing_slots = await rt.repo.find_slots_referencing_model(model_id)
+        if referencing_slots and not force:
+            conflicting_slots = [
+                {
+                    "scope_id": s.scope_id,
+                    "slot_name": s.slot_name,
+                    "model_id": s.model_id,
+                }
+                for s in referencing_slots
+            ]
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "message": f"模型 {model_id} 仍被 {len(conflicting_slots)} 个槽位引用，无法直接删除；如需强制解除绑定并删除请传 force=true",
+                    "conflicting_slots": conflicting_slots,
+                },
+            )
+        deleted = await rt.repo.delete_model(model_id, force=force)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"模型不存在: {model_id}")
         await rt.llm_registry.reload_from_db(rt.db)
-        return {"deleted": True, "id": model_id}
+        return {
+            "deleted": True,
+            "id": model_id,
+            "cleared_slots": len(referencing_slots) if force else 0,
+        }
 
     @router.get("/model-slots/{scope_id}")
     async def get_model_slots(scope_id: str, request: Request) -> list[dict[str, Any]]:
@@ -722,24 +1044,52 @@ def build_api_router() -> APIRouter:
         request: Request,
     ) -> list[dict[str, Any]]:
         rt = _get_runtime(request)
+        if scope_id != "__global__":
+            try:
+                validated_scope = _validate_card_id(scope_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if await rt.repo.get_card(validated_scope) is None:
+                raise HTTPException(status_code=404, detail=f"作用域对应的角色卡不存在: {validated_scope}")
+            scope_id = validated_scope
+
+        # 单事务落库前完成全量校验并按 slot_name 去重收敛
+        provider_cache: dict[str, ProviderRecord | None] = {}
+        final_ops: dict[SlotName, ModelSlotRecord | None] = {}
+        ts = now_ts()
         for item in body.slots:
             if item.model_id is None:
-                await rt.repo.delete_model_slot(scope_id, item.slot_name)
-            else:
-                if await rt.repo.get_model(item.model_id) is None:
-                    raise HTTPException(status_code=400, detail=f"目标模型不存在: {item.model_id}")
-                await rt.repo.upsert_model_slot(
-                    ModelSlotRecord(
-                        scope_id=scope_id,
-                        slot_name=item.slot_name,
-                        model_id=item.model_id,
-                        temperature=item.temperature,
-                        thinking_level=item.thinking_level,
-                        updated_at=now_ts(),
-                    )
+                final_ops[item.slot_name] = None
+                continue
+            model = await rt.repo.get_model(item.model_id)
+            if model is None:
+                raise HTTPException(status_code=400, detail=f"目标模型不存在: {item.model_id}")
+            if model.provider_id not in provider_cache:
+                provider_cache[model.provider_id] = await rt.repo.get_provider(model.provider_id)
+            provider = provider_cache[model.provider_id]
+            if provider is None or not provider.enabled:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"目标模型 {item.model_id} 所属供应商未启用或不存在: {model.provider_id}",
                 )
+            final_ops[item.slot_name] = ModelSlotRecord(
+                scope_id=scope_id,
+                slot_name=item.slot_name,
+                model_id=item.model_id,
+                temperature=item.temperature,
+                thinking_level=item.thinking_level,
+                updated_at=ts,
+            )
+
+        upserts = [rec for rec in final_ops.values() if rec is not None]
+        deletes: list[SlotName] = [slot_name for slot_name, rec in final_ops.items() if rec is None]
+
+        updated = await rt.repo.replace_scope_model_slots(
+            scope_id,
+            upserts=upserts,
+            deletes=deletes,
+        )
         await rt.llm_registry.reload_from_db(rt.db)
-        updated = await rt.repo.list_model_slots(scope_id=scope_id)
         return [s.model_dump() for s in updated]
 
     # --- 4. 运维、技能、MCP、离线同步与多媒体 ---
@@ -811,12 +1161,16 @@ def build_api_router() -> APIRouter:
         card_id: str | None = Query(default=None),
         job_type: JobType | None = Query(default=None),
         job_status: JobStatus | None = Query(default=None, alias="status"),
+        limit: int = Query(default=200, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0),
     ) -> list[dict[str, Any]]:
         rt = _get_runtime(request)
         jobs = await rt.repo.list_jobs(
             card_id=card_id,
             job_type=job_type,
             status=job_status,
+            limit=limit,
+            offset=offset,
         )
         return [j.model_dump() for j in jobs]
 
@@ -908,8 +1262,14 @@ def build_api_router() -> APIRouter:
         agent: Literal["main", "back"],
     ) -> list[dict[str, Any]]:
         if card_id:
+            cid = _validate_card_id(card_id)
             ws_sub = "MainAgentWorkSpace" if agent == "main" else "BackAgentWorkSpace"
-            target_dir = rt.settings.cards_dir / card_id / ws_sub / "Skills"
+            cards_root = rt.settings.cards_dir.resolve()
+            target_dir = (cards_root / cid / ws_sub / "Skills").resolve()
+            try:
+                target_dir.relative_to(cards_root)
+            except ValueError as exc:
+                raise ValueError(f"非法的角色卡技能目录: {card_id!r}") from exc
         else:
             target_dir = rt.settings.global_skills_dir
 
@@ -939,7 +1299,15 @@ def build_api_router() -> APIRouter:
         agent: Literal["main", "back"] = Query(default="main"),
     ) -> list[dict[str, Any]]:
         rt = _get_runtime(request)
-        return _scan_skills_payload(rt, card_id, agent)
+        validated_card_id: str | None = None
+        if card_id is not None:
+            try:
+                validated_card_id = _validate_card_id(card_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if await rt.repo.get_card(validated_card_id) is None:
+                raise HTTPException(status_code=404, detail=f"角色卡不存在: {validated_card_id}")
+        return _scan_skills_payload(rt, validated_card_id, agent)
 
     @router.post("/skills/refresh")
     async def refresh_skills(
@@ -950,10 +1318,15 @@ def build_api_router() -> APIRouter:
         rt = _get_runtime(request)
         rt.settings.ensure_workspace_layout()
 
-        if card_id:
-            card = await rt.repo.get_card(card_id)
+        validated_card_id: str | None = None
+        if card_id is not None:
+            try:
+                validated_card_id = _validate_card_id(card_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            card = await rt.repo.get_card(validated_card_id)
             if card is None:
-                raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+                raise HTTPException(status_code=404, detail=f"角色卡不存在: {validated_card_id}")
             target_cards = [card]
         else:
             target_cards = await rt.repo.list_cards()
@@ -974,9 +1347,10 @@ def build_api_router() -> APIRouter:
                 card_dir / "MainAgentWorkSpace" / "Skills",
             )
             await rt.repo.mark_prefix_dirty(card.id)
+            await _refresh_card_frozen_prefix(rt, card.id, reason="skills_refreshed")
             synced_cards += 1
 
-        skills = _scan_skills_payload(rt, card_id, agent)
+        skills = _scan_skills_payload(rt, validated_card_id, agent)
         return {
             "synced_cards": synced_cards,
             "count": len(skills),
@@ -1021,6 +1395,10 @@ def build_api_router() -> APIRouter:
         else:
             if not cleaned_card_id:
                 raise HTTPException(status_code=400, detail="导入至角色卡时必须指定 card_id")
+            try:
+                cleaned_card_id = _validate_card_id(cleaned_card_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             if await rt.repo.get_card(cleaned_card_id) is None:
                 raise HTTPException(status_code=404, detail=f"角色卡不存在: {cleaned_card_id}")
             card_dir = rt.settings.cards_dir / cleaned_card_id
@@ -1053,10 +1431,13 @@ def build_api_router() -> APIRouter:
                         uploaded_files=uploaded_pairs,
                         overwrite=overwrite,
                     )
-                    tracker = rt.orchestrator.get_git_tracker(cleaned_card_id)
-                    names_joined = ", ".join(item["dir_name"] for item in imported)
-                    await tracker.commit_snapshot(f"chore(skills): 导入角色专属技能 {names_joined}")
                     await rt.repo.mark_prefix_dirty(cleaned_card_id)
+                    await _refresh_card_frozen_prefix(
+                        rt,
+                        cleaned_card_id,
+                        lock_held=True,
+                        reason="skills_imported",
+                    )
                 synced_cards = 1
                 list_agent: Literal["main", "back"] = "back" if agent == "back" else "main"
                 skills = _scan_skills_payload(rt, cleaned_card_id, list_agent)
@@ -1067,7 +1448,7 @@ def build_api_router() -> APIRouter:
                     uploaded_files=uploaded_pairs,
                     overwrite=overwrite,
                 )
-                # 自动同步共享软链接至所有角色卡
+                # 自动同步共享软链接至所有角色卡并刷新冻结系统提示词
                 cards = await rt.repo.list_cards()
                 synced_cards = 0
                 for card in cards:
@@ -1085,6 +1466,7 @@ def build_api_router() -> APIRouter:
                         cdir / "MainAgentWorkSpace" / "Skills",
                     )
                     await rt.repo.mark_prefix_dirty(card.id)
+                    await _refresh_card_frozen_prefix(rt, card.id, reason="skills_imported")
                     synced_cards += 1
                 skills = _scan_skills_payload(rt, None, "main")
         except FileExistsError as exc:
@@ -1174,11 +1556,13 @@ def build_api_router() -> APIRouter:
         head_row = await rt.db.fetchone("SELECT COALESCE(MAX(seq_id), 0) AS head_seq FROM sync_events")
         head_seq = int(head_row["head_seq"]) if head_row else 0
         next_seq = page[-1].seq_id if page else after_seq
+        epoch = await rt.repo.get_or_create_sync_epoch()
         return {
             "events": [e.model_dump() for e in page],
             "head_seq": head_seq,
             "next_seq": next_seq,
             "has_more": has_more,
+            "epoch": epoch,
         }
 
     @router.get("/media")
@@ -1186,21 +1570,37 @@ def build_api_router() -> APIRouter:
         request: Request,
         card_id: str | None = Query(default=None),
         media_status: str | None = Query(default=None, alias="status"),
+        source: Literal["generated", "uploaded"] | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
-    ) -> list[dict[str, Any]]:
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
         rt = _get_runtime(request)
         assets = await rt.repo.list_media_assets(
             card_id=card_id,
             status=media_status,
+            source=source,
             limit=limit,
+            offset=offset,
         )
-        return [
+        total = await rt.repo.count_media_assets(
+            card_id=card_id,
+            status=media_status,
+            source=source,
+        )
+        items = [
             {
                 **a.model_dump(),
                 "url": f"/api/v1/media/{a.id}",
             }
             for a in assets
         ]
+        return {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(items) < total,
+        }
 
     @router.get("/media/{media_id}")
     async def get_media_file(media_id: str, request: Request) -> FileResponse:
@@ -1229,18 +1629,64 @@ def build_api_router() -> APIRouter:
         file: UploadFile = File(...),
     ) -> dict[str, Any]:
         rt = _get_runtime(request)
-        if await rt.repo.get_card(card_id) is None:
-            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
-        raw_bytes = await file.read()
+        try:
+            cleaned_card_id = _validate_card_id(card_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if await rt.repo.get_card(cleaned_card_id) is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {cleaned_card_id}")
+
+        cleaned_turn_id = (turn_id or "").strip() or None
+        if cleaned_turn_id is not None:
+            turn = await rt.repo.get_turn(cleaned_turn_id)
+            if turn is None:
+                raise HTTPException(status_code=404, detail=f"关联对话轮次不存在: {cleaned_turn_id}")
+            if turn.card_id != cleaned_card_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"turn_id {cleaned_turn_id} 不属于角色卡 {cleaned_card_id}",
+                )
+
+        # 分块有界读取，超 20MB 立即中断并返回 413
+        buf = bytearray()
+        while True:
+            chunk = await file.read(_UPLOAD_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > MAX_MEDIA_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail="上传图片超过 20MB 体积上限",
+                )
+        raw_bytes = bytes(buf)
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="上传文件不能为空")
-        mime_type = file.content_type or "application/octet-stream"
-        asset = await rt.media_worker.save_uploaded_media(
-            card_id=card_id,
-            data=raw_bytes,
-            mime_type=mime_type,
-            turn_id=turn_id,
-        )
+
+        declared_mime = (file.content_type or "").split(";", 1)[0].strip().lower()
+        if declared_mime and declared_mime != "application/octet-stream":
+            if declared_mime not in _ALLOWED_IMAGE_DECLARED_MIMES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"不支持的上传图片 MIME 类型: {declared_mime}（仅支持 PNG/JPEG/WEBP/GIF）",
+                )
+
+        detected_mime = _detect_allowed_image_mime(raw_bytes)
+        if detected_mime is None:
+            raise HTTPException(
+                status_code=400,
+                detail="图片文件内容魔数校验失败，仅允许上传 PNG、JPEG、WEBP 或 GIF 图片",
+            )
+
+        try:
+            asset = await rt.media_worker.save_uploaded_media(
+                card_id=cleaned_card_id,
+                data=raw_bytes,
+                mime_type=detected_mime,
+                turn_id=cleaned_turn_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
             **asset.model_dump(),
             "url": f"/api/v1/media/{asset.id}",
@@ -1255,7 +1701,7 @@ def build_api_router() -> APIRouter:
 
 
 def register_ws_route(app: Any) -> None:
-    """将 /ws 实时通道端点注册到 FastAPI 应用。"""
+    """将 /ws 实时通道端点注册到 FastAPI 应用，并统一收敛至 ChannelSessionHandler。"""
 
     @app.websocket("/ws")
     async def websocket_endpoint(
@@ -1264,44 +1710,30 @@ def register_ws_route(app: Any) -> None:
     ) -> None:
         rt = getattr(app.state, "runtime", None)
         if rt is None:
+            await websocket.accept()
             await websocket.close(code=1011, reason="Server not ready")
             return
 
         expected = (rt.settings.auth_token or "").strip()
         if expected:
             auth_header = websocket.headers.get("authorization", "")
+            x_auth_header = websocket.headers.get("x-auth-token", "")
             provided = ""
             if auth_header.lower().startswith("bearer "):
                 provided = auth_header[7:].strip()
+            elif x_auth_header:
+                provided = x_auth_header.strip()
             elif token:
                 provided = token.strip()
-            if provided != expected:
+            if not hmac.compare_digest(provided, expected):
+                # 先完成 WebSocket 握手再以 1008 关闭，确保浏览器收到标准 1008 而非 1006
+                await websocket.accept()
                 await websocket.close(code=1008, reason="Unauthorized")
                 return
 
         await websocket.accept()
         channel = FastAPIWebSocketChannel(websocket)
-        channel.start_writer()
-        channel_id = await rt.ws_manager.register(channel)
-        try:
-            while True:
-                msg = await websocket.receive_json()
-                if not isinstance(msg, dict):
-                    continue
-                mtype = msg.get("type")
-                if mtype == "ping":
-                    await rt.ws_manager.update_presence(channel_id)
-                    await channel.send_json({"kind": "control", "event_type": "pong", "ts": now_ts()})
-                elif mtype == "presence":
-                    active_card = msg.get("card_id")
-                    await rt.ws_manager.update_presence(
-                        channel_id,
-                        active_card_id=str(active_card) if active_card else "",
-                    )
-        except WebSocketDisconnect:
-            pass
-        except Exception as exc:
-            logger.debug("WebSocket 连接 %s 异常断开: %s", channel_id, exc)
-        finally:
-            await rt.ws_manager.unregister(channel_id)
-            await channel.close()
+        session_handler = getattr(rt, "channel_session_handler", None)
+        if session_handler is None:
+            session_handler = ChannelSessionHandler(rt.ws_manager)
+        await session_handler.handle_channel(channel)

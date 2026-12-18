@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  useIsFetching,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import {
   Activity,
   AlertCircle,
@@ -152,15 +157,50 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
   const [dreamResults, setDreamResults] = useState<
     Record<string, DreamRunResponse>
   >({});
-  const [busyHeartbeatCardId, setBusyHeartbeatCardId] = useState<string | null>(
-    null,
+  const [busyHeartbeatCardIds, setBusyHeartbeatCardIds] = useState<Set<string>>(
+    () => new Set(),
   );
-  const [busyDreamCardId, setBusyDreamCardId] = useState<string | null>(null);
-  const [busyCompactCardId, setBusyCompactCardId] = useState<string | null>(null);
-  const [busyJobId, setBusyJobId] = useState<string | null>(null);
+  const [busyDreamCardIds, setBusyDreamCardIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [busyCompactCardIds, setBusyCompactCardIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [busyJobIds, setBusyJobIds] = useState<Set<string>>(() => new Set());
   const [expandedJobIds, setExpandedJobIds] = useState<Set<string>>(
     () => new Set(),
   );
+
+  const fetchingCardsCount = useIsFetching({ queryKey: queryKeys.cards });
+
+  // 不可变集合增删辅助，确保多卡并发触发时互不覆盖加载状态
+  const addBusyId = (
+    setter: React.Dispatch<React.SetStateAction<Set<string>>>,
+    id: string,
+  ) => {
+    setter((prev) => {
+      if (prev.has(id)) {
+        return prev;
+      }
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  };
+
+  const removeBusyId = (
+    setter: React.Dispatch<React.SetStateAction<Set<string>>>,
+    id: string,
+  ) => {
+    setter((prev) => {
+      if (!prev.has(id)) {
+        return prev;
+      }
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  };
 
   // 每秒跳动驱动倒计时实时刷新
   useEffect(() => {
@@ -207,7 +247,7 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
 
   const heartbeatMutation = useMutation({
     mutationFn: (cardId: string) => {
-      setBusyHeartbeatCardId(cardId);
+      addBusyId(setBusyHeartbeatCardIds, cardId);
       return triggerHeartbeat(cardId);
     },
     onSuccess: (res, cardId) => {
@@ -228,14 +268,14 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : '触发主动消息心跳失败');
     },
-    onSettled: () => {
-      setBusyHeartbeatCardId(null);
+    onSettled: (_data, _error, cardId) => {
+      removeBusyId(setBusyHeartbeatCardIds, cardId);
     },
   });
 
   const dreamMutation = useMutation({
     mutationFn: (cardId: string) => {
-      setBusyDreamCardId(cardId);
+      addBusyId(setBusyDreamCardIds, cardId);
       return triggerDream(cardId);
     },
     onSuccess: (res, cardId) => {
@@ -257,14 +297,14 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
       toast.error(err instanceof Error ? err.message : '触发立即做梦失败');
       void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
     },
-    onSettled: () => {
-      setBusyDreamCardId(null);
+    onSettled: (_data, _error, cardId) => {
+      removeBusyId(setBusyDreamCardIds, cardId);
     },
   });
 
   const compactMutation = useMutation({
     mutationFn: (cardId: string) => {
-      setBusyCompactCardId(cardId);
+      addBusyId(setBusyCompactCardIds, cardId);
       return triggerCompact(cardId, true);
     },
     onSuccess: (res, cardId) => {
@@ -283,14 +323,14 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
       toast.error(err instanceof Error ? err.message : '触发上下文压缩失败');
       void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
     },
-    onSettled: () => {
-      setBusyCompactCardId(null);
+    onSettled: (_data, _error, cardId) => {
+      removeBusyId(setBusyCompactCardIds, cardId);
     },
   });
 
   const retryOneMutation = useMutation({
     mutationFn: (jobId: string) => {
-      setBusyJobId(jobId);
+      addBusyId(setBusyJobIds, jobId);
       return retryJob(jobId, true);
     },
     onSuccess: (updated) => {
@@ -307,8 +347,8 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : '重试任务失败');
     },
-    onSettled: () => {
-      setBusyJobId(null);
+    onSettled: (_data, _error, jobId) => {
+      removeBusyId(setBusyJobIds, jobId);
     },
   });
 
@@ -370,10 +410,14 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
   }, [jobs, filterType, filterStatus]);
 
   const handleRefresh = () => {
-    void Promise.all([refetchJobs(), refetchRuntime()]);
+    void Promise.all([
+      refetchJobs(),
+      refetchRuntime(),
+      queryClient.invalidateQueries({ queryKey: queryKeys.cards }),
+    ]);
   };
 
-  const isRefreshing = fetchingJobs || fetchingRuntime;
+  const isRefreshing = fetchingJobs || fetchingRuntime || fetchingCardsCount > 0;
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
@@ -566,11 +610,11 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
 
                           <button
                             type="button"
-                            disabled={busyHeartbeatCardId === card.id}
+                            disabled={busyHeartbeatCardIds.has(card.id)}
                             onClick={() => heartbeatMutation.mutate(card.id)}
                             className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                           >
-                            {busyHeartbeatCardId === card.id ? (
+                            {busyHeartbeatCardIds.has(card.id) ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
                             ) : (
                               <Play className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -648,11 +692,11 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
                           <div className="mt-3 grid grid-cols-2 gap-2">
                             <button
                               type="button"
-                              disabled={busyDreamCardId === card.id}
+                              disabled={busyDreamCardIds.has(card.id)}
                               onClick={() => dreamMutation.mutate(card.id)}
                               className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                             >
-                              {busyDreamCardId === card.id ? (
+                              {busyDreamCardIds.has(card.id) ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
                               ) : (
                                 <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -661,11 +705,11 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
                             </button>
                             <button
                               type="button"
-                              disabled={busyCompactCardId === card.id}
+                              disabled={busyCompactCardIds.has(card.id)}
                               onClick={() => compactMutation.mutate(card.id)}
                               className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                             >
-                              {busyCompactCardId === card.id ? (
+                              {busyCompactCardIds.has(card.id) ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
                               ) : (
                                 <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -774,47 +818,232 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
                   当前筛选条件下暂无后台任务记录
                 </div>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]">
-                        <th className="px-4 py-2.5 font-medium">任务类型</th>
-                        <th className="px-4 py-2.5 font-medium">所属角色</th>
-                        <th className="px-4 py-2.5 font-medium">计划执行时间</th>
-                        <th className="px-4 py-2.5 font-medium">状态与重试</th>
-                        <th className="px-4 py-2.5 font-medium">Cron / 失败记录</th>
-                        <th className="px-4 py-2.5 font-medium">最近更新</th>
-                        <th className="px-4 py-2.5 text-right font-medium">操作</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[var(--border-subtle)]/70">
-                      {filteredJobs.map((job) => {
-                        const statusMeta = JOB_STATUS_META[job.status];
-                        const cardLabel = job.card_id
-                          ? cardNameMap.get(job.card_id) ?? job.card_id
-                          : '系统全局';
-                        const errorHistory = extractErrorHistory(job.payload);
-                        const retryCount =
-                          typeof job.payload.retry_count === 'number'
-                            ? job.payload.retry_count
-                            : 0;
-                        const needsCatchup = Boolean(job.payload.needs_catchup);
-                        const isManualRecovery = Boolean(
-                          job.payload.manual_recovery,
-                        );
-                        const isExpanded = expandedJobIds.has(job.id);
-                        const canRetry =
-                          job.status === 'failed' ||
-                          job.status === 'cancelled' ||
-                          job.status === 'pending';
+                <>
+                  {/* 桌面端（>=768px）：7 列调度明细表 */}
+                  <div className="hidden overflow-x-auto md:block">
+                    <table className="hidden w-full border-collapse text-left text-xs md:table">
+                      <thead>
+                        <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]">
+                          <th className="px-4 py-2.5 font-medium">任务类型</th>
+                          <th className="px-4 py-2.5 font-medium">所属角色</th>
+                          <th className="px-4 py-2.5 font-medium">计划执行时间</th>
+                          <th className="px-4 py-2.5 font-medium">状态与重试</th>
+                          <th className="px-4 py-2.5 font-medium">Cron / 失败记录</th>
+                          <th className="px-4 py-2.5 font-medium">最近更新</th>
+                          <th className="px-4 py-2.5 text-right font-medium">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border-subtle)]/70">
+                        {filteredJobs.map((job) => {
+                          const statusMeta = JOB_STATUS_META[job.status];
+                          const cardLabel = job.card_id
+                            ? cardNameMap.get(job.card_id) ?? job.card_id
+                            : '系统全局';
+                          const errorHistory = extractErrorHistory(job.payload);
+                          const retryCount =
+                            typeof job.payload.retry_count === 'number'
+                              ? job.payload.retry_count
+                              : 0;
+                          const needsCatchup = Boolean(job.payload.needs_catchup);
+                          const isManualRecovery = Boolean(
+                            job.payload.manual_recovery,
+                          );
+                          const isExpanded = expandedJobIds.has(job.id);
+                          const isBusyJob = busyJobIds.has(job.id);
+                          const canRetry =
+                            job.status === 'failed' ||
+                            job.status === 'cancelled' ||
+                            job.status === 'pending';
 
-                        return (
-                          <tr
-                            key={job.id}
-                            className="transition-colors hover:bg-[var(--bg-hover)]/45"
-                          >
-                            <td className="whitespace-nowrap px-4 py-3 font-medium text-[var(--text-primary)]">
-                              <div className="flex flex-wrap items-center gap-1.5">
+                          return (
+                            <tr
+                              key={job.id}
+                              className="transition-colors hover:bg-[var(--bg-hover)]/45"
+                            >
+                              <td className="whitespace-nowrap px-4 py-3 font-medium text-[var(--text-primary)]">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span>
+                                    {JOB_TYPE_LABELS[job.job_type] ?? job.job_type}
+                                  </span>
+                                  {isManualRecovery && (
+                                    <span className="rounded bg-[var(--warning-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--warning)]">
+                                      补偿续跑
+                                    </span>
+                                  )}
+                                  {needsCatchup && (
+                                    <span className="rounded bg-[var(--danger-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--danger)]">
+                                      待补跑
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-3 text-[var(--text-primary)]">
+                                {cardLabel}
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-3">
+                                <div className="font-mono text-[var(--text-primary)]">
+                                  {formatTimestamp(job.run_at, 'datetime')}
+                                </div>
+                                {job.status === 'pending' && (
+                                  <div className="text-[11px] text-[var(--accent)]">
+                                    {formatCountdown(job.run_at, nowSec)}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-3">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={cn(
+                                      'inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
+                                      statusMeta.badgeClass,
+                                    )}
+                                  >
+                                    {statusMeta.label}
+                                  </span>
+                                  {retryCount > 0 && (
+                                    <span className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                                      已重试 {retryCount} 次
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="max-w-sm px-4 py-3">
+                                {job.last_error || errorHistory.length > 0 ? (
+                                  <div className="space-y-1.5">
+                                    {job.cron_expr && (
+                                      <div>
+                                        <span className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                                          {job.cron_expr}
+                                        </span>
+                                      </div>
+                                    )}
+                                    {job.last_error && (
+                                      <div
+                                        title={job.last_error}
+                                        className="flex items-start gap-1 text-[var(--danger)]"
+                                      >
+                                        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                        <span className="line-clamp-2 break-words">
+                                          {job.last_error}
+                                        </span>
+                                      </div>
+                                    )}
+                                    {errorHistory.length > 0 && (
+                                      <div>
+                                        <button
+                                          type="button"
+                                          onClick={() => toggleExpandJob(job.id)}
+                                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                                        >
+                                          {isExpanded ? (
+                                            <ChevronDown className="h-3 w-3" />
+                                          ) : (
+                                            <ChevronRight className="h-3 w-3" />
+                                          )}
+                                          失败审计记录（{errorHistory.length} 次）
+                                        </button>
+                                        {isExpanded && (
+                                          <div className="mt-1.5 max-h-36 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2 font-mono text-[10px]">
+                                            {errorHistory.map((entry, idx) => (
+                                              <div
+                                                key={`${job.id}-err-${idx}`}
+                                                className="border-b border-[var(--border-subtle)]/50 pb-1 last:border-none last:pb-0"
+                                              >
+                                                <span className="text-[var(--text-secondary)]">
+                                                  #{entry.attempt} ·{' '}
+                                                  {entry.at
+                                                    ? formatTimestamp(
+                                                        entry.at,
+                                                        'datetime',
+                                                      )
+                                                    : '-'}
+                                                </span>
+                                                <div className="break-all text-[var(--danger)]">
+                                                  [{entry.error_type}]{' '}
+                                                  {entry.message}
+                                                </div>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : job.cron_expr ? (
+                                  <span className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                                    {job.cron_expr}
+                                  </span>
+                                ) : (
+                                  <span className="text-[var(--text-secondary)]/70">
+                                    单次排期
+                                  </span>
+                                )}
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                                {formatTimestamp(job.updated_at, 'relative')}
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-3 text-right">
+                                {canRetry ? (
+                                  <button
+                                    type="button"
+                                    disabled={isBusyJob}
+                                    onClick={() => retryOneMutation.mutate(job.id)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                                  >
+                                    {isBusyJob ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <RotateCw className="h-3 w-3" />
+                                    )}
+                                    {job.status === 'failed'
+                                      ? '立即重试'
+                                      : '立即执行'}
+                                  </button>
+                                ) : (
+                                  <span className="text-[11px] text-[var(--text-secondary)]/60">
+                                    -
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* 移动端（<768px）：降级为响应式任务卡片列表 */}
+                  <div className="divide-y divide-[var(--border-subtle)]/70 md:hidden">
+                    {filteredJobs.map((job) => {
+                      const statusMeta = JOB_STATUS_META[job.status];
+                      const cardLabel = job.card_id
+                        ? cardNameMap.get(job.card_id) ?? job.card_id
+                        : '系统全局';
+                      const errorHistory = extractErrorHistory(job.payload);
+                      const retryCount =
+                        typeof job.payload.retry_count === 'number'
+                          ? job.payload.retry_count
+                          : 0;
+                      const needsCatchup = Boolean(job.payload.needs_catchup);
+                      const isManualRecovery = Boolean(
+                        job.payload.manual_recovery,
+                      );
+                      const isExpanded = expandedJobIds.has(job.id);
+                      const isBusyJob = busyJobIds.has(job.id);
+                      const canRetry =
+                        job.status === 'failed' ||
+                        job.status === 'cancelled' ||
+                        job.status === 'pending';
+
+                      return (
+                        <article
+                          key={`${job.id}-card`}
+                          className="space-y-2.5 p-3.5 text-xs"
+                        >
+                          {/* 顶部：任务类型、所属角色与状态徽标 */}
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--text-primary)]">
                                 <span>
                                   {JOB_TYPE_LABELS[job.job_type] ?? job.job_type}
                                 </span>
@@ -829,141 +1058,137 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
                                   </span>
                                 )}
                               </div>
-                            </td>
-                            <td className="whitespace-nowrap px-4 py-3 text-[var(--text-primary)]">
-                              {cardLabel}
-                            </td>
-                            <td className="whitespace-nowrap px-4 py-3">
-                              <div className="font-mono text-[var(--text-primary)]">
+                              <div className="truncate text-[11px] text-[var(--text-secondary)]">
+                                所属角色：{cardLabel}
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                              <span
+                                className={cn(
+                                  'inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
+                                  statusMeta.badgeClass,
+                                )}
+                              >
+                                {statusMeta.label}
+                              </span>
+                              {retryCount > 0 && (
+                                <span className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                                  已重试 {retryCount} 次
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* 时间与排期信息 */}
+                          <div className="grid grid-cols-2 gap-2 rounded-xl border border-[var(--border-subtle)]/70 bg-[var(--bg-surface-subtle)]/60 p-2.5 text-[11px]">
+                            <div>
+                              <div className="text-[var(--text-secondary)]">
+                                计划执行时间
+                              </div>
+                              <div className="mt-0.5 font-mono text-[var(--text-primary)]">
                                 {formatTimestamp(job.run_at, 'datetime')}
                               </div>
                               {job.status === 'pending' && (
-                                <div className="text-[11px] text-[var(--accent)]">
+                                <div className="text-[var(--accent)]">
                                   {formatCountdown(job.run_at, nowSec)}
                                 </div>
                               )}
-                            </td>
-                            <td className="whitespace-nowrap px-4 py-3">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span
-                                  className={cn(
-                                    'inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
-                                    statusMeta.badgeClass,
-                                  )}
-                                >
-                                  {statusMeta.label}
-                                </span>
-                                {retryCount > 0 && (
-                                  <span className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                                    已重试 {retryCount} 次
-                                  </span>
-                                )}
+                            </div>
+                            <div className="text-right">
+                              <div className="text-[var(--text-secondary)]">
+                                最近更新
                               </div>
-                            </td>
-                            <td className="max-w-sm px-4 py-3">
-                              {job.last_error || errorHistory.length > 0 ? (
-                                <div className="space-y-1.5">
-                                  {job.cron_expr && (
-                                    <div>
-                                      <span className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                                        {job.cron_expr}
-                                      </span>
-                                    </div>
-                                  )}
-                                  {job.last_error && (
-                                    <div
-                                      title={job.last_error}
-                                      className="flex items-start gap-1 text-[var(--danger)]"
-                                    >
-                                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                                      <span className="line-clamp-2 break-words">
-                                        {job.last_error}
-                                      </span>
-                                    </div>
-                                  )}
-                                  {errorHistory.length > 0 && (
-                                    <div>
-                                      <button
-                                        type="button"
-                                        onClick={() => toggleExpandJob(job.id)}
-                                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
-                                      >
-                                        {isExpanded ? (
-                                          <ChevronDown className="h-3 w-3" />
-                                        ) : (
-                                          <ChevronRight className="h-3 w-3" />
-                                        )}
-                                        失败审计记录（{errorHistory.length} 次）
-                                      </button>
-                                      {isExpanded && (
-                                        <div className="mt-1.5 max-h-36 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2 font-mono text-[10px]">
-                                          {errorHistory.map((entry, idx) => (
-                                            <div
-                                              key={`${job.id}-err-${idx}`}
-                                              className="border-b border-[var(--border-subtle)]/50 pb-1 last:border-none last:pb-0"
-                                            >
-                                              <span className="text-[var(--text-secondary)]">
-                                                #{entry.attempt} ·{' '}
-                                                {entry.at
-                                                  ? formatTimestamp(
-                                                      entry.at,
-                                                      'datetime',
-                                                    )
-                                                  : '-'}
-                                              </span>
-                                              <div className="break-all text-[var(--danger)]">
-                                                [{entry.error_type}]{' '}
-                                                {entry.message}
-                                              </div>
-                                            </div>
-                                          ))}
+                              <div className="mt-0.5 font-mono text-[var(--text-primary)]">
+                                {formatTimestamp(job.updated_at, 'relative')}
+                              </div>
+                              <div className="mt-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                                {job.cron_expr ? job.cron_expr : '单次排期'}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* 错误信息与失败审计记录 */}
+                          {(job.last_error || errorHistory.length > 0) && (
+                            <div className="space-y-1.5">
+                              {job.last_error && (
+                                <div
+                                  title={job.last_error}
+                                  className="flex items-start gap-1 text-[11px] text-[var(--danger)]"
+                                >
+                                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                  <span className="break-words">
+                                    {job.last_error}
+                                  </span>
+                                </div>
+                              )}
+                              {errorHistory.length > 0 && (
+                                <div>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleExpandJob(job.id)}
+                                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                                  >
+                                    {isExpanded ? (
+                                      <ChevronDown className="h-3 w-3" />
+                                    ) : (
+                                      <ChevronRight className="h-3 w-3" />
+                                    )}
+                                    失败审计记录（{errorHistory.length} 次）
+                                  </button>
+                                  {isExpanded && (
+                                    <div className="mt-1.5 max-h-36 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2 font-mono text-[10px]">
+                                      {errorHistory.map((entry, idx) => (
+                                        <div
+                                          key={`${job.id}-card-err-${idx}`}
+                                          className="border-b border-[var(--border-subtle)]/50 pb-1 last:border-none last:pb-0"
+                                        >
+                                          <span className="text-[var(--text-secondary)]">
+                                            #{entry.attempt} ·{' '}
+                                            {entry.at
+                                              ? formatTimestamp(
+                                                  entry.at,
+                                                  'datetime',
+                                                )
+                                              : '-'}
+                                          </span>
+                                          <div className="break-all text-[var(--danger)]">
+                                            [{entry.error_type}] {entry.message}
+                                          </div>
                                         </div>
-                                      )}
+                                      ))}
                                     </div>
                                   )}
                                 </div>
-                              ) : job.cron_expr ? (
-                                <span className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                                  {job.cron_expr}
-                                </span>
-                              ) : (
-                                <span className="text-[var(--text-secondary)]/70">
-                                  单次排期
-                                </span>
                               )}
-                            </td>
-                            <td className="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-[var(--text-secondary)]">
-                              {formatTimestamp(job.updated_at, 'relative')}
-                            </td>
-                            <td className="whitespace-nowrap px-4 py-3 text-right">
-                              {canRetry ? (
-                                <button
-                                  type="button"
-                                  disabled={busyJobId === job.id}
-                                  onClick={() => retryOneMutation.mutate(job.id)}
-                                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
-                                >
-                                  {busyJobId === job.id ? (
-                                    <Loader2 className="h-3 w-3 animate-spin" />
-                                  ) : (
-                                    <RotateCw className="h-3 w-3" />
-                                  )}
-                                  {job.status === 'failed'
-                                    ? '立即重试'
-                                    : '立即执行'}
-                                </button>
-                              ) : (
-                                <span className="text-[11px] text-[var(--text-secondary)]/60">
-                                  -
-                                </span>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                            </div>
+                          )}
+
+                          {/* 操作按钮 */}
+                          {canRetry && (
+                            <div className="flex justify-end pt-0.5">
+                              <button
+                                type="button"
+                                disabled={isBusyJob}
+                                onClick={() => retryOneMutation.mutate(job.id)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                              >
+                                {isBusyJob ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <RotateCw className="h-3 w-3" />
+                                )}
+                                {job.status === 'failed'
+                                  ? '立即重试'
+                                  : '立即执行'}
+                              </button>
+                            </div>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+                </>
               )}
             </div>
           </section>

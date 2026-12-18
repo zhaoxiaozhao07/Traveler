@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 
 import pytest
 
@@ -146,6 +148,9 @@ def test_clamp_cache_key_base64_sig_and_schema_spec() -> None:
     assert clamped != clamp_openai_prompt_cache_key(long_key + "y")
 
     assert is_valid_base64_signature("QUJDRA==") is True
+    assert is_valid_base64_signature("ab-_cd==") is True  # URL-safe base64 支持 - 与 _
+    assert is_valid_base64_signature("_a-b_c-d") is True
+    assert is_valid_base64_signature("ab-_====") is False  # 尾部等号超过 2 个
     assert is_valid_base64_signature("abc") is False  # 长度非 4 的倍数
     assert is_valid_base64_signature("not*base64==") is False
     assert is_valid_base64_signature("") is False
@@ -169,12 +174,22 @@ def test_parse_retry_after_and_context_overflow_detection() -> None:
     assert parse_retry_after({"retry-after-ms": "250"}) == pytest.approx(0.25)
     assert parse_retry_after({"Retry-After": "3"}) == pytest.approx(3.0)
     assert parse_retry_after({"Retry-After": "invalid"}) is None
+    # 验证 HTTP-date 格式的 Retry-After（未来时间与过去时间）
+    future_http_date = format_datetime(datetime.now(UTC) + timedelta(seconds=12), usegmt=True)
+    parsed_future = parse_retry_after({"Retry-After": future_http_date})
+    assert parsed_future is not None and 8.0 <= parsed_future <= 15.0
+    past_http_date = format_datetime(datetime.now(UTC) - timedelta(seconds=30), usegmt=True)
+    assert parse_retry_after({"Retry-After": past_http_date}) == pytest.approx(0.0)
 
     assert is_context_overflow_error("prompt is too long: 213462 tokens > 200000 maximum") is True
     assert is_context_overflow_error("Your input exceeds the context window of this model") is True
     assert is_context_overflow_error("The input token count (1200000) exceeds the maximum") is True
     assert is_context_overflow_error("413 Request Entity Too Large") is True
+    assert is_context_overflow_error("HTTP 413: Payload Too Large") is True
+    assert is_context_overflow_error("HTTP 413 (no body)") is True
     assert is_context_overflow_error("400 (no body)", provider_id="cerebras") is True
+    assert is_context_overflow_error("HTTP 400 (no body)", provider_id="cerebras") is True
+    assert is_context_overflow_error("HTTP 400 (no body)", provider_id="openai") is False
     # 限流类非溢出必须排除
     assert is_context_overflow_error("Rate limit exceeded: too many tokens") is False
     assert is_context_overflow_error("Throttling error: Too many tokens") is False
@@ -279,3 +294,64 @@ async def test_retry_async_retries_transient_errors_and_respects_abort() -> None
     # sleep_with_abort 已置位时立刻抛 AbortError
     with pytest.raises(AbortError):
         await sleep_with_abort(5.0, abort_event)
+
+
+async def test_retry_async_respects_should_retry_header_http_date_and_max_retry_delay() -> None:
+    """验证 x-should-retry=false 立即终止、HTTP-date 解析以及退避超 max_retry_delay 快速失败。"""
+    # 1. x-should-retry: false 覆盖 429 状态码，立即失败不重试
+    no_retry_calls = 0
+
+    async def server_forbids_retry() -> str:
+        nonlocal no_retry_calls
+        no_retry_calls += 1
+        raise ProviderHttpError(429, "quota exhausted", headers={"x-should-retry": "false"})
+
+    with pytest.raises(ProviderHttpError) as exc_no_retry:
+        await retry_async(server_forbids_retry, max_retries=3, base_delay=0.01)
+    assert exc_no_retry.value.status_code == 429
+    assert no_retry_calls == 1
+
+    # 2. Retry-After 超过 max_retry_delay（默认 60s）时立即快速失败，不静默截断硬等
+    excessive_calls = 0
+
+    async def long_retry_after() -> str:
+        nonlocal excessive_calls
+        excessive_calls += 1
+        raise ProviderHttpError(429, "rate limited", headers={"Retry-After": "120"})
+
+    t0 = time.monotonic()
+    with pytest.raises(ProviderHttpError) as exc_too_long:
+        await retry_async(long_retry_after, max_retries=3, base_delay=0.01)
+    assert time.monotonic() - t0 < 0.2
+    assert excessive_calls == 1
+    assert exc_too_long.value.status_code == 429
+    assert "60s" in str(exc_too_long.value)
+
+    # 3. HTTP-date 格式的 Retry-After 超过自定义 max_retry_delay 同样快速失败
+    future_date = format_datetime(datetime.now(UTC) + timedelta(seconds=30), usegmt=True)
+    http_date_calls = 0
+
+    async def http_date_too_long() -> str:
+        nonlocal http_date_calls
+        http_date_calls += 1
+        raise ProviderHttpError(503, "busy", headers={"Retry-After": future_date})
+
+    t1 = time.monotonic()
+    with pytest.raises(ProviderHttpError):
+        await retry_async(http_date_too_long, max_retries=2, max_retry_delay=5.0)
+    assert time.monotonic() - t1 < 0.2
+    assert http_date_calls == 1
+
+    # 4. HTTP-date 为过去时间时立即重试并成功
+    past_date = format_datetime(datetime.now(UTC) - timedelta(seconds=5), usegmt=True)
+    past_calls = 0
+
+    async def past_http_date_then_ok() -> str:
+        nonlocal past_calls
+        past_calls += 1
+        if past_calls == 1:
+            raise ProviderHttpError(429, "retry now", headers={"Retry-After": past_date})
+        return "recovered"
+
+    assert await retry_async(past_http_date_then_ok, max_retries=2) == "recovered"
+    assert past_calls == 2

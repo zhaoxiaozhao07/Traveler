@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { listCards, queryKeys } from '@/api/endpoints';
 import { ChatView } from '@/components/chat';
@@ -18,12 +18,45 @@ import { useSyncReconnect } from '@/hooks/useSyncReconnect';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useUIStore } from '@/stores/useUIStore';
 
+const DESKTOP_BREAKPOINT_QUERY = '(min-width: 768px)';
+
+/**
+ * 订阅视口是否处于桌面端断点（与 Tailwind md: 768px 严格对齐），
+ * 用于按视口仅挂载单份 Sidebar，避免移动端同时挂载隐藏的桌面侧边栏双实例。
+ */
+function useIsDesktopViewport(): boolean {
+  const [isDesktop, setIsDesktop] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return true;
+    }
+    return window.matchMedia(DESKTOP_BREAKPOINT_QUERY).matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mql = window.matchMedia(DESKTOP_BREAKPOINT_QUERY);
+    setIsDesktop(mql.matches);
+    const onChange = (event: MediaQueryListEvent) => {
+      setIsDesktop(event.matches);
+    };
+    mql.addEventListener('change', onChange);
+    return () => {
+      mql.removeEventListener('change', onChange);
+    };
+  }, []);
+
+  return isDesktop;
+}
+
 /**
  * Traveler Web 根应用组件
  * 串联鉴权拦截、WebSocket 增量同步、响应式三栏骨架、流式对话、
  * 工作区文件抽屉、全局/单卡配置继承体系以及三大辅助功能视图。
  */
 export default function App() {
+  const isDesktopViewport = useIsDesktopViewport();
   const authRequired = useAuthStore((s) => s.authRequired);
 
   const activeView = useUIStore((s) => s.activeView);
@@ -88,19 +121,23 @@ export default function App() {
     <>
       <AppShell
         desktopSidebar={
-          <Sidebar
-            cards={cards}
-            isLoadingCards={isLoadingCards}
-            onManualSync={() => void triggerManualSync()}
-          />
+          isDesktopViewport ? (
+            <Sidebar
+              cards={cards}
+              isLoadingCards={isLoadingCards}
+              onManualSync={() => void triggerManualSync()}
+            />
+          ) : null
         }
         mobileSidebar={
-          <Sidebar
-            cards={cards}
-            isLoadingCards={isLoadingCards}
-            isMobile
-            onManualSync={() => void triggerManualSync()}
-          />
+          !isDesktopViewport ? (
+            <Sidebar
+              cards={cards}
+              isLoadingCards={isLoadingCards}
+              isMobile
+              onManualSync={() => void triggerManualSync()}
+            />
+          ) : null
         }
         topBar={<TopBar activeCard={activeCard} />}
         showWorkspaceDrawer={activeView === 'chat' && Boolean(activeCard)}

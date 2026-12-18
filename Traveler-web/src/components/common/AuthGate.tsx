@@ -10,7 +10,6 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { ApiError, verifyAuthToken } from '@/api/client';
-import { wsManager } from '@/api/ws';
 import { toast } from '@/components/common/Toast';
 import { useAuthStore } from '@/stores/useAuthStore';
 
@@ -43,8 +42,8 @@ export function AuthGate() {
         setErrorMessage('访问令牌校验未通过，请核对后端配置的 RP_AUTH_TOKEN');
         return;
       }
+      // setToken 更新鉴权态后会由 useSyncReconnect 的 effect 统一触发重连，避免重复建连
       setToken(cleaned);
-      wsManager.reconnectNow();
       await queryClient.invalidateQueries();
       toast.success('令牌验证成功，已连接到 Traveler 服务');
     } catch (err) {

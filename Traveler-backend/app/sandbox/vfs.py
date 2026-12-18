@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 import tempfile
+import unicodedata
 from enum import StrEnum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
@@ -15,6 +16,21 @@ import yaml
 if TYPE_CHECKING:
     from app.db.models import FtsScope
     from app.db.repositories import Repository
+
+# 单文件读取默认字节上限（2MB），防止超大文件打爆内存或上下文窗口
+DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024
+
+# Windows 保留设备名集合（不区分大小写及扩展名，防止路径绕过与阻塞句柄）
+_WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 # 原始路径禁止出现的控制字符与 Unicode 行分隔符
 _FORBIDDEN_PATH_CHAR_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
@@ -30,7 +46,7 @@ _DISALLOWED_CONTROL_CHARS: frozenset[str] = frozenset(
     chr(code) for code in range(0x00, 0x20) if chr(code) not in ("\n", "\r", "\t")
 ) | {"\x7f"}
 
-# 写入 SOUL.md / MEMORY.md / USER.md 时拦截的高置信度注入/投毒模式（有界量词防 ReDoS）
+# 写入核心常驻提示词文件时拦截的高置信度注入/投毒模式（有界量词防 ReDoS）
 _SENSITIVE_CONTENT_THREAT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
@@ -67,7 +83,9 @@ _SENSITIVE_CONTENT_THREAT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 # 写入时需要执行不可见字符与注入扫描的核心常驻文件名（大小写不敏感以防 Windows 绕过）
-_THREAT_SCANNED_FILENAMES_UPPER: frozenset[str] = frozenset({"SOUL.MD", "MEMORY.MD", "USER.MD"})
+_THREAT_SCANNED_FILENAMES_UPPER: frozenset[str] = frozenset(
+    {"SOUL.MD", "MEMORY.MD", "USER.MD", "AGENTS.MD", "IDENTITY.MD", "HEARTBEAT.MD"}
+)
 
 # SHADOW_DREAMER 仅允许写入的四个精确卡片相对路径
 _DREAMER_WRITABLE_PATHS: frozenset[tuple[str, ...]] = frozenset(
@@ -79,12 +97,12 @@ _DREAMER_WRITABLE_PATHS: frozenset[tuple[str, ...]] = frozenset(
     }
 )
 
-# FTS5 全文索引覆盖的目录前缀与作用域映射
-_FTS_SCOPE_MAP: dict[tuple[str, str], str] = {
-    ("BackAgentWorkSpace", "Worldbook"): "back_worldbook",
-    ("MainAgentWorkSpace", "Worldbook"): "main_worldbook",
-    ("BackAgentWorkSpace", "Memories"): "back_memory",
-    ("MainAgentWorkSpace", "Memories"): "main_memory",
+# FTS5 全文索引覆盖的目录前缀与作用域映射（全部小写归一化防 Windows 大小写绕过）
+_FTS_SCOPE_MAP_LOWER: dict[tuple[str, str], tuple[str, str]] = {
+    ("backagentworkspace", "worldbook"): ("back_worldbook", "Worldbook"),
+    ("mainagentworkspace", "worldbook"): ("main_worldbook", "Worldbook"),
+    ("backagentworkspace", "memories"): ("back_memory", "Memories"),
+    ("mainagentworkspace", "memories"): ("main_memory", "Memories"),
 }
 
 _BACK_WORKSPACE = "BackAgentWorkSpace"
@@ -136,8 +154,19 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _match_threat_pattern(text: str) -> str | None:
+    """对文本执行 NFKC 归一化与空白折叠后匹配高危提示词注入模式，命中返回原因说明。"""
+    normalized = unicodedata.normalize("NFKC", text)
+    collapsed = re.sub(r"\s+", " ", normalized)
+    for candidate in (normalized, collapsed):
+        for pattern, reason in _SENSITIVE_CONTENT_THREAT_PATTERNS:
+            if pattern.search(candidate):
+                return reason
+    return None
+
+
 def _scan_sensitive_content(content: str, filename: str) -> None:
-    """扫描写入核心人设与记忆文件的内容，阻断不可见控制符、BiDi、Unicode TAG 与经典注入。"""
+    """扫描写入核心人设与记忆文件的内容，先查非法/不可见符再经 NFKC 与空白折叠阻断注入。"""
     for ch in content:
         if ch in _DISALLOWED_CONTROL_CHARS:
             raise VFSThreatDetectedError(
@@ -147,9 +176,67 @@ def _scan_sensitive_content(content: str, filename: str) -> None:
             raise VFSThreatDetectedError(
                 f"拒绝写入 {filename}：检测到不可见或双向控制/TAG 注入字符 U+{ord(ch):04X}"
             )
-    for pattern, reason in _SENSITIVE_CONTENT_THREAT_PATTERNS:
-        if pattern.search(content):
-            raise VFSThreatDetectedError(f"拒绝写入 {filename}：{reason}")
+    normalized = unicodedata.normalize("NFKC", content)
+    for ch in normalized:
+        if ch in _DISALLOWED_CONTROL_CHARS:
+            raise VFSThreatDetectedError(
+                f"拒绝写入 {filename}：NFKC 归一化后检测到非法控制字符 U+{ord(ch):04X}"
+            )
+        if ch in _INVISIBLE_THREAT_CHARS:
+            raise VFSThreatDetectedError(
+                f"拒绝写入 {filename}：NFKC 归一化后检测到不可见注入字符 U+{ord(ch):04X}"
+            )
+    reason = _match_threat_pattern(normalized)
+    if reason is not None:
+        raise VFSThreatDetectedError(f"拒绝写入 {filename}：{reason}")
+
+
+def sanitize_prompt_file_content(text: str, rel_path: str) -> str:
+    """在上下文装配加载期扫描提示词文件内容，命中高危注入或不可见字符时执行 [BLOCKED] 隔离与清洗。"""
+    if not text:
+        return text
+
+    bad_chars = _DISALLOWED_CONTROL_CHARS | _INVISIBLE_THREAT_CHARS
+    removed_count = 0
+    cleaned_chars: list[str] = []
+    for ch in text:
+        if ch in bad_chars:
+            removed_count += 1
+        else:
+            cleaned_chars.append(ch)
+    cleaned = "".join(cleaned_chars)
+
+    # 对 NFKC 归一化后再复查不可见/控制符，避免兼容字符展开引入隐蔽威胁
+    normalized = unicodedata.normalize("NFKC", cleaned)
+    if any(ch in bad_chars for ch in normalized):
+        cleaned = "".join(ch for ch in normalized if ch not in bad_chars)
+        removed_count += 1
+
+    reason = _match_threat_pattern(cleaned)
+    if reason is not None:
+        return f"[BLOCKED: {rel_path} 检测到高危提示词注入特征，原始内容已隔离]"
+
+    if removed_count > 0:
+        header = f"[BLOCKED: {rel_path} 检测到并已清除 {removed_count} 个不可见或非法控制字符]"
+        return f"{header}\n{cleaned}" if cleaned.strip() else header
+
+    return text
+
+
+def _read_bytes_limited_sync(target: Path, max_bytes: int) -> bytes:
+    """带体积硬上限的同步二进制读取，防止超大文件引发内存耗尽。"""
+    if max_bytes <= 0:
+        raise ValueError("读取体积上限必须大于 0 字节")
+    st_size = target.stat().st_size
+    if st_size > max_bytes:
+        raise ValueError(
+            f"文件体积 ({st_size} 字节) 超过单次读取上限 ({max_bytes} 字节): {target.name}"
+        )
+    with target.open("rb") as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"文件读取过程中超过体积上限 ({max_bytes} 字节): {target.name}")
+    return data
 
 
 def _extract_markdown_fts_meta(content: str, fallback_title: str) -> tuple[str, str, str]:
@@ -261,36 +348,56 @@ class CardVFS:
         return self.card_dir
 
     @staticmethod
+    def sanitize_prompt_file_content(text: str, rel_path: str) -> str:
+        """供上下文装配器在加载期扫描提示词文件，命中高危注入或不可见字符时做 [BLOCKED] 隔离与清洗。"""
+        return sanitize_prompt_file_content(text, rel_path)
+
+    @staticmethod
     def _parse_and_sanitize_rel_path(rel_path: str, *, allow_empty: bool = False) -> tuple[str, ...]:
-        """校验并规范化外部传入的相对路径，阻断控制字符、绝对路径、UNC、.. 穿越与 .git 访问。"""
+        """校验并规范化外部传入的相对路径，阻断控制字符、绝对路径、UNC、.. 穿越、Windows 保留名与尾点/尾空格。"""
         if not isinstance(rel_path, str):
             raise VFSPathViolationError("路径必须是字符串")
         if _FORBIDDEN_PATH_CHAR_RE.search(rel_path):
             raise VFSPathViolationError("路径包含非法控制字符或行分隔符")
 
-        raw = rel_path.strip()
-        if not raw:
+        if rel_path == "":
             if allow_empty:
                 return ()
             raise VFSPathViolationError("文件路径不能为空")
 
+        if not rel_path.strip():
+            raise VFSPathViolationError("文件路径不能仅包含空白字符")
+
+        raw_lstrip = rel_path.lstrip()
         # 拦截 Windows UNC/NT 设备路径与各类绝对路径
-        if raw.startswith(("/", "\\", "//", "\\\\")):
+        if rel_path.startswith(("/", "\\", "//", "\\\\")) or raw_lstrip.startswith(
+            ("/", "\\", "//", "\\\\")
+        ):
             raise VFSPathViolationError("禁止使用绝对路径、UNC 或设备路径")
-        if PurePosixPath(raw).is_absolute() or PureWindowsPath(raw).is_absolute():
+        if (
+            PurePosixPath(rel_path).is_absolute()
+            or PureWindowsPath(rel_path).is_absolute()
+            or PurePosixPath(raw_lstrip).is_absolute()
+            or PureWindowsPath(raw_lstrip).is_absolute()
+        ):
             raise VFSPathViolationError("禁止使用绝对路径或驱动器路径")
 
-        normalized = raw.replace("\\", "/")
+        normalized = rel_path.replace("\\", "/")
         segments: list[str] = []
         for seg in normalized.split("/"):
             if seg in ("", "."):
                 continue
             if seg == "..":
                 raise VFSPathViolationError("禁止使用 '..' 进行目录穿越")
+            if seg.endswith(".") or seg.endswith(" "):
+                raise VFSPathViolationError(f"路径段禁止以点号或空格结尾（防 Windows 归一化绕过）: {seg!r}")
             if ":" in seg:
                 raise VFSPathViolationError("路径段包含非法冒号字符（驱动器或数据流语法）")
             if seg.lower() == ".git":
                 raise VFSPathViolationError("禁止访问隐式 Git 元数据目录 .git")
+            device_stem = seg.split(".", 1)[0].rstrip(" ").upper()
+            if device_stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+                raise VFSPathViolationError(f"路径段命中 Windows 保留设备名: {seg!r}")
             segments.append(seg)
 
         if not segments and not allow_empty:
@@ -381,11 +488,11 @@ class CardVFS:
         card_root = self.card_dir.resolve(strict=False)
         global_skills_root = self.global_skills_dir.resolve(strict=False)
 
-        # 判断逻辑入口是否位于某工作区的 Skills/ 目录之下（唯一合法的共享只读技能软链接入口）
+        # 判断逻辑入口是否位于某工作区的 Skills/ 目录之下（大小写不敏感以防 Windows 绕过）
         via_skills_entry = (
             len(card_parts) >= 2
-            and card_parts[0] in (_MAIN_WORKSPACE, _BACK_WORKSPACE)
-            and card_parts[1] == "Skills"
+            and card_parts[0].lower() in (_MAIN_WORKSPACE.lower(), _BACK_WORKSPACE.lower())
+            and card_parts[1].lower() == "skills"
         )
 
         # 逐级对所有父级与目标自身执行真实物理路径 resolve() 校验，拦截任意层级的 Symlink/Junction 逃逸
@@ -454,6 +561,21 @@ class CardVFS:
         if is_shared_skill or _is_within(resolved_target, self.global_skills_dir):
             raise VFSReadOnlyError("全局共享 Skills 目录强制只读，禁止写入、修改或删除")
 
+        # P0 安全红线：除 ADMIN 外，任何角色严禁写/改/删任意 **/Skills/** 路径（封堵自写 .py Skill 沙箱逃逸链）
+        if role != AgentRole.ADMIN:
+            in_logical_skills = any(part.lower() == "skills" for part in card_parts)
+            in_physical_skills = False
+            if _is_within(resolved_target, self.card_dir):
+                try:
+                    rel_phys_parts = resolved_target.relative_to(self.card_dir).parts
+                    in_physical_skills = any(part.lower() == "skills" for part in rel_phys_parts)
+                except ValueError:
+                    in_physical_skills = False
+            if in_logical_skills or in_physical_skills:
+                raise VFSReadOnlyError(
+                    f"角色 {role.value} 严禁写入、修改或删除任何 Skills/ 目录下的文件（仅 ADMIN 允许管理技能文件）"
+                )
+
         if role == AgentRole.SHADOW_COMPACTOR:
             raise VFSReadOnlyError("SHADOW_COMPACTOR 对工作区仅具备只读权限")
 
@@ -463,7 +585,7 @@ class CardVFS:
             return
 
         if role == AgentRole.BACK:
-            if card_parts == ("card.yaml",):
+            if len(card_parts) == 1 and card_parts[0].lower() == "card.yaml":
                 raise VFSReadOnlyError("BackAgent 无权修改卡片根目录 card.yaml")
             if not (
                 _is_within(resolved_target, self.back_dir.resolve(strict=False))
@@ -515,19 +637,26 @@ class CardVFS:
 
     @staticmethod
     def _extract_fts_target(card_parts: tuple[str, ...]) -> tuple[FtsScope, str] | None:
-        """判断卡片相对路径是否属于 FTS5 索引范围，返回 (scope, workspace_rel_path)。"""
+        """判断卡片相对路径是否属于 FTS5 索引范围（大小写归一化），返回 (scope, workspace_rel_path)。"""
         if len(card_parts) < 3:
             return None
-        scope = _FTS_SCOPE_MAP.get((card_parts[0], card_parts[1]))
-        if scope is None:
+        mapped = _FTS_SCOPE_MAP_LOWER.get((card_parts[0].lower(), card_parts[1].lower()))
+        if mapped is None:
             return None
         if not card_parts[-1].lower().endswith(".md"):
             return None
-        workspace_rel_path = "/".join(card_parts[1:])
+        scope, canonical_subdir = mapped
+        workspace_rel_path = "/".join((canonical_subdir, *card_parts[2:]))
         return scope, workspace_rel_path  # type: ignore[return-value]
 
-    async def read_file(self, role: AgentRole, rel_path: str) -> str:
-        """按角色权限读取受控文件内容，强制 utf-8-sig 解码（失败抛错）。"""
+    async def _read_file_unlocked(
+        self,
+        role: AgentRole,
+        rel_path: str,
+        *,
+        max_bytes: int = DEFAULT_MAX_READ_BYTES,
+    ) -> str:
+        """在调用方已持锁前提下执行路径校验、体积上限检查与 UTF-8-SIG 解码读取。"""
         _, resolved_target, _, _ = self._validate_and_resolve(
             role, rel_path, write=False, allow_dir_target=False
         )
@@ -535,16 +664,22 @@ class CardVFS:
             raise FileNotFoundError(f"文件不存在: {rel_path}")
         if resolved_target.is_dir():
             raise IsADirectoryError(f"目标是目录而非文件: {rel_path}")
-        raw = await asyncio.to_thread(resolved_target.read_bytes)
+        raw = await asyncio.to_thread(_read_bytes_limited_sync, resolved_target, max_bytes)
         return raw.decode("utf-8-sig")
 
-    async def write_file(self, role: AgentRole, rel_path: str, content: str) -> str:
-        """原子写入受控文件；对核心人设/记忆文件扫描投毒字符，并自动增量更新 FTS5 索引。"""
+    async def _write_file_unlocked(
+        self,
+        role: AgentRole,
+        rel_path: str,
+        content: str,
+    ) -> str:
+        """在调用方已持锁前提下执行路径校验、内容威胁扫描、原子落盘与 FTS5 增量更新。"""
+        if not isinstance(content, str):
+            raise TypeError("写入内容必须是字符串")
+
         logical_path, resolved_target, card_parts, _ = self._validate_and_resolve(
             role, rel_path, write=True, allow_dir_target=False
         )
-        if not isinstance(content, str):
-            raise TypeError("写入内容必须是字符串")
 
         if resolved_target.exists() and resolved_target.is_dir():
             raise IsADirectoryError(f"目标路径是目录，无法覆盖写入: {rel_path}")
@@ -556,25 +691,40 @@ class CardVFS:
         if card_parts and card_parts[-1].upper() in _THREAT_SCANNED_FILENAMES_UPPER:
             _scan_sensitive_content(content, card_parts[-1])
 
-        async with self._lock:
-            await asyncio.to_thread(_atomic_write_text_sync, resolved_target, content)
+        await asyncio.to_thread(_atomic_write_text_sync, resolved_target, content)
 
-            fts_target = self._extract_fts_target(card_parts)
-            if fts_target is not None and self.repo is not None:
-                scope, fts_rel_path = fts_target
-                title, keywords, indexed_body = _extract_markdown_fts_meta(
-                    content, resolved_target.stem
-                )
-                await self.repo.upsert_fts_doc(
-                    card_id=self.card_id,
-                    scope=scope,
-                    rel_path=fts_rel_path,
-                    title=title,
-                    keywords=keywords,
-                    content=indexed_body,
-                )
+        fts_target = self._extract_fts_target(card_parts)
+        if fts_target is not None and self.repo is not None:
+            scope, fts_rel_path = fts_target
+            title, keywords, indexed_body = _extract_markdown_fts_meta(
+                content, resolved_target.stem
+            )
+            await self.repo.upsert_fts_doc(
+                card_id=self.card_id,
+                scope=scope,
+                rel_path=fts_rel_path,
+                title=title,
+                keywords=keywords,
+                content=indexed_body,
+            )
 
         return "/".join(card_parts)
+
+    async def read_file(
+        self,
+        role: AgentRole,
+        rel_path: str,
+        *,
+        max_bytes: int = DEFAULT_MAX_READ_BYTES,
+    ) -> str:
+        """原子持锁按角色权限读取受控文件内容，强制体积上限保护与 utf-8-sig 解码。"""
+        async with self._lock:
+            return await self._read_file_unlocked(role, rel_path, max_bytes=max_bytes)
+
+    async def write_file(self, role: AgentRole, rel_path: str, content: str) -> str:
+        """原子持锁完成路径校验、威胁扫描、原子写盘与 FTS5 增量索引更新（消除 TOCTOU）。"""
+        async with self._lock:
+            return await self._write_file_unlocked(role, rel_path, content)
 
     async def edit_file(
         self,
@@ -582,32 +732,37 @@ class CardVFS:
         rel_path: str,
         target: str,
         replacement: str,
+        *,
+        max_bytes: int = DEFAULT_MAX_READ_BYTES,
     ) -> str:
-        """对受控文件执行唯一精确子串替换，完整复用 write_file 的安全校验与 FTS5 联动。"""
+        """全程原子持锁执行受控文件唯一精确子串替换，消除读-改-写并发竞态与 TOCTOU。"""
         if not target:
             raise ValueError("替换目标文本不能为空")
-        current = await self.read_file(role, rel_path)
-        occurrences = current.count(target)
-        if occurrences == 0:
-            raise ValueError("未在文件中找到精确匹配的替换目标文本")
-        if occurrences > 1:
-            raise ValueError(f"替换目标文本匹配到 {occurrences} 处，存在歧义，请提供更精确上下文")
-        updated = current.replace(target, replacement, 1)
-        return await self.write_file(role, rel_path, updated)
+        async with self._lock:
+            # 提前校验写权限，避免只读角色无谓读取后再报写失败
+            self._validate_and_resolve(role, rel_path, write=True, allow_dir_target=False)
+            current = await self._read_file_unlocked(role, rel_path, max_bytes=max_bytes)
+            occurrences = current.count(target)
+            if occurrences == 0:
+                raise ValueError("未在文件中找到精确匹配的替换目标文本")
+            if occurrences > 1:
+                raise ValueError(f"替换目标文本匹配到 {occurrences} 处，存在歧义，请提供更精确上下文")
+            updated = current.replace(target, replacement, 1)
+            return await self._write_file_unlocked(role, rel_path, updated)
 
     async def delete_file(self, role: AgentRole, rel_path: str) -> bool:
-        """删除受控文件并同步移除对应 FTS5 索引记录。"""
-        logical_path, resolved_target, card_parts, _ = self._validate_and_resolve(
-            role, rel_path, write=True, allow_dir_target=False
-        )
-        if _is_link_or_junction(logical_path):
-            raise VFSReadOnlyError("禁止删除符号链接或共享技能联接")
-        if not resolved_target.exists():
-            return False
-        if resolved_target.is_dir():
-            raise IsADirectoryError(f"目标是目录而非文件: {rel_path}")
-
+        """原子持锁完成路径校验、受控文件删除与 FTS5 索引记录移除（消除 TOCTOU）。"""
         async with self._lock:
+            logical_path, resolved_target, card_parts, _ = self._validate_and_resolve(
+                role, rel_path, write=True, allow_dir_target=False
+            )
+            if _is_link_or_junction(logical_path):
+                raise VFSReadOnlyError("禁止删除符号链接或共享技能联接")
+            if not resolved_target.exists():
+                return False
+            if resolved_target.is_dir():
+                raise IsADirectoryError(f"目标是目录而非文件: {rel_path}")
+
             await asyncio.to_thread(resolved_target.unlink)
             fts_target = self._extract_fts_target(card_parts)
             if fts_target is not None and self.repo is not None:
@@ -617,81 +772,83 @@ class CardVFS:
                     scope=scope,
                     rel_path=fts_rel_path,
                 )
-        return True
+            return True
 
     async def list_dir(self, role: AgentRole, rel_path: str = ".") -> list[dict[str, Any]]:
         """列出角色受控目录下的条目（过滤 .git 与逃逸目标，标注类型、大小与只读状态）。"""
-        _, resolved_dir, card_parts, dir_is_shared = self._validate_and_resolve(
-            role, rel_path, write=False, allow_dir_target=True
-        )
-        if not resolved_dir.exists():
-            raise FileNotFoundError(f"目录不存在: {rel_path}")
-        if not resolved_dir.is_dir():
-            raise NotADirectoryError(f"目标不是目录: {rel_path}")
+        async with self._lock:
+            _, resolved_dir, card_parts, dir_is_shared = self._validate_and_resolve(
+                role, rel_path, write=False, allow_dir_target=True
+            )
+            if not resolved_dir.exists():
+                raise FileNotFoundError(f"目录不存在: {rel_path}")
+            if not resolved_dir.is_dir():
+                raise NotADirectoryError(f"目标不是目录: {rel_path}")
 
-        def _scan() -> list[dict[str, Any]]:
-            entries: list[dict[str, Any]] = []
-            for child in sorted(resolved_dir.iterdir(), key=lambda p: p.name):
-                if child.name.lower() == ".git":
-                    continue
-                child_parts = (*card_parts, child.name)
-                # 影子角色在卡片根下列目录时仅暴露双工作区与 card.yaml
-                if (
-                    role
-                    in (
-                        AgentRole.SHADOW_MEMORY_EXTRACTOR,
-                        AgentRole.SHADOW_DREAMER,
-                        AgentRole.SHADOW_COMPACTOR,
-                    )
-                    and not card_parts
-                    and child.name not in (_BACK_WORKSPACE, _MAIN_WORKSPACE, "card.yaml")
-                ):
-                    continue
-
-                # 过滤任何指向越界目标的危险符号链接，防止列目录泄露外部文件信息
-                child_rel = "/".join(child_parts)
-                try:
-                    _, child_resolved, _, child_shared = self._validate_and_resolve(
-                        role,
-                        child_rel if role != AgentRole.MAIN else "/".join(child_parts[1:]),
-                        write=False,
-                        allow_dir_target=True,
-                    )
-                except VFSPathViolationError:
-                    continue
-
-                is_dir = child_resolved.is_dir()
-                size = 0
-                if not is_dir and child_resolved.exists():
-                    try:
-                        size = child_resolved.stat().st_size
-                    except OSError:
-                        size = 0
-
-                is_ro = dir_is_shared or child_shared or role == AgentRole.SHADOW_COMPACTOR
-                if not is_ro and not is_dir:
-                    try:
-                        self._enforce_write_policy(
-                            role=role,
-                            card_parts=child_parts,
-                            resolved_target=child_resolved,
-                            is_shared_skill=child_shared,
+            def _scan() -> list[dict[str, Any]]:
+                entries: list[dict[str, Any]] = []
+                for child in sorted(resolved_dir.iterdir(), key=lambda p: p.name):
+                    if child.name.lower() == ".git":
+                        continue
+                    child_parts = (*card_parts, child.name)
+                    # 影子角色在卡片根下列目录时仅暴露双工作区与 card.yaml
+                    if (
+                        role
+                        in (
+                            AgentRole.SHADOW_MEMORY_EXTRACTOR,
+                            AgentRole.SHADOW_DREAMER,
+                            AgentRole.SHADOW_COMPACTOR,
                         )
-                    except (VFSReadOnlyError, VFSPathViolationError):
-                        is_ro = True
+                        and not card_parts
+                        and child.name not in (_BACK_WORKSPACE, _MAIN_WORKSPACE, "card.yaml")
+                    ):
+                        continue
 
-                entries.append(
-                    {
-                        "name": child.name,
-                        "path": child_rel,
-                        "type": "dir" if is_dir else "file",
-                        "size": size,
-                        "read_only": is_ro,
-                    }
-                )
-            return entries
+                    # 过滤任何指向越界目标的危险符号链接，防止列目录泄露外部文件信息
+                    child_rel = "/".join(child_parts)
+                    try:
+                        _, child_resolved, _, child_shared = self._validate_and_resolve(
+                            role,
+                            child_rel if role != AgentRole.MAIN else "/".join(child_parts[1:]),
+                            write=False,
+                            allow_dir_target=True,
+                        )
+                    except VFSPathViolationError:
+                        continue
 
-        return await asyncio.to_thread(_scan)
+                    is_dir = child_resolved.is_dir()
+                    size = 0
+                    if not is_dir and child_resolved.exists():
+                        try:
+                            size = child_resolved.stat().st_size
+                        except OSError:
+                            size = 0
+
+                    is_ro = dir_is_shared or child_shared or role == AgentRole.SHADOW_COMPACTOR
+                    if not is_ro:
+                        if not is_dir or any(p.lower() == "skills" for p in child_parts):
+                            try:
+                                self._enforce_write_policy(
+                                    role=role,
+                                    card_parts=child_parts,
+                                    resolved_target=child_resolved,
+                                    is_shared_skill=child_shared,
+                                )
+                            except (VFSReadOnlyError, VFSPathViolationError):
+                                is_ro = True
+
+                    entries.append(
+                        {
+                            "name": child.name,
+                            "path": child_rel,
+                            "type": "dir" if is_dir else "file",
+                            "size": size,
+                            "read_only": is_ro,
+                        }
+                    )
+                return entries
+
+            return await asyncio.to_thread(_scan)
 
     async def rebuild_fts_index(self) -> int:
         """清空并全量扫描双工作区 Worldbook 与 Memories 下的全部 .md 文件，重建 FTS5 索引。"""

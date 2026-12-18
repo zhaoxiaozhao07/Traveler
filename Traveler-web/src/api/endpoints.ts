@@ -13,14 +13,16 @@ import type {
   FetchProviderModelsResponse,
   HeartbeatTriggerResponse,
   ImportSkillsResponse,
-  JobStatus,
+  JobsListQueryParams,
   JobType,
   MCPServerConfigPayload,
   MCPServerDeleteResponse,
   MCPServerMutationResponse,
   MCPServerRecord,
+  MarkCardReadResponse,
   MediaAssetWithUrl,
-  MediaStatus,
+  MediaListPageResponse,
+  MediaListQueryParams,
   ModelCreateRequest,
   ModelPatchRequest,
   ModelRecord,
@@ -61,10 +63,8 @@ export const queryKeys = {
     providerId ? (['models', providerId] as const) : (['models'] as const),
   modelSlots: (scopeId: string) => ['model-slots', scopeId] as const,
   runtimeSettings: ['settings', 'runtime'] as const,
-  media: (params?: { card_id?: string; status?: MediaStatus; limit?: number }) =>
-    ['media', params ?? {}] as const,
-  jobs: (params?: { card_id?: string; job_type?: JobType; status?: JobStatus }) =>
-    ['jobs', params ?? {}] as const,
+  media: (params?: MediaListQueryParams) => ['media', params ?? {}] as const,
+  jobs: (params?: JobsListQueryParams) => ['jobs', params ?? {}] as const,
   skills: (params?: { card_id?: string; agent?: 'main' | 'back' }) =>
     ['skills', params ?? {}] as const,
   mcpServers: ['mcp', 'servers'] as const,
@@ -98,6 +98,16 @@ export function patchCardConfig(
       method: 'PATCH',
       body,
     },
+  );
+}
+
+/**
+ * 标记角色卡已读：清零前端 UI 未读红点计数并广播 card_updated(reason="read")，不影响后台心跳熔断计数。
+ */
+export function markCardRead(cardId: string): Promise<MarkCardReadResponse> {
+  return apiRequest<MarkCardReadResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/read`,
+    { method: 'POST' },
   );
 }
 
@@ -230,9 +240,13 @@ export function patchProvider(
   );
 }
 
-export function deleteProvider(providerId: string): Promise<DeleteResponse> {
+export function deleteProvider(
+  providerId: string,
+  force = false,
+): Promise<DeleteResponse> {
+  const qs = buildQueryString({ force: force ? true : undefined });
   return apiRequest<DeleteResponse>(
-    `/api/v1/providers/${encodeURIComponent(providerId)}`,
+    `/api/v1/providers/${encodeURIComponent(providerId)}${qs}`,
     { method: 'DELETE' },
   );
 }
@@ -301,9 +315,13 @@ export function patchModel(
   });
 }
 
-export function deleteModel(modelId: string): Promise<DeleteResponse> {
+export function deleteModel(
+  modelId: string,
+  force = false,
+): Promise<DeleteResponse> {
+  const qs = buildQueryString({ force: force ? true : undefined });
   return apiRequest<DeleteResponse>(
-    `/api/v1/models/${encodePathSegments(modelId)}`,
+    `/api/v1/models/${encodePathSegments(modelId)}${qs}`,
     { method: 'DELETE' },
   );
 }
@@ -378,15 +396,15 @@ export function triggerHeartbeat(
   );
 }
 
-export function listJobs(params?: {
-  card_id?: string;
-  job_type?: JobType;
-  status?: JobStatus;
-}): Promise<ScheduledJobRecord[]> {
+export function listJobs(
+  params?: JobsListQueryParams,
+): Promise<ScheduledJobRecord[]> {
   const qs = buildQueryString({
     card_id: params?.card_id,
     job_type: params?.job_type,
     status: params?.status,
+    limit: params?.limit,
+    offset: params?.offset,
   });
   return apiRequest<ScheduledJobRecord[]>(`/api/v1/jobs${qs}`, { method: 'GET' });
 }
@@ -521,17 +539,48 @@ export function getSyncEvents(params?: {
   return apiRequest<SyncEventsResponse>(`/api/v1/sync${qs}`, { method: 'GET' });
 }
 
-export function listMedia(params?: {
-  card_id?: string;
-  status?: MediaStatus;
-  limit?: number;
-}): Promise<MediaAssetWithUrl[]> {
+/**
+ * 分页查询媒体资产列表（兼容后端返回分页对象或纯数组，提供 total 与 has_more 元信息）。
+ */
+export async function listMediaPage(
+  params?: MediaListQueryParams,
+): Promise<MediaListPageResponse> {
   const qs = buildQueryString({
     card_id: params?.card_id,
     status: params?.status,
+    source: params?.source,
     limit: params?.limit,
+    offset: params?.offset,
   });
-  return apiRequest<MediaAssetWithUrl[]>(`/api/v1/media${qs}`, { method: 'GET' });
+  const raw = await apiRequest<MediaAssetWithUrl[] | MediaListPageResponse>(
+    `/api/v1/media${qs}`,
+    { method: 'GET' },
+  );
+  if (Array.isArray(raw)) {
+    const inferredHasMore =
+      typeof params?.limit === 'number' && params.limit > 0
+        ? raw.length >= params.limit
+        : false;
+    return {
+      items: raw,
+      has_more: inferredHasMore,
+    };
+  }
+  return {
+    items: Array.isArray(raw?.items) ? raw.items : [],
+    total: raw?.total,
+    has_more: raw?.has_more,
+  };
+}
+
+/**
+ * 查询媒体资产数组列表（自动兼容分页响应结构与旧版数组响应）。
+ */
+export async function listMedia(
+  params?: MediaListQueryParams,
+): Promise<MediaAssetWithUrl[]> {
+  const page = await listMediaPage(params);
+  return page.items;
 }
 
 export function getMediaUrl(mediaId: string): string {

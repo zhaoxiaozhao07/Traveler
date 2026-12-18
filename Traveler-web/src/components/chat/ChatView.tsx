@@ -45,7 +45,7 @@ export interface ChatViewProps {
 /**
  * 主对话视图装配入口：
  * - 串联 MessageList 与 Composer，统一编排提交消息、中断、重生成（main_only / full_turn）与 Git 回退流程；
- * - 单卡切换时干净隔离并重置局部乐观态与交互锁态，杜绝跨卡状态串台。
+ * - 使用按卡隔离的 Set<string> 与 Map 记录多卡并发提交、重生成、回退与乐观消息态，杜绝切卡并发时锁态互覆与串台。
  */
 export function ChatView({ card }: ChatViewProps) {
   const queryClient = useQueryClient();
@@ -55,34 +55,50 @@ export function ChatView({ card }: ChatViewProps) {
     cardId ? s.streamsByCard[cardId] : undefined,
   );
 
-  // 按当前卡片维护的局部交互态
-  const [optimisticMessage, setOptimisticMessage] =
-    useState<OptimisticUserMessage | null>(null);
-  const [submittingCardId, setSubmittingCardId] = useState<string | null>(null);
-  const [regeneratingState, setRegeneratingState] = useState<{
-    cardId: string;
-    turnId: string | null;
-  } | null>(null);
-  const [rewindingCardId, setRewindingCardId] = useState<string | null>(null);
-  const [rewindVersion, setRewindVersion] = useState(0);
+  // 按 cardId 严格隔离的多卡并发交互状态
+  const [optimisticByCard, setOptimisticByCard] = useState<
+    Record<string, OptimisticUserMessage>
+  >({});
+  const [submittingCardIds, setSubmittingCardIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [regeneratingByCard, setRegeneratingByCard] = useState<
+    Record<string, string | null>
+  >({});
+  const [rewindingCardIds, setRewindingCardIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [rewindVersionByCard, setRewindVersionByCard] = useState<
+    Record<string, number>
+  >({});
   const [scrollTrigger, setScrollTrigger] = useState(0);
 
   const activeCardIdRef = useRef<string | null>(cardId);
   activeCardIdRef.current = cardId;
 
-  // 切换角色卡时清理与旧卡绑定的局部乐观消息状态
+  const submittingRef = useRef(submittingCardIds);
+  submittingRef.current = submittingCardIds;
+  const regeneratingRef = useRef(regeneratingByCard);
+  regeneratingRef.current = regeneratingByCard;
+  const rewindingRef = useRef(rewindingCardIds);
+  rewindingRef.current = rewindingCardIds;
+
+  // 切换角色卡时复位滚动触发计数
   useEffect(() => {
-    setOptimisticMessage(null);
     setScrollTrigger(0);
   }, [cardId]);
 
-  const isSubmitting = Boolean(cardId && submittingCardId === cardId);
-  const isRegenerating = Boolean(cardId && regeneratingState?.cardId === cardId);
-  const isRewinding = Boolean(cardId && rewindingCardId === cardId);
+  const optimisticMessage = cardId ? optimisticByCard[cardId] ?? null : null;
+  const isSubmitting = Boolean(cardId && submittingCardIds.has(cardId));
+  const isRegenerating = Boolean(cardId && cardId in regeneratingByCard);
+  const regeneratingTurnId =
+    cardId && cardId in regeneratingByCard ? regeneratingByCard[cardId] : null;
+  const isRewinding = Boolean(cardId && rewindingCardIds.has(cardId));
+  const rewindVersion = cardId ? rewindVersionByCard[cardId] ?? 0 : 0;
   const isStreaming = Boolean(stream?.isStreaming);
   const isBusy = isSubmitting || isRegenerating || isRewinding;
 
-  // 1. 提交用户消息
+  // 1. 提交用户消息（支持多卡各自独立并行发送）
   const handleSubmit = useCallback(
     async ({
       content,
@@ -96,9 +112,9 @@ export function ChatView({ card }: ChatViewProps) {
       }
       const targetCardId = card.id;
       if (
-        submittingCardId === targetCardId ||
-        regeneratingState?.cardId === targetCardId ||
-        rewindingCardId === targetCardId
+        submittingRef.current.has(targetCardId) ||
+        targetCardId in regeneratingRef.current ||
+        rewindingRef.current.has(targetCardId)
       ) {
         return false;
       }
@@ -118,9 +134,18 @@ export function ChatView({ card }: ChatViewProps) {
         prevMaxTurnIndex,
       };
 
-      setSubmittingCardId(targetCardId);
-      setOptimisticMessage(optMsg);
-      setScrollTrigger((n) => n + 1);
+      setSubmittingCardIds((prev) => {
+        const next = new Set(prev);
+        next.add(targetCardId);
+        return next;
+      });
+      setOptimisticByCard((prev) => ({
+        ...prev,
+        [targetCardId]: optMsg,
+      }));
+      if (activeCardIdRef.current === targetCardId) {
+        setScrollTrigger((n) => n + 1);
+      }
 
       try {
         const finalTurn = await submitTurn(targetCardId, {
@@ -136,11 +161,14 @@ export function ChatView({ card }: ChatViewProps) {
           .getState()
           .completeCardStream(targetCardId, finalTurn.id);
 
-        if (activeCardIdRef.current === targetCardId) {
-          setOptimisticMessage((prev) =>
-            prev?.id === optMsg.id ? null : prev,
-          );
-        }
+        setOptimisticByCard((prev) => {
+          if (prev[targetCardId]?.id !== optMsg.id) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[targetCardId];
+          return next;
+        });
 
         void queryClient.invalidateQueries({
           queryKey: queryKeys.turns(targetCardId),
@@ -156,11 +184,14 @@ export function ChatView({ card }: ChatViewProps) {
         return true;
       } catch (err) {
         useStreamStore.getState().resetCardStream(targetCardId);
-        if (activeCardIdRef.current === targetCardId) {
-          setOptimisticMessage((prev) =>
-            prev?.id === optMsg.id ? null : prev,
-          );
-        }
+        setOptimisticByCard((prev) => {
+          if (prev[targetCardId]?.id !== optMsg.id) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[targetCardId];
+          return next;
+        });
         // 即使请求报错，后端也可能已落库一条 status='error' 的轮次，刷新列表保持一致
         void queryClient.invalidateQueries({
           queryKey: queryKeys.turns(targetCardId),
@@ -170,16 +201,17 @@ export function ChatView({ card }: ChatViewProps) {
         toast.error(msg, '消息发送失败');
         return false;
       } finally {
-        setSubmittingCardId((prev) => (prev === targetCardId ? null : prev));
+        setSubmittingCardIds((prev) => {
+          if (!prev.has(targetCardId)) {
+            return prev;
+          }
+          const next = new Set(prev);
+          next.delete(targetCardId);
+          return next;
+        });
       }
     },
-    [
-      card,
-      queryClient,
-      regeneratingState?.cardId,
-      rewindingCardId,
-      submittingCardId,
-    ],
+    [card, queryClient],
   );
 
   // 2. 中断当前流式生成
@@ -212,9 +244,9 @@ export function ChatView({ card }: ChatViewProps) {
       }
       const targetCardId = card.id;
       if (
-        submittingCardId === targetCardId ||
-        regeneratingState?.cardId === targetCardId ||
-        rewindingCardId === targetCardId
+        submittingRef.current.has(targetCardId) ||
+        targetCardId in regeneratingRef.current ||
+        rewindingRef.current.has(targetCardId)
       ) {
         return;
       }
@@ -228,8 +260,13 @@ export function ChatView({ card }: ChatViewProps) {
           : null;
 
       useStreamStore.getState().resetCardStream(targetCardId);
-      setRegeneratingState({ cardId: targetCardId, turnId: latestTurnId });
-      setScrollTrigger((n) => n + 1);
+      setRegeneratingByCard((prev) => ({
+        ...prev,
+        [targetCardId]: latestTurnId,
+      }));
+      if (activeCardIdRef.current === targetCardId) {
+        setScrollTrigger((n) => n + 1);
+      }
 
       try {
         const regenerated = await regenerateTurn(targetCardId, {
@@ -266,18 +303,17 @@ export function ChatView({ card }: ChatViewProps) {
         const msg = err instanceof Error ? err.message : '重生成失败';
         toast.error(msg, '重生成失败');
       } finally {
-        setRegeneratingState((prev) =>
-          prev?.cardId === targetCardId ? null : prev,
-        );
+        setRegeneratingByCard((prev) => {
+          if (!(targetCardId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[targetCardId];
+          return next;
+        });
       }
     },
-    [
-      card,
-      queryClient,
-      regeneratingState?.cardId,
-      rewindingCardId,
-      submittingCardId,
-    ],
+    [card, queryClient],
   );
 
   // 4. 时空回退（Git 回档工作区 + 清理后续轮次与失效压缩）
@@ -287,15 +323,27 @@ export function ChatView({ card }: ChatViewProps) {
         return;
       }
       const targetCardId = card.id;
-      setRewindingCardId(targetCardId);
+      setRewindingCardIds((prev) => {
+        const next = new Set(prev);
+        next.add(targetCardId);
+        return next;
+      });
       try {
         const result = await rewindCard(targetCardId, targetTurnIndex);
         useStreamStore.getState().resetCardStream(targetCardId);
 
-        if (activeCardIdRef.current === targetCardId) {
-          setOptimisticMessage(null);
-          setRewindVersion((v) => v + 1);
-        }
+        setOptimisticByCard((prev) => {
+          if (!(targetCardId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[targetCardId];
+          return next;
+        });
+        setRewindVersionByCard((prev) => ({
+          ...prev,
+          [targetCardId]: (prev[targetCardId] ?? 0) + 1,
+        }));
 
         // 立刻裁剪本地最新页缓存，避免界面等待 refetch 期间残留未来轮次
         queryClient.setQueryData<TurnRecord[]>(
@@ -337,7 +385,14 @@ export function ChatView({ card }: ChatViewProps) {
         toast.error(msg, '时空回退失败');
         throw err;
       } finally {
-        setRewindingCardId((prev) => (prev === targetCardId ? null : prev));
+        setRewindingCardIds((prev) => {
+          if (!prev.has(targetCardId)) {
+            return prev;
+          }
+          const next = new Set(prev);
+          next.delete(targetCardId);
+          return next;
+        });
       }
     },
     [card, queryClient],
@@ -369,9 +424,7 @@ export function ChatView({ card }: ChatViewProps) {
         optimisticMessage={optimisticMessage}
         isSubmitting={isSubmitting}
         isRegenerating={isRegenerating}
-        regeneratingTurnId={
-          isRegenerating ? regeneratingState?.turnId ?? null : null
-        }
+        regeneratingTurnId={regeneratingTurnId}
         isBusy={isBusy}
         rewindVersion={rewindVersion}
         scrollTrigger={scrollTrigger}

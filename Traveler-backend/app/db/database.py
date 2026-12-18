@@ -59,13 +59,15 @@ CREATE TABLE IF NOT EXISTS cards (
     trigger_config_json         TEXT NOT NULL,
     heartbeat_config_json       TEXT NOT NULL,
     dream_config_json           TEXT NOT NULL DEFAULT '{"enabled":true,"cron_expr":null}',
-    compact_ratio               REAL DEFAULT 0.90,
+    compact_ratio               REAL DEFAULT NULL,
     compact_max_tokens          INTEGER,
     retain_director_notes       INTEGER DEFAULT 1,
     turns_since_back            INTEGER DEFAULT 0,
     next_back_threshold         INTEGER DEFAULT 3,
     unread_proactive_count      INTEGER DEFAULT 0,
+    ui_unread_proactive_count   INTEGER NOT NULL DEFAULT 0,
     last_user_activity_at       INTEGER DEFAULT 0,
+    last_dream_at               INTEGER NOT NULL DEFAULT 0,
     frozen_system_prompt        TEXT,
     frozen_prompt_version       INTEGER DEFAULT 0,
     prefix_dirty                INTEGER DEFAULT 1,
@@ -90,6 +92,7 @@ CREATE TABLE IF NOT EXISTS turns (
     status              TEXT NOT NULL,
     is_compacted        INTEGER DEFAULT 0,
     model_used_main     TEXT,
+    api_type_used_main  TEXT,
     model_used_back     TEXT,
     usage_json          TEXT DEFAULT '{}',
     created_at          INTEGER NOT NULL,
@@ -105,6 +108,8 @@ CREATE TABLE IF NOT EXISTS compactions (
     to_turn_index       INTEGER NOT NULL,
     summary_text        TEXT NOT NULL,
     token_estimate      INTEGER NOT NULL,
+    importance          INTEGER NOT NULL DEFAULT 50,
+    variants_json       TEXT NOT NULL DEFAULT '{}',
     created_at          INTEGER NOT NULL
 );
 
@@ -206,6 +211,23 @@ class Database:
                 DEFAULT '{"enabled":true,"cron_expr":null}'
                 """
             )
+        if "ui_unread_proactive_count" not in existing_cols:
+            await conn.execute(
+                """
+                ALTER TABLE cards
+                ADD COLUMN ui_unread_proactive_count INTEGER NOT NULL DEFAULT 0
+                """
+            )
+            await conn.execute(
+                "UPDATE cards SET ui_unread_proactive_count = COALESCE(unread_proactive_count, 0)"
+            )
+        if "last_dream_at" not in existing_cols:
+            await conn.execute(
+                """
+                ALTER TABLE cards
+                ADD COLUMN last_dream_at INTEGER NOT NULL DEFAULT 0
+                """
+            )
 
         async with conn.execute("PRAGMA table_info(models)") as cursor:
             model_rows = await cursor.fetchall()
@@ -217,6 +239,24 @@ class Database:
                 ADD COLUMN json_output_mode TEXT NOT NULL
                 DEFAULT 'auto'
                 """
+            )
+
+        async with conn.execute("PRAGMA table_info(turns)") as cursor:
+            turn_rows = await cursor.fetchall()
+        turn_cols = {str(row["name"]) for row in turn_rows}
+        if "api_type_used_main" not in turn_cols:
+            await conn.execute("ALTER TABLE turns ADD COLUMN api_type_used_main TEXT")
+
+        async with conn.execute("PRAGMA table_info(compactions)") as cursor:
+            comp_rows = await cursor.fetchall()
+        comp_cols = {str(row["name"]) for row in comp_rows}
+        if "importance" not in comp_cols:
+            await conn.execute(
+                "ALTER TABLE compactions ADD COLUMN importance INTEGER NOT NULL DEFAULT 50"
+            )
+        if "variants_json" not in comp_cols:
+            await conn.execute(
+                "ALTER TABLE compactions ADD COLUMN variants_json TEXT NOT NULL DEFAULT '{}'"
             )
 
     async def close(self) -> None:

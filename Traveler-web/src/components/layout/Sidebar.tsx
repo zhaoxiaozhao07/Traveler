@@ -18,14 +18,19 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { queryKeys, rescanCards } from '@/api/endpoints';
+import { markCardRead, queryKeys, rescanCards } from '@/api/endpoints';
 import type { CardRecord, WsConnectionStatus } from '@/api/types';
 import { wsManager } from '@/api/ws';
 import { AuthImage } from '@/components/common/AuthImage';
+import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
 import { cn, getInitials } from '@/lib/utils';
 import { useStreamStore } from '@/stores/useStreamStore';
-import { useUIStore, type ActiveView } from '@/stores/useUIStore';
+import {
+  getCardUiUnreadCount,
+  useUIStore,
+  type ActiveView,
+} from '@/stores/useUIStore';
 
 export interface SidebarProps {
   cards: CardRecord[];
@@ -87,13 +92,19 @@ export function Sidebar({
   const queryClient = useQueryClient();
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [pendingNavAction, setPendingNavAction] = useState<{
+    description: string;
+    run: () => void;
+  } | null>(null);
 
   const activeView = useUIStore((s) => s.activeView);
   const activeCardId = useUIStore((s) => s.activeCardId);
   const resolvedTheme = useUIStore((s) => s.resolvedTheme);
   const unreadCounts = useUIStore((s) => s.unreadCounts);
+  const workspaceDirty = useUIStore((s) => s.workspaceDirty);
   const setActiveView = useUIStore((s) => s.setActiveView);
   const selectCard = useUIStore((s) => s.selectCard);
+  const setWorkspaceDirty = useUIStore((s) => s.setWorkspaceDirty);
   const toggleSidebar = useUIStore((s) => s.toggleSidebar);
   const setMobileSidebarOpen = useUIStore((s) => s.setMobileSidebarOpen);
   const toggleTheme = useUIStore((s) => s.toggleTheme);
@@ -142,6 +153,68 @@ export function Sidebar({
     toast.info('正在重新连接并同步离线事件…');
   };
 
+  /**
+   * 选中角色卡并同步清零前端 UI 未读红点（不影响后台心跳熔断计数）。
+   */
+  const executeSelectCard = (card: CardRecord) => {
+    const serverUnread = getCardUiUnreadCount(card);
+    const localUnread = unreadCounts[card.id] ?? 0;
+    const hasUnread = serverUnread > 0 || localUnread > 0;
+
+    selectCard(card.id);
+
+    if (hasUnread) {
+      queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
+        prev?.map((item) =>
+          item.id === card.id ? { ...item, ui_unread_proactive_count: 0 } : item,
+        ),
+      );
+      void markCardRead(card.id).catch(() => {
+        // 标记已读失败时静默容错，下次重连或同步自动对齐
+      });
+    }
+  };
+
+  /**
+   * 切换角色卡前检查工作区是否存在未保存修改，有脏改动时弹出二次确认。
+   */
+  const handleSelectCard = (card: CardRecord) => {
+    const willSwitchCard = activeView === 'chat' && activeCardId !== card.id;
+    if (workspaceDirty && willSwitchCard) {
+      setPendingNavAction({
+        description: `右侧工作区编辑器中存在未保存的修改。切换至角色「${card.name}」后未保存内容将丢失，确认继续吗？`,
+        run: () => {
+          setWorkspaceDirty(false);
+          executeSelectCard(card);
+        },
+      });
+      return;
+    }
+    executeSelectCard(card);
+  };
+
+  /**
+   * 切换主功能视图前检查工作区是否存在未保存修改，有脏改动时弹出二次确认。
+   */
+  const handleSwitchView = (view: ActiveView) => {
+    if (activeView === view) {
+      setMobileSidebarOpen(false);
+      return;
+    }
+    if (workspaceDirty && activeView === 'chat' && view !== 'chat') {
+      setPendingNavAction({
+        description:
+          '右侧工作区编辑器中存在未保存的修改。离开当前对话视图后未保存内容将丢失，确认继续切换吗？',
+        run: () => {
+          setWorkspaceDirty(false);
+          setActiveView(view);
+        },
+      });
+      return;
+    }
+    setActiveView(view);
+  };
+
   return (
     <aside className="flex h-full w-full flex-col bg-[var(--bg-sidebar)] text-[var(--text-primary)] select-none">
       {/* 1. 顶部工具栏：应用标题 + 搜索切换 + 折叠钮 */}
@@ -150,9 +223,14 @@ export function Sidebar({
           type="button"
           onClick={() => {
             if (activeCardId) {
-              selectCard(activeCardId);
+              const target = cards.find((c) => c.id === activeCardId);
+              if (target) {
+                handleSelectCard(target);
+              } else {
+                selectCard(activeCardId);
+              }
             } else {
-              setActiveView('chat');
+              handleSwitchView('chat');
             }
           }}
           className="flex min-w-0 items-center gap-2 rounded-xl px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
@@ -237,7 +315,7 @@ export function Sidebar({
             <button
               key={view}
               type="button"
-              onClick={() => setActiveView(view)}
+              onClick={() => handleSwitchView(view)}
               className={cn(
                 'flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-medium transition-colors',
                 isActive
@@ -304,10 +382,9 @@ export function Sidebar({
             {filteredCards.map((card) => {
               const isSelected =
                 activeView === 'chat' && activeCardId === card.id;
-              const unread = Math.max(
-                card.unread_proactive_count,
-                unreadCounts[card.id] ?? 0,
-              );
+              const serverUnread = getCardUiUnreadCount(card);
+              const unread =
+                card.id in unreadCounts ? unreadCounts[card.id] : serverUnread;
               const isStreaming = Boolean(streamsByCard[card.id]?.isStreaming);
 
               return (
@@ -315,11 +392,11 @@ export function Sidebar({
                   <div
                     role="button"
                     tabIndex={0}
-                    onClick={() => selectCard(card.id)}
+                    onClick={() => handleSelectCard(card)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        selectCard(card.id);
+                        handleSelectCard(card);
                       }
                     }}
                     className={cn(
@@ -379,16 +456,14 @@ export function Sidebar({
                   {/* 单卡设置按钮：独立点击，不强制切换当前对话 */}
                   <button
                     type="button"
+                    data-visible={isSelected ? 'true' : 'false'}
                     onClick={(e) => {
                       e.stopPropagation();
                       openCardSettings(card.id);
                     }}
                     aria-label={`${card.name} 单卡设置`}
                     title="单卡设置"
-                    className={cn(
-                      'message-action-bar absolute right-1.5 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]',
-                      isSelected && 'opacity-80',
-                    )}
+                    className="message-action-bar absolute right-1.5 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
                   >
                     <Settings className="h-3.5 w-3.5" />
                   </button>
@@ -481,6 +556,26 @@ export function Sidebar({
           </button>
         </div>
       </div>
+
+      {/* 工作区存在未保存修改时的切换二次确认弹窗 */}
+      <ConfirmDialog
+        open={Boolean(pendingNavAction)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingNavAction(null);
+          }
+        }}
+        variant="danger"
+        title="工作区存在未保存的修改"
+        description={pendingNavAction?.description}
+        confirmText="放弃修改并切换"
+        cancelText="留在当前"
+        onConfirm={() => {
+          const action = pendingNavAction;
+          setPendingNavAction(null);
+          action?.run();
+        }}
+      />
     </aside>
   );
 }

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
-import ReactMarkdown from 'react-markdown';
-import rehypeKatex from 'rehype-katex';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -15,10 +16,12 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  Info,
   Loader2,
   Lock,
   RefreshCw,
   Save,
+  Settings2,
   Shield,
   X,
 } from 'lucide-react';
@@ -29,6 +32,7 @@ import {
   writeCardFile,
 } from '@/api/endpoints';
 import type { CardFileEntry, CardRecord } from '@/api/types';
+import { MarkdownBlock } from '@/components/chat/MarkdownBlock';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
 import { cn, formatFileSize } from '@/lib/utils';
@@ -40,12 +44,20 @@ export interface WorkspaceDrawerProps {
 
 const MAIN_WS_NAME = 'MainAgentWorkSpace';
 const BACK_WS_NAME = 'BackAgentWorkSpace';
+const CARD_YAML_NAME = 'card.yaml';
+
+/**
+ * 规范化相对路径（统一正斜杠并去除前导斜杠）。
+ */
+function normalizeRelPath(relPath: string): string {
+  return relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+}
 
 /**
  * 判断路径是否严格位于安全台前工作区（MainAgentWorkSpace）内。
  */
 function isSafeMainPath(relPath: string): boolean {
-  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const normalized = normalizeRelPath(relPath);
   return (
     normalized === MAIN_WS_NAME || normalized.startsWith(`${MAIN_WS_NAME}/`)
   );
@@ -55,10 +67,17 @@ function isSafeMainPath(relPath: string): boolean {
  * 判断路径是否属于幕后导演工作区（BackAgentWorkSpace）。
  */
 function isBackWorkspacePath(relPath: string): boolean {
-  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const normalized = normalizeRelPath(relPath);
   return (
     normalized === BACK_WS_NAME || normalized.startsWith(`${BACK_WS_NAME}/`)
   );
+}
+
+/**
+ * 判断文件是否为角色卡基础元数据文件 card.yaml。
+ */
+function isCardYamlPath(filePath: string): boolean {
+  return normalizeRelPath(filePath).toLowerCase() === CARD_YAML_NAME;
 }
 
 /**
@@ -66,7 +85,11 @@ function isBackWorkspacePath(relPath: string): boolean {
  */
 function isMarkdownFile(filePath: string): boolean {
   const lower = filePath.toLowerCase();
-  return lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.mdx');
+  return (
+    lower.endsWith('.md') ||
+    lower.endsWith('.markdown') ||
+    lower.endsWith('.mdx')
+  );
 }
 
 /**
@@ -83,11 +106,14 @@ function getFileFormatBadge(filePath: string): string {
 /**
  * 排序目录项：目录在前、文件在后；根目录固定 Main -> Back -> card.yaml 顺序。
  */
-function sortEntries(entries: CardFileEntry[], isRoot: boolean): CardFileEntry[] {
+function sortEntries(
+  entries: CardFileEntry[],
+  isRoot: boolean,
+): CardFileEntry[] {
   const rootOrder: Record<string, number> = {
     [MAIN_WS_NAME]: 0,
     [BACK_WS_NAME]: 1,
-    'card.yaml': 2,
+    [CARD_YAML_NAME]: 2,
   };
 
   return [...entries].sort((a, b) => {
@@ -121,280 +147,415 @@ function getFileIcon(entry: CardFileEntry) {
 
 /**
  * 右侧工作区文件抽屉：
- * - 支持目录树按需懒展开加载与一键刷新；
+ * - 全面接入 TanStack Query（对齐 queryKeys.cardFiles 与 queryKeys.cardFileContent），
+ *   自动响应 WS、Sync、Rewind 与 Dream 的实时缓存失效与刷新；
  * - 严格执行防剧透隔离：非导演调试视角下根目录仅展示 MainAgentWorkSpace/，
- *   关闭导演视角时立即清除任何非安全路径文件内容，零剧透残留；
- * - 支持 Markdown 渲染预览与纯文本编辑双模式切换、脏标记、Ctrl/Cmd+S 快捷保存与 Git Commit 提示。
+ *   关闭导演视角时立即清除任何非安全路径的选中态、编辑器草稿与目录/内容 Query 缓存；
+ * - 实时同步编辑脏状态到 useUIStore.workspaceDirty，与 TopBar/Sidebar 联动防护未保存退出；
+ * - Markdown 预览模式复用 MarkdownBlock 获得 Shiki 双主题代码高亮与一键复制能力；
+ * - 查看或编辑 card.yaml 时展示静态元数据提示并支持一键跳转单卡设置抽屉。
  */
 export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
   const queryClient = useQueryClient();
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
   const setWorkspaceDrawerOpen = useUIStore((s) => s.setWorkspaceDrawerOpen);
+  const openCardSettings = useUIStore((s) => s.openCardSettings);
 
-  // 目录缓存（key 为 '.' 或相对目录路径）
-  const [dirCache, setDirCache] = useState<Record<string, CardFileEntry[]>>({});
-  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(
-    () => new Set([MAIN_WS_NAME]),
+  // 已展开的目录集合（默认展开 MainAgentWorkSpace）
+  const [expandedDirs, setExpandedDirs] = useState<string[]>([MAIN_WS_NAME]);
+  // 当前打开的文件条目
+  const [selectedEntry, setSelectedEntry] = useState<CardFileEntry | null>(
+    null,
   );
-  const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
-  const [treeError, setTreeError] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-
-  // 当前打开的文件与编辑器状态
-  const [selectedEntry, setSelectedEntry] = useState<CardFileEntry | null>(null);
-  const [loadingFile, setLoadingFile] = useState(false);
-  const [fileError, setFileError] = useState<string | null>(null);
-  const [originalContent, setOriginalContent] = useState('');
-  const [editorContent, setEditorContent] = useState('');
+  // 文件阅读/编辑模式
   const [viewMode, setViewMode] = useState<'preview' | 'edit'>('preview');
-  const [saving, setSaving] = useState(false);
-
-  // 未保存离开确认弹窗
+  // 当前打开文件的本地草稿内容（仅在编辑态变更，未编辑时与服务端内容对齐）
+  const [draftContent, setDraftContent] = useState<string>('');
+  // 记录草稿对应的服务端基准内容，用于准确判定 isDirty 与防止后台 refetch 覆盖未保存修改
+  const [baselineContent, setBaselineContent] = useState<string>('');
+  // 记录当前草稿绑定的文件标识（cardId + path），确保切换文件/卡片时零串台
+  const [syncedFileKey, setSyncedFileKey] = useState<string | null>(null);
+  // 未保存离开确认弹窗回调
   const [pendingLeaveAction, setPendingLeaveAction] = useState<
     (() => void) | null
   >(null);
+  // 手动全量刷新态
+  const [refreshing, setRefreshing] = useState(false);
 
-  const isDirty = Boolean(
-    selectedEntry &&
-      !selectedEntry.read_only &&
-      editorContent !== originalContent,
-  );
+  // 打开文件请求序号，防止快速连点或防剧透关闭时产生异步竞态
+  const openSeqRef = useRef(0);
 
-  // 拉取单个目录内容
-  const fetchDirectory = useCallback(
-    async (dirPath: string) => {
-      setLoadingDirs((prev) => {
-        const next = new Set(prev);
-        next.add(dirPath);
-        return next;
-      });
-      try {
-        const entries = await listCardFiles(card.id, dirPath);
-        setDirCache((prev) => ({
-          ...prev,
-          [dirPath]: sortEntries(entries, dirPath === '.'),
-        }));
-        setTreeError(null);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '加载目录失败';
-        if (dirPath === '.') {
-          setTreeError(msg);
-        } else {
-          toast.error(`加载目录 ${dirPath} 失败：${msg}`);
-        }
-      } finally {
-        setLoadingDirs((prev) => {
-          const next = new Set(prev);
-          next.delete(dirPath);
-          return next;
-        });
-      }
-    },
-    [card.id],
-  );
+  // 当前文件是否可进入编辑态（后端只读文件保持只读）
+  const isSelectedReadOnly = Boolean(selectedEntry?.read_only);
+  const currentFileKey = selectedEntry
+    ? `${card.id}::${selectedEntry.path}`
+    : null;
 
-  // 切换角色卡时彻底重置树缓存与文件视图，并自动加载根目录 + MainAgentWorkSpace
-  useEffect(() => {
-    setDirCache({});
-    setExpandedDirs(new Set([MAIN_WS_NAME]));
-    setSelectedEntry(null);
-    setOriginalContent('');
-    setEditorContent('');
-    setFileError(null);
-    setTreeError(null);
-    setPendingLeaveAction(null);
-
-    let cancelled = false;
-    const initLoad = async () => {
-      setLoadingDirs(new Set(['.', MAIN_WS_NAME]));
-      try {
-        const rootEntries = await listCardFiles(card.id, '.');
-        if (cancelled) {
-          return;
-        }
-        const sortedRoot = sortEntries(rootEntries, true);
-        const nextCache: Record<string, CardFileEntry[]> = {
-          '.': sortedRoot,
-        };
-        const hasMain = sortedRoot.some(
-          (e) => e.type === 'dir' && e.path === MAIN_WS_NAME,
-        );
-        if (hasMain) {
-          try {
-            const mainEntries = await listCardFiles(card.id, MAIN_WS_NAME);
-            if (!cancelled) {
-              nextCache[MAIN_WS_NAME] = sortEntries(mainEntries, false);
-            }
-          } catch {
-            // 若 MainAgentWorkSpace 暂不存在或不可读，保留根目录展示
-          }
-        }
-        if (!cancelled) {
-          setDirCache(nextCache);
-          setTreeError(null);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setTreeError(
-            err instanceof Error ? err.message : '无法加载角色工作区文件树',
-          );
-        }
-      } finally {
-        if (!cancelled) {
-          setLoadingDirs(new Set());
-        }
-      }
-    };
-
-    void initLoad();
-    return () => {
-      cancelled = true;
-    };
-  }, [card.id]);
-
-  // 严格防剧透隔离守卫：关闭导演调试视角时，立即清除任何非 MainAgentWorkSpace 的选中文件与展开目录
-  useEffect(() => {
-    if (directorDebugMode) {
-      return;
-    }
-
-    setSelectedEntry((prev) => {
-      if (prev && !isSafeMainPath(prev.path)) {
-        setOriginalContent('');
-        setEditorContent('');
-        setFileError(null);
-        setPendingLeaveAction(null);
-        return null;
-      }
-      return prev;
-    });
-
-    setExpandedDirs((prev) => {
-      let changed = false;
-      const next = new Set<string>();
-      for (const dir of prev) {
-        if (isSafeMainPath(dir)) {
-          next.add(dir);
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, [directorDebugMode]);
+  // 1. 根目录列表 Query（对齐 ['cards', cardId, 'files', '.']）
+  const rootFilesQuery = useQuery({
+    queryKey: queryKeys.cardFiles(card.id, '.'),
+    queryFn: async () => sortEntries(await listCardFiles(card.id, '.'), true),
+    staleTime: 10_000,
+  });
 
   // 根据导演调试视角过滤根目录条目
   const visibleRootEntries = useMemo(() => {
-    const raw = dirCache['.'] ?? [];
+    const raw = rootFilesQuery.data ?? [];
     if (directorDebugMode) {
       return raw.filter(
         (entry) =>
           entry.path === MAIN_WS_NAME ||
           entry.path === BACK_WS_NAME ||
-          entry.name === 'card.yaml',
+          entry.name === CARD_YAML_NAME,
       );
     }
     return raw.filter((entry) => entry.path === MAIN_WS_NAME);
-  }, [dirCache, directorDebugMode]);
+  }, [rootFilesQuery.data, directorDebugMode]);
 
-  // 点击目录节点切换展开/折叠并懒加载子目录
+  // 过滤后当前允许查询的展开目录列表（严格过滤非安全路径）
+  const activeExpandedDirs = useMemo(() => {
+    const rootHasMain = (rootFilesQuery.data ?? []).some(
+      (entry) => entry.type === 'dir' && entry.path === MAIN_WS_NAME,
+    );
+    return expandedDirs.filter((dir) => {
+      if (!directorDebugMode && !isSafeMainPath(dir)) {
+        return false;
+      }
+      // 根目录已返回且不存在 MainAgentWorkSpace 时跳过无意义请求
+      if (dir === MAIN_WS_NAME && rootFilesQuery.isSuccess && !rootHasMain) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    directorDebugMode,
+    expandedDirs,
+    rootFilesQuery.data,
+    rootFilesQuery.isSuccess,
+  ]);
+
+  // 2. 已展开子目录并发 Query（对齐 ['cards', cardId, 'files', dirPath]）
+  const expandedDirQueries = useQueries({
+    queries: activeExpandedDirs.map((dirPath) => ({
+      queryKey: queryKeys.cardFiles(card.id, dirPath),
+      queryFn: async () =>
+        sortEntries(await listCardFiles(card.id, dirPath), false),
+      staleTime: 10_000,
+    })),
+  });
+
+  // 聚合目录缓存、加载态与错误态，便于递归目录树渲染
+  const dirStateMap = useMemo(() => {
+    const map: Record<
+      string,
+      {
+        entries: CardFileEntry[];
+        isLoading: boolean;
+        error: string | null;
+      }
+    > = {};
+    activeExpandedDirs.forEach((dirPath, idx) => {
+      const q = expandedDirQueries[idx];
+      map[dirPath] = {
+        entries: q?.data ?? [],
+        isLoading: Boolean(q?.isLoading),
+        error:
+          q?.error instanceof Error
+            ? q.error.message
+            : q?.error
+              ? '加载目录失败'
+              : null,
+      };
+    });
+    return map;
+  }, [activeExpandedDirs, expandedDirQueries]);
+
+  // 判定当前选中文件是否在当前视角允许访问
+  const isSelectedAllowed = Boolean(
+    selectedEntry &&
+      (directorDebugMode || isSafeMainPath(selectedEntry.path)),
+  );
+
+  // 3. 当前选中文件内容 Query（对齐 ['cards', cardId, 'fileContent', filePath]）
+  const fileContentQuery = useQuery({
+    queryKey: queryKeys.cardFileContent(
+      card.id,
+      selectedEntry?.path ?? '__none__',
+    ),
+    queryFn: () => {
+      if (!selectedEntry) {
+        throw new Error('未选择文件');
+      }
+      return readCardFile(card.id, selectedEntry.path);
+    },
+    enabled: Boolean(selectedEntry && isSelectedAllowed),
+    staleTime: 5_000,
+  });
+
+  // 脏标记：仅当文件已同步完成且非只读，且草稿与基准不一致时为 true
+  const isDirty = Boolean(
+    selectedEntry &&
+      !isSelectedReadOnly &&
+      syncedFileKey === currentFileKey &&
+      draftContent !== baselineContent,
+  );
+
+  // 用 ref 追踪最新 isDirty，避免后台 refetch 同步 effect 依赖冲突
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
+
+  // 实时同步编辑器脏状态到全局 UI Store，组件卸载时重置为 false
+  useEffect(() => {
+    useUIStore.getState().setWorkspaceDirty(isDirty);
+  }, [isDirty]);
+
+  useEffect(() => {
+    return () => {
+      useUIStore.getState().setWorkspaceDirty(false);
+    };
+  }, []);
+
+  // 切换角色卡时彻底重置局部视图态与编辑草稿
+  useEffect(() => {
+    openSeqRef.current += 1;
+    setExpandedDirs([MAIN_WS_NAME]);
+    setSelectedEntry(null);
+    setViewMode('preview');
+    setDraftContent('');
+    setBaselineContent('');
+    setSyncedFileKey(null);
+    setPendingLeaveAction(null);
+    useUIStore.getState().setWorkspaceDirty(false);
+  }, [card.id]);
+
+  // 将文件内容 Query 结果安全同步到编辑器草稿：
+  // - 切换至新文件时直接同步；
+  // - 同一文件在后台发生 invalidation/refetch 时，仅当用户未编辑（!isDirty）才静默更新内容，防止覆盖草稿。
+  useEffect(() => {
+    if (!selectedEntry || !isSelectedAllowed || !currentFileKey) {
+      return;
+    }
+    if (!fileContentQuery.isSuccess || !fileContentQuery.data) {
+      return;
+    }
+    // 校验返回路径与当前选中文件严格一致，杜绝跨路径串台
+    if (
+      normalizeRelPath(fileContentQuery.data.path) !==
+      normalizeRelPath(selectedEntry.path)
+    ) {
+      return;
+    }
+
+    const latestContent = fileContentQuery.data.content;
+    if (syncedFileKey !== currentFileKey) {
+      setBaselineContent(latestContent);
+      setDraftContent(latestContent);
+      setSyncedFileKey(currentFileKey);
+      return;
+    }
+
+    if (!isDirtyRef.current && latestContent !== baselineContent) {
+      setBaselineContent(latestContent);
+      setDraftContent(latestContent);
+    }
+  }, [
+    baselineContent,
+    currentFileKey,
+    fileContentQuery.data,
+    fileContentQuery.isSuccess,
+    isSelectedAllowed,
+    selectedEntry,
+    syncedFileKey,
+  ]);
+
+  // 严格防剧透隔离守卫：关闭导演调试视角时，拆离全部 state 更新并清除 BackAgentWorkSpace 与 card.yaml 的 Query 缓存
+  useEffect(() => {
+    if (directorDebugMode) {
+      return;
+    }
+
+    const shouldClearSelected =
+      selectedEntry !== null && !isSafeMainPath(selectedEntry.path);
+
+    if (shouldClearSelected) {
+      openSeqRef.current += 1;
+      setSelectedEntry(null);
+      setViewMode('preview');
+      setDraftContent('');
+      setBaselineContent('');
+      setSyncedFileKey(null);
+      setPendingLeaveAction(null);
+      useUIStore.getState().setWorkspaceDirty(false);
+    }
+
+    setExpandedDirs((prev) => {
+      const next = prev.filter((dir) => isSafeMainPath(dir));
+      return next.length === prev.length ? prev : next;
+    });
+
+    // 从 TanStack Query 缓存中彻底清除非安全路径（BackAgentWorkSpace 与 card.yaml）的目录和内容缓存，防止剧透残留
+    queryClient.removeQueries({
+      predicate: (query) => {
+        const key = query.queryKey;
+        if (!Array.isArray(key) || key[0] !== 'cards') {
+          return false;
+        }
+        const category = key[2];
+        const targetPath = key[3];
+        if (typeof targetPath !== 'string') {
+          return false;
+        }
+        if (category === 'files') {
+          return targetPath !== '.' && !isSafeMainPath(targetPath);
+        }
+        if (category === 'fileContent') {
+          return !isSafeMainPath(targetPath);
+        }
+        return false;
+      },
+    });
+  }, [directorDebugMode, queryClient, selectedEntry]);
+
+  // 保存文件 Mutation
+  const saveFileMutation = useMutation({
+    mutationFn: async (params: {
+      cardId: string;
+      filePath: string;
+      content: string;
+    }) => writeCardFile(params.cardId, params.filePath, params.content),
+    onSuccess: (res, variables) => {
+      // 仅当用户仍停留在同一文件时更新基准内容，避免并发切换误清脏标记
+      if (
+        selectedEntry &&
+        card.id === variables.cardId &&
+        selectedEntry.path === variables.filePath
+      ) {
+        setBaselineContent(variables.content);
+      }
+
+      // 同步回写内容缓存并触发关联查询失效
+      queryClient.setQueryData(
+        queryKeys.cardFileContent(variables.cardId, variables.filePath),
+        {
+          card_id: variables.cardId,
+          path: variables.filePath,
+          content: variables.content,
+        },
+      );
+      void queryClient.invalidateQueries({
+        queryKey: ['cards', variables.cardId, 'files'],
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+
+      const shortCommit = res.commit ? res.commit.slice(0, 7) : 'HEAD';
+      toast.success(`已保存并自动写入 Git 版本（${shortCommit}）`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '保存文件失败');
+    },
+  });
+
+  // 清空当前选中文件并返回目录树
+  const clearSelectedFile = useCallback(() => {
+    openSeqRef.current += 1;
+    setSelectedEntry(null);
+    setViewMode('preview');
+    setDraftContent('');
+    setBaselineContent('');
+    setSyncedFileKey(null);
+    useUIStore.getState().setWorkspaceDirty(false);
+  }, []);
+
+  // 打开文件（使用递增请求序号隔离并发竞态，数据完全由 TanStack Query 管理）
+  const openFileNow = useCallback(
+    (entry: CardFileEntry) => {
+      if (!directorDebugMode && !isSafeMainPath(entry.path)) {
+        return;
+      }
+      const seq = ++openSeqRef.current;
+      const targetKey = `${card.id}::${entry.path}`;
+
+      setSelectedEntry(entry);
+      setViewMode('preview');
+
+      // 若 Query 缓存中已有该文件内容则立即首帧回填，同时后台按 staleTime 自动校验新鲜度
+      const cached = queryClient.getQueryData<{
+        card_id: string;
+        path: string;
+        content: string;
+      }>(queryKeys.cardFileContent(card.id, entry.path));
+
+      if (seq !== openSeqRef.current) {
+        return;
+      }
+
+      if (cached && normalizeRelPath(cached.path) === normalizeRelPath(entry.path)) {
+        setBaselineContent(cached.content);
+        setDraftContent(cached.content);
+        setSyncedFileKey(targetKey);
+      } else {
+        setBaselineContent('');
+        setDraftContent('');
+        setSyncedFileKey(null);
+      }
+      useUIStore.getState().setWorkspaceDirty(false);
+    },
+    [card.id, directorDebugMode, queryClient],
+  );
+
+  // 点击目录节点切换展开/折叠
   const handleToggleDir = (entry: CardFileEntry) => {
     if (!directorDebugMode && !isSafeMainPath(entry.path)) {
       return;
     }
-    const isExpanded = expandedDirs.has(entry.path);
-    if (isExpanded) {
-      setExpandedDirs((prev) => {
-        const next = new Set(prev);
-        next.delete(entry.path);
-        return next;
-      });
-      return;
-    }
-
-    setExpandedDirs((prev) => {
-      const next = new Set(prev);
-      next.add(entry.path);
-      return next;
-    });
-
-    if (!(entry.path in dirCache)) {
-      void fetchDirectory(entry.path);
-    }
+    setExpandedDirs((prev) =>
+      prev.includes(entry.path)
+        ? prev.filter((item) => item !== entry.path)
+        : [...prev, entry.path],
+    );
   };
 
-  // 打开文件加载内容
-  const openFileNow = useCallback(
-    async (entry: CardFileEntry) => {
-      if (!directorDebugMode && !isSafeMainPath(entry.path)) {
-        return;
-      }
-      setSelectedEntry(entry);
-      setLoadingFile(true);
-      setFileError(null);
-      setViewMode('preview');
-
-      try {
-        const res = await readCardFile(card.id, entry.path);
-        setOriginalContent(res.content);
-        setEditorContent(res.content);
-      } catch (err) {
-        setOriginalContent('');
-        setEditorContent('');
-        setFileError(err instanceof Error ? err.message : '读取文件内容失败');
-      } finally {
-        setLoadingFile(false);
-      }
-    },
-    [card.id, directorDebugMode],
-  );
-
+  // 点击文件条目（存在未保存修改时弹二次确认）
   const handleSelectFile = (entry: CardFileEntry) => {
     if (selectedEntry?.path === entry.path) {
       return;
     }
     if (isDirty) {
       setPendingLeaveAction(() => () => {
-        void openFileNow(entry);
+        openFileNow(entry);
       });
       return;
     }
-    void openFileNow(entry);
+    openFileNow(entry);
   };
 
+  // 返回目录树
   const handleBackToTree = () => {
     if (isDirty) {
       setPendingLeaveAction(() => () => {
-        setSelectedEntry(null);
-        setOriginalContent('');
-        setEditorContent('');
-        setFileError(null);
+        clearSelectedFile();
       });
       return;
     }
-    setSelectedEntry(null);
-    setOriginalContent('');
-    setEditorContent('');
-    setFileError(null);
+    clearSelectedFile();
   };
 
-  // 刷新目录树与当前文件
+  // 手动刷新当前卡片的所有目录树与文件内容缓存
   const handleRefreshAll = async () => {
     setRefreshing(true);
     try {
-      const targets = new Set<string>(['.']);
-      for (const dir of expandedDirs) {
-        if (directorDebugMode || isSafeMainPath(dir)) {
-          targets.add(dir);
-        }
-      }
-      await Promise.all(Array.from(targets).map((dir) => fetchDirectory(dir)));
-
-      if (selectedEntry && !isDirty) {
-        const res = await readCardFile(card.id, selectedEntry.path);
-        setOriginalContent(res.content);
-        setEditorContent(res.content);
-        setFileError(null);
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ['cards', card.id, 'files'],
+        }),
+        selectedEntry && !isDirty
+          ? queryClient.invalidateQueries({
+              queryKey: queryKeys.cardFileContent(card.id, selectedEntry.path),
+            })
+          : Promise.resolve(),
+      ]);
+      if (selectedEntry && isDirty) {
+        toast.info('目录树已刷新；当前文件含未保存草稿，已保留本地编辑内容');
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '刷新工作区失败');
@@ -404,40 +565,45 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
   };
 
   // 保存文件内容
-  const handleSaveFile = useCallback(async () => {
-    if (!selectedEntry || selectedEntry.read_only || saving || !isDirty) {
+  const handleSaveFile = useCallback(() => {
+    if (
+      !selectedEntry ||
+      isSelectedReadOnly ||
+      saveFileMutation.isPending ||
+      !isDirty
+    ) {
       return;
     }
-    setSaving(true);
-    try {
-      const res = await writeCardFile(card.id, selectedEntry.path, editorContent);
-      setOriginalContent(editorContent);
-      const shortCommit = res.commit ? res.commit.slice(0, 7) : 'HEAD';
-      toast.success(`已保存并自动写入 Git 版本（${shortCommit}）`);
-      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存文件失败');
-    } finally {
-      setSaving(false);
-    }
-  }, [card.id, editorContent, isDirty, queryClient, saving, selectedEntry]);
+    saveFileMutation.mutate({
+      cardId: card.id,
+      filePath: selectedEntry.path,
+      content: draftContent,
+    });
+  }, [
+    card.id,
+    draftContent,
+    isDirty,
+    isSelectedReadOnly,
+    saveFileMutation,
+    selectedEntry,
+  ]);
 
   // 监听编辑模式下的 Ctrl/Cmd + S 快捷保存
   useEffect(() => {
-    if (!selectedEntry || viewMode !== 'edit' || selectedEntry.read_only) {
+    if (!selectedEntry || viewMode !== 'edit' || isSelectedReadOnly) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        void handleSaveFile();
+        handleSaveFile();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [handleSaveFile, selectedEntry, viewMode]);
+  }, [handleSaveFile, isSelectedReadOnly, selectedEntry, viewMode]);
 
   // 递归渲染目录树节点
   const renderTreeNodes = (entries: CardFileEntry[], depth: number) => {
@@ -448,9 +614,11 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
       }
 
       const isDir = entry.type === 'dir';
-      const isExpanded = expandedDirs.has(entry.path);
-      const isDirLoading = loadingDirs.has(entry.path);
-      const children = dirCache[entry.path] ?? [];
+      const isExpanded = activeExpandedDirs.includes(entry.path);
+      const dirState = dirStateMap[entry.path];
+      const isDirLoading = Boolean(dirState?.isLoading);
+      const dirError = dirState?.error ?? null;
+      const children = dirState?.entries ?? [];
       const isBackRoot = depth === 0 && entry.path === BACK_WS_NAME;
       const isBackChild = isBackWorkspacePath(entry.path);
       const isSelected = selectedEntry?.path === entry.path;
@@ -519,7 +687,14 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
 
             {isExpanded && (
               <div>
-                {isDirLoading && children.length === 0 ? (
+                {dirError ? (
+                  <div
+                    style={{ paddingLeft: `${(depth + 1) * 14 + 26}px` }}
+                    className="py-1.5 pr-2 text-[11px] text-[var(--danger)]"
+                  >
+                    加载失败：{dirError}
+                  </div>
+                ) : isDirLoading && children.length === 0 ? (
                   <div
                     style={{ paddingLeft: `${(depth + 1) * 14 + 26}px` }}
                     className="py-1.5 text-[11px] text-[var(--text-secondary)]"
@@ -584,6 +759,39 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
     });
   };
 
+  const rootErrorMessage =
+    rootFilesQuery.error instanceof Error
+      ? rootFilesQuery.error.message
+      : rootFilesQuery.error
+        ? '无法加载角色工作区文件树'
+        : null;
+
+  const fileErrorMessage =
+    fileContentQuery.error instanceof Error
+      ? fileContentQuery.error.message
+      : fileContentQuery.error
+        ? '读取文件内容失败'
+        : null;
+
+  const isLoadingFileContent =
+    Boolean(selectedEntry && isSelectedAllowed) &&
+    fileContentQuery.isLoading &&
+    syncedFileKey !== currentFileKey;
+
+  const displayedContent =
+    syncedFileKey === currentFileKey
+      ? draftContent
+      : (fileContentQuery.data?.content ?? '');
+
+  const isViewingCardYaml = Boolean(
+    selectedEntry && isCardYamlPath(selectedEntry.path),
+  );
+
+  const isRefreshingVisual =
+    refreshing ||
+    rootFilesQuery.isFetching ||
+    fileContentQuery.isFetching;
+
   return (
     <div className="flex h-full flex-col bg-[var(--bg-surface)] text-[var(--text-primary)]">
       {/* 抽屉顶栏 */}
@@ -612,13 +820,13 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
           <button
             type="button"
             onClick={() => void handleRefreshAll()}
-            disabled={refreshing}
+            disabled={isRefreshingVisual}
             aria-label="刷新目录树"
             title="刷新目录树"
             className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
             <RefreshCw
-              className={cn('h-4 w-4', refreshing && 'animate-spin')}
+              className={cn('h-4 w-4', isRefreshingVisual && 'animate-spin')}
             />
           </button>
           <button
@@ -626,7 +834,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
             onClick={() => {
               if (isDirty) {
                 setPendingLeaveAction(() => () => {
-                  setSelectedEntry(null);
+                  clearSelectedFile();
                   setWorkspaceDrawerOpen(false);
                 });
               } else {
@@ -670,13 +878,13 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
 
       {/* 主内容区：目录树视图 <-> 文件阅读/编辑视图 */}
       {!selectedEntry ? (
-        <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
-          {treeError ? (
+        <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))]">
+          {rootErrorMessage ? (
             <div className="m-2 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/50 p-3 text-xs text-[var(--danger)]">
               <div className="font-medium">目录加载失败</div>
-              <p className="mt-1 opacity-90">{treeError}</p>
+              <p className="mt-1 opacity-90">{rootErrorMessage}</p>
             </div>
-          ) : loadingDirs.has('.') && visibleRootEntries.length === 0 ? (
+          ) : rootFilesQuery.isLoading && visibleRootEntries.length === 0 ? (
             <div className="space-y-2 p-2">
               {[1, 2, 3, 4].map((i) => (
                 <div
@@ -707,7 +915,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
               >
                 {selectedEntry.path}
               </div>
-              {selectedEntry.read_only && (
+              {isSelectedReadOnly && (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
                   <Lock className="h-2.5 w-2.5" />
                   只读
@@ -739,9 +947,9 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                 </button>
                 <button
                   type="button"
-                  disabled={selectedEntry.read_only}
+                  disabled={isSelectedReadOnly}
                   title={
-                    selectedEntry.read_only
+                    isSelectedReadOnly
                       ? '只读文件（如共享技能）不允许在线编辑'
                       : '切换至纯文本编辑模式'
                   }
@@ -759,15 +967,15 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
               </div>
 
               {/* 保存按钮 */}
-              {!selectedEntry.read_only && (
+              {!isSelectedReadOnly && (
                 <button
                   type="button"
-                  disabled={!isDirty || saving}
-                  onClick={() => void handleSaveFile()}
+                  disabled={!isDirty || saveFileMutation.isPending}
+                  onClick={handleSaveFile}
                   title="保存更改并提交 Git 版本（Ctrl/Cmd + S）"
                   className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-45 dark:text-[#131314]"
                 >
-                  {saving ? (
+                  {saveFileMutation.isPending ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
                   ) : (
                     <Save className="h-3 w-3" />
@@ -776,59 +984,69 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                 </button>
               )}
             </div>
+
+            {/* card.yaml 静态元数据专项提示 */}
+            {isViewingCardYaml && (
+              <div className="flex items-start gap-2 rounded-lg border border-[color-mix(in_srgb,var(--warning)_35%,var(--border-subtle))] bg-[var(--warning-bg)]/60 px-2.5 py-2 text-[11px] leading-relaxed text-[var(--warning)]">
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <div>
+                    <span className="font-medium">基础静态元数据：</span>
+                    card.yaml 仅存放角色名称、描述等初始元数据；运行参数、模型槽位、做梦与触发策略请前往「单卡设置抽屉」修改，以免与数据库配置不同步。
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openCardSettings(card.id)}
+                    className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-current/30 bg-[var(--bg-surface)]/80 px-2 py-0.5 text-[11px] font-medium transition-colors hover:bg-[var(--bg-surface)]"
+                  >
+                    <Settings2 className="h-3 w-3" />
+                    打开单卡设置抽屉
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* 文件内容区域 */}
           <div className="min-h-0 flex-1 overflow-y-auto">
-            {loadingFile ? (
+            {isLoadingFileContent ? (
               <div className="flex h-40 items-center justify-center gap-2 text-xs text-[var(--text-secondary)]">
                 <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
                 正在读取文件…
               </div>
-            ) : fileError ? (
+            ) : fileErrorMessage ? (
               <div className="m-4 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/50 p-3 text-xs text-[var(--danger)]">
                 <div className="font-medium">文件读取失败</div>
-                <p className="mt-1 opacity-90">{fileError}</p>
+                <p className="mt-1 opacity-90">{fileErrorMessage}</p>
               </div>
-            ) : viewMode === 'edit' && !selectedEntry.read_only ? (
+            ) : viewMode === 'edit' && !isSelectedReadOnly ? (
               <div className="flex h-full flex-col">
                 <textarea
-                  value={editorContent}
-                  onChange={(e) => setEditorContent(e.target.value)}
+                  value={displayedContent}
+                  onChange={(e) => {
+                    if (syncedFileKey !== currentFileKey && currentFileKey) {
+                      setSyncedFileKey(currentFileKey);
+                    }
+                    setDraftContent(e.target.value);
+                  }}
                   spellCheck={false}
                   aria-label={`编辑 ${selectedEntry.name}`}
                   className="min-h-0 flex-1 resize-none border-0 bg-[var(--bg-canvas)] p-3.5 font-mono text-xs leading-relaxed text-[var(--text-primary)] focus:outline-none"
                 />
-                <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
+                <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 pt-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] text-[11px] text-[var(--text-secondary)]">
                   <span>支持快捷键 Ctrl/Cmd + S 快速保存</span>
-                  <span className="font-mono">{editorContent.length} 字符</span>
+                  <span className="font-mono">
+                    {displayedContent.length} 字符
+                  </span>
                 </div>
               </div>
             ) : isMarkdownFile(selectedEntry.path) ? (
-              <div className="traveler-prose px-4 py-4 text-sm">
-                {editorContent.trim() ? (
-                  <ReactMarkdown
-                    remarkPlugins={[remarkGfm, remarkMath]}
-                    rehypePlugins={[rehypeKatex]}
-                    components={{
-                      table: ({ children }) => (
-                        <div className="table-scroll-wrapper">
-                          <table>{children}</table>
-                        </div>
-                      ),
-                      a: ({ href, children }) => (
-                        <a
-                          href={href}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          {children}
-                        </a>
-                      ),
-                    }}
-                  >
-                    {editorContent}
-                  </ReactMarkdown>
+              <div className="px-4 py-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+                {displayedContent.trim() ? (
+                  <MarkdownBlock
+                    content={displayedContent}
+                    className="text-sm"
+                  />
                 ) : (
                   <div className="py-8 text-center text-xs text-[var(--text-secondary)]">
                     文件内容为空
@@ -836,7 +1054,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                 )}
               </div>
             ) : (
-              <div className="p-3.5">
+              <div className="p-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom))]">
                 <div className="mb-2 flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
                   <span className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono">
                     {getFileFormatBadge(selectedEntry.path)}
@@ -844,7 +1062,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                   <span>{formatFileSize(selectedEntry.size)}</span>
                 </div>
                 <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-3 font-mono text-xs leading-relaxed text-[var(--text-primary)]">
-                  {editorContent || '（文件内容为空）'}
+                  {displayedContent || '（文件内容为空）'}
                 </pre>
               </div>
             )}

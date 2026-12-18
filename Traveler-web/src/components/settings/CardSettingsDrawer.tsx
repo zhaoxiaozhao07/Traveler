@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
@@ -35,6 +35,7 @@ import type {
   DreamRunResponse,
 } from '@/api/types';
 import { AuthImage } from '@/components/common/AuthImage';
+import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
 import { ModelSlotSelector } from '@/components/settings/ModelSlotSelector';
 import {
@@ -70,6 +71,17 @@ const SECTION_TABS: ReadonlyArray<{
 
 const DAILY_CRON_RE = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/;
 
+/**
+ * 标准 5 段 Cron 各字段范围定义（分 时 日 月 周，周允许 0 与 7 表示周日）。
+ */
+const CRON_FIELD_SPECS = [
+  { name: '分钟', min: 0, max: 59 },
+  { name: '小时', min: 0, max: 23 },
+  { name: '日期', min: 1, max: 31 },
+  { name: '月份', min: 1, max: 12 },
+  { name: '星期', min: 0, max: 7 },
+] as const;
+
 function isStandardDailyCron(expr: string): boolean {
   const m = DAILY_CRON_RE.exec(expr.trim());
   if (!m) {
@@ -80,9 +92,120 @@ function isStandardDailyCron(expr: string): boolean {
   return min >= 0 && min <= 59 && hour >= 0 && hour <= 23;
 }
 
-function isBasicFivePartCron(expr: string): boolean {
-  const parts = expr.trim().split(/\s+/);
-  return parts.length === 5 && parts.every((part) => part.length > 0);
+/**
+ * 严格校验标准 5 段 Cron 表达式（分 时 日 月 周）：
+ * - 每段支持逗号列表（禁止空项）；
+ * - 每项支持 `*`、单值 `a`、范围 `a-b`，及可选正整数步长 `/n`；
+ * - 校验各字段取值范围与起止顺序，返回错误提示字符串，合法返回 null。
+ */
+function validateFivePartCron(expr: string): string | null {
+  const trimmed = expr.trim();
+  if (!trimmed) {
+    return '请输入 5 段标准 Cron 表达式';
+  }
+  const parts = trimmed.split(/\s+/);
+  if (parts.length !== 5) {
+    return 'Cron 表达式必须由空格分隔为恰好 5 段（分 时 日 月 周）';
+  }
+
+  for (let i = 0; i < 5; i += 1) {
+    const field = parts[i];
+    const spec = CRON_FIELD_SPECS[i];
+    const listItems = field.split(',');
+    for (const item of listItems) {
+      if (!item) {
+        return `${spec.name}字段存在空的逗号分隔项`;
+      }
+      const stepParts = item.split('/');
+      if (stepParts.length > 2) {
+        return `${spec.name}字段「${item}」包含多余的步长斜杠`;
+      }
+      const base = stepParts[0];
+      const stepRaw = stepParts[1];
+      if (!base) {
+        return `${spec.name}字段「${item}」缺少基准表达式`;
+      }
+      if (stepRaw !== undefined) {
+        if (!/^\d+$/.test(stepRaw)) {
+          return `${spec.name}字段步长「${stepRaw}」必须为正整数`;
+        }
+        const step = Number.parseInt(stepRaw, 10);
+        if (step < 1 || step > spec.max - spec.min + 1) {
+          return `${spec.name}字段步长必须在 1 ~ ${spec.max - spec.min + 1} 之间`;
+        }
+      }
+
+      if (base === '*') {
+        continue;
+      }
+
+      const rangeMatch = /^(\d+)-(\d+)$/.exec(base);
+      if (rangeMatch) {
+        const start = Number.parseInt(rangeMatch[1], 10);
+        const end = Number.parseInt(rangeMatch[2], 10);
+        if (start < spec.min || start > spec.max || end < spec.min || end > spec.max) {
+          return `${spec.name}字段范围「${base}」超出允许范围（${spec.min} ~ ${spec.max}）`;
+        }
+        if (start > end) {
+          return `${spec.name}字段范围「${base}」起始值不能大于结束值`;
+        }
+        continue;
+      }
+
+      if (/^\d+$/.test(base)) {
+        const val = Number.parseInt(base, 10);
+        if (val < spec.min || val > spec.max) {
+          return `${spec.name}字段值「${base}」超出允许范围（${spec.min} ~ ${spec.max}）`;
+        }
+        continue;
+      }
+
+      return `${spec.name}字段「${item}」语法不合法`;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 校验整数字符串文本输入，返回解析后的整数或错误提示（不实时夹断，提交时统一校验）。
+ */
+function parseStrictInt(
+  raw: string,
+  label: string,
+  min: number,
+  max: number,
+): { ok: true; value: number } | { ok: false; message: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, message: `请输入${label}` };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return { ok: false, message: `${label}必须为有效整数` };
+  }
+  const num = Number.parseInt(trimmed, 10);
+  if (Number.isNaN(num) || num < min || num > max) {
+    return { ok: false, message: `${label}必须在 ${min} 到 ${max} 之间` };
+  }
+  return { ok: true, value: num };
+}
+
+/**
+ * 计算单卡压缩比例的全局默认浮点值（0.5 ~ 1.0）。
+ */
+function resolveGlobalCompactRatio(
+  runtimeDefault: number | undefined,
+  card: CardRecord,
+): number {
+  const raw =
+    runtimeDefault ??
+    (card.compact_ratio === null ? card.effective_compact_ratio : undefined) ??
+    0.9;
+  return Number.isFinite(raw) ? Math.min(1, Math.max(0.5, raw)) : 0.9;
+}
+
+function ratioToPercentInt(ratio: number): number {
+  return Math.round(Math.min(1, Math.max(0.5, ratio)) * 100);
 }
 
 function validateRegexPattern(pattern: string): string | null {
@@ -133,16 +256,8 @@ function DrawerSwitch({
 const triggerFormSchema = z
   .object({
     mode: z.enum(['fixed', 'random']),
-    min_turns: z
-      .number({ invalid_type_error: '请输入有效整数' })
-      .int('轮次必须为整数')
-      .min(1, '最小轮次不能小于 1')
-      .max(100, '轮次不能超过 100'),
-    max_turns: z
-      .number({ invalid_type_error: '请输入有效整数' })
-      .int('轮次必须为整数')
-      .min(1, '最大轮次不能小于 1')
-      .max(100, '轮次不能超过 100'),
+    min_turns_text: z.string(),
+    max_turns_text: z.string(),
     keywords: z.array(z.string()),
     regexes: z.array(z.string()).refine(
       (list) => list.every((pat) => validateRegexPattern(pat) === null),
@@ -150,21 +265,59 @@ const triggerFormSchema = z
     ),
     retain_director_notes: z.boolean(),
   })
-  .refine(
-    (data) => data.mode === 'fixed' || data.max_turns >= data.min_turns,
-    {
-      message: '最大轮次必须大于或等于最小轮次',
-      path: ['max_turns'],
-    },
-  );
+  .superRefine((data, ctx) => {
+    const minParsed = parseStrictInt(data.min_turns_text, '最小间隔轮次', 1, 100);
+    if (!minParsed.ok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: minParsed.message,
+        path: ['min_turns_text'],
+      });
+    }
+    if (data.mode === 'random') {
+      const maxParsed = parseStrictInt(data.max_turns_text, '最大间隔轮次', 1, 100);
+      if (!maxParsed.ok) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: maxParsed.message,
+          path: ['max_turns_text'],
+        });
+      } else if (minParsed.ok && maxParsed.value < minParsed.value) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: '最大轮次必须大于或等于最小轮次',
+          path: ['max_turns_text'],
+        });
+      }
+    }
+  });
 
 type TriggerFormValues = z.infer<typeof triggerFormSchema>;
 
-function DirectorTriggerSection({ card }: { card: CardRecord }) {
+function buildTriggerFormDefaults(card: CardRecord): TriggerFormValues {
+  return {
+    mode: card.trigger_config.mode,
+    min_turns_text: String(card.trigger_config.min_turns),
+    max_turns_text: String(card.trigger_config.max_turns),
+    keywords: card.trigger_config.keywords ?? [],
+    regexes: card.trigger_config.regexes ?? [],
+    retain_director_notes: card.retain_director_notes,
+  };
+}
+
+function DirectorTriggerSection({
+  card,
+  onDirtyChange,
+}: {
+  card: CardRecord;
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
   const queryClient = useQueryClient();
   const [keywordInput, setKeywordInput] = useState('');
   const [regexInput, setRegexInput] = useState('');
   const [regexError, setRegexError] = useState<string | null>(null);
+  const lastCardIdRef = useRef<string>(card.id);
+  const isDirtyRef = useRef<boolean>(false);
 
   const {
     register,
@@ -176,28 +329,27 @@ function DirectorTriggerSection({ card }: { card: CardRecord }) {
     formState: { errors, isDirty, isSubmitting },
   } = useForm<TriggerFormValues>({
     resolver: zodResolver(triggerFormSchema),
-    defaultValues: {
-      mode: card.trigger_config.mode,
-      min_turns: card.trigger_config.min_turns,
-      max_turns: card.trigger_config.max_turns,
-      keywords: card.trigger_config.keywords ?? [],
-      regexes: card.trigger_config.regexes ?? [],
-      retain_director_notes: card.retain_director_notes,
-    },
+    defaultValues: buildTriggerFormDefaults(card),
   });
 
+  isDirtyRef.current = isDirty;
+
   useEffect(() => {
-    reset({
-      mode: card.trigger_config.mode,
-      min_turns: card.trigger_config.min_turns,
-      max_turns: card.trigger_config.max_turns,
-      keywords: card.trigger_config.keywords ?? [],
-      regexes: card.trigger_config.regexes ?? [],
-      retain_director_notes: card.retain_director_notes,
-    });
-    setKeywordInput('');
-    setRegexInput('');
-    setRegexError(null);
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  // 仅在切换角色卡或当前无未保存修改时，用服务端最新数据同步表单，防止后台刷新冲掉草稿
+  useEffect(() => {
+    const isCardSwitched = lastCardIdRef.current !== card.id;
+    if (isCardSwitched || !isDirtyRef.current) {
+      lastCardIdRef.current = card.id;
+      reset(buildTriggerFormDefaults(card));
+      if (isCardSwitched) {
+        setKeywordInput('');
+        setRegexInput('');
+        setRegexError(null);
+      }
+    }
   }, [card, reset]);
 
   const mode = watch('mode');
@@ -255,20 +407,28 @@ function DirectorTriggerSection({ card }: { card: CardRecord }) {
 
   const onSubmit = async (values: TriggerFormValues) => {
     try {
-      const normalizedMax =
+      const minTurns = Number.parseInt(values.min_turns_text.trim(), 10);
+      const parsedMax =
         values.mode === 'fixed'
-          ? values.min_turns
-          : Math.max(values.min_turns, values.max_turns);
+          ? minTurns
+          : Number.parseInt(values.max_turns_text.trim(), 10);
+      const normalizedMax =
+        values.mode === 'fixed' ? minTurns : Math.max(minTurns, parsedMax);
 
       await patchCardConfig(card.id, {
         trigger_config: {
           mode: values.mode,
-          min_turns: values.min_turns,
+          min_turns: minTurns,
           max_turns: normalizedMax,
           keywords: values.keywords,
           regexes: values.regexes,
         },
         retain_director_notes: values.retain_director_notes,
+      });
+      reset({
+        ...values,
+        min_turns_text: String(minTurns),
+        max_turns_text: String(normalizedMax),
       });
       await queryClient.invalidateQueries({ queryKey: queryKeys.cards });
       toast.success('导演触发策略已保存');
@@ -336,15 +496,15 @@ function DirectorTriggerSection({ card }: { card: CardRecord }) {
               {mode === 'fixed' ? '固定间隔轮次' : '最小间隔轮次（min_turns）'}
             </label>
             <input
-              type="number"
-              min={1}
-              max={100}
-              {...register('min_turns', { valueAsNumber: true })}
+              type="text"
+              inputMode="numeric"
+              {...register('min_turns_text')}
+              placeholder="1 ~ 100"
               className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
-            {errors.min_turns && (
+            {errors.min_turns_text && (
               <p className="mt-1 text-xs text-[var(--danger)]">
-                {errors.min_turns.message}
+                {errors.min_turns_text.message}
               </p>
             )}
           </div>
@@ -355,15 +515,15 @@ function DirectorTriggerSection({ card }: { card: CardRecord }) {
                 最大间隔轮次（max_turns）
               </label>
               <input
-                type="number"
-                min={1}
-                max={100}
-                {...register('max_turns', { valueAsNumber: true })}
+                type="text"
+                inputMode="numeric"
+                {...register('max_turns_text')}
+                placeholder="1 ~ 100"
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               />
-              {errors.max_turns && (
+              {errors.max_turns_text && (
                 <p className="mt-1 text-xs text-[var(--danger)]">
-                  {errors.max_turns.message}
+                  {errors.max_turns_text.message}
                 </p>
               )}
             </div>
@@ -526,7 +686,7 @@ function DirectorTriggerSection({ card }: { card: CardRecord }) {
         />
       </div>
 
-      <div className="flex items-center justify-end gap-2 pt-1">
+      <div className="flex items-center justify-end gap-2 pt-1 pb-[env(safe-area-inset-bottom)]">
         <button
           type="submit"
           disabled={!isDirty || isSubmitting}
@@ -551,34 +711,70 @@ function DirectorTriggerSection({ card }: { card: CardRecord }) {
 const heartbeatFormSchema = z
   .object({
     enabled: z.boolean(),
-    min_idle_min: z
-      .number({ invalid_type_error: '请输入有效整数' })
-      .int('分钟数必须为整数')
-      .min(1, '最小空闲时间至少为 1 分钟')
-      .max(10080, '不能超过 7 天（10080 分钟）'),
-    max_idle_min: z
-      .number({ invalid_type_error: '请输入有效整数' })
-      .int('分钟数必须为整数')
-      .min(1, '最大空闲时间至少为 1 分钟')
-      .max(20160, '不能超过 14 天（20160 分钟）'),
+    min_idle_min_text: z.string(),
+    max_idle_min_text: z.string(),
     quiet_start: z.string().refine(isValidHHMM, '请输入合法的 HH:MM 时间'),
     quiet_end: z.string().refine(isValidHHMM, '请输入合法的 HH:MM 时间'),
-    max_unread: z
-      .number({ invalid_type_error: '请输入有效整数' })
-      .int('熔断上限必须为整数')
-      .min(1, '连续未读上限至少为 1')
-      .max(50, '连续未读上限不能超过 50'),
+    max_unread_text: z.string(),
     allow_image: z.boolean(),
   })
-  .refine((data) => data.max_idle_min >= data.min_idle_min, {
-    message: '最大空闲时间必须大于或等于最小空闲时间',
-    path: ['max_idle_min'],
+  .superRefine((data, ctx) => {
+    const minIdle = parseStrictInt(data.min_idle_min_text, '最短空闲时间（分钟）', 1, 10080);
+    if (!minIdle.ok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: minIdle.message,
+        path: ['min_idle_min_text'],
+      });
+    }
+    const maxIdle = parseStrictInt(data.max_idle_min_text, '最长空闲时间（分钟）', 1, 20160);
+    if (!maxIdle.ok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: maxIdle.message,
+        path: ['max_idle_min_text'],
+      });
+    } else if (minIdle.ok && maxIdle.value < minIdle.value) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '最大空闲时间必须大于或等于最小空闲时间',
+        path: ['max_idle_min_text'],
+      });
+    }
+    const maxUnread = parseStrictInt(data.max_unread_text, '连续未读熔断上限', 1, 50);
+    if (!maxUnread.ok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: maxUnread.message,
+        path: ['max_unread_text'],
+      });
+    }
   });
 
 type HeartbeatFormValues = z.infer<typeof heartbeatFormSchema>;
 
-function HeartbeatConfigSection({ card }: { card: CardRecord }) {
+function buildHeartbeatFormDefaults(card: CardRecord): HeartbeatFormValues {
+  return {
+    enabled: card.heartbeat_config.enabled,
+    min_idle_min_text: String(card.heartbeat_config.min_idle_min),
+    max_idle_min_text: String(card.heartbeat_config.max_idle_min),
+    quiet_start: card.heartbeat_config.quiet_start,
+    quiet_end: card.heartbeat_config.quiet_end,
+    max_unread_text: String(card.heartbeat_config.max_unread),
+    allow_image: card.heartbeat_config.allow_image,
+  };
+}
+
+function HeartbeatConfigSection({
+  card,
+  onDirtyChange,
+}: {
+  card: CardRecord;
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
   const queryClient = useQueryClient();
+  const lastCardIdRef = useRef<string>(card.id);
+  const isDirtyRef = useRef<boolean>(false);
 
   const {
     register,
@@ -589,35 +785,48 @@ function HeartbeatConfigSection({ card }: { card: CardRecord }) {
     formState: { errors, isDirty, isSubmitting },
   } = useForm<HeartbeatFormValues>({
     resolver: zodResolver(heartbeatFormSchema),
-    defaultValues: {
-      enabled: card.heartbeat_config.enabled,
-      min_idle_min: card.heartbeat_config.min_idle_min,
-      max_idle_min: card.heartbeat_config.max_idle_min,
-      quiet_start: card.heartbeat_config.quiet_start,
-      quiet_end: card.heartbeat_config.quiet_end,
-      max_unread: card.heartbeat_config.max_unread,
-      allow_image: card.heartbeat_config.allow_image,
-    },
+    defaultValues: buildHeartbeatFormDefaults(card),
   });
 
+  isDirtyRef.current = isDirty;
+
   useEffect(() => {
-    reset({
-      enabled: card.heartbeat_config.enabled,
-      min_idle_min: card.heartbeat_config.min_idle_min,
-      max_idle_min: card.heartbeat_config.max_idle_min,
-      quiet_start: card.heartbeat_config.quiet_start,
-      quiet_end: card.heartbeat_config.quiet_end,
-      max_unread: card.heartbeat_config.max_unread,
-      allow_image: card.heartbeat_config.allow_image,
-    });
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  // 仅在切换角色卡或当前无未保存修改时，用服务端最新数据同步表单，防止后台刷新冲掉草稿
+  useEffect(() => {
+    const isCardSwitched = lastCardIdRef.current !== card.id;
+    if (isCardSwitched || !isDirtyRef.current) {
+      lastCardIdRef.current = card.id;
+      reset(buildHeartbeatFormDefaults(card));
+    }
   }, [card, reset]);
 
   const isEnabled = watch('enabled');
 
   const onSubmit = async (values: HeartbeatFormValues) => {
     try {
+      const minIdleMin = Number.parseInt(values.min_idle_min_text.trim(), 10);
+      const maxIdleMin = Number.parseInt(values.max_idle_min_text.trim(), 10);
+      const maxUnread = Number.parseInt(values.max_unread_text.trim(), 10);
+
       await patchCardConfig(card.id, {
-        heartbeat_config: values,
+        heartbeat_config: {
+          enabled: values.enabled,
+          min_idle_min: minIdleMin,
+          max_idle_min: maxIdleMin,
+          quiet_start: values.quiet_start,
+          quiet_end: values.quiet_end,
+          max_unread: maxUnread,
+          allow_image: values.allow_image,
+        },
+      });
+      reset({
+        ...values,
+        min_idle_min_text: String(minIdleMin),
+        max_idle_min_text: String(maxIdleMin),
+        max_unread_text: String(maxUnread),
       });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.cards }),
@@ -673,14 +882,15 @@ function HeartbeatConfigSection({ card }: { card: CardRecord }) {
                 最短空闲（min_idle_min）
               </label>
               <input
-                type="number"
-                min={1}
-                {...register('min_idle_min', { valueAsNumber: true })}
+                type="text"
+                inputMode="numeric"
+                {...register('min_idle_min_text')}
+                placeholder="1 ~ 10080"
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               />
-              {errors.min_idle_min && (
+              {errors.min_idle_min_text && (
                 <p className="mt-1 text-xs text-[var(--danger)]">
-                  {errors.min_idle_min.message}
+                  {errors.min_idle_min_text.message}
                 </p>
               )}
             </div>
@@ -690,14 +900,15 @@ function HeartbeatConfigSection({ card }: { card: CardRecord }) {
                 最长空闲（max_idle_min）
               </label>
               <input
-                type="number"
-                min={1}
-                {...register('max_idle_min', { valueAsNumber: true })}
+                type="text"
+                inputMode="numeric"
+                {...register('max_idle_min_text')}
+                placeholder="1 ~ 20160"
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               />
-              {errors.max_idle_min && (
+              {errors.max_idle_min_text && (
                 <p className="mt-1 text-xs text-[var(--danger)]">
-                  {errors.max_idle_min.message}
+                  {errors.max_idle_min_text.message}
                 </p>
               )}
             </div>
@@ -763,15 +974,15 @@ function HeartbeatConfigSection({ card }: { card: CardRecord }) {
                 当连续发送的主动消息达到此数量仍未被你回复时，自动暂停推送直至你再次发言。
               </p>
               <input
-                type="number"
-                min={1}
-                max={50}
-                {...register('max_unread', { valueAsNumber: true })}
+                type="text"
+                inputMode="numeric"
+                {...register('max_unread_text')}
+                placeholder="1 ~ 50"
                 className="mt-2 w-32 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               />
-              {errors.max_unread && (
+              {errors.max_unread_text && (
                 <p className="mt-1 text-xs text-[var(--danger)]">
-                  {errors.max_unread.message}
+                  {errors.max_unread_text.message}
                 </p>
               )}
             </div>
@@ -801,7 +1012,7 @@ function HeartbeatConfigSection({ card }: { card: CardRecord }) {
         </div>
       </div>
 
-      <div className="flex items-center justify-end gap-2 pt-1">
+      <div className="flex items-center justify-end gap-2 pt-1 pb-[env(safe-area-inset-bottom)]">
         <button
           type="submit"
           disabled={!isDirty || isSubmitting}
@@ -823,7 +1034,97 @@ function HeartbeatConfigSection({ card }: { card: CardRecord }) {
 // 分组 4：做梦、上下文压缩与快捷运维操作
 // =============================================================================
 
-function DreamAndCompactSection({ card }: { card: CardRecord }) {
+const dreamAndCompactSchema = z
+  .object({
+    dream_enabled: z.boolean(),
+    override_schedule: z.boolean(),
+    custom_cron: z.string(),
+    override_compact_ratio: z.boolean(),
+    compact_percent_text: z.string(),
+    compact_max_tokens_text: z.string(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.override_schedule) {
+      const cronErr = validateFivePartCron(data.custom_cron);
+      if (cronErr) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: cronErr,
+          path: ['custom_cron'],
+        });
+      }
+    }
+
+    if (data.override_compact_ratio) {
+      const pctParsed = parseStrictInt(
+        data.compact_percent_text,
+        '压缩比例百分比',
+        50,
+        100,
+      );
+      if (!pctParsed.ok) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: pctParsed.message,
+          path: ['compact_percent_text'],
+        });
+      }
+    }
+
+    const maxTokensTrimmed = data.compact_max_tokens_text.trim();
+    if (maxTokensTrimmed) {
+      if (!/^\d+$/.test(maxTokensTrimmed)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: '留空不限，或输入大于等于 1000 的整数',
+          path: ['compact_max_tokens_text'],
+        });
+      } else {
+        const num = Number.parseInt(maxTokensTrimmed, 10);
+        if (Number.isNaN(num) || num < 1000) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: '留空不限，或输入大于等于 1000 的整数',
+            path: ['compact_max_tokens_text'],
+          });
+        }
+      }
+    }
+  });
+
+type DreamAndCompactFormValues = z.infer<typeof dreamAndCompactSchema>;
+
+function buildDreamFormDefaults(
+  card: CardRecord,
+  globalCron: string,
+  globalCompactPercent: number,
+): DreamAndCompactFormValues {
+  const rawCron = card.dream_config.cron_expr?.trim() || '';
+  const hasCompactOverride = card.compact_ratio !== null && card.compact_ratio !== undefined;
+  const compactPercent = hasCompactOverride
+    ? ratioToPercentInt(card.compact_ratio as number)
+    : globalCompactPercent;
+
+  return {
+    dream_enabled: card.dream_config.enabled,
+    override_schedule: Boolean(rawCron),
+    custom_cron: rawCron || globalCron,
+    override_compact_ratio: hasCompactOverride,
+    compact_percent_text: String(compactPercent),
+    compact_max_tokens_text:
+      card.compact_max_tokens !== null && card.compact_max_tokens !== undefined
+        ? String(card.compact_max_tokens)
+        : '',
+  };
+}
+
+function DreamAndCompactSection({
+  card,
+  onDirtyChange,
+}: {
+  card: CardRecord;
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
   const queryClient = useQueryClient();
 
   const { data: runtimeSettings } = useQuery({
@@ -834,114 +1135,119 @@ function DreamAndCompactSection({ card }: { card: CardRecord }) {
 
   const globalCron = runtimeSettings?.default_dream_cron ?? '0 2 * * *';
   const globalTime = cronToTime(globalCron, '02:00');
+  const globalCompactRatio = resolveGlobalCompactRatio(
+    runtimeSettings?.default_compact_ratio,
+    card,
+  );
+  const globalCompactPercent = ratioToPercentInt(globalCompactRatio);
 
-  const [dreamEnabled, setDreamEnabled] = useState(card.dream_config.enabled);
-  const [overrideSchedule, setOverrideSchedule] = useState(
-    Boolean(card.dream_config.cron_expr?.trim()),
-  );
-  const [customCron, setCustomCron] = useState(
-    card.dream_config.cron_expr?.trim() || globalCron,
-  );
-  const [customTime, setCustomTime] = useState(
-    cronToTime(card.dream_config.cron_expr || globalCron, '02:00'),
-  );
+  const lastCardIdRef = useRef<string>(card.id);
+  const isDirtyRef = useRef<boolean>(false);
+
   const [showRawCron, setShowRawCron] = useState(
     Boolean(
       card.dream_config.cron_expr &&
         !isStandardDailyCron(card.dream_config.cron_expr),
     ),
   );
-
-  const [compactPercent, setCompactPercent] = useState(
-    Math.round(Math.min(1, Math.max(0.5, card.compact_ratio || 0.9)) * 100),
-  );
-  const [compactMaxTokensText, setCompactMaxTokensText] = useState(
-    card.compact_max_tokens !== null && card.compact_max_tokens !== undefined
-      ? String(card.compact_max_tokens)
-      : '',
-  );
-
   const [dreamResult, setDreamResult] = useState<DreamRunResponse | null>(null);
   const [compactResult, setCompactResult] =
     useState<CompactTriggerResponse | null>(null);
 
-  useEffect(() => {
-    const rawCron = card.dream_config.cron_expr?.trim() || '';
-    setDreamEnabled(card.dream_config.enabled);
-    setOverrideSchedule(Boolean(rawCron));
-    setCustomCron(rawCron || globalCron);
-    setCustomTime(cronToTime(rawCron || globalCron, '02:00'));
-    setShowRawCron(Boolean(rawCron && !isStandardDailyCron(rawCron)));
-    setCompactPercent(
-      Math.round(Math.min(1, Math.max(0.5, card.compact_ratio || 0.9)) * 100),
-    );
-    setCompactMaxTokensText(
-      card.compact_max_tokens !== null && card.compact_max_tokens !== undefined
-        ? String(card.compact_max_tokens)
-        : '',
-    );
-    setDreamResult(null);
-    setCompactResult(null);
-  }, [card, globalCron]);
-
-  const parsedMaxTokens = useMemo(() => {
-    const trimmed = compactMaxTokensText.trim();
-    if (!trimmed) {
-      return { valid: true as const, value: null as number | null };
-    }
-    const num = Number.parseInt(trimmed, 10);
-    if (!/^\d+$/.test(trimmed) || Number.isNaN(num) || num < 1000) {
-      return { valid: false as const, error: '留空不限，或输入大于等于 1000 的整数' };
-    }
-    return { valid: true as const, value: num };
-  }, [compactMaxTokensText]);
-
-  const isCronValid = !overrideSchedule || isBasicFivePartCron(customCron);
-
-  const isDirty = useMemo(() => {
-    const remoteCron = card.dream_config.cron_expr?.trim() || null;
-    const nextCron = overrideSchedule ? customCron.trim() : null;
-    const nextRatio = Number((compactPercent / 100).toFixed(2));
-    const nextMaxTokens = parsedMaxTokens.valid ? parsedMaxTokens.value : null;
-
-    return (
-      dreamEnabled !== card.dream_config.enabled ||
-      remoteCron !== nextCron ||
-      Math.abs(nextRatio - card.compact_ratio) > 0.004 ||
-      nextMaxTokens !== (card.compact_max_tokens ?? null)
-    );
-  }, [
-    card,
-    dreamEnabled,
-    overrideSchedule,
-    customCron,
-    compactPercent,
-    parsedMaxTokens,
-  ]);
-
-  const saveMutation = useMutation({
-    mutationFn: () => {
-      if (!parsedMaxTokens.valid) {
-        throw new Error(parsedMaxTokens.error);
-      }
-      return patchCardConfig(card.id, {
-        dream_config: {
-          enabled: dreamEnabled,
-          cron_expr: overrideSchedule ? customCron.trim() : null,
-        },
-        compact_ratio: Number((compactPercent / 100).toFixed(2)),
-        compact_max_tokens: parsedMaxTokens.value,
-      });
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
-      toast.success('做梦与上下文压缩策略已保存');
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : '保存做梦与压缩配置失败');
-    },
+  const {
+    register,
+    control,
+    handleSubmit,
+    reset,
+    watch,
+    setValue,
+    formState: { errors, isDirty, isSubmitting },
+  } = useForm<DreamAndCompactFormValues>({
+    resolver: zodResolver(dreamAndCompactSchema),
+    defaultValues: buildDreamFormDefaults(card, globalCron, globalCompactPercent),
   });
+
+  isDirtyRef.current = isDirty;
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  // 仅在切换角色卡或当前无未保存修改时，用服务端最新数据同步表单，防止后台刷新冲掉草稿
+  useEffect(() => {
+    const isCardSwitched = lastCardIdRef.current !== card.id;
+    if (isCardSwitched || !isDirtyRef.current) {
+      lastCardIdRef.current = card.id;
+      const rawCron = card.dream_config.cron_expr?.trim() || '';
+      reset(buildDreamFormDefaults(card, globalCron, globalCompactPercent));
+      if (isCardSwitched) {
+        setShowRawCron(Boolean(rawCron && !isStandardDailyCron(rawCron)));
+        setDreamResult(null);
+        setCompactResult(null);
+      }
+    }
+  }, [card, globalCron, globalCompactPercent, reset]);
+
+  const overrideSchedule = watch('override_schedule');
+  const customCron = watch('custom_cron');
+  const overrideCompactRatio = watch('override_compact_ratio');
+  const compactPercentText = watch('compact_percent_text');
+
+  // 仅用于每日时刻选择器与滑块展示，绝不反向夹断文本输入框
+  const derivedCustomTime = useMemo(
+    () => cronToTime(customCron || globalCron, '02:00'),
+    [customCron, globalCron],
+  );
+
+  const sliderCompactPercent = useMemo(() => {
+    const parsed = Number.parseInt(compactPercentText.trim(), 10);
+    if (Number.isNaN(parsed)) {
+      return globalCompactPercent;
+    }
+    return Math.min(100, Math.max(50, parsed));
+  }, [compactPercentText, globalCompactPercent]);
+
+  const onSubmit = async (values: DreamAndCompactFormValues) => {
+    try {
+      const nextCron = values.override_schedule ? values.custom_cron.trim() : null;
+      const nextRatio = values.override_compact_ratio
+        ? Number((Number.parseInt(values.compact_percent_text.trim(), 10) / 100).toFixed(2))
+        : null;
+      const trimmedMaxTokens = values.compact_max_tokens_text.trim();
+      const nextMaxTokens = trimmedMaxTokens
+        ? Number.parseInt(trimmedMaxTokens, 10)
+        : null;
+
+      await patchCardConfig(card.id, {
+        dream_config: {
+          enabled: values.dream_enabled,
+          cron_expr: nextCron,
+        },
+        compact_ratio: nextRatio,
+        compact_max_tokens: nextMaxTokens,
+      });
+
+      reset({
+        dream_enabled: values.dream_enabled,
+        override_schedule: values.override_schedule,
+        custom_cron: nextCron ?? globalCron,
+        override_compact_ratio: values.override_compact_ratio,
+        compact_percent_text: values.override_compact_ratio
+          ? String(Number.parseInt(values.compact_percent_text.trim(), 10))
+          : String(globalCompactPercent),
+        compact_max_tokens_text:
+          nextMaxTokens !== null ? String(nextMaxTokens) : '',
+      });
+
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.cards }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.jobs() }),
+      ]);
+      toast.success('做梦与上下文压缩策略已保存');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存做梦与压缩配置失败');
+    }
+  };
 
   const dreamMutation = useMutation({
     mutationFn: () => triggerDream(card.id),
@@ -982,231 +1288,310 @@ function DreamAndCompactSection({ card }: { card: CardRecord }) {
   });
 
   return (
-    <div className="space-y-4">
-      {/* 单卡做梦开关与时间覆写 */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <div className="text-xs font-semibold text-[var(--text-primary)]">
-              启用单卡定时做梦（dream_config.enabled）
+    <div className="space-y-4 pb-[env(safe-area-inset-bottom)]">
+      <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+        {/* 单卡做梦开关与时间覆写 */}
+        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-xs font-semibold text-[var(--text-primary)]">
+                启用单卡定时做梦（dream_config.enabled）
+              </div>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                关闭后将跳过该角色的定时夜间做梦排期，但仍可随时点击下方「立即做梦」手动整理记忆。
+              </p>
             </div>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-              关闭后将跳过该角色的定时夜间做梦排期，但仍可随时点击下方「立即做梦」手动整理记忆。
-            </p>
+            <Controller
+              control={control}
+              name="dream_enabled"
+              render={({ field }) => (
+                <DrawerSwitch
+                  checked={field.value}
+                  onCheckedChange={field.onChange}
+                  ariaLabel="启用单卡定时做梦"
+                />
+              )}
+            />
           </div>
-          <DrawerSwitch
-            checked={dreamEnabled}
-            onCheckedChange={setDreamEnabled}
-            ariaLabel="启用单卡定时做梦"
-          />
+
+          <div className="mt-4 border-t border-[var(--border-subtle)]/70 pt-3.5">
+            <div className="text-xs font-medium text-[var(--text-secondary)]">
+              做梦时间表来源
+            </div>
+            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() =>
+                  setValue('override_schedule', false, {
+                    shouldDirty: true,
+                    shouldValidate: true,
+                  })
+                }
+                className={cn(
+                  'rounded-xl border p-2.5 text-left transition-all',
+                  !overrideSchedule
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)]/35'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]/50',
+                )}
+              >
+                <div className="text-xs font-semibold text-[var(--text-primary)]">
+                  继承全局默认
+                </div>
+                <div className="mt-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                  当前：{isStandardDailyCron(globalCron) ? `每日 ${globalTime}` : globalCron}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setValue('override_schedule', true, {
+                    shouldDirty: true,
+                    shouldValidate: true,
+                  });
+                  if (!customCron.trim()) {
+                    setValue('custom_cron', globalCron, {
+                      shouldDirty: true,
+                      shouldValidate: true,
+                    });
+                  }
+                }}
+                className={cn(
+                  'rounded-xl border p-2.5 text-left transition-all',
+                  overrideSchedule
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)]/35'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]/50',
+                )}
+              >
+                <div className="text-xs font-semibold text-[var(--text-primary)]">
+                  单卡独立时间
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                  为此角色单独指定每日时刻或 Cron
+                </div>
+              </button>
+            </div>
+
+            {overrideSchedule && (
+              <div className="mt-3 space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      每日时刻
+                    </label>
+                    <input
+                      type="time"
+                      value={derivedCustomTime}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val) {
+                          setValue('custom_cron', timeToCron(val, customCron), {
+                            shouldDirty: true,
+                            shouldValidate: true,
+                          });
+                        }
+                      }}
+                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="mb-1 text-[11px] font-medium text-[var(--text-secondary)]">
+                      生效 Cron 表达式
+                    </div>
+                    <div className="font-mono text-xs text-[var(--text-primary)]">
+                      {customCron}
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowRawCron((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                >
+                  {showRawCron ? (
+                    <ChevronDown className="h-3 w-3" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3" />
+                  )}
+                  {showRawCron ? '收起原始 Cron' : '自定义原始 5 段 Cron 表达式'}
+                </button>
+
+                {showRawCron && (
+                  <div>
+                    <input
+                      type="text"
+                      {...register('custom_cron')}
+                      placeholder="0 2 * * *"
+                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                {errors.custom_cron && (
+                  <p className="text-xs text-[var(--danger)]">
+                    {errors.custom_cron.message}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
-        <div className="mt-4 border-t border-[var(--border-subtle)]/70 pt-3.5">
-          <div className="text-xs font-medium text-[var(--text-secondary)]">
-            做梦时间表来源
+        {/* 上下文压缩策略（支持跟随全局默认或单卡独立覆写） */}
+        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+          <div>
+            <div className="text-xs font-semibold text-[var(--text-primary)]">
+              上下文压缩触发水位（compact_ratio）
+            </div>
+            <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+              超过模型窗口该百分比时自动摘要早期对话轮次，默认跟随全局策略自动联动。
+            </p>
           </div>
-          <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
             <button
               type="button"
-              onClick={() => setOverrideSchedule(false)}
+              onClick={() =>
+                setValue('override_compact_ratio', false, {
+                  shouldDirty: true,
+                  shouldValidate: true,
+                })
+              }
               className={cn(
                 'rounded-xl border p-2.5 text-left transition-all',
-                !overrideSchedule
+                !overrideCompactRatio
                   ? 'border-[var(--accent)] bg-[var(--accent-soft)]/35'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]/50',
               )}
             >
               <div className="text-xs font-semibold text-[var(--text-primary)]">
-                继承全局默认
+                跟随全局默认
               </div>
               <div className="mt-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                当前：{isStandardDailyCron(globalCron) ? `每日 ${globalTime}` : globalCron}
+                当前：{globalCompactPercent}%
               </div>
             </button>
 
             <button
               type="button"
               onClick={() => {
-                setOverrideSchedule(true);
-                if (!customCron.trim()) {
-                  setCustomCron(globalCron);
-                  setCustomTime(globalTime);
+                setValue('override_compact_ratio', true, {
+                  shouldDirty: true,
+                  shouldValidate: true,
+                });
+                if (!compactPercentText.trim()) {
+                  setValue('compact_percent_text', String(globalCompactPercent), {
+                    shouldDirty: true,
+                    shouldValidate: true,
+                  });
                 }
               }}
               className={cn(
                 'rounded-xl border p-2.5 text-left transition-all',
-                overrideSchedule
+                overrideCompactRatio
                   ? 'border-[var(--accent)] bg-[var(--accent-soft)]/35'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]/50',
               )}
             >
               <div className="text-xs font-semibold text-[var(--text-primary)]">
-                单卡独立时间
+                单卡独立覆写
               </div>
               <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                为此角色单独指定每日时刻或 Cron
+                为此角色单独指定触发百分比（50% ~ 100%）
               </div>
             </button>
           </div>
 
-          {overrideSchedule && (
-            <div className="mt-3 space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-              <div className="flex flex-wrap items-center gap-3">
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    每日时刻
-                  </label>
+          {overrideCompactRatio ? (
+            <div className="mt-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  单卡触发水位百分比（允许清空重输，提交时校验 50 ~ 100）
+                </span>
+                <div className="flex items-center gap-1">
                   <input
-                    type="time"
-                    value={customTime}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setCustomTime(val);
-                      if (val) {
-                        setCustomCron(timeToCron(val, customCron));
-                      }
-                    }}
-                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    type="text"
+                    inputMode="numeric"
+                    {...register('compact_percent_text')}
+                    placeholder="50 ~ 100"
+                    aria-label="单卡上下文压缩百分比"
+                    className="w-16 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-1 text-right font-mono text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                   />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="mb-1 text-[11px] font-medium text-[var(--text-secondary)]">
-                    生效 Cron 表达式
-                  </div>
-                  <div className="font-mono text-xs text-[var(--text-primary)]">
-                    {customCron}
-                  </div>
+                  <span className="text-xs text-[var(--text-secondary)]">%</span>
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setShowRawCron((v) => !v)}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
-              >
-                {showRawCron ? (
-                  <ChevronDown className="h-3 w-3" />
-                ) : (
-                  <ChevronRight className="h-3 w-3" />
-                )}
-                {showRawCron ? '收起原始 Cron' : '自定义原始 5 段 Cron 表达式'}
-              </button>
+              <input
+                type="range"
+                min={50}
+                max={100}
+                step={1}
+                value={sliderCompactPercent}
+                onChange={(e) =>
+                  setValue('compact_percent_text', e.target.value, {
+                    shouldDirty: true,
+                    shouldValidate: true,
+                  })
+                }
+                aria-label="单卡上下文压缩水位滑块"
+                className="mt-3 h-1.5 w-full cursor-pointer accent-[var(--accent)]"
+              />
 
-              {showRawCron && (
-                <div>
-                  <input
-                    type="text"
-                    value={customCron}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setCustomCron(val);
-                      if (isStandardDailyCron(val)) {
-                        setCustomTime(cronToTime(val, customTime));
-                      }
-                    }}
-                    placeholder="0 2 * * *"
-                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                  />
-                  {!isCronValid && (
-                    <p className="mt-1 text-xs text-[var(--danger)]">
-                      请输入由空格分隔的 5 段标准 Cron 表达式
-                    </p>
-                  )}
-                </div>
+              {errors.compact_percent_text && (
+                <p className="mt-1.5 text-xs text-[var(--danger)]">
+                  {errors.compact_percent_text.message}
+                </p>
               )}
             </div>
-          )}
-        </div>
-      </div>
-
-      {/* 上下文压缩策略 */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="text-xs font-semibold text-[var(--text-primary)]">
-              上下文压缩触发水位（compact_ratio）
-            </div>
-            <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-              超过模型窗口该百分比时自动摘要早期对话轮次。
-            </p>
-          </div>
-          <div className="flex items-center gap-1">
-            <input
-              type="number"
-              min={50}
-              max={100}
-              step={1}
-              value={compactPercent}
-              onChange={(e) => {
-                const n = Number.parseInt(e.target.value, 10);
-                if (!Number.isNaN(n)) {
-                  setCompactPercent(Math.min(100, Math.max(50, n)));
-                }
-              }}
-              aria-label="单卡上下文压缩百分比"
-              className="w-15 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-right font-mono text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-            />
-            <span className="text-xs text-[var(--text-secondary)]">%</span>
-          </div>
-        </div>
-
-        <input
-          type="range"
-          min={50}
-          max={100}
-          step={1}
-          value={compactPercent}
-          onChange={(e) =>
-            setCompactPercent(Number.parseInt(e.target.value, 10))
-          }
-          aria-label="单卡上下文压缩水位滑块"
-          className="mt-3 h-1.5 w-full cursor-pointer accent-[var(--accent)]"
-        />
-
-        <div className="mt-4 border-t border-[var(--border-subtle)]/70 pt-3.5">
-          <label className="mb-1 block text-xs font-semibold text-[var(--text-primary)]">
-            可选绝对 Token 上限（compact_max_tokens）
-          </label>
-          <p className="mb-2 text-[11px] text-[var(--text-secondary)]">
-            留空表示完全按照模型上下文窗口 × 压缩比例自动计算；如需严格控费，可填入固定 Token 阈值（至少 1000）。
-          </p>
-          <input
-            type="text"
-            inputMode="numeric"
-            value={compactMaxTokensText}
-            onChange={(e) => setCompactMaxTokensText(e.target.value)}
-            placeholder="留空不设绝对上限（例如 64000）"
-            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-          />
-          {!parsedMaxTokens.valid && (
-            <p className="mt-1 text-xs text-[var(--danger)]">
-              {parsedMaxTokens.error}
-            </p>
-          )}
-        </div>
-      </div>
-
-      {/* 保存按钮 */}
-      <div className="flex items-center justify-end">
-        <button
-          type="button"
-          disabled={
-            !isDirty ||
-            !isCronValid ||
-            !parsedMaxTokens.valid ||
-            saveMutation.isPending
-          }
-          onClick={() => saveMutation.mutate()}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white transition-opacity hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#131314]"
-        >
-          {saveMutation.isPending ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
           ) : (
-            <Save className="h-3.5 w-3.5" />
+            <div className="mt-3 rounded-lg bg-[var(--bg-surface-subtle)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+              当前将继承全局默认压缩水位{' '}
+              <span className="font-mono font-semibold text-[var(--text-primary)]">
+                {globalCompactPercent}%
+              </span>
+              ，在全局设置中调整默认压缩比例时此角色将自动生效。
+            </div>
           )}
-          保存做梦与压缩设置
-        </button>
-      </div>
+
+          <div className="mt-4 border-t border-[var(--border-subtle)]/70 pt-3.5">
+            <label className="mb-1 block text-xs font-semibold text-[var(--text-primary)]">
+              可选绝对 Token 上限（compact_max_tokens）
+            </label>
+            <p className="mb-2 text-[11px] text-[var(--text-secondary)]">
+              留空表示完全按照模型上下文窗口 × 压缩比例自动计算；如需严格控费，可填入固定 Token 阈值（至少 1000）。
+            </p>
+            <input
+              type="text"
+              inputMode="numeric"
+              {...register('compact_max_tokens_text')}
+              placeholder="留空不设绝对上限（例如 64000）"
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            {errors.compact_max_tokens_text && (
+              <p className="mt-1 text-xs text-[var(--danger)]">
+                {errors.compact_max_tokens_text.message}
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* 保存按钮 */}
+        <div className="flex items-center justify-end">
+          <button
+            type="submit"
+            disabled={!isDirty || isSubmitting}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white transition-opacity hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#131314]"
+          >
+            {isSubmitting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Save className="h-3.5 w-3.5" />
+            )}
+            保存做梦与压缩设置
+          </button>
+        </div>
+      </form>
 
       {/* 快捷运维操作区 */}
       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
@@ -1346,145 +1731,233 @@ function DreamAndCompactSection({ card }: { card: CardRecord }) {
 // 单卡设置右侧抽屉主组件
 // =============================================================================
 
+type PendingDiscardAction =
+  | { type: 'switch_tab'; target: CardSettingsSection }
+  | { type: 'close_drawer' };
+
 /**
  * 单卡设置右侧抽屉：
  * - 桌面端右侧宽抽屉（max-w-xl），移动端全屏抽屉；
- * - 涵盖模型槽位覆写、导演触发策略、主动消息心跳、做梦与上下文压缩四大分组。
+ * - 涵盖模型槽位覆写、导演触发策略、主动消息心跳、做梦与上下文压缩四大分组；
+ * - 支持切换分组与关闭抽屉时的未保存修改二次确认。
  */
 export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
   const cardSettingsCardId = useUIStore((s) => s.cardSettingsCardId);
   const closeCardSettings = useUIStore((s) => s.closeCardSettings);
   const [activeSection, setActiveSection] =
     useState<CardSettingsSection>('slots');
+  const [isSectionDirty, setIsSectionDirty] = useState(false);
+  const [pendingDiscard, setPendingDiscard] =
+    useState<PendingDiscardAction | null>(null);
 
   const card = useMemo(
     () => cards.find((item) => item.id === cardSettingsCardId) ?? null,
     [cards, cardSettingsCardId],
   );
 
-  // 切换不同角色卡时默认回到模型覆写分组
+  // 切换不同角色卡或关闭后重置分组与脏状态
   useEffect(() => {
     if (cardSettingsCardId) {
       setActiveSection('slots');
     }
+    setIsSectionDirty(false);
+    setPendingDiscard(null);
   }, [cardSettingsCardId]);
 
+  const handleSectionDirtyChange = useCallback((dirty: boolean) => {
+    setIsSectionDirty(dirty);
+  }, []);
+
+  const requestSwitchTab = (target: CardSettingsSection) => {
+    if (target === activeSection) {
+      return;
+    }
+    if (isSectionDirty) {
+      setPendingDiscard({ type: 'switch_tab', target });
+      return;
+    }
+    setActiveSection(target);
+  };
+
+  const requestCloseDrawer = () => {
+    if (isSectionDirty) {
+      setPendingDiscard({ type: 'close_drawer' });
+      return;
+    }
+    closeCardSettings();
+  };
+
+  const handleConfirmDiscard = () => {
+    const action = pendingDiscard;
+    setPendingDiscard(null);
+    setIsSectionDirty(false);
+    if (!action) {
+      return;
+    }
+    if (action.type === 'switch_tab') {
+      setActiveSection(action.target);
+    } else {
+      closeCardSettings();
+    }
+  };
+
   return (
-    <Dialog.Root
-      open={Boolean(cardSettingsCardId)}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) {
-          closeCardSettings();
-        }
-      }}
-    >
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/45 backdrop-blur-[1px]" />
-        <Dialog.Content
-          aria-describedby={undefined}
-          className="fixed inset-0 z-[61] flex h-[100dvh] w-full flex-col overflow-hidden bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-floating)] focus:outline-none md:inset-y-0 md:left-auto md:right-0 md:max-w-xl md:border-l md:border-[var(--border-subtle)]"
-        >
-          {/* 顶部角色卡信息栏 */}
-          <div className="flex h-16 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 sm:px-5">
-            <div className="flex min-w-0 items-center gap-3">
-              {card?.avatar_media_id ? (
-                <AuthImage
-                  mediaId={card.avatar_media_id}
-                  alt={card.name}
-                  compact
-                  className="h-9 w-9 shrink-0 rounded-full border border-[var(--border-subtle)]"
-                />
-              ) : (
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-sm font-semibold text-[var(--accent)]">
-                  {getInitials(card?.name)}
-                </div>
-              )}
-              <div className="min-w-0">
-                <Dialog.Title className="truncate text-sm font-semibold text-[var(--text-primary)]">
-                  {card ? `${card.name} · 单卡设置` : '单卡设置'}
-                </Dialog.Title>
-                {card && (
-                  <div className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
-                    {card.id}
+    <>
+      <Dialog.Root
+        open={Boolean(cardSettingsCardId)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            requestCloseDrawer();
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/45 backdrop-blur-[1px]" />
+          <Dialog.Content
+            aria-describedby={undefined}
+            className="fixed inset-0 z-[61] flex h-[100dvh] w-full flex-col overflow-hidden bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-floating)] focus:outline-none md:inset-y-0 md:left-auto md:right-0 md:max-w-xl md:border-l md:border-[var(--border-subtle)]"
+          >
+            {/* 顶部角色卡信息栏 */}
+            <div className="flex h-16 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 sm:px-5">
+              <div className="flex min-w-0 items-center gap-3">
+                {card?.avatar_media_id ? (
+                  <AuthImage
+                    mediaId={card.avatar_media_id}
+                    alt={card.name}
+                    compact
+                    className="h-9 w-9 shrink-0 rounded-full border border-[var(--border-subtle)]"
+                  />
+                ) : (
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-sm font-semibold text-[var(--accent)]">
+                    {getInitials(card?.name)}
                   </div>
                 )}
+                <div className="min-w-0">
+                  <Dialog.Title className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                    {card ? `${card.name} · 单卡设置` : '单卡设置'}
+                  </Dialog.Title>
+                  {card && (
+                    <div className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                      {card.id}
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
 
-            <Dialog.Close asChild>
               <button
                 type="button"
+                onClick={requestCloseDrawer}
                 aria-label="关闭单卡设置"
                 className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-4.5 w-4.5" />
               </button>
-            </Dialog.Close>
-          </div>
+            </div>
 
-          {/* 4 分组切换栏 */}
-          <div
-            role="tablist"
-            aria-label="单卡设置分组"
-            className="flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 sm:px-4"
-          >
-            {SECTION_TABS.map((tab) => {
-              const Icon = tab.icon;
-              const isActive = activeSection === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={isActive}
-                  onClick={() => setActiveSection(tab.id)}
-                  className={cn(
-                    'inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors',
-                    isActive
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+            {/* 4 分组切换栏 */}
+            <div
+              role="tablist"
+              aria-label="单卡设置分组"
+              className="flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 sm:px-4"
+            >
+              {SECTION_TABS.map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeSection === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => requestSwitchTab(tab.id)}
+                    className={cn(
+                      'inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors',
+                      isActive
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {tab.label}
+                    {isActive && isSectionDirty && (
+                      <span
+                        className="h-1.5 w-1.5 rounded-full bg-[var(--warning)]"
+                        aria-label="存在未保存修改"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 内容滚动区 */}
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5 sm:py-5">
+              {!card ? (
+                <div className="flex h-full flex-col items-center justify-center text-center text-xs text-[var(--text-secondary)]">
+                  未找到对应的角色卡，可能已被移除。
+                </div>
+              ) : (
+                <>
+                  {activeSection === 'slots' && (
+                    <div className="space-y-3">
+                      <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                        默认全部槽位跟随全局配置；你可以按需仅覆写该角色的个别槽位（例如主对话或幕后导演），保存后下一轮对话立即生效。
+                      </p>
+                      <ModelSlotSelector
+                        mode="card"
+                        scopeId={card.id}
+                        onDirtyChange={handleSectionDirtyChange}
+                      />
+                    </div>
                   )}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
 
-          {/* 内容滚动区 */}
-          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5 sm:py-5">
-            {!card ? (
-              <div className="flex h-full flex-col items-center justify-center text-center text-xs text-[var(--text-secondary)]">
-                未找到对应的角色卡，可能已被移除。
-              </div>
-            ) : (
-              <>
-                {activeSection === 'slots' && (
-                  <div className="space-y-3">
-                    <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-                      默认全部槽位跟随全局配置；你可以按需仅覆写该角色的个别槽位（例如主对话或幕后导演），保存后下一轮对话立即生效。
-                    </p>
-                    <ModelSlotSelector mode="card" scopeId={card.id} />
-                  </div>
-                )}
+                  {activeSection === 'trigger' && (
+                    <DirectorTriggerSection
+                      card={card}
+                      onDirtyChange={handleSectionDirtyChange}
+                    />
+                  )}
 
-                {activeSection === 'trigger' && (
-                  <DirectorTriggerSection card={card} />
-                )}
+                  {activeSection === 'heartbeat' && (
+                    <HeartbeatConfigSection
+                      card={card}
+                      onDirtyChange={handleSectionDirtyChange}
+                    />
+                  )}
 
-                {activeSection === 'heartbeat' && (
-                  <HeartbeatConfigSection card={card} />
-                )}
+                  {activeSection === 'dream' && (
+                    <DreamAndCompactSection
+                      card={card}
+                      onDirtyChange={handleSectionDirtyChange}
+                    />
+                  )}
+                </>
+              )}
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
-                {activeSection === 'dream' && (
-                  <DreamAndCompactSection card={card} />
-                )}
-              </>
-            )}
-          </div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+      <ConfirmDialog
+        open={Boolean(pendingDiscard)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingDiscard(null);
+          }
+        }}
+        title="存在未保存的修改"
+        description={
+          pendingDiscard?.type === 'close_drawer'
+            ? '当前设置分组有尚未保存的配置更改，关闭抽屉将丢失这些修改，确定要放弃吗？'
+            : '当前设置分组有尚未保存的配置更改，切换分组将丢失这些修改，确定要放弃吗？'
+        }
+        confirmText={
+          pendingDiscard?.type === 'close_drawer' ? '放弃并关闭' : '放弃并切换'
+        }
+        cancelText="继续编辑"
+        variant="danger"
+        onConfirm={handleConfirmDiscard}
+      />
+    </>
   );
 }

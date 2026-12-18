@@ -64,7 +64,12 @@ export type SyncEventType =
   | 'media_ready'
   | 'card_updated';
 
-export type StreamPhase = 'director_thinking' | 'main_streaming' | 'tool_running';
+export type StreamPhase =
+  | 'director_thinking'
+  | 'main_streaming'
+  | 'tool_running'
+  | 'heartbeat_checking'
+  | 'idle';
 
 export type MCPServerStatus =
   | 'stopped'
@@ -113,13 +118,21 @@ export interface CardRecord {
   trigger_config: TriggerConfig;
   heartbeat_config: HeartbeatConfig;
   dream_config: DreamConfig;
-  compact_ratio: number;
+  /** 单卡自定义压缩比例，null 表示继承全局默认压缩比例 */
+  compact_ratio: number | null;
+  /** 后端计算返回的实际生效压缩比例 */
+  effective_compact_ratio?: number;
   compact_max_tokens: number | null;
   retain_director_notes: boolean;
   turns_since_back: number;
   next_back_threshold: number;
+  /** 后台心跳熔断未读计数（仅用户发言回复时清零） */
   unread_proactive_count: number;
+  /** 前端界面未读红点计数（点进角色卡阅读即清零） */
+  ui_unread_proactive_count?: number;
   last_user_activity_at: number;
+  /** 最近一次离线做梦完成水位时间戳（Unix 秒） */
+  last_dream_at?: number;
   frozen_system_prompt: string | null;
   frozen_prompt_version: number;
   prefix_dirty: boolean;
@@ -133,9 +146,15 @@ export interface CardConfigPatchRequest {
   trigger_config?: TriggerConfig;
   heartbeat_config?: HeartbeatConfig;
   dream_config?: DreamConfig;
-  compact_ratio?: number;
+  compact_ratio?: number | null;
   compact_max_tokens?: number | null;
   retain_director_notes?: boolean;
+}
+
+export interface MarkCardReadResponse {
+  card_id: string;
+  ui_unread_proactive_count: number;
+  unread_proactive_count?: number;
 }
 
 export interface RescanCardsResponse {
@@ -265,6 +284,13 @@ export interface ProactiveMediaTraceEntry {
   status: MediaStatus;
 }
 
+export interface MediaErrorTraceEntry {
+  type: 'media_error';
+  media_id: string;
+  error?: string;
+  failed_at?: number;
+}
+
 export interface ErrorTraceEntry {
   type: 'error';
   message: string;
@@ -275,6 +301,7 @@ export type ToolTraceEntry =
   | WorldRecallSnapshotTraceEntry
   | MediaBackfillTraceEntry
   | ProactiveMediaTraceEntry
+  | MediaErrorTraceEntry
   | ErrorTraceEntry
   | Record<string, unknown>;
 
@@ -294,6 +321,7 @@ export interface TurnRecord {
   status: TurnStatus;
   is_compacted: boolean;
   model_used_main: string | null;
+  api_type_used_main?: ApiType | null;
   model_used_back: string | null;
   usage: TurnUsage;
   created_at: number;
@@ -521,6 +549,8 @@ export interface CompactionRecord {
   to_turn_index: number;
   summary_text: string;
   token_estimate: number;
+  importance?: number;
+  variants?: Record<string, string>;
   created_at: number;
 }
 
@@ -576,8 +606,32 @@ export interface MediaAssetRecord {
   created_at: number;
 }
 
+export type MediaSourceFilter = 'generated' | 'uploaded';
+
 export interface MediaAssetWithUrl extends MediaAssetRecord {
   url: string;
+}
+
+export interface MediaListQueryParams {
+  card_id?: string;
+  status?: MediaStatus;
+  source?: MediaSourceFilter;
+  limit?: number;
+  offset?: number;
+}
+
+export interface MediaListPageResponse {
+  items: MediaAssetWithUrl[];
+  total?: number;
+  has_more?: boolean;
+}
+
+export interface JobsListQueryParams {
+  card_id?: string;
+  job_type?: JobType;
+  status?: JobStatus;
+  limit?: number;
+  offset?: number;
 }
 
 export interface SkillIssue {
@@ -681,6 +735,8 @@ export interface SyncEventsResponse {
   head_seq: number;
   next_seq: number;
   has_more: boolean;
+  /** 服务端数据库同步纪元标识，变更时客户端需重置本地游标并全量刷新 */
+  epoch?: string;
 }
 
 // =============================================================================
@@ -701,6 +757,8 @@ export interface WsPhasePayload {
   phase: StreamPhase;
   turn_id?: string;
   tools?: string[];
+  /** 可选运行模式（如 'heartbeat'），用于区分后台心跳与前台对话流 */
+  mode?: string;
 }
 
 export interface WsDeltaPayload {
@@ -774,6 +832,8 @@ export interface WsSyncFrame {
   event_type: SyncEventType | string;
   payload: Record<string, unknown>;
   created_at: number;
+  /** 服务端数据库同步纪元标识 */
+  epoch?: string;
 }
 
 export type WsServerFrame = WsControlPongFrame | WsTransientFrame | WsSyncFrame;

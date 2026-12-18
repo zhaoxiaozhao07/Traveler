@@ -157,15 +157,62 @@ def detect_openai_compat(
     )
 
 
+# pi-ai 风格 camelCase 兼容配置别名到标准 snake_case 字段的映射表
+_COMPAT_CAMEL_ALIASES: dict[str, str] = {
+    "supportsDeveloperRole": "supports_developer_role",
+    "supportsReasoningEffort": "supports_reasoning_effort",
+    "supportsUsageInStreaming": "supports_stream_usage",
+    "supportsStreamUsage": "supports_stream_usage",
+    "maxTokensField": "max_tokens_field",
+    "toolCallIdFormat": "tool_call_id_format",
+    "reasoningContentField": "reasoning_content_field",
+    "supportsStore": "supports_store",
+    "supportsFinishReason": "supports_finish_reason",
+    "thinkingFormat": "thinking_format",
+    "thinkingTokenBudgetField": "thinking_token_budget_field",
+    "chatTemplateKwargs": "chat_template_kwargs",
+    "requiresToolResultName": "requires_tool_result_name",
+    "requiresAssistantAfterToolResult": "requires_assistant_after_tool_result",
+    "requiresNonNullAssistantContent": "requires_non_null_assistant_content",
+    "requiresToolsWithToolHistory": "requires_tools_with_tool_history",
+    "requiresThinkingAsText": "requires_thinking_as_text",
+    "requiresReasoningContentOnAssistantMessages": "requires_reasoning_content_on_assistant",
+    "requiresReasoningContentOnAssistant": "requires_reasoning_content_on_assistant",
+    "cacheControlFormat": "cache_control_format",
+    "promptCacheKeyMode": "prompt_cache_key_mode",
+    "supportsLongCacheRetention": "supports_long_cache_retention",
+    "sendSessionAffinityHeaders": "send_session_affinity_headers",
+    "sessionAffinityFormat": "session_affinity_format",
+    "supportsStrictMode": "supports_strict_mode",
+    "zaiToolStream": "zai_tool_stream",
+    "preferLongCache": "prefer_long_cache",
+    "cacheReadPricePerM": "cache_read_price_per_m",
+    "cacheWritePricePerM": "cache_write_price_per_m",
+    "openRouterRouting": "openrouter_routing",
+    "vllmPriority": "vllm_priority",
+    "extraBody": "extra_body",
+}
+
+
 def resolve_openai_compat(provider: ProviderConfig, model: ModelConfig) -> OpenAICompletionsCompat:
-    """将自动探测结果与 provider.compat_json 中的显式配置合并（显式配置优先）。"""
+    """将自动探测结果与 provider.compat_json 中的显式配置合并（显式配置优先，完整兼容 pi-ai 驼峰别名）。"""
     detected = detect_openai_compat(provider.id, provider.base_url, model.model_name)
     raw_override = dict(provider.compat_json or {})
-    # 兼容驼峰或历史别名
-    if "supportsUsageInStreaming" in raw_override and "supports_stream_usage" not in raw_override:
-        raw_override["supports_stream_usage"] = raw_override["supportsUsageInStreaming"]
-    if raw_override.get("supports_thinking_token_budget") and "thinking_token_budget_field" not in raw_override:
+
+    # 统一映射 pi-ai 风格 camelCase 别名（显式 snake_case 键优先级更高）
+    for camel_key, snake_key in _COMPAT_CAMEL_ALIASES.items():
+        if camel_key in raw_override and snake_key not in raw_override:
+            raw_override[snake_key] = raw_override[camel_key]
+
+    if (
+        raw_override.get("supports_thinking_token_budget")
+        or raw_override.get("supportsThinkingTokenBudget")
+    ) and "thinking_token_budget_field" not in raw_override:
         raw_override["thinking_token_budget_field"] = "thinking_token_budget"
+
+    # 兼容 pi-ai 已废弃别名 thinkingFormat="ant-ling"
+    if raw_override.get("thinking_format") == "ant-ling":
+        raw_override["thinking_format"] = "deepseek"
 
     merged_data = detected.model_dump()
     for key, val in raw_override.items():
@@ -307,7 +354,9 @@ class _ReasoningStreamState:
 
     content_index: int | None = None
     field_name: str | None = None
-    details_by_index: dict[int, dict[str, Any]] = field(default_factory=dict)
+    # 按 (index_or_pos, type, seq_disambiguator) 隔离，防止不同类型推理块互相覆盖
+    details_by_key: dict[tuple[int, str, int], dict[str, Any]] = field(default_factory=dict)
+    next_encrypted_seq: int = 0
     opaque: str | None = None
 
 
@@ -349,7 +398,7 @@ class OpenAICompletionsDriver(BaseDriver):
             model,
             compat,
         )
-        max_tokens = self.clamp_max_tokens(model, options)
+        max_tokens = self.resolve_clamped_max_tokens(model, context, options)
         cache_retention = self.resolve_cache_retention(
             model,
             options,
@@ -398,7 +447,10 @@ class OpenAICompletionsDriver(BaseDriver):
         if cache_retention != "none" and options.session_id:
             if compat.prompt_cache_key_mode == "enabled" or (
                 compat.prompt_cache_key_mode == "auto"
-                and (is_openai_url or cache_retention == "long")
+                and (
+                    is_openai_url
+                    or (cache_retention == "long" and bool(compat.supports_long_cache_retention))
+                )
             ):
                 body["prompt_cache_key"] = clamp_openai_prompt_cache_key(options.session_id)
         if cache_retention == "long" and compat.supports_long_cache_retention and compat.cache_control_format != "anthropic":
@@ -502,10 +554,16 @@ class OpenAICompletionsDriver(BaseDriver):
                 body["thinking"] = {"type": "enabled", "clear_thinking": False}
             else:
                 body["thinking"] = {"type": "disabled"}
+            if enabled and compat.supports_reasoning_effort:
+                body["reasoning_effort"] = effort
         elif fmt == "together":
             body["reasoning"] = {"enabled": enabled}
+            if enabled and compat.supports_reasoning_effort:
+                body["reasoning_effort"] = effort
         elif fmt == "qwen":
             body["enable_thinking"] = enabled
+            if enabled and compat.supports_reasoning_effort:
+                body["reasoning_effort"] = effort
         elif fmt == "qwen-chat-template":
             body["chat_template_kwargs"] = {
                 "enable_thinking": enabled,
@@ -520,7 +578,7 @@ class OpenAICompletionsDriver(BaseDriver):
                 budget=clamped_budget,
             )
         elif fmt == "string-thinking":
-            body["thinking"] = "enabled" if enabled else "disabled"
+            body["thinking"] = effort if enabled else "none"
 
         if enabled and compat.thinking_token_budget_field and clamped_budget > 0:
             body[compat.thinking_token_budget_field] = clamped_budget
@@ -724,12 +782,10 @@ class OpenAICompletionsDriver(BaseDriver):
         if tool_calls:
             assistant_wire["tool_calls"] = tool_calls
 
-        if (
-            compat.requires_reasoning_content_on_assistant
-            and model.supports_reasoning
-            and "reasoning_content" not in assistant_wire
-        ):
-            assistant_wire["reasoning_content"] = ""
+        if compat.requires_reasoning_content_on_assistant and model.supports_reasoning:
+            rc_field = compat.reasoning_content_field or "reasoning_content"
+            if rc_field not in assistant_wire:
+                assistant_wire[rc_field] = ""
 
         return assistant_wire
 
@@ -767,10 +823,13 @@ class OpenAICompletionsDriver(BaseDriver):
             if entry.closed:
                 return None
             sig: str | None = None
-            if reasoning_state.details_by_index:
+            if reasoning_state.details_by_key:
                 ordered_details = [
-                    reasoning_state.details_by_index[k]
-                    for k in sorted(reasoning_state.details_by_index)
+                    detail
+                    for _, detail in sorted(
+                        reasoning_state.details_by_key.items(),
+                        key=lambda kv: kv[0][0],
+                    )
                 ]
                 sig = json.dumps(ordered_details, ensure_ascii=False)
             elif reasoning_state.opaque:
@@ -1041,18 +1100,39 @@ class OpenAICompletionsDriver(BaseDriver):
         if isinstance(opaque, str) and opaque:
             state.opaque = opaque
 
-        # OpenRouter reasoning_details 增量聚合
+        # OpenRouter reasoning_details 增量聚合：保留 signature 并按 (index_or_pos, type) 隔离
         details = delta.get("reasoning_details")
         detail_text_parts: list[str] = []
         if isinstance(details, list):
             for idx_pos, item in enumerate(details):
                 if not isinstance(item, dict):
                     continue
-                item_idx = int(item.get("index", idx_pos))
-                existing = state.details_by_index.get(item_idx)
+                raw_idx = item.get("index")
+                has_explicit_idx = isinstance(raw_idx, int)
+                item_idx = int(raw_idx) if has_explicit_idx else idx_pos
+                item_type = str(item.get("type") or "")
+
+                # 多个无 index 的独立 reasoning.encrypted 块各自独立存放，避免后块覆写前块
+                disambiguator = 0
+                if item_type == "reasoning.encrypted" and not has_explicit_idx:
+                    base_key = (item_idx, item_type, 0)
+                    prev_enc = state.details_by_key.get(base_key)
+                    if (
+                        prev_enc is not None
+                        and prev_enc.get("data")
+                        and item.get("data")
+                        and prev_enc.get("data") != item.get("data")
+                    ):
+                        state.next_encrypted_seq += 1
+                        disambiguator = state.next_encrypted_seq
+
+                slot_key = (item_idx, item_type, disambiguator)
+                existing = state.details_by_key.get(slot_key)
                 if existing is None:
                     existing = dict(item)
-                    state.details_by_index[item_idx] = existing
+                    if item_type == "reasoning.text" and existing.get("text") is None:
+                        existing["text"] = ""
+                    state.details_by_key[slot_key] = existing
                 else:
                     if isinstance(item.get("text"), str):
                         existing["text"] = str(existing.get("text") or "") + item["text"]
@@ -1060,6 +1140,15 @@ class OpenAICompletionsDriver(BaseDriver):
                         existing["summary"] = str(existing.get("summary") or "") + item["summary"]
                     if isinstance(item.get("data"), str):
                         existing["data"] = item["data"]
+                    if isinstance(item.get("signature"), str) and item["signature"]:
+                        if not existing.get("signature"):
+                            existing["signature"] = item["signature"]
+                        elif item["signature"] != existing["signature"]:
+                            existing["signature"] = str(existing["signature"]) + item["signature"]
+                    if item.get("id") and not existing.get("id"):
+                        existing["id"] = item["id"]
+                    if item.get("format") and not existing.get("format"):
+                        existing["format"] = item["format"]
                 if isinstance(item.get("text"), str) and item["text"]:
                     detail_text_parts.append(item["text"])
                 elif isinstance(item.get("summary"), str) and item["summary"]:

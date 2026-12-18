@@ -141,7 +141,7 @@ class OpenAIResponsesDriver(BaseDriver):
         )
 
         input_items = self._convert_input_items(context.system_prompt, cleaned_messages, model, compat)
-        raw_max = self.clamp_max_tokens(model, options)
+        raw_max = self.resolve_clamped_max_tokens(model, context, options)
         max_output_tokens = max(raw_max, _MIN_RESPONSES_OUTPUT_TOKENS)
         cache_retention = self.resolve_cache_retention(
             model,

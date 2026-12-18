@@ -125,7 +125,9 @@ export async function apiRequest<T>(
   const { body, headers: initHeaders, overrideToken, skipAuthRedirect, ...rest } = options;
   const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
   const hasBody = body !== undefined && body !== null;
-  const headers = buildHeaders(initHeaders, isFormData, hasBody, overrideToken);
+  const effectiveToken =
+    overrideToken !== undefined ? overrideToken : useAuthStore.getState().token;
+  const headers = buildHeaders(initHeaders, isFormData, hasBody, effectiveToken);
 
   let serializedBody: BodyInit | undefined;
   if (hasBody) {
@@ -162,7 +164,7 @@ export async function apiRequest<T>(
   }
 
   if (!skipAuthRedirect) {
-    useAuthStore.getState().markAuthorized();
+    useAuthStore.getState().markAuthorized(effectiveToken);
   }
 
   if (response.status === 204) {

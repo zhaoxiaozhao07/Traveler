@@ -62,10 +62,13 @@ from app.llm.utils import (
 )
 
 _GEMINI_3PLUS_RE = re.compile(r"gemini-(?:[3-9]|\d{2,})(?:\.|[-_]|$)", re.IGNORECASE)
+_GEMINI_3_PRO_RE = re.compile(r"gemini-3(?:\.\d+)?-pro(?:[-_]|$)", re.IGNORECASE)
+_GEMINI_25_PRO_RE = re.compile(r"gemini-2[.-]5-pro(?:[-_]|$)", re.IGNORECASE)
 _THINKING_LEVEL_MODEL_RE = re.compile(
     r"(?:gemini-(?:[3-9]|\d{2,})(?:\.|[-_]|$)|gemini-flash-latest|gemma-4)",
     re.IGNORECASE,
 )
+_GEMINI_25_PRO_MIN_BUDGET = 128
 
 # Gemini 2.5 Pro 与 Flash 默认预算表
 _GEMINI_25_PRO_BUDGETS: dict[ThinkingLevel, int] = {
@@ -161,15 +164,31 @@ def retain_thought_signature(current: str | None, incoming: str | None) -> str |
     return current
 
 
-def _map_google_thinking_level(level: ThinkingLevel) -> str:
-    """将统一 ThinkingLevel 映射至 Gemini 3+/4+ thinkingLevel 枚举值。"""
+def _is_gemini_3_pro(model_name: str) -> bool:
+    """判定是否为 Gemini 3 Pro 系列（拒绝 MINIMAL 档位，最低仅接受 LOW）。"""
+    return bool(_GEMINI_3_PRO_RE.search(model_name))
+
+
+def _is_gemini_25_pro(model_name: str) -> bool:
+    """判定是否为 Gemini 2.5 Pro 系列（拒绝 thinkingBudget=0，最低预算为 128）。"""
+    return bool(_GEMINI_25_PRO_RE.search(model_name))
+
+
+def _map_google_thinking_level(level: ThinkingLevel, model_name: str = "") -> str:
+    """按模型系列将统一 ThinkingLevel 裁剪映射至 Gemini 3+/4+ 合法 thinkingLevel 枚举值。
+
+    规则：
+    - Gemini 3 Pro 拒绝 MINIMAL，off 与 minimal 均回退至 LOW；
+    - xhigh 与 max 统一裁剪到合法上限 HIGH，避免下发 XHIGH 触发 400。
+    """
+    is_g3_pro = _is_gemini_3_pro(model_name)
     mapping: dict[ThinkingLevel, str] = {
-        "off": "MINIMAL",
-        "minimal": "MINIMAL",
+        "off": "LOW" if is_g3_pro else "MINIMAL",
+        "minimal": "LOW" if is_g3_pro else "MINIMAL",
         "low": "LOW",
         "medium": "MEDIUM",
         "high": "HIGH",
-        "xhigh": "XHIGH",
+        "xhigh": "HIGH",
         "max": "HIGH",
     }
     return mapping[level]
@@ -223,7 +242,7 @@ class GoogleGenAIDriver(BaseDriver):
             multimodal_fr=multimodal_fr,
         )
 
-        max_tokens = self.clamp_max_tokens(model, options)
+        max_tokens = self.resolve_clamped_max_tokens(model, context, options)
         thinking_level = self.resolve_thinking_level(model, options)
 
         gen_config: dict[str, Any] = {
@@ -232,22 +251,31 @@ class GoogleGenAIDriver(BaseDriver):
         if options.temperature is not None:
             gen_config["temperature"] = options.temperature
 
-        # Thinking 双体制配置（Gemini 3+/4+ thinkingLevel vs Gemini 2.5 thinkingBudget）
+        # Thinking 双体制配置（Gemini 3+/4+ thinkingLevel vs Gemini 2.5 thinkingBudget，按模型系列裁剪）
         if model.supports_reasoning:
             if uses_google_thinking_level(model.model_name, compat):
+                mapped_level = _map_google_thinking_level(thinking_level, model.model_name)
                 if thinking_level != "off":
                     gen_config["thinkingConfig"] = {
                         "includeThoughts": True,
-                        "thinkingLevel": _map_google_thinking_level(thinking_level),
+                        "thinkingLevel": mapped_level,
                     }
                 else:
                     gen_config["thinkingConfig"] = {
                         "includeThoughts": False,
-                        "thinkingLevel": "MINIMAL",
+                        "thinkingLevel": mapped_level,
                     }
             else:
+                is_25_pro = _is_gemini_25_pro(model.model_name)
                 if thinking_level == "off":
-                    gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+                    if is_25_pro:
+                        # Gemini 2.5 Pro 拒绝 thinkingBudget=0，回退至最低合法预算 128
+                        gen_config["thinkingConfig"] = {
+                            "includeThoughts": False,
+                            "thinkingBudget": _GEMINI_25_PRO_MIN_BUDGET,
+                        }
+                    else:
+                        gen_config["thinkingConfig"] = {"thinkingBudget": 0}
                 else:
                     budgets = (
                         _GEMINI_25_FLASH_BUDGETS
@@ -259,6 +287,8 @@ class GoogleGenAIDriver(BaseDriver):
                         if options.thinking_budget_tokens is not None
                         else budgets.get(thinking_level, 8192)
                     )
+                    if is_25_pro:
+                        budget = max(_GEMINI_25_PRO_MIN_BUDGET, budget)
                     gen_config["thinkingConfig"] = {
                         "includeThoughts": True,
                         "thinkingBudget": budget,
@@ -537,6 +567,7 @@ class GoogleGenAIDriver(BaseDriver):
         active_index: int | None = None
         seen_fc_ids: set[str] = set()
         fc_counter = 0
+        received_chunk_count = 0
         finish_reason_raw: str | None = None
         prompt_block_reason: str | None = None
 
@@ -575,6 +606,7 @@ class GoogleGenAIDriver(BaseDriver):
                     raise RuntimeError(f"Google GenAI SSE JSON 解析失败: {exc}") from exc
                 if not isinstance(chunk, dict):
                     continue
+                received_chunk_count += 1
 
                 if "error" in chunk and chunk["error"]:
                     err_obj = chunk["error"]
@@ -691,8 +723,14 @@ class GoogleGenAIDriver(BaseDriver):
             if close_ev is not None:
                 yield close_ev
 
-            if not finish_reason_raw and prompt_block_reason:
-                raise RuntimeError(f"Google GenAI Prompt 被安全审核拦截: blockReason={prompt_block_reason}")
+            if not finish_reason_raw:
+                if prompt_block_reason:
+                    raise RuntimeError(
+                        f"Google GenAI Prompt 被安全审核拦截: blockReason={prompt_block_reason}"
+                    )
+                raise RuntimeError(
+                    f"Google GenAI 流异常终止：接收 {received_chunk_count} 个分片后未收到 finishReason"
+                )
 
             stop_reason: StopReason = _map_google_finish_reason(finish_reason_raw)
             if acc.has_tool_calls() and stop_reason == "stop":

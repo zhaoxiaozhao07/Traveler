@@ -67,19 +67,33 @@ export function AppShell({
         <div className="h-full w-[264px] shrink-0">{desktopSidebar}</div>
       </div>
 
-      {/* 移动端左侧滑出抽屉（带遮罩） */}
-      {mobileSidebarOpen && (
-        <div className="fixed inset-0 z-50 flex md:hidden">
-          <div
-            aria-hidden="true"
-            onClick={() => setMobileSidebarOpen(false)}
-            className="fixed inset-0 bg-black/45 backdrop-blur-[1px]"
-          />
-          <div className="relative z-10 h-full w-[280px] max-w-[85vw] shadow-[var(--shadow-floating)]">
-            {mobileSidebar}
-          </div>
+      {/* 移动端左侧滑出抽屉（带平滑遮罩淡入淡出与面板滑入过渡） */}
+      <div
+        aria-hidden={!mobileSidebarOpen}
+        className={cn(
+          'fixed inset-0 z-50 flex transition-[opacity,visibility] duration-200 ease-out md:hidden',
+          mobileSidebarOpen
+            ? 'pointer-events-auto visible opacity-100'
+            : 'pointer-events-none invisible opacity-0',
+        )}
+      >
+        <div
+          aria-hidden="true"
+          onClick={() => setMobileSidebarOpen(false)}
+          className={cn(
+            'fixed inset-0 bg-black/45 backdrop-blur-[1px] transition-opacity duration-200 ease-out',
+            mobileSidebarOpen ? 'opacity-100' : 'opacity-0',
+          )}
+        />
+        <div
+          className={cn(
+            'relative z-10 h-full w-[280px] max-w-[85vw] shadow-[var(--shadow-floating)] transition-transform duration-200 ease-out will-change-transform',
+            mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full',
+          )}
+        >
+          {mobileSidebar}
         </div>
-      )}
+      </div>
 
       {/* 中央主区域 */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">

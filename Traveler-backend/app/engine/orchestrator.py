@@ -17,6 +17,7 @@ from app.db.models import (
     DirectorTier,
     DreamConfig,
     HeartbeatConfig,
+    JobType,
     TriggerConfig,
     TurnRecord,
 )
@@ -24,6 +25,7 @@ from app.db.repositories import Repository
 from app.engine.back_agent import BackAgentExecutor
 from app.engine.context_assembler import (
     assemble_main_context,
+    ensure_frozen_system_prompt,
     extract_plain_text_from_blocks,
 )
 from app.engine.git_tracker import GitTracker
@@ -43,6 +45,12 @@ logger = logging.getLogger(__name__)
 
 # rescan_cards 扫描时跳过的特殊目录名
 _IGNORED_CARD_DIR_NAMES: frozenset[str] = frozenset({"__pycache__", ".git"})
+# Rewind 与 full_turn 重生成时仅取消以下任务，严禁取消 dream 定时做梦任务
+_REWIND_CANCEL_JOB_TYPES: list[JobType] = ["memory_extract", "compact", "heartbeat"]
+# main_only 重生成时取消关联影子任务
+_MAIN_ONLY_CANCEL_JOB_TYPES: list[JobType] = ["memory_extract", "compact"]
+# 单卡互斥租约锁默认获取超时时间（秒）
+DEFAULT_CARD_LOCK_TIMEOUT_SECONDS = 30.0
 
 
 class OrchestratorError(RuntimeError):
@@ -55,6 +63,46 @@ class CardNotFoundError(LookupError):
 
 class TurnNotFoundError(LookupError):
     """指定对话轮次不存在时抛出。"""
+
+
+class CardLockTimeoutError(TimeoutError):
+    """等待单卡互斥租约锁超时时抛出（Fail-Closed）。"""
+
+
+class CardLeaseLock:
+    """带获取超时的 Fail-Closed 单卡互斥异步租约锁封装（兼容 asyncio.Lock 上下文用法）。"""
+
+    def __init__(self, card_id: str, timeout: float = DEFAULT_CARD_LOCK_TIMEOUT_SECONDS) -> None:
+        self.card_id = card_id
+        self.timeout = max(0.01, float(timeout))
+        self._lock = asyncio.Lock()
+
+    def locked(self) -> bool:
+        """返回当前锁是否已被持有。"""
+        return self._lock.locked()
+
+    async def acquire(self, timeout: float | None = None) -> bool:
+        """在超时窗口内尝试获取互斥锁，超时即 Fail-Closed 抛出 CardLockTimeoutError。"""
+        effective_timeout = self.timeout if timeout is None else max(0.01, float(timeout))
+        try:
+            await asyncio.wait_for(self._lock.acquire(), timeout=effective_timeout)
+            return True
+        except TimeoutError as exc:
+            raise CardLockTimeoutError(
+                f"获取角色卡 {self.card_id} 单卡互斥锁超时（>{effective_timeout:.1f}s），拒绝并发进入"
+            ) from exc
+
+    def release(self) -> None:
+        """释放单卡互斥锁。"""
+        self._lock.release()
+
+    async def __aenter__(self) -> CardLeaseLock:
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        _ = (exc_type, exc, tb)
+        self.release()
 
 
 def _validate_card_id(card_id: str) -> str:
@@ -115,21 +163,60 @@ def _merge_db_media_backfills(
     assembled_trace: list[dict[str, Any]],
     db_trace: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
-    """合并数据库本轮已被异步 MediaWorker 回填的 media_backfill 条目，防止覆盖丢失。"""
+    """合并数据库本轮已被异步 MediaWorker 写入的 media_backfill 与 media_error 条目，防止覆盖丢失。"""
     if not db_trace:
         return assembled_trace
-    existing_media_ids = {
-        str(item.get("media_id"))
+    preserved_types = ("media_backfill", "media_error")
+    existing_keys = {
+        (str(item.get("type")), str(item.get("media_id")))
         for item in assembled_trace
-        if isinstance(item, dict) and item.get("type") == "media_backfill" and item.get("media_id")
+        if isinstance(item, dict)
+        and item.get("type") in preserved_types
+        and item.get("media_id")
     }
     merged = list(assembled_trace)
     for item in db_trace:
-        if isinstance(item, dict) and item.get("type") == "media_backfill":
+        if isinstance(item, dict) and item.get("type") in preserved_types:
             mid = str(item.get("media_id") or "")
-            if mid and mid not in existing_media_ids:
-                existing_media_ids.add(mid)
+            key = (str(item.get("type")), mid)
+            if mid and key not in existing_keys:
+                existing_keys.add(key)
                 merged.append(item)
+    return merged
+
+
+def _merge_db_media_ref_statuses(
+    assistant_content: list[dict[str, Any]],
+    db_assistant_content: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """若异步 MediaWorker 已在数据库中将 media_ref 推进为 ready/failed，保留其终态防被覆盖回 pending。"""
+    if not db_assistant_content:
+        return assistant_content
+    terminal_by_id: dict[str, dict[str, Any]] = {}
+    for item in db_assistant_content:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "media_ref"
+            and item.get("media_id")
+            and item.get("status") in ("ready", "failed")
+        ):
+            terminal_by_id[str(item["media_id"])] = item
+    if not terminal_by_id:
+        return assistant_content
+
+    merged: list[dict[str, Any]] = []
+    for item in assistant_content:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "media_ref"
+            and str(item.get("media_id") or "") in terminal_by_id
+            and item.get("status") == "pending"
+        ):
+            updated = dict(item)
+            updated["status"] = terminal_by_id[str(item["media_id"])]["status"]
+            merged.append(updated)
+        else:
+            merged.append(item)
     return merged
 
 
@@ -149,6 +236,8 @@ class TurnOrchestrator:
         back_agent: BackAgentExecutor | None = None,
         main_agent: MainAgentExecutor | None = None,
         on_turn_completed: Callable[[str, str], Awaitable[None]] | None = None,
+        on_card_rewound: Callable[[str], Awaitable[None]] | None = None,
+        card_lock_timeout: float | None = None,
     ) -> None:
         self.settings = settings
         self.repo = repo
@@ -158,6 +247,12 @@ class TurnOrchestrator:
         self.ws_manager = ws_manager
         self.script_runner = script_runner
         self.on_turn_completed = on_turn_completed
+        self.on_card_rewound = on_card_rewound
+        self._card_lock_timeout = (
+            float(card_lock_timeout)
+            if card_lock_timeout is not None
+            else float(getattr(settings, "card_lock_timeout_seconds", DEFAULT_CARD_LOCK_TIMEOUT_SECONDS))
+        )
 
         self.back_agent = back_agent or BackAgentExecutor(
             settings=settings,
@@ -177,27 +272,34 @@ class TurnOrchestrator:
         )
 
         # 单卡运行时状态缓存
-        self._card_locks: dict[str, asyncio.Lock] = {}
+        self._card_locks: dict[str, CardLeaseLock] = {}
         self._card_generations: dict[str, int] = {}
         self._card_vfs_cache: dict[str, CardVFS] = {}
         self._git_trackers: dict[str, GitTracker] = {}
         self._abort_events: dict[str, asyncio.Event] = {}
+        self._active_stage_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._active_turn_tasks: dict[str, asyncio.Task[Any]] = {}
+
+        # 自动向 MediaWorker 绑定单卡锁提供器，确保异步回写 turns.assistant_content 互斥安全
+        lock_binder = getattr(self.media_worker, "set_card_lock_provider", None)
+        if callable(lock_binder):
+            lock_binder(self.get_card_lock)
 
     # =========================================================================
     # 单卡并发控制与运行态对象管理（供 Workers 与 REST API 复用）
     # =========================================================================
 
-    def get_card_lock(self, card_id: str) -> asyncio.Lock:
-        """获取指定角色卡的独立互斥锁（懒创建）。"""
+    def get_card_lock(self, card_id: str) -> CardLeaseLock:
+        """获取指定角色卡的 Fail-Closed 超时互斥租约锁（懒创建）。"""
         cid = _validate_card_id(card_id)
         lock = self._card_locks.get(cid)
         if lock is None:
-            lock = asyncio.Lock()
+            lock = CardLeaseLock(cid, timeout=self._card_lock_timeout)
             self._card_locks[cid] = lock
         return lock
 
     def get_card_generation(self, card_id: str) -> int:
-        """获取指定角色卡当前的时空代际号（Rewind / full_turn 重生成递增，供影子任务防陈旧写盘）。"""
+        """获取指定角色卡当前的时空代际号（Rewind / 重生成递增，供影子任务防陈旧写盘）。"""
         cid = _validate_card_id(card_id)
         return self._card_generations.get(cid, 0)
 
@@ -234,13 +336,111 @@ class TurnOrchestrator:
         return tracker
 
     def abort_turn(self, card_id: str) -> bool:
-        """触发指定角色卡当前运行中 Turn 的中断信号，不阻塞等待单卡锁。"""
+        """触发指定角色卡当前运行中 Turn 的中断信号并主动取消阻塞阶段任务，不等待单卡锁。"""
         cid = _validate_card_id(card_id)
         ev = self._abort_events.get(cid)
-        if ev is None:
-            return False
-        ev.set()
-        return True
+        stage_task = self._active_stage_tasks.get(cid)
+        triggered = False
+        if ev is not None:
+            ev.set()
+            triggered = True
+        if stage_task is not None and not stage_task.done():
+            stage_task.cancel()
+            triggered = True
+        return triggered
+
+    async def _run_tracked_stage(
+        self,
+        card_id: str,
+        abort_event: asyncio.Event,
+        coro: Awaitable[Any],
+    ) -> Any:
+        """在可取消子任务中运行单卡推理/工具阶段，使 abort_turn 能即时打断阻塞调用。"""
+        stage_task: asyncio.Task[Any] = asyncio.create_task(coro, name=f"turn-stage-{card_id}")  # type: ignore[arg-type]
+        self._active_stage_tasks[card_id] = stage_task
+        try:
+            return await stage_task
+        except asyncio.CancelledError:
+            if not stage_task.done():
+                stage_task.cancel()
+                await asyncio.gather(stage_task, return_exceptions=True)
+            # 若仅因 abort_turn 取消了内部阶段任务（外层任务自身未被取消），转换为 AbortError 走优雅落库
+            current = asyncio.current_task()
+            outer_cancelling = current is not None and current.cancelling() > 0
+            if abort_event.is_set() and not outer_cancelling:
+                raise AbortError("生成已被用户中断") from None
+            raise
+        finally:
+            if self._active_stage_tasks.get(card_id) is stage_task:
+                self._active_stage_tasks.pop(card_id, None)
+
+    async def drain_active_turns(self, timeout: float = 10.0) -> int:
+        """服务停机排空：等待所有活跃对话轮次自然结束，超时后触发中断并等待安全落库。"""
+        current = asyncio.current_task()
+        active_items = [
+            (cid, task)
+            for cid, task in list(self._active_turn_tasks.items())
+            if not task.done() and task is not current
+        ]
+        if not active_items:
+            return 0
+
+        tasks = [task for _, task in active_items]
+        done, pending = await asyncio.wait(tasks, timeout=max(0.05, float(timeout)))
+        _ = done
+        if pending:
+            logger.warning("停机排空等待 %.1fs 后仍有 %d 个活跃回合，触发中断收口", timeout, len(pending))
+            for cid, task in active_items:
+                if task in pending:
+                    self.abort_turn(cid)
+            grace = min(2.0, max(0.2, float(timeout) * 0.25))
+            _, still_pending = await asyncio.wait(pending, timeout=grace)
+            for task in still_pending:
+                task.cancel()
+            if still_pending:
+                await asyncio.gather(*still_pending, return_exceptions=True)
+        return len(active_items)
+
+    async def rebuild_card_frozen_prefix(
+        self,
+        card_id: str,
+        *,
+        lock_held: bool = False,
+        reason: str = "prefix_rebuilt",
+    ) -> CardRecord:
+        """立即重建指定角色卡的 Frozen System Prompt（供人工编辑文件或导入技能后即时刷新）。"""
+        cid = _validate_card_id(card_id)
+
+        async def _do_rebuild() -> CardRecord:
+            card = await self.repo.get_card(cid)
+            if card is None:
+                raise CardNotFoundError(f"角色卡不存在: {cid}")
+            vfs = self.get_card_vfs(cid)
+            _, updated_card = await ensure_frozen_system_prompt(
+                repo=self.repo,
+                card=card,
+                vfs=vfs,
+                card_dir=vfs.card_dir,
+                global_skills_dir=self.settings.global_skills_dir,
+                force_rebuild=True,
+            )
+            await self.ws_manager.emit_sync_event(
+                self.repo,
+                "card_updated",
+                {
+                    "card_id": cid,
+                    "reason": reason,
+                    "frozen_prompt_version": updated_card.frozen_prompt_version,
+                    "prefix_dirty": updated_card.prefix_dirty,
+                },
+                card_id=cid,
+            )
+            return updated_card
+
+        if lock_held:
+            return await _do_rebuild()
+        async with self.get_card_lock(cid):
+            return await _do_rebuild()
 
     # =========================================================================
     # 角色卡扫描与初始化（POST /cards/rescan）
@@ -327,13 +527,8 @@ class TurnOrchestrator:
                         except Exception as exc:
                             logger.warning("卡片 %s dream_config 校验失败，使用默认值: %s", card_id, exc)
 
-                    default_ratio_raw = await self.repo.get_app_setting("default_compact_ratio", 0.90)
-                    compact_ratio = (
-                        float(default_ratio_raw)
-                        if isinstance(default_ratio_raw, (int, float))
-                        and 0.0 < float(default_ratio_raw) <= 1.0
-                        else 0.90
-                    )
+                    # 新卡未在 card.yaml 显式指定 compact_ratio 时存 None，真正继承全局默认压缩比例
+                    compact_ratio: float | None = None
                     if isinstance(meta.get("compact_ratio"), (int, float)):
                         val = float(meta["compact_ratio"])
                         if 0.0 < val <= 1.0:
@@ -412,6 +607,14 @@ class TurnOrchestrator:
             return True
         return False
 
+    def _resolve_main_context_window(self, card_id: str) -> int | None:
+        """尝试解析该卡 main 槽位的上下文窗口大小，用于确定性摘要预算衰减。"""
+        try:
+            resolved = self.llm_registry.resolve_slot(card_id, "main")
+            return max(1, int(resolved.model.context_window))
+        except Exception:
+            return None
+
     async def _invoke_turn_completed_hook(self, card_id: str, turn_id: str) -> None:
         """在锁外安全触发 on_turn_completed 后置回调，异常仅记日志不影响前台响应。"""
         if self.on_turn_completed is None:
@@ -422,6 +625,45 @@ class TurnOrchestrator:
                 await maybe_coro
         except Exception as exc:
             logger.warning("执行 on_turn_completed 回调失败 (card=%s, turn=%s): %s", card_id, turn_id, exc)
+
+    async def _invoke_card_rewound_hook(self, card_id: str) -> None:
+        """在 Rewind 释放单卡锁后触发可选回调（供调度器按需重排 heartbeat 等任务）。"""
+        if self.on_card_rewound is None:
+            return
+        try:
+            maybe_coro = self.on_card_rewound(card_id)
+            if inspect.isawaitable(maybe_coro):
+                await maybe_coro
+        except Exception as exc:
+            logger.warning("执行 on_card_rewound 回调失败 (card=%s): %s", card_id, exc)
+
+    async def _safe_emit_turn_completed(
+        self,
+        turn: TurnRecord | None,
+        *,
+        extra_payload: dict[str, Any] | None = None,
+    ) -> None:
+        """容错补发 turn_completed 同步事件，确保异常分支也不会吞掉主异常或卡死前端状态。"""
+        if turn is None:
+            return
+        try:
+            await self._emit_turn_completed(turn, extra_payload=extra_payload)
+        except Exception as exc:
+            logger.warning("补发 turn_completed 事件失败 (turn=%s): %s", turn.id, exc)
+
+    async def _rollback_dirty_workspace(
+        self,
+        *,
+        git_tracker: GitTracker,
+        vfs: CardVFS,
+        target_commit: str,
+    ) -> bool:
+        """若工作区存在未提交改动则强制硬回滚至锚点并重建 FTS5，确保零写盘副作用。"""
+        if not await git_tracker.has_changes():
+            return False
+        await git_tracker.reset_hard(target_commit)
+        await vfs.rebuild_fts_index()
+        return True
 
     async def _ensure_card_git_ready(self, card_id: str) -> GitTracker:
         """确保角色卡隐式 Git 仓库已初始化完毕。"""
@@ -506,6 +748,9 @@ class TurnOrchestrator:
 
         abort_event = asyncio.Event()
         self._abort_events[card_id] = abort_event
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_turn_tasks[card_id] = current_task
 
         director_tier: DirectorTier | None = None
         director_note: str | None = None
@@ -513,6 +758,34 @@ class TurnOrchestrator:
         back_usage: dict[str, Any] = {}
         back_tool_trace: list[dict[str, Any]] = []
         post_back_commit = pre_turn_commit
+        in_back_stage = False
+
+        async def _cleanup_and_mark_aborted(*, rollback_back: bool, trace: list[dict[str, Any]]) -> TurnRecord | None:
+            nonlocal post_back_commit
+            if rollback_back:
+                await self._rollback_dirty_workspace(
+                    git_tracker=git_tracker,
+                    vfs=vfs,
+                    target_commit=pre_turn_commit,
+                )
+                post_back_commit = pre_turn_commit
+                final_commit = pre_turn_commit
+            else:
+                final_commit = await git_tracker.commit_snapshot(f"chore(turn): turn {turn_index} aborted")
+            aborted = await self.repo.update_turn(
+                turn.id,
+                director_tier=director_tier,
+                director_note=director_note,
+                assistant_content=[],
+                tool_trace=trace,
+                post_back_commit=post_back_commit,
+                post_turn_commit=final_commit,
+                status="aborted",
+                model_used_back=model_used_back,
+                usage=_combine_usage(None, back_usage),
+            )
+            await self._safe_emit_turn_completed(aborted)
+            return aborted
 
         try:
             # 4. 评估 BackAgent 强确定性触发器并持久化新计数器状态
@@ -533,31 +806,53 @@ class TurnOrchestrator:
 
             # 5. 若命中触发条件，唤醒 BackAgent 执行幕后导演决策与可选工作区解封
             if trigger_decision.should_trigger:
-                decision = await self.back_agent.run_director_turn(
-                    card,
-                    vfs,
-                    user_text,
-                    active_turns_before,
-                    trigger_reason=trigger_decision.reason,
-                    hint=hint,
-                    turn_id=turn.id,
-                    abort_event=abort_event,
+                in_back_stage = True
+                decision = await self._run_tracked_stage(
+                    card_id,
+                    abort_event,
+                    self.back_agent.run_director_turn(
+                        card,
+                        vfs,
+                        user_text,
+                        active_turns_before,
+                        trigger_reason=trigger_decision.reason,
+                        hint=hint,
+                        turn_id=turn.id,
+                        abort_event=abort_event,
+                    ),
                 )
+                in_back_stage = False
                 director_tier = decision.tier
                 director_note = decision.note if (decision.tier != "PASS" and decision.note) else None
                 model_used_back = decision.model_used or None
                 back_usage = decision.usage
                 back_tool_trace = list(decision.tool_trace)
 
-                workspace_dirty = await git_tracker.has_changes()
-                if (decision.state_changed or decision.tier == "STATE_SHIFT" or workspace_dirty) and workspace_dirty:
-                    post_back_commit = await git_tracker.commit_snapshot(
-                        f"feat(back): turn {turn_index} {decision.tier} 状态更新"
+                # PASS / VIBE（含解析失败降级 PASS）严格零写盘副作用：若工作区有残留改动强制硬回滚并重建 FTS5
+                if decision.tier in ("PASS", "VIBE"):
+                    rolled_back = await self._rollback_dirty_workspace(
+                        git_tracker=git_tracker,
+                        vfs=vfs,
+                        target_commit=pre_turn_commit,
                     )
-                    # 严格保活 Prefix Cache：仅标脏，绝不在本轮热刷前缀
-                    await self.repo.mark_prefix_dirty(card_id)
-                elif decision.state_changed or decision.tier == "STATE_SHIFT":
-                    await self.repo.mark_prefix_dirty(card_id)
+                    if rolled_back:
+                        logger.warning(
+                            "角色卡 %s 第 %d 轮导演档位为 %s 但检测到工作区写入，已强制回滚至 pre_turn_commit",
+                            card_id,
+                            turn_index,
+                            decision.tier,
+                        )
+                    post_back_commit = pre_turn_commit
+                else:
+                    workspace_dirty = await git_tracker.has_changes()
+                    if (decision.state_changed or decision.tier == "STATE_SHIFT" or workspace_dirty) and workspace_dirty:
+                        post_back_commit = await git_tracker.commit_snapshot(
+                            f"feat(back): turn {turn_index} {decision.tier} 状态更新"
+                        )
+                        # 严格保活 Prefix Cache：仅标脏，绝不在本轮热刷前缀
+                        await self.repo.mark_prefix_dirty(card_id)
+                    elif decision.state_changed or decision.tier == "STATE_SHIFT":
+                        await self.repo.mark_prefix_dirty(card_id)
 
                 # 先落盘导演成果与 post_back_commit，保证即使 MainAgent 中断也可 main_only 重生成
                 await self.repo.update_turn(
@@ -589,12 +884,13 @@ class TurnOrchestrator:
                 global_skills_dir=self.settings.global_skills_dir,
                 current_user_blocks=user_blocks,
                 director_note=director_note,
-                tools=self.main_agent.build_tool_defs(),
+                tools=self.main_agent.build_tool_defs(vfs=vfs),
                 provider_api_map=self._build_provider_api_map(),
                 max_recall_tokens=self.settings.fts_recall_max_tokens,
                 force_rebuild_prefix=force_rebuild_prefix,
                 exclude_turn_id=turn.id,
                 media_dir=self.settings.media_dir,
+                context_window=self._resolve_main_context_window(card_id),
             )
 
             base_trace: list[dict[str, Any]] = []
@@ -609,32 +905,26 @@ class TurnOrchestrator:
 
             # 8. 执行 MainAgent 流式生成（若 BackAgent 期间已收到 Abort，直接落 aborted 终态）
             if abort_event.is_set():
-                post_turn_commit = await git_tracker.commit_snapshot(f"chore(turn): turn {turn_index} aborted")
-                aborted_turn = await self.repo.update_turn(
-                    turn.id,
-                    director_tier=director_tier,
-                    director_note=director_note,
-                    assistant_content=[],
-                    tool_trace=base_trace,
-                    post_back_commit=post_back_commit,
-                    post_turn_commit=post_turn_commit,
-                    status="aborted",
-                    model_used_back=model_used_back,
-                    usage=_combine_usage(None, back_usage),
+                aborted_turn = await _cleanup_and_mark_aborted(
+                    rollback_back=bool(director_tier in (None, "PASS", "VIBE")),
+                    trace=base_trace,
                 )
                 assert aborted_turn is not None
-                await self._emit_turn_completed(aborted_turn)
                 return aborted_turn
 
-            main_result = await self.main_agent.run_turn(
-                card=card,
-                vfs=vfs,
-                context=assembled.llm_context,
-                turn_id=turn.id,
-                abort_event=abort_event,
+            main_result = await self._run_tracked_stage(
+                card_id,
+                abort_event,
+                self.main_agent.run_turn(
+                    card=card,
+                    vfs=vfs,
+                    context=assembled.llm_context,
+                    turn_id=turn.id,
+                    abort_event=abort_event,
+                ),
             )
 
-            # 9. 合并工具追踪（保留异步 MediaWorker 已回填记录）与用量
+            # 9. 合并工具追踪（保留异步 MediaWorker 已回填的 media_backfill 与 media_error）与用量
             combined_trace = [*base_trace, *main_result.tool_trace]
             if main_result.status == "error" and main_result.error_message:
                 combined_trace.append({"type": "error", "message": main_result.error_message})
@@ -644,9 +934,13 @@ class TurnOrchestrator:
                 combined_trace,
                 db_turn_snapshot.tool_trace if db_turn_snapshot is not None else None,
             )
+            merged_assistant_content = _merge_db_media_ref_statuses(
+                main_result.assistant_content_dicts,
+                db_turn_snapshot.assistant_content if db_turn_snapshot is not None else None,
+            )
             combined_usage = _combine_usage(main_result.usage, back_usage)
 
-            # 10. 锚定 post_turn_commit 并更新 turns 表终态
+            # 10. 锚定 post_turn_commit 并更新 turns 表终态（含 api_type_used_main）
             post_turn_commit = await git_tracker.commit_snapshot(
                 f"feat(turn): turn {turn_index} {main_result.status}"
             )
@@ -654,12 +948,13 @@ class TurnOrchestrator:
                 turn.id,
                 director_tier=director_tier,
                 director_note=director_note,
-                assistant_content=main_result.assistant_content_dicts,
+                assistant_content=merged_assistant_content,
                 tool_trace=merged_trace,
                 post_back_commit=post_back_commit,
                 post_turn_commit=post_turn_commit,
                 status=main_result.status,
                 model_used_main=main_result.model_used or None,
+                api_type_used_main=main_result.api_type_used,
                 model_used_back=model_used_back,
                 usage=combined_usage,
             )
@@ -670,45 +965,33 @@ class TurnOrchestrator:
             return final_turn
 
         except AbortError:
-            post_turn_commit = await git_tracker.commit_snapshot(f"chore(turn): turn {turn_index} aborted")
-            aborted_turn = await self.repo.update_turn(
-                turn.id,
-                director_tier=director_tier,
-                director_note=director_note,
-                assistant_content=[],
-                tool_trace=back_tool_trace,
-                post_back_commit=post_back_commit,
-                post_turn_commit=post_turn_commit,
-                status="aborted",
-                model_used_back=model_used_back,
-                usage=_combine_usage(None, back_usage),
+            aborted_turn = await _cleanup_and_mark_aborted(
+                rollback_back=in_back_stage or director_tier in (None, "PASS", "VIBE"),
+                trace=back_tool_trace,
             )
             assert aborted_turn is not None
-            await self._emit_turn_completed(aborted_turn)
             return aborted_turn
 
         except asyncio.CancelledError:
-            post_turn_commit = await git_tracker.commit_snapshot(f"chore(turn): turn {turn_index} aborted")
-            aborted_turn = await self.repo.update_turn(
-                turn.id,
-                director_tier=director_tier,
-                director_note=director_note,
-                assistant_content=[],
-                tool_trace=back_tool_trace,
-                post_back_commit=post_back_commit,
-                post_turn_commit=post_turn_commit,
-                status="aborted",
-                model_used_back=model_used_back,
-                usage=_combine_usage(None, back_usage),
+            await asyncio.shield(
+                _cleanup_and_mark_aborted(
+                    rollback_back=in_back_stage or director_tier in (None, "PASS", "VIBE"),
+                    trace=back_tool_trace,
+                )
             )
-            if aborted_turn is not None:
-                await self._emit_turn_completed(aborted_turn)
             raise
 
         except Exception as exc:
+            if in_back_stage:
+                await self._rollback_dirty_workspace(
+                    git_tracker=git_tracker,
+                    vfs=vfs,
+                    target_commit=pre_turn_commit,
+                )
+                post_back_commit = pre_turn_commit
             post_turn_commit = await git_tracker.commit_snapshot(f"chore(turn): turn {turn_index} error")
             err_trace = [*back_tool_trace, {"type": "error", "message": str(exc)}]
-            await self.repo.update_turn(
+            err_turn = await self.repo.update_turn(
                 turn.id,
                 director_tier=director_tier,
                 director_note=director_note,
@@ -719,11 +1002,14 @@ class TurnOrchestrator:
                 model_used_back=model_used_back,
                 usage=_combine_usage(None, back_usage),
             )
+            await self._safe_emit_turn_completed(err_turn)
             raise
 
         finally:
             if self._abort_events.get(card_id) is abort_event:
                 self._abort_events.pop(card_id, None)
+            if current_task is not None and self._active_turn_tasks.get(card_id) is current_task:
+                self._active_turn_tasks.pop(card_id, None)
 
     async def _emit_turn_completed(
         self,
@@ -762,10 +1048,13 @@ class TurnOrchestrator:
         model_used_back: str | None = None,
         media_id: str | None = None,
         lock_held: bool = False,
+        on_turn_created: Callable[[str], Awaitable[str | None]] | None = None,
+        increment_unread: bool = True,
     ) -> TurnRecord:
-        """执行角色空闲主动问候回合，落库并递增 unread_proactive_count。
+        """执行角色空闲主动问候回合，落库并按需递增 unread_proactive_count。
 
         当调用方（如 IdleScheduler）已持有单卡锁时，必须传入 lock_held=True 以避免重入死锁。
+        支持通过 on_turn_created(turn_id) 在创建 running Turn 后再传入真实 turn_id 入队 MediaWorker。
         """
         cid = _validate_card_id(card_id)
         if lock_held:
@@ -774,6 +1063,8 @@ class TurnOrchestrator:
                 director_note=director_note,
                 model_used_back=model_used_back,
                 media_id=media_id,
+                on_turn_created=on_turn_created,
+                increment_unread=increment_unread,
             )
 
         async with self.get_card_lock(cid):
@@ -782,6 +1073,8 @@ class TurnOrchestrator:
                 director_note=director_note,
                 model_used_back=model_used_back,
                 media_id=media_id,
+                on_turn_created=on_turn_created,
+                increment_unread=increment_unread,
             )
 
     async def _run_proactive_turn_locked(
@@ -791,6 +1084,8 @@ class TurnOrchestrator:
         director_note: str,
         model_used_back: str | None = None,
         media_id: str | None = None,
+        on_turn_created: Callable[[str], Awaitable[str | None]] | None = None,
+        increment_unread: bool = True,
     ) -> TurnRecord:
         """在单卡锁保护下执行主动消息生成与三点 Git 锚定。"""
         card = await self.repo.get_card(card_id)
@@ -824,8 +1119,30 @@ class TurnOrchestrator:
 
         abort_event = asyncio.Event()
         self._abort_events[card_id] = abort_event
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_turn_tasks[card_id] = current_task
+
+        effective_media_id = media_id
+
+        async def _finalize_proactive_aborted() -> TurnRecord | None:
+            commit_sha = await git_tracker.commit_snapshot(f"chore(proactive): turn {turn_index} aborted")
+            aborted = await self.repo.update_turn(
+                turn.id,
+                assistant_content=[],
+                post_turn_commit=commit_sha,
+                status="aborted",
+            )
+            await self._safe_emit_turn_completed(aborted)
+            return aborted
 
         try:
+            # 在创建 running Turn 后再回调入队配图，使 MediaWorker 绑定真实 turn_id
+            if effective_media_id is None and on_turn_created is not None:
+                maybe_mid = await on_turn_created(turn.id)
+                if isinstance(maybe_mid, str) and maybe_mid.strip():
+                    effective_media_id = maybe_mid.strip()
+
             force_rebuild_prefix = await self._check_cross_provider_switch(card_id, previous_model_id)
             if force_rebuild_prefix:
                 refreshed = await self.repo.get_card(card_id)
@@ -833,7 +1150,7 @@ class TurnOrchestrator:
                     card = refreshed
 
             effective_note = director_note.strip()
-            if media_id:
+            if effective_media_id:
                 img_hint = "（本次主动问候已安排一张应景配图，请自然地围绕场景打招呼，不要提及任何系统或生图流程。）"
                 effective_note = f"{effective_note}\n{img_hint}" if effective_note else img_hint
 
@@ -845,20 +1162,25 @@ class TurnOrchestrator:
                 global_skills_dir=self.settings.global_skills_dir,
                 current_user_blocks=proactive_user_blocks,
                 director_note=effective_note or "请以角色自然口吻主动向用户发起一段轻松问候。",
-                tools=self.main_agent.build_tool_defs(),
+                tools=self.main_agent.build_tool_defs(vfs=vfs),
                 provider_api_map=self._build_provider_api_map(),
                 max_recall_tokens=self.settings.fts_recall_max_tokens,
                 force_rebuild_prefix=force_rebuild_prefix,
                 exclude_turn_id=turn.id,
                 media_dir=self.settings.media_dir,
+                context_window=self._resolve_main_context_window(card_id),
             )
 
-            main_result = await self.main_agent.run_turn(
-                card=card,
-                vfs=vfs,
-                context=assembled.llm_context,
-                turn_id=turn.id,
-                abort_event=abort_event,
+            main_result = await self._run_tracked_stage(
+                card_id,
+                abort_event,
+                self.main_agent.run_turn(
+                    card=card,
+                    vfs=vfs,
+                    context=assembled.llm_context,
+                    turn_id=turn.id,
+                    abort_event=abort_event,
+                ),
             )
 
             assistant_blocks = list(main_result.assistant_content_dicts)
@@ -867,27 +1189,35 @@ class TurnOrchestrator:
                 trace.append({"type": "world_recall_snapshot", "content": assembled.world_recall_text})
             trace.extend(main_result.tool_trace)
 
-            if media_id:
-                asset = await self.repo.get_media_asset(media_id)
+            if effective_media_id:
+                asset = await self.repo.get_media_asset(effective_media_id)
                 media_status = asset.status if asset is not None else "pending"
                 already_referenced = any(
-                    isinstance(b, dict) and b.get("type") == "media_ref" and b.get("media_id") == media_id
+                    isinstance(b, dict)
+                    and b.get("type") == "media_ref"
+                    and b.get("media_id") == effective_media_id
                     for b in assistant_blocks
                 )
                 if not already_referenced:
                     assistant_blocks.append(
                         {
                             "type": "media_ref",
-                            "media_id": media_id,
+                            "media_id": effective_media_id,
                             "status": media_status,
                         }
                     )
-                trace.append({"type": "proactive_media", "media_id": media_id, "status": media_status})
+                trace.append(
+                    {"type": "proactive_media", "media_id": effective_media_id, "status": media_status}
+                )
 
             db_turn_snapshot = await self.repo.get_turn(turn.id)
             merged_trace = _merge_db_media_backfills(
                 trace,
                 db_turn_snapshot.tool_trace if db_turn_snapshot is not None else None,
+            )
+            merged_assistant_blocks = _merge_db_media_ref_statuses(
+                assistant_blocks,
+                db_turn_snapshot.assistant_content if db_turn_snapshot is not None else None,
             )
 
             post_turn_commit = await git_tracker.commit_snapshot(
@@ -895,36 +1225,49 @@ class TurnOrchestrator:
             )
             final_turn = await self.repo.update_turn(
                 turn.id,
-                assistant_content=assistant_blocks,
+                assistant_content=merged_assistant_blocks,
                 tool_trace=merged_trace,
                 post_turn_commit=post_turn_commit,
                 status=main_result.status,
                 model_used_main=main_result.model_used or None,
+                api_type_used_main=main_result.api_type_used,
                 model_used_back=model_used_back,
                 usage=main_result.usage,
             )
             assert final_turn is not None
 
-            if final_turn.status == "completed":
+            if final_turn.status == "completed" and increment_unread:
                 await self.repo.increment_unread_proactive(card_id)
 
-            extra = {"media_id": media_id} if media_id else None
+            extra = {"media_id": effective_media_id} if effective_media_id else None
             await self._emit_turn_completed(final_turn, extra_payload=extra)
             return final_turn
 
+        except AbortError:
+            aborted = await _finalize_proactive_aborted()
+            assert aborted is not None
+            return aborted
+
+        except asyncio.CancelledError:
+            await asyncio.shield(_finalize_proactive_aborted())
+            raise
+
         except Exception as exc:
             post_turn_commit = await git_tracker.commit_snapshot(f"chore(proactive): turn {turn_index} error")
-            await self.repo.update_turn(
+            err_turn = await self.repo.update_turn(
                 turn.id,
                 tool_trace=[{"type": "error", "message": str(exc)}],
                 post_turn_commit=post_turn_commit,
                 status="error",
             )
+            await self._safe_emit_turn_completed(err_turn)
             raise
 
         finally:
             if self._abort_events.get(card_id) is abort_event:
                 self._abort_events.pop(card_id, None)
+            if current_task is not None and self._active_turn_tasks.get(card_id) is current_task:
+                self._active_turn_tasks.pop(card_id, None)
 
     # =========================================================================
     # 双模式重生成（Regenerate：main_only / full_turn）
@@ -939,9 +1282,12 @@ class TurnOrchestrator:
     ) -> TurnRecord:
         """按规格书 6.4 节执行最新一轮的双模式重生成。
 
-        - main_only：回档至 post_back_commit，保留原 director_note 与 user_content，仅重跑 MainAgent；
-        - full_turn：递增代际号、取消排队影子任务、回档至 pre_turn_commit、删最后轮次并重建 FTS5，
-          携带原 user_content 与可选 hint 强制从 BackAgent 完整重跑。
+        - main_only：递增代际号并取消排队中的 memory_extract/compact，回档至 post_back_commit，
+          保留原 director_note 与 user_content，仅重跑 MainAgent；
+        - full_turn：递增代际号、取消 memory_extract/compact/heartbeat（绝不取消 dream）、
+          回档至 pre_turn_commit、删最后轮次并重建 FTS5；
+          普通用户轮次携带原 user_content 与可选 hint 从 BackAgent 完整重跑；
+          proactive 轮次严格保留 proactive 语义重跑，绝不误改为 user 轮次。
         """
         if mode not in ("main_only", "full_turn"):
             raise ValueError(f"不支持的重生成模式: {mode!r}（仅支持 'main_only' 或 'full_turn'）")
@@ -963,19 +1309,37 @@ class TurnOrchestrator:
 
             if mode == "full_turn":
                 orig_user_content = list(last_turn.user_content)
+                orig_origin = last_turn.origin
+                orig_director_note = last_turn.director_note or ""
+                orig_model_back = last_turn.model_used_back
+
                 self.bump_card_generation(cid)
-                await self.repo.cancel_pending_jobs(cid)
+                await self.repo.cancel_pending_jobs(cid, job_types=_REWIND_CANCEL_JOB_TYPES)
                 await git_tracker.reset_hard(last_turn.pre_turn_commit)
                 await self.repo.delete_turn(last_turn.id)
                 await vfs.rebuild_fts_index()
 
-                final_turn = await self._execute_user_turn_locked(
-                    cid,
-                    orig_user_content,
-                    force_director=True,
-                    hint=hint,
-                )
+                if orig_origin == "proactive":
+                    merged_note = orig_director_note.strip()
+                    if hint and hint.strip():
+                        hint_line = f"额外演出提示：{hint.strip()}"
+                        merged_note = f"{merged_note}\n{hint_line}" if merged_note else hint_line
+                    final_turn = await self._run_proactive_turn_locked(
+                        cid,
+                        director_note=merged_note,
+                        model_used_back=orig_model_back,
+                        increment_unread=False,
+                    )
+                else:
+                    final_turn = await self._execute_user_turn_locked(
+                        cid,
+                        orig_user_content,
+                        force_director=True,
+                        hint=hint,
+                    )
             else:
+                self.bump_card_generation(cid)
+                await self.repo.cancel_pending_jobs(cid, job_types=_MAIN_ONLY_CANCEL_JOB_TYPES)
                 final_turn = await self._regenerate_main_only_locked(
                     cid,
                     last_turn=last_turn,
@@ -1004,6 +1368,9 @@ class TurnOrchestrator:
 
         abort_event = asyncio.Event()
         self._abort_events[card_id] = abort_event
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_turn_tasks[card_id] = current_task
 
         # 保留原有导演阶段的工具轨迹与用量
         preserved_back_trace = [
@@ -1016,6 +1383,24 @@ class TurnOrchestrator:
             if isinstance(last_turn.usage.get("back"), dict)
             else None
         )
+
+        async def _finalize_regen_aborted() -> TurnRecord | None:
+            commit_sha = await git_tracker.commit_snapshot(
+                f"chore(regen): turn {last_turn.turn_index} main_only aborted"
+            )
+            aborted = await self.repo.update_turn(
+                last_turn.id,
+                assistant_content=[],
+                tool_trace=preserved_back_trace,
+                post_turn_commit=commit_sha,
+                status="aborted",
+                usage=_combine_usage(None, preserved_back_usage),
+            )
+            await self._safe_emit_turn_completed(
+                aborted,
+                extra_payload={"regenerated": True, "mode": "main_only"},
+            )
+            return aborted
 
         try:
             card = await self.repo.get_card(card_id)
@@ -1041,20 +1426,25 @@ class TurnOrchestrator:
                 global_skills_dir=self.settings.global_skills_dir,
                 current_user_blocks=last_turn.user_content,
                 director_note=last_turn.director_note,
-                tools=self.main_agent.build_tool_defs(),
+                tools=self.main_agent.build_tool_defs(vfs=vfs),
                 provider_api_map=self._build_provider_api_map(),
                 max_recall_tokens=self.settings.fts_recall_max_tokens,
                 force_rebuild_prefix=force_rebuild_prefix,
                 exclude_turn_id=last_turn.id,
                 media_dir=self.settings.media_dir,
+                context_window=self._resolve_main_context_window(card_id),
             )
 
-            main_result = await self.main_agent.run_turn(
-                card=card,
-                vfs=vfs,
-                context=assembled.llm_context,
-                turn_id=last_turn.id,
-                abort_event=abort_event,
+            main_result = await self._run_tracked_stage(
+                card_id,
+                abort_event,
+                self.main_agent.run_turn(
+                    card=card,
+                    vfs=vfs,
+                    context=assembled.llm_context,
+                    turn_id=last_turn.id,
+                    abort_event=abort_event,
+                ),
             )
 
             trace: list[dict[str, Any]] = []
@@ -1070,17 +1460,22 @@ class TurnOrchestrator:
                 trace,
                 db_turn_snapshot.tool_trace if db_turn_snapshot is not None else None,
             )
+            merged_assistant_content = _merge_db_media_ref_statuses(
+                main_result.assistant_content_dicts,
+                db_turn_snapshot.assistant_content if db_turn_snapshot is not None else None,
+            )
 
             post_turn_commit = await git_tracker.commit_snapshot(
                 f"feat(regen): turn {last_turn.turn_index} main_only {main_result.status}"
             )
             updated_turn = await self.repo.update_turn(
                 last_turn.id,
-                assistant_content=main_result.assistant_content_dicts,
+                assistant_content=merged_assistant_content,
                 tool_trace=merged_trace,
                 post_turn_commit=post_turn_commit,
                 status=main_result.status,
                 model_used_main=main_result.model_used or None,
+                api_type_used_main=main_result.api_type_used,
                 usage=_combine_usage(main_result.usage, preserved_back_usage),
             )
             assert updated_turn is not None
@@ -1091,28 +1486,43 @@ class TurnOrchestrator:
             )
             return updated_turn
 
+        except AbortError:
+            aborted = await _finalize_regen_aborted()
+            assert aborted is not None
+            return aborted
+
+        except asyncio.CancelledError:
+            await asyncio.shield(_finalize_regen_aborted())
+            raise
+
         except Exception as exc:
             post_turn_commit = await git_tracker.commit_snapshot(
                 f"chore(regen): turn {last_turn.turn_index} error"
             )
-            await self.repo.update_turn(
+            err_turn = await self.repo.update_turn(
                 last_turn.id,
                 tool_trace=[*preserved_back_trace, {"type": "error", "message": str(exc)}],
                 post_turn_commit=post_turn_commit,
                 status="error",
+            )
+            await self._safe_emit_turn_completed(
+                err_turn,
+                extra_payload={"regenerated": True, "mode": "main_only"},
             )
             raise
 
         finally:
             if self._abort_events.get(card_id) is abort_event:
                 self._abort_events.pop(card_id, None)
+            if current_task is not None and self._active_turn_tasks.get(card_id) is current_task:
+                self._active_turn_tasks.pop(card_id, None)
 
     # =========================================================================
     # 时空回退（Rewind 到第 K 轮，支持 K = 0 回到初始空对话状态）
     # =========================================================================
 
     async def rewind_to_turn(self, card_id: str, target_turn_index: int) -> dict[str, Any]:
-        """原子回退指定角色卡的磁盘工作区、SQLite 轮次/压缩、FTS5 索引与排队任务到第 K 轮。"""
+        """原子回退指定角色卡的磁盘工作区、SQLite 轮次/压缩、FTS5 索引、在途媒体与排队任务到第 K 轮。"""
         cid = _validate_card_id(card_id)
         if target_turn_index < 0:
             raise ValueError(f"目标回退轮次不能为负数: {target_turn_index}")
@@ -1120,6 +1530,9 @@ class TurnOrchestrator:
         card = await self.repo.get_card(cid)
         if card is None:
             raise CardNotFoundError(f"角色卡不存在: {cid}")
+
+        # 1. 拿锁前立即中断该卡可能运行中的推理或阻塞工具，避免拿锁死等
+        self.abort_turn(cid)
 
         async with self.get_card_lock(cid):
             vfs = self.get_card_vfs(cid)
@@ -1142,21 +1555,60 @@ class TurnOrchestrator:
                     raise TurnNotFoundError(f"角色卡 {cid} 不存在第 {target_turn_index} 轮记录")
                 target_commit = target_turn.post_turn_commit
 
-            # 1. 递增代际号并取消所有排队中的影子/心跳任务，防止旧世界线写盘污染
+            # 2. 递增代际号并仅取消 memory_extract / compact / heartbeat，严禁取消 dream 定时任务
             generation = self.bump_card_generation(cid)
-            cancelled_jobs = await self.repo.cancel_pending_jobs(cid)
+            cancelled_jobs = await self.repo.cancel_pending_jobs(
+                cid,
+                job_types=_REWIND_CANCEL_JOB_TYPES,
+            )
 
-            # 2. 隐式 Git 原子硬回档并清理未跟踪文件
+            # 3. 取消该卡在途生图任务，并在删除 turns 之前将属于被回退轮次的 pending 媒体置为 failed
+            cancel_media_fn = getattr(self.media_worker, "cancel_card_tasks", None)
+            if callable(cancel_media_fn):
+                maybe_res = cancel_media_fn(cid)
+                if inspect.isawaitable(maybe_res):
+                    await maybe_res
+            failed_media_records = await self.repo.fail_media_for_rewound_turns(cid, target_turn_index)
+            for media_rec in failed_media_records:
+                await self.ws_manager.emit_sync_event(
+                    self.repo,
+                    "media_ready",
+                    {
+                        "media_id": media_rec.id,
+                        "turn_id": media_rec.turn_id,
+                        "status": "failed",
+                        "error": "所属对话轮次已被时空回退",
+                    },
+                    card_id=cid,
+                )
+
+            # 4. 隐式 Git 原子硬回档并清理未跟踪文件
             commit_sha = await git_tracker.reset_hard(target_commit)
 
-            # 3. 原子清理后续轮次、失效压缩摘要并置 prefix_dirty = 1
+            # 5. 原子清理后续轮次与失效压缩摘要
             deleted_turns = await self.repo.rewind_turns_and_compactions(cid, target_turn_index)
-            await self.repo.mark_prefix_dirty(cid)
 
-            # 4. 全量重建该卡 FTS5 索引与回档后的磁盘文件保持严格一致
+            # 6. 全量重建该卡 FTS5 索引与回档后的磁盘文件保持严格一致
             reindexed_docs = await vfs.rebuild_fts_index()
 
-            # 5. 落库并向全端广播 rewound 持久化同步事件
+            # 7. 回档后立即重建 Frozen System Prompt，并同步重置计数器与未读计数
+            refreshed_card = await self.repo.update_card_fields(
+                cid,
+                turns_since_back=0,
+                unread_proactive_count=0,
+                ui_unread_proactive_count=0,
+            )
+            card_for_prefix = refreshed_card or card
+            _, updated_card = await ensure_frozen_system_prompt(
+                repo=self.repo,
+                card=card_for_prefix,
+                vfs=vfs,
+                card_dir=vfs.card_dir,
+                global_skills_dir=self.settings.global_skills_dir,
+                force_rebuild=True,
+            )
+
+            # 8. 落库并向全端广播 rewound 持久化同步事件
             sync_event = await self.ws_manager.emit_sync_event(
                 self.repo,
                 "rewound",
@@ -1165,19 +1617,27 @@ class TurnOrchestrator:
                     "target_turn_index": target_turn_index,
                     "deleted_turns": deleted_turns,
                     "cancelled_jobs": cancelled_jobs,
+                    "failed_media": len(failed_media_records),
                     "commit_sha": commit_sha,
                     "generation": generation,
+                    "frozen_prompt_version": updated_card.frozen_prompt_version,
                 },
                 card_id=cid,
             )
 
-            return {
+            result = {
                 "card_id": cid,
                 "target_turn_index": target_turn_index,
                 "deleted_turns": deleted_turns,
                 "cancelled_jobs": cancelled_jobs,
+                "failed_media": len(failed_media_records),
                 "reindexed_docs": reindexed_docs,
                 "commit_sha": commit_sha,
                 "generation": generation,
+                "frozen_prompt_version": updated_card.frozen_prompt_version,
                 "seq_id": sync_event.seq_id,
             }
+
+        # 9. 锁外触发可选回调（供 main.py 注入 scheduler 重排 heartbeat）
+        await self._invoke_card_rewound_hook(cid)
+        return result

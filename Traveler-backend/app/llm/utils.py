@@ -16,10 +16,15 @@ from __future__ import annotations
 import asyncio
 import codecs
 import json
+import math
 import random
 import re
+import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from typing import Any
 
 import httpx
@@ -27,10 +32,20 @@ import httpx
 from app.llm.types import ApiType, AssistantMessage, ModelConfig, Usage
 
 _BASE36_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+@lru_cache(maxsize=1)
+def get_default_ssl_context() -> ssl.SSLContext:
+    """获取进程级缓存的默认 TLS SSLContext。
+
+    避免在 Windows 环境下每次新建 httpx.AsyncClient 时重复枚举并加载系统根证书库
+    （单次可耗费数秒），同时保持完整的默认系统证书校验行为。
+    """
+    return ssl.create_default_context()
 _VALID_JSON_ESCAPES = frozenset({'"', "\\", "/", "b", "f", "n", "r", "t"})
 _HEX4_RE = re.compile(r"^[0-9a-fA-F]{4}$")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
-_BASE64_SIG_RE = re.compile(r"^[A-Za-z0-9+/]+=*$")
+_BASE64_SIG_RE = re.compile(r"^[A-Za-z0-9+/_-]+={0,2}$")
 
 # 对齐 pi-ai overflow.ts 的跨供应商上下文溢出正则表
 OVERFLOW_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -70,10 +85,13 @@ OVERFLOW_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"context[_ ]length[_ ]exceeded", re.IGNORECASE),
     re.compile(r"too many tokens", re.IGNORECASE),
     re.compile(r"token limit exceeded", re.IGNORECASE),
-    re.compile(r"^(?:[\w -]+ API error \(413\):|413(?:\s|:|$))", re.IGNORECASE),
+    re.compile(r"^(?:[\w -]+ API error \(413\):|(?:HTTP\s+)?413(?:\s|:|$))", re.IGNORECASE),
 )
 
-_CEREBRAS_BODYLESS_OVERFLOW_RE = re.compile(r"^4(?:00|13)\s*(?:status code)?\s*\(no body\)", re.IGNORECASE)
+_CEREBRAS_BODYLESS_OVERFLOW_RE = re.compile(
+    r"^(?:HTTP\s+)?4(?:00|13)\s*(?:status code)?\s*\(no body\)",
+    re.IGNORECASE,
+)
 
 NON_OVERFLOW_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:Throttling error|Service unavailable):", re.IGNORECASE),
@@ -98,12 +116,33 @@ class ProviderHttpError(Exception):
         *,
         body: str = "",
         headers: Mapping[str, str] | None = None,
+        retryable: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.body = body
         self.headers: dict[str, str] = dict(headers) if headers else {}
-        self.retryable = status_code in RETRYABLE_STATUS_CODES
+        if retryable is not None:
+            self.retryable = retryable
+        else:
+            should_retry = _get_header_ci(self.headers, "x-should-retry")
+            if should_retry == "false":
+                self.retryable = False
+            elif should_retry == "true":
+                self.retryable = True
+            else:
+                self.retryable = status_code in RETRYABLE_STATUS_CODES
+
+
+def _get_header_ci(headers: Mapping[str, str] | None, name: str) -> str | None:
+    """大小写不敏感提取响应头并做空白与小写归一化。"""
+    if not headers:
+        return None
+    target = name.lower()
+    for key, val in headers.items():
+        if key.lower() == target and isinstance(val, str):
+            return val.strip().lower()
+    return None
 
 
 @dataclass(slots=True)
@@ -394,7 +433,7 @@ def clamp_openai_prompt_cache_key(key: str, max_len: int = 64) -> str:
 
 
 def is_valid_base64_signature(sig: str | None) -> bool:
-    """校验 Google thoughtSignature 是否为合法非空 base64 字符串（长度为 4 的倍数）。"""
+    """校验 Google thoughtSignature 是否为合法非空 base64 / URL-safe base64 字符串（长度为 4 的倍数）。"""
     if not sig or len(sig) % 4 != 0:
         return False
     return bool(_BASE64_SIG_RE.match(sig))
@@ -509,7 +548,7 @@ def is_retryable_status(status_code: int) -> bool:
 
 
 def parse_retry_after(headers: Mapping[str, str] | None) -> float | None:
-    """从上游响应头解析建议退避时长（秒），支持 retry-after-ms 与 retry-after。"""
+    """从上游响应头解析建议退避时长（秒），支持 retry-after-ms、数字秒数及 HTTP-date 格式。"""
     if not headers:
         return None
     lower_map = {k.lower(): v for k, v in headers.items()}
@@ -517,26 +556,42 @@ def parse_retry_after(headers: Mapping[str, str] | None) -> float | None:
     if ms_val is not None:
         try:
             parsed_ms = float(ms_val)
-            if parsed_ms >= 0:
+            if math.isfinite(parsed_ms) and parsed_ms >= 0:
                 return parsed_ms / 1000.0
         except ValueError:
             pass
     sec_val = lower_map.get("retry-after")
     if sec_val is not None:
+        raw_sec = sec_val.strip()
         try:
-            parsed_sec = float(sec_val)
-            if parsed_sec >= 0:
+            parsed_sec = float(raw_sec)
+            if math.isfinite(parsed_sec) and parsed_sec >= 0:
                 return parsed_sec
         except ValueError:
             pass
+        # 兼容 RFC 7231 HTTP-date（如 "Wed, 21 Oct 2026 07:28:00 GMT"）
+        try:
+            parsed_dt = parsedate_to_datetime(raw_sec)
+        except (TypeError, ValueError):
+            parsed_dt = None
+        if parsed_dt is not None:
+            if parsed_dt.tzinfo is None:
+                parsed_dt = parsed_dt.replace(tzinfo=UTC)
+            delta = (parsed_dt - datetime.now(UTC)).total_seconds()
+            return max(0.0, delta)
     return None
 
 
 def _is_retryable_exception(exc: Exception) -> bool:
-    """判断捕获的异常是否适合进行指数退避重试。"""
+    """判断捕获的异常是否适合进行指数退避重试，严格尊重 x-should-retry 响应头。"""
     if isinstance(exc, AbortError):
         return False
     if isinstance(exc, ProviderHttpError):
+        should_retry = _get_header_ci(exc.headers, "x-should-retry")
+        if should_retry == "false":
+            return False
+        if should_retry == "true":
+            return True
         return exc.retryable
     if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
         return True
@@ -549,13 +604,16 @@ async def retry_async[T](
     max_retries: int = 2,
     base_delay: float = 0.5,
     max_delay: float = 8.0,
+    max_retry_delay: float = 60.0,
     abort_event: asyncio.Event | None = None,
 ) -> T:
     """支持可中断指数退避重试的通用异步执行器。
 
     - 仅重试 408/409/429/5xx HTTP 错误及 httpx 网络/超时异常；
+    - 尊重上游 x-should-retry 响应头（为 "false" 时立即终止不重试）；
     - 遇到 AbortError 或 asyncio.CancelledError 立即终止，绝不继续重试；
-    - 尊重上游 Retry-After / retry-after-ms 响应头。
+    - 尊重上游 Retry-After（含数字秒数与 HTTP-date）与 retry-after-ms 响应头；
+    - 当计算退避超过 max_retry_delay（默认 60.0s，<=0 表示不限）时立即快速失败，避免静默截断硬等。
     """
     attempt = 0
     while True:
@@ -569,11 +627,27 @@ async def retry_async[T](
                 raise
             retry_after = parse_retry_after(exc.headers) if isinstance(exc, ProviderHttpError) else None
             if retry_after is not None:
-                delay = min(retry_after, max_delay)
+                delay = retry_after
             else:
                 exp_delay = min(base_delay * (2**attempt), max_delay)
                 jitter = random.uniform(0.0, exp_delay * 0.25)
                 delay = min(exp_delay + jitter, max_delay)
+
+            if max_retry_delay > 0 and delay > max_retry_delay:
+                fail_msg = (
+                    f"服务端要求重试等待 {math.ceil(delay)}s，超过最大允许退避上限 "
+                    f"{math.ceil(max_retry_delay)}s，已快速失败: {exc}"
+                )
+                if isinstance(exc, ProviderHttpError):
+                    raise ProviderHttpError(
+                        exc.status_code,
+                        fail_msg,
+                        body=exc.body,
+                        headers=exc.headers,
+                        retryable=False,
+                    ) from exc
+                raise RuntimeError(fail_msg) from exc
+
             attempt += 1
             await sleep_with_abort(delay, abort_event)
 

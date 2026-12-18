@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
+import os
+import shutil
+import subprocess
+import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 REQUIRED_GITIGNORE_ENTRIES: tuple[str, ...] = (
@@ -12,6 +18,27 @@ REQUIRED_GITIGNORE_ENTRIES: tuple[str, ...] = (
     ".cache/",
 )
 
+# 隐式 Git 子进程默认超时上限（秒），防止锁文件或外部异常引发永久挂起
+DEFAULT_GIT_TIMEOUT_SECONDS = 30.0
+
+_EMPTY_HOOKS_DIR: Path | None = None
+
+
+def _get_empty_hooks_dir() -> Path:
+    """获取或惰性创建进程专属的空 Git hooks 目录，阻断外部角色卡 .git/hooks 代码执行。"""
+    global _EMPTY_HOOKS_DIR
+    if _EMPTY_HOOKS_DIR is not None and _EMPTY_HOOKS_DIR.is_dir():
+        return _EMPTY_HOOKS_DIR
+    created = Path(tempfile.mkdtemp(prefix="rp_daemon_empty_hooks_")).resolve()
+    _EMPTY_HOOKS_DIR = created
+
+    def _cleanup(target: Path = created) -> None:
+        with suppress(OSError):
+            shutil.rmtree(target, ignore_errors=True)
+
+    atexit.register(_cleanup)
+    return created
+
 
 class GitTrackerError(RuntimeError):
     """隐式 Git 操作失败异常。"""
@@ -20,20 +47,68 @@ class GitTrackerError(RuntimeError):
 class GitTracker:
     """单张角色卡目录的隐式 Git 封装，通过异步子进程调用系统 git CLI。"""
 
-    def __init__(self, card_dir: Path) -> None:
+    def __init__(
+        self,
+        card_dir: Path,
+        *,
+        timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
+    ) -> None:
         self.card_dir = card_dir.resolve()
+        self.timeout_seconds = float(timeout_seconds)
         self._lock = asyncio.Lock()
 
-    async def _run_git(self, *args: str, check: bool = True) -> tuple[int, str, str]:
-        """在角色卡根目录执行 git 子进程，返回 (returncode, stdout, stderr)。"""
-        proc = await asyncio.create_subprocess_exec(
-            "git",
+    async def _run_git(
+        self,
+        *args: str,
+        check: bool = True,
+        timeout: float | None = None,
+    ) -> tuple[int, str, str]:
+        """在角色卡根目录安全执行 git 子进程（禁用 hooks/gpgsign/fsmonitor 并受超时保护）。"""
+        effective_timeout = self.timeout_seconds if timeout is None else float(timeout)
+        if effective_timeout <= 0:
+            raise ValueError("Git 命令超时时间必须大于 0 秒")
+
+        empty_hooks_dir = _get_empty_hooks_dir()
+        safe_args: tuple[str, ...] = (
+            "-c",
+            f"core.hooksPath={empty_hooks_dir}",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.fsmonitor=false",
             *args,
-            cwd=str(self.card_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
         )
-        stdout_b, stderr_b = await proc.communicate()
+
+        popen_kwargs: dict[str, object] = {
+            "cwd": str(self.card_dir),
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        proc = await asyncio.create_subprocess_exec("git", *safe_args, **popen_kwargs)  # type: ignore[arg-type]
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=effective_timeout,
+            )
+        except TimeoutError as exc:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            raise GitTrackerError(
+                f"git {' '.join(args)} 执行超时（超过 {effective_timeout}s）"
+            ) from exc
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            raise
+
         stdout = stdout_b.decode("utf-8", errors="replace").strip()
         stderr = stderr_b.decode("utf-8", errors="replace").strip()
         rc = proc.returncode if proc.returncode is not None else -1
@@ -130,13 +205,14 @@ class GitTracker:
             return sha
 
     async def reset_hard(self, commit_sha: str) -> str:
-        """将角色卡目录原子回档至指定 commit 并清理未跟踪的临时文件（保留被忽略的 Skills）。"""
+        """将角色卡目录原子回档至指定 commit 并清理未跟踪的临时文件（先补齐 .gitignore 再 clean 防误删 Skills）。"""
         async with self._lock:
             # 先校验目标 SHA 合法且为提交对象
             await self._run_git("rev-parse", "--verify", f"{commit_sha}^{{commit}}")
             await self._run_git("reset", "--hard", commit_sha)
-            await self._run_git("clean", "-fd")
+            # 先补齐 .gitignore 必填规则再执行 git clean -fd，防止回档目标旧 .gitignore 缺规则误删专属技能
             self._ensure_gitignore_sync()
+            await self._run_git("clean", "-fd")
             _, sha, _ = await self._run_git("rev-parse", "HEAD")
             return sha
 

@@ -2,7 +2,7 @@
 
 基于 Python 3.12+ / FastAPI / SQLite WAL+FTS5 / `uv` / MCP 构建的单用户、多工作区、双 Agent（导演 `BackAgent` + 演员 `MainAgent`）常驻型 RP 智能体后端服务。
 
-完整设计规格见 [多工作区多agent-rp-智能体后端工程规格书.md](多工作区多agent-rp-智能体后端工程规格书.md)，项目管理台账与参考源码调研见 [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md)。
+完整设计规格见 [多工作区多agent-rp-智能体后端工程规格书.md](../docs/多工作区多agent-rp-智能体后端工程规格书.md)，项目管理台账与参考源码调研见 [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md)。
 
 ## 目录概览
 

@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from app.llm.providers.anthropic_messages import AnthropicMessagesDriver
-from app.llm.providers.base import BaseDriver, StreamAccumulator
+from app.llm.providers.base import (
+    BaseDriver,
+    StreamAccumulator,
+    clamp_max_tokens_to_context,
+    estimate_context_input_tokens,
+)
 from app.llm.providers.google_genai import GoogleGenAIDriver
 from app.llm.providers.openai_completions import (
     OpenAICompletionsDriver,
@@ -34,7 +39,9 @@ __all__ = [
     "OpenAICompletionsDriver",
     "OpenAIResponsesDriver",
     "StreamAccumulator",
+    "clamp_max_tokens_to_context",
     "create_default_drivers",
     "detect_openai_compat",
+    "estimate_context_input_tokens",
     "resolve_openai_compat",
 ]

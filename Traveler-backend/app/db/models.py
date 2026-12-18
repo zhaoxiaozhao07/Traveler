@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 import uuid
 from typing import Any, Literal
 
 from croniter import croniter
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+_HH_MM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
 ApiType = Literal[
     "openai-completions",
@@ -72,6 +75,13 @@ class TriggerConfig(BaseModel):
     keywords: list[str] = Field(default_factory=list)
     regexes: list[str] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _validate_turn_bounds(self) -> TriggerConfig:
+        """确保随机模式下 min_turns <= max_turns。"""
+        if self.mode == "random" and self.max_turns < self.min_turns:
+            raise ValueError("随机触发模式下 max_turns 必须大于或等于 min_turns")
+        return self
+
 
 class HeartbeatConfig(BaseModel):
     """Heartbeat 主动消息配置（含勿扰时段与连续未读熔断）。"""
@@ -83,6 +93,22 @@ class HeartbeatConfig(BaseModel):
     quiet_end: str = Field(default="08:00", description="勿扰结束时间 HH:MM")
     max_unread: int = Field(default=2, ge=1, description="连续未读主动消息熔断阈值")
     allow_image: bool = False
+
+    @field_validator("quiet_start", "quiet_end")
+    @classmethod
+    def _validate_hh_mm(cls, value: str) -> str:
+        """严格校验勿扰时段为 24 小时制 HH:MM 格式。"""
+        cleaned = value.strip()
+        if not _HH_MM_RE.match(cleaned):
+            raise ValueError(f"勿扰时间必须为 24 小时制 HH:MM 格式（00:00-23:59），收到: {value!r}")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_idle_bounds(self) -> HeartbeatConfig:
+        """确保最大空闲间隔不小于最小空闲间隔。"""
+        if self.max_idle_min < self.min_idle_min:
+            raise ValueError("max_idle_min 必须大于或等于 min_idle_min")
+        return self
 
 
 class DreamConfig(BaseModel):
@@ -159,13 +185,15 @@ class CardRecord(BaseModel):
     trigger_config: TriggerConfig = Field(default_factory=TriggerConfig)
     heartbeat_config: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
     dream_config: DreamConfig = Field(default_factory=DreamConfig)
-    compact_ratio: float = Field(default=0.90, gt=0.0, le=1.0)
+    compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     compact_max_tokens: int | None = None
     retain_director_notes: bool = True
     turns_since_back: int = 0
     next_back_threshold: int = 3
     unread_proactive_count: int = 0
+    ui_unread_proactive_count: int = 0
     last_user_activity_at: int = 0
+    last_dream_at: int = 0
     frozen_system_prompt: str | None = None
     frozen_prompt_version: int = 0
     prefix_dirty: bool = True
@@ -191,6 +219,7 @@ class TurnRecord(BaseModel):
     status: TurnStatus = "running"
     is_compacted: bool = False
     model_used_main: str | None = None
+    api_type_used_main: ApiType | None = None
     model_used_back: str | None = None
     usage: dict[str, Any] = Field(default_factory=dict)
     created_at: int = Field(default_factory=now_ts)
@@ -205,6 +234,8 @@ class CompactionRecord(BaseModel):
     to_turn_index: int
     summary_text: str
     token_estimate: int
+    importance: int = Field(default=50, ge=1, le=100)
+    variants: dict[str, str] = Field(default_factory=dict)
     created_at: int = Field(default_factory=now_ts)
 
 

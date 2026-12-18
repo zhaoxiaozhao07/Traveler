@@ -41,7 +41,7 @@ from app.llm.types import (
     ThinkingLevel,
     UserMessage,
 )
-from app.llm.utils import parse_json_with_repair
+from app.llm.utils import get_default_ssl_context, parse_json_with_repair
 
 GLOBAL_SCOPE_ID = "__global__"
 
@@ -166,6 +166,8 @@ def _coerce_model(item: Any) -> ModelConfig:
         data["supports_vision"] = bool(data["supports_vision"])
     if "supports_reasoning" in data:
         data["supports_reasoning"] = bool(data["supports_reasoning"])
+    if not data.get("json_output_mode"):
+        data["json_output_mode"] = "auto"
     return ModelConfig.model_validate(data)
 
 
@@ -318,6 +320,7 @@ class LLMRegistry:
             self._http_client = httpx.AsyncClient(
                 timeout=httpx.Timeout(120.0, connect=20.0),
                 limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+                verify=get_default_ssl_context(),
             )
             self._external_client = False
         return self._http_client
@@ -363,6 +366,11 @@ class LLMRegistry:
         models_sql = (
             "SELECT id, provider_id, model_name, context_window, max_output_tokens, "
             "supports_vision, supports_reasoning, default_thinking_level, cache_retention, "
+            "json_output_mode, input_price_per_m, output_price_per_m FROM models"
+        )
+        models_sql_legacy = (
+            "SELECT id, provider_id, model_name, context_window, max_output_tokens, "
+            "supports_vision, supports_reasoning, default_thinking_level, cache_retention, "
             "input_price_per_m, output_price_per_m FROM models"
         )
         slots_sql = (
@@ -371,16 +379,29 @@ class LLMRegistry:
 
         if hasattr(db_or_conn, "fetchall") and callable(db_or_conn.fetchall):
             provider_rows = await db_or_conn.fetchall(providers_sql)
-            model_rows = await db_or_conn.fetchall(models_sql)
+            try:
+                model_rows = await db_or_conn.fetchall(models_sql)
+            except Exception as exc:
+                # 兼容旧库缺失 json_output_mode 列时回退旧查询并默认 'auto'
+                if "json_output_mode" not in str(exc) and "no such column" not in str(exc).lower():
+                    raise
+                model_rows = await db_or_conn.fetchall(models_sql_legacy)
             slot_rows = await db_or_conn.fetchall(slots_sql)
         else:
             # 兼容直接传入 aiosqlite.Connection
             async with db_or_conn.execute(providers_sql) as cur:
                 p_cols = [d[0] for d in cur.description]
                 provider_rows = [dict(zip(p_cols, row, strict=False)) for row in await cur.fetchall()]
-            async with db_or_conn.execute(models_sql) as cur:
-                m_cols = [d[0] for d in cur.description]
-                model_rows = [dict(zip(m_cols, row, strict=False)) for row in await cur.fetchall()]
+            try:
+                async with db_or_conn.execute(models_sql) as cur:
+                    m_cols = [d[0] for d in cur.description]
+                    model_rows = [dict(zip(m_cols, row, strict=False)) for row in await cur.fetchall()]
+            except Exception as exc:
+                if "json_output_mode" not in str(exc) and "no such column" not in str(exc).lower():
+                    raise
+                async with db_or_conn.execute(models_sql_legacy) as cur:
+                    m_cols = [d[0] for d in cur.description]
+                    model_rows = [dict(zip(m_cols, row, strict=False)) for row in await cur.fetchall()]
             async with db_or_conn.execute(slots_sql) as cur:
                 s_cols = [d[0] for d in cur.description]
                 slot_rows = [dict(zip(s_cols, row, strict=False)) for row in await cur.fetchall()]
@@ -484,6 +505,21 @@ class LLMRegistry:
             fernet=self._fernet,
             environ=self._environ,
         )
+
+    def iter_decrypted_api_keys(self) -> list[str]:
+        """返回所有已注册且可成功解密的非空供应商 API Key（保序去重，供流式前置脱敏使用）。"""
+        keys: list[str] = []
+        seen: set[str] = set()
+        for provider in self._providers.values():
+            try:
+                resolved = self.resolve_provider_key(provider)
+            except Exception:
+                continue
+            cleaned = (resolved or "").strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                keys.append(cleaned)
+        return keys
 
     async def fetch_remote_models(
         self,
@@ -624,27 +660,81 @@ class LLMRegistry:
     def is_cross_provider_switch(
         self,
         previous_model_id: str | None,
-        target_model: ModelConfig,
+        current_model_id: str | ModelConfig | None,
+        *,
+        previous_api_type: str | None = None,
     ) -> bool:
-        """判定上一轮使用的 model_id 与当前目标模型是否发生了跨供应商或跨协议切换。
+        """判定上一轮使用的 model_id 与当前目标模型是否发生了跨供应商、跨协议或跨模型切换。
 
-        编排层可据此决定是否将 cards.prefix_dirty 置为 1。
+        兼容传入 ModelConfig 或 model_id 字符串；解决 OpenRouter/OneAPI 等聚合中转商在同
+        provider_id 下切换不同底层模型时的漏判问题，编排层可据此决定是否将 cards.prefix_dirty 置为 1。
         """
-        if not previous_model_id:
+        if not previous_model_id or current_model_id is None:
             return False
-        prev_provider_id = (
-            previous_model_id.split("/", 1)[0] if "/" in previous_model_id else previous_model_id
-        )
-        if prev_provider_id != target_model.provider_id:
+
+        if isinstance(current_model_id, ModelConfig):
+            curr_id = current_model_id.id
+            curr_provider_id = current_model_id.provider_id
+            curr_model_name = current_model_id.model_name
+        else:
+            curr_id = current_model_id.strip()
+            if not curr_id:
+                return False
+            curr_model = self._models.get(curr_id)
+            if curr_model is not None:
+                curr_provider_id = curr_model.provider_id
+                curr_model_name = curr_model.model_name
+            elif "/" in curr_id:
+                curr_provider_id, curr_model_name = curr_id.split("/", 1)
+            else:
+                curr_provider_id, curr_model_name = curr_id, ""
+
+        prev_id = previous_model_id.strip()
+        if not prev_id:
+            return False
+        prev_model = self._models.get(prev_id)
+        if prev_model is not None:
+            prev_provider_id = prev_model.provider_id
+            prev_model_name = prev_model.model_name
+        elif "/" in prev_id:
+            prev_provider_id, prev_model_name = prev_id.split("/", 1)
+        else:
+            prev_provider_id, prev_model_name = prev_id, ""
+
+        # 1. 不同供应商
+        if prev_provider_id != curr_provider_id:
             return True
-        prev_model = self._models.get(previous_model_id)
-        if prev_model is None:
-            return False
-        prev_provider = self._providers.get(prev_model.provider_id)
-        curr_provider = self._providers.get(target_model.provider_id)
-        if prev_provider and curr_provider and prev_provider.api_type != curr_provider.api_type:
+
+        # 2. 不同底层协议（含显式历史 api_type 与当前供应商配置比对）
+        prev_provider = self._providers.get(prev_provider_id)
+        curr_provider = self._providers.get(curr_provider_id)
+        if previous_api_type is not None and curr_provider is not None:
+            if previous_api_type != curr_provider.api_type:
+                return True
+        if prev_provider is not None and curr_provider is not None:
+            if prev_provider.api_type != curr_provider.api_type:
+                return True
+
+        # 3. 模型级切换（解决同 provider_id 聚合商下不同底层模型切换漏判）
+        if prev_id != curr_id:
+            return True
+        if prev_model_name and curr_model_name and prev_model_name != curr_model_name:
             return True
         return False
+
+    def is_cross_model_switch(
+        self,
+        previous_model_id: str | None,
+        current_model_id: str | ModelConfig | None,
+        *,
+        previous_api_type: str | None = None,
+    ) -> bool:
+        """is_cross_provider_switch 的模型级切换语义别名。"""
+        return self.is_cross_provider_switch(
+            previous_model_id,
+            current_model_id,
+            previous_api_type=previous_api_type,
+        )
 
     # --- 统一流式与非流式调用入口 ---
 

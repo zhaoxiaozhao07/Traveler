@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Controller, useFieldArray, useForm } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { z } from 'zod';
 import * as Switch from '@radix-ui/react-switch';
 import {
   AlertCircle,
@@ -10,6 +13,7 @@ import {
   ChevronRight,
   Cpu,
   Edit3,
+  EyeOff,
   FolderInput,
   FolderOpen,
   Globe,
@@ -17,6 +21,7 @@ import {
   Info,
   KeyRound,
   Loader2,
+  Lock,
   Plug,
   Plus,
   RefreshCw,
@@ -51,7 +56,8 @@ import type {
 } from '@/api/types';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
-import { cn, safeJsonStringify } from '@/lib/utils';
+import { cn } from '@/lib/utils';
+import { useUIStore } from '@/stores/useUIStore';
 
 export interface CapabilitiesViewProps {
   cards: CardRecord[];
@@ -135,34 +141,170 @@ function getIssueStyle(level: SkillIssue['level']) {
   };
 }
 
-function parseStringRecordJson(
-  raw: string,
-): { ok: true; value: Record<string, string> } | { ok: false; error: string } {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return { ok: true, value: {} };
-  }
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return {
-        ok: false,
-        error: '必须为 JSON 对象（例如 {"Authorization": "Bearer ..."}）',
-      };
+/** 后端序列化敏感 MCP env/headers 时返回的脱敏占位符，原样回传可保留后端原始密钥 */
+const REDACTED_SECRET_PLACEHOLDER = '***';
+
+interface KeyValueEntry {
+  key: string;
+  value: string;
+  isMasked: boolean;
+  originalKey: string;
+}
+
+const keyValueEntrySchema = z.object({
+  key: z.string(),
+  value: z.string(),
+  isMasked: z.boolean(),
+  originalKey: z.string(),
+});
+
+/**
+ * 校验 MCP env / headers 键值对条目列表，拦截空键、重复键与改名后未重填脱敏值的情况。
+ */
+function validateKeyValueEntries(
+  entries: KeyValueEntry[],
+  fieldPath: 'headers' | 'env',
+  fieldLabel: string,
+  ctx: z.RefinementCtx,
+): void {
+  const seenKeys = new Map<string, number>();
+  entries.forEach((entry, index) => {
+    const trimmedKey = entry.key.trim();
+    const trimmedVal = entry.value.trim();
+
+    if (!trimmedKey && !trimmedVal && !entry.isMasked) {
+      return;
     }
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (k.trim()) {
-        out[k.trim()] = v === null || v === undefined ? '' : String(v);
+
+    if (!trimmedKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [fieldPath, index, 'key'],
+        message: `请填写${fieldLabel}键名或删除该空行`,
+      });
+      return;
+    }
+
+    const dedupeKey = fieldPath === 'headers' ? trimmedKey.toLowerCase() : trimmedKey;
+    if (seenKeys.has(dedupeKey)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [fieldPath, index, 'key'],
+        message: `${fieldLabel}键名「${trimmedKey}」重复`,
+      });
+    } else {
+      seenKeys.set(dedupeKey, index);
+    }
+
+    if (entry.isMasked && trimmedKey !== entry.originalKey && !trimmedVal) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [fieldPath, index, 'value'],
+        message: '已修改原脱敏项的键名，请重新填写对应密钥或值',
+      });
+    }
+  });
+}
+
+const mcpServerFormSchema = z
+  .object({
+    serverId: z
+      .string()
+      .trim()
+      .min(1, '请输入 MCP Server 标识 ID（例如 fetch、filesystem、draw-studio）')
+      .refine(
+        (v) => !v.includes('__') && !/[\s/\\]/.test(v),
+        'Server ID 不能包含空格、斜杠或双下划线（__）',
+      ),
+    transport: z.enum(['stdio', 'streamable_http']),
+    enabled: z.boolean(),
+    url: z.string(),
+    headers: z.array(keyValueEntrySchema),
+    command: z.string(),
+    argsText: z.string(),
+    env: z.array(keyValueEntrySchema),
+    cwd: z.string(),
+    exposeTo: z.array(z.string()),
+    imageToolsText: z.string(),
+    readTimeout: z
+      .number({ invalid_type_error: '请输入有效的调用超时秒数（5-600）' })
+      .int('调用超时必须为整数秒')
+      .min(5, '调用超时不能少于 5 秒')
+      .max(600, '调用超时不能超过 600 秒'),
+  })
+  .superRefine((data, ctx) => {
+    if (data.transport === 'streamable_http') {
+      const cleanedUrl = data.url.trim();
+      if (!/^https?:\/\/.+/i.test(cleanedUrl)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['url'],
+          message:
+            'Streamable HTTP 协议必须填写以 http:// 或 https:// 开头的服务地址',
+        });
       }
+      validateKeyValueEntries(data.headers, 'headers', '请求头', ctx);
+    } else {
+      if (!data.command.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['command'],
+          message: 'Stdio 协议必须填写启动命令（例如 npx、uvx、python）',
+        });
+      }
+      validateKeyValueEntries(data.env, 'env', '环境变量', ctx);
     }
-    return { ok: true, value: out };
-  } catch (err) {
-    return {
-      ok: false,
-      error: `JSON 格式错误：${err instanceof Error ? err.message : '请检查语法'}`,
-    };
+  });
+
+type McpServerFormValues = z.infer<typeof mcpServerFormSchema>;
+
+/**
+ * 将后端返回的 env/headers 字典转为表单条目数组：
+ * 对后端返回的脱敏占位符（***）标记为 isMasked，输入框留空并以掩码占位展示。
+ */
+function recordToKeyValueEntries(
+  record?: Record<string, string>,
+): KeyValueEntry[] {
+  if (!record) {
+    return [];
   }
+  return Object.entries(record).map(([key, rawVal]) => {
+    const val = rawVal ?? '';
+    const isMasked = val.trim() === REDACTED_SECRET_PLACEHOLDER;
+    return {
+      key,
+      value: isMasked ? '' : val,
+      isMasked,
+      originalKey: key,
+    };
+  });
+}
+
+/**
+ * 将表单键值对条目组装为提交给后端的字典：
+ * 对未修改的脱敏条目自动回传原掩码占位符（***），由后端保留原明文密钥不被覆写。
+ */
+function keyValueEntriesToRecord(
+  entries: KeyValueEntry[],
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const entry of entries) {
+    const trimmedKey = entry.key.trim();
+    if (!trimmedKey) {
+      continue;
+    }
+    const trimmedVal = entry.value.trim();
+    if (
+      entry.isMasked &&
+      trimmedKey === entry.originalKey &&
+      (trimmedVal === '' || trimmedVal === REDACTED_SECRET_PLACEHOLDER)
+    ) {
+      out[trimmedKey] = REDACTED_SECRET_PLACEHOLDER;
+    } else {
+      out[trimmedKey] = entry.value;
+    }
+  }
+  return out;
 }
 
 // =============================================================================
@@ -256,6 +398,7 @@ function summarizeSelectedSkills(items: SkillUploadItem[]): {
 
 function SkillsSection({ cards }: { cards: CardRecord[] }) {
   const queryClient = useQueryClient();
+  const directorDebugMode = useUIStore((s) => s.directorDebugMode);
   const [scopeMode, setScopeMode] = useState<SkillScopeMode>('global');
   const [selectedCardId, setSelectedCardId] = useState<string>(
     () => cards[0]?.id ?? '',
@@ -276,6 +419,18 @@ function SkillsSection({ cards }: { cards: CardRecord[] }) {
   const [isDraggingFolder, setIsDraggingFolder] = useState(false);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
 
+  // 严格防剧透隔离守卫：关闭导演调试视角时立即撤回 back 工作区选中状态，避免任何导演技能泄露
+  useEffect(() => {
+    if (!directorDebugMode) {
+      if (agentScope === 'back') {
+        setAgentScope('main');
+      }
+      if (importAgent !== 'main') {
+        setImportAgent('main');
+      }
+    }
+  }, [directorDebugMode, agentScope, importAgent]);
+
   // 保证角色卡列表异步加载后有默认选中项
   useEffect(() => {
     if (!selectedCardId && cards.length > 0) {
@@ -286,15 +441,23 @@ function SkillsSection({ cards }: { cards: CardRecord[] }) {
     }
   }, [cards, selectedCardId, importCardId]);
 
+  // 双重防剧透防线：非导演视角下强制锁定查询与导入目标为演员工作区（main）
+  const effectiveAgentScope: 'main' | 'back' = directorDebugMode
+    ? agentScope
+    : 'main';
+  const effectiveImportAgent: 'main' | 'back' | 'both' = directorDebugMode
+    ? importAgent
+    : 'main';
+
   const queryParams = useMemo(() => {
     if (scopeMode === 'global') {
       return undefined;
     }
     return {
       card_id: selectedCardId || undefined,
-      agent: agentScope,
+      agent: effectiveAgentScope,
     };
-  }, [scopeMode, selectedCardId, agentScope]);
+  }, [scopeMode, selectedCardId, effectiveAgentScope]);
 
   const {
     data: skills = [],
@@ -328,20 +491,22 @@ function SkillsSection({ cards }: { cards: CardRecord[] }) {
       importSkillsFolder({
         target_scope: importScope,
         card_id: importScope === 'card' ? importCardId : undefined,
-        agent: importScope === 'card' ? importAgent : undefined,
+        agent: importScope === 'card' ? effectiveImportAgent : undefined,
         overwrite: importOverwrite,
         items: selectedUploadItems,
       }),
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ['skills'] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
-      // 自动切到刚导入的目标作用域便于立刻查看
+      // 自动切到刚导入的目标作用域便于立刻查看（非导演视角禁止跳入 back）
       if (res.target_scope === 'global') {
         setScopeMode('global');
       } else if (res.card_id) {
         setScopeMode('card');
         setSelectedCardId(res.card_id);
-        setAgentScope(res.agent === 'back' ? 'back' : 'main');
+        setAgentScope(
+          directorDebugMode && res.agent === 'back' ? 'back' : 'main',
+        );
       }
       const names = res.imported_skills.map((s) => s.name).join('、');
       toast.success(
@@ -464,25 +629,27 @@ function SkillsSection({ cards }: { cards: CardRecord[] }) {
                   onClick={() => setAgentScope('main')}
                   className={cn(
                     'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
-                    agentScope === 'main'
+                    effectiveAgentScope === 'main'
                       ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
                   )}
                 >
                   演员工作区（main）
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setAgentScope('back')}
-                  className={cn(
-                    'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
-                    agentScope === 'back'
-                      ? 'bg-[var(--director-warn-bg)] text-[var(--director-warn)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                  )}
-                >
-                  导演工作区（back）
-                </button>
+                {directorDebugMode && (
+                  <button
+                    type="button"
+                    onClick={() => setAgentScope('back')}
+                    className={cn(
+                      'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+                      effectiveAgentScope === 'back'
+                        ? 'bg-[var(--director-warn-bg)] text-[var(--director-warn)]'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    导演工作区（back）
+                  </button>
+                )}
               </div>
             </>
           )}
@@ -497,7 +664,7 @@ function SkillsSection({ cards }: { cards: CardRecord[] }) {
                 if (selectedCardId) {
                   setImportCardId(selectedCardId);
                 }
-                setImportAgent(agentScope);
+                setImportAgent(effectiveAgentScope);
               }
               setImportOpen((v) => !v);
             }}
@@ -518,6 +685,16 @@ function SkillsSection({ cards }: { cards: CardRecord[] }) {
           </button>
         </div>
       </div>
+
+      {/* 单卡工作区防剧透隔离提示（与右侧工作区抽屉一致） */}
+      {scopeMode === 'card' && !directorDebugMode && (
+        <div className="flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2 text-xs text-[var(--text-secondary)]">
+          <EyeOff className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+          <span>
+            防剧透模式：已隐藏单卡导演工作区（back）Skills。如需查看或导入导演侧技能，请先开启顶部「导演视角」。
+          </span>
+        </div>
+      )}
 
       {/* Skill 文件夹递归导入面板 */}
       {importOpen && (
@@ -596,15 +773,19 @@ function SkillsSection({ cards }: { cards: CardRecord[] }) {
 
                     <select
                       aria-label="选择目标工作区"
-                      value={importAgent}
+                      value={effectiveImportAgent}
                       onChange={(e) =>
                         setImportAgent(e.target.value as 'main' | 'back' | 'both')
                       }
                       className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                     >
                       <option value="main">演员工作区（main）</option>
-                      <option value="back">导演工作区（back）</option>
-                      <option value="both">演员与导演双侧同时导入</option>
+                      {directorDebugMode && (
+                        <>
+                          <option value="back">导演工作区（back）</option>
+                          <option value="both">演员与导演双侧同时导入</option>
+                        </>
+                      )}
                     </select>
                   </>
                 )}
@@ -935,7 +1116,7 @@ function SkillsSection({ cards }: { cards: CardRecord[] }) {
 }
 
 // =============================================================================
-// 区域 2：MCP Server 在线配置编辑器（新增 / 编辑并即时热连接）
+// 区域 2：MCP Server 在线配置编辑器（react-hook-form + zod + 脱敏密钥保护）
 // =============================================================================
 
 function McpServerEditorCard({
@@ -949,117 +1130,120 @@ function McpServerEditorCard({
 }) {
   const isEdit = Boolean(editingServer);
   const existingCfg = editingServer?.config;
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
-  const [serverId, setServerId] = useState(editingServer?.id ?? '');
-  const [transport, setTransport] = useState<'stdio' | 'streamable_http'>(
-    existingCfg?.transport ?? editingServer?.transport ?? 'streamable_http',
+  const defaultValues = useMemo<McpServerFormValues>(
+    () => ({
+      serverId: editingServer?.id ?? '',
+      transport:
+        existingCfg?.transport ?? editingServer?.transport ?? 'streamable_http',
+      enabled: existingCfg?.enabled ?? editingServer?.enabled ?? true,
+      url: existingCfg?.url ?? '',
+      headers: recordToKeyValueEntries(existingCfg?.headers),
+      command: existingCfg?.command ?? '',
+      argsText: (existingCfg?.args ?? []).join('\n'),
+      env: recordToKeyValueEntries(existingCfg?.env),
+      cwd: existingCfg?.cwd ?? '',
+      exposeTo: existingCfg?.expose_to ??
+        editingServer?.expose_to ?? ['main', 'back'],
+      imageToolsText: (existingCfg?.image_tools ?? []).join(', '),
+      readTimeout: existingCfg?.read_timeout_seconds ?? 60,
+    }),
+    [editingServer, existingCfg],
   );
-  const [enabled, setEnabled] = useState<boolean>(
-    existingCfg?.enabled ?? editingServer?.enabled ?? true,
-  );
-  const [url, setUrl] = useState(existingCfg?.url ?? '');
-  const [headersText, setHeadersText] = useState(
-    existingCfg?.headers && Object.keys(existingCfg.headers).length > 0
-      ? safeJsonStringify(existingCfg.headers, 2)
-      : '{}',
-  );
-  const [command, setCommand] = useState(existingCfg?.command ?? '');
-  const [argsText, setArgsText] = useState(
-    (existingCfg?.args ?? []).join('\n'),
-  );
-  const [envText, setEnvText] = useState(
-    existingCfg?.env && Object.keys(existingCfg.env).length > 0
-      ? safeJsonStringify(existingCfg.env, 2)
-      : '{}',
-  );
-  const [cwd, setCwd] = useState(existingCfg?.cwd ?? '');
-  const [exposeTo, setExposeTo] = useState<string[]>(
-    existingCfg?.expose_to ?? editingServer?.expose_to ?? ['main', 'back'],
-  );
-  const [imageToolsText, setImageToolsText] = useState(
-    (existingCfg?.image_tools ?? []).join(', '),
-  );
-  const [readTimeout, setReadTimeout] = useState<number>(
-    existingCfg?.read_timeout_seconds ?? 60,
-  );
-  const [formError, setFormError] = useState<string | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const {
+    register,
+    control,
+    handleSubmit,
+    watch,
+    setValue,
+    clearErrors,
+    formState: { errors, isSubmitting },
+  } = useForm<McpServerFormValues>({
+    resolver: zodResolver(mcpServerFormSchema),
+    defaultValues,
+  });
+
+  const {
+    fields: headerFields,
+    append: appendHeader,
+    remove: removeHeader,
+  } = useFieldArray({
+    control,
+    name: 'headers',
+  });
+
+  const {
+    fields: envFields,
+    append: appendEnv,
+    remove: removeEnv,
+  } = useFieldArray({
+    control,
+    name: 'env',
+  });
+
+  const transport = watch('transport');
+  const enabled = watch('enabled');
+  const exposeTo = watch('exposeTo');
+  const headersWatch = watch('headers');
+  const envWatch = watch('env');
 
   const toggleRole = (roleId: string) => {
-    setExposeTo((prev) =>
-      prev.includes(roleId)
-        ? prev.filter((r) => r !== roleId)
-        : [...prev, roleId],
-    );
+    const next = exposeTo.includes(roleId)
+      ? exposeTo.filter((r) => r !== roleId)
+      : [...exposeTo, roleId];
+    setValue('exposeTo', next, { shouldDirty: true });
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormError(null);
+  const handleSwitchTransport = (nextTransport: 'stdio' | 'streamable_http') => {
+    setValue('transport', nextTransport, { shouldDirty: true });
+    clearErrors(['url', 'headers', 'command', 'env']);
+  };
 
-    const cleanedId = serverId.trim();
-    if (!cleanedId) {
-      setFormError('请输入 MCP Server 标识 ID（例如 fetch、filesystem、draw-studio）');
-      return;
-    }
-    if (cleanedId.includes('__') || /[\s/\\]/.test(cleanedId)) {
-      setFormError('Server ID 不能包含空格、斜杠或双下划线（__）');
-      return;
-    }
+  const onValidSubmit = async (values: McpServerFormValues) => {
+    setSubmitError(null);
+    const cleanedId = values.serverId.trim();
 
-    if (transport === 'streamable_http') {
-      const cleanedUrl = url.trim();
-      if (!/^https?:\/\/.+/i.test(cleanedUrl)) {
-        setFormError('Streamable HTTP 协议必须填写以 http:// 或 https:// 开头的服务地址');
-        return;
-      }
-    } else if (!command.trim()) {
-      setFormError('Stdio 协议必须填写启动命令（例如 npx、uvx、python）');
-      return;
-    }
-
-    const headersParsed = parseStringRecordJson(headersText);
-    if (!headersParsed.ok) {
-      setFormError(`请求头 Headers 配置错误：${headersParsed.error}`);
-      return;
-    }
-    const envParsed = parseStringRecordJson(envText);
-    if (!envParsed.ok) {
-      setFormError(`环境变量 Env 配置错误：${envParsed.error}`);
-      return;
-    }
-
-    const argsList = argsText
+    const argsList = values.argsText
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
-    const imageToolsList = imageToolsText
+    const imageToolsList = values.imageToolsText
       .split(/[,，\n]/)
       .map((item) => item.trim())
       .filter(Boolean);
 
     const payload: MCPServerConfigPayload = {
-      transport,
-      enabled,
+      transport: values.transport,
+      enabled: values.enabled,
       mode: existingCfg?.mode ?? 'auto',
-      command: transport === 'stdio' ? command.trim() : null,
-      args: transport === 'stdio' ? argsList : [],
-      env: transport === 'stdio' ? envParsed.value : {},
-      cwd: transport === 'stdio' && cwd.trim() ? cwd.trim() : null,
-      url: transport === 'streamable_http' ? url.trim() : null,
-      headers: transport === 'streamable_http' ? headersParsed.value : {},
+      command: values.transport === 'stdio' ? values.command.trim() : null,
+      args: values.transport === 'stdio' ? argsList : [],
+      env:
+        values.transport === 'stdio'
+          ? keyValueEntriesToRecord(values.env)
+          : {},
+      cwd:
+        values.transport === 'stdio' && values.cwd.trim()
+          ? values.cwd.trim()
+          : null,
+      url: values.transport === 'streamable_http' ? values.url.trim() : null,
+      headers:
+        values.transport === 'streamable_http'
+          ? keyValueEntriesToRecord(values.headers)
+          : {},
       timeout: existingCfg?.timeout ?? 30,
       sse_read_timeout: existingCfg?.sse_read_timeout ?? 300,
-      expose_to: exposeTo,
+      expose_to: values.exposeTo,
       image_tools: imageToolsList,
-      read_timeout_seconds: Number.isFinite(readTimeout) && readTimeout > 0 ? readTimeout : 60,
+      read_timeout_seconds: values.readTimeout,
     };
 
-    setIsSubmitting(true);
     try {
       const res = await upsertMcpServer(cleanedId, payload);
       onSaved(res.servers);
-      if (!enabled) {
+      if (!values.enabled) {
         toast.success(`已保存 MCP 配置「${cleanedId}」（当前为停用状态）`);
       } else if (res.server.status === 'connected') {
         toast.success(
@@ -1072,16 +1256,15 @@ function McpServerEditorCard({
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '保存并连接 MCP 失败';
-      setFormError(msg);
+      setSubmitError(msg);
       toast.error(msg);
-    } finally {
-      setIsSubmitting(false);
     }
   };
 
   return (
     <form
-      onSubmit={(e) => void handleSubmit(e)}
+      onSubmit={(e) => void handleSubmit(onValidSubmit)(e)}
+      noValidate
       className="rounded-2xl border border-[color-mix(in_srgb,var(--accent)_40%,var(--border-subtle))] bg-[var(--bg-card)] p-4 sm:p-5"
     >
       <div className="mb-4 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
@@ -1111,11 +1294,15 @@ function McpServerEditorCard({
           <input
             type="text"
             disabled={isEdit}
-            value={serverId}
-            onChange={(e) => setServerId(e.target.value)}
+            {...register('serverId')}
             placeholder="例如 fetch / filesystem / draw-studio"
             className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
           />
+          {errors.serverId && (
+            <p className="mt-1 text-[11px] text-[var(--danger)]">
+              {errors.serverId.message}
+            </p>
+          )}
         </div>
 
         <div>
@@ -1125,7 +1312,7 @@ function McpServerEditorCard({
           <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1">
             <button
               type="button"
-              onClick={() => setTransport('streamable_http')}
+              onClick={() => handleSwitchTransport('streamable_http')}
               className={cn(
                 'inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition-colors',
                 transport === 'streamable_http'
@@ -1138,7 +1325,7 @@ function McpServerEditorCard({
             </button>
             <button
               type="button"
-              onClick={() => setTransport('stdio')}
+              onClick={() => handleSwitchTransport('stdio')}
               className={cn(
                 'inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition-colors',
                 transport === 'stdio'
@@ -1160,25 +1347,123 @@ function McpServerEditorCard({
               </label>
               <input
                 type="url"
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
+                {...register('url')}
                 placeholder="http://127.0.0.1:8080/mcp 或 https://example.com/mcp"
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               />
+              {errors.url && (
+                <p className="mt-1 text-[11px] text-[var(--danger)]">
+                  {errors.url.message}
+                </p>
+              )}
             </div>
 
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                自定义请求头（headers JSON，支持 env:VAR_NAME）
-              </label>
-              <textarea
-                rows={3}
-                spellCheck={false}
-                value={headersText}
-                onChange={(e) => setHeadersText(e.target.value)}
-                placeholder='{"Authorization": "Bearer your-token"}'
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-              />
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
+                  自定义请求头（headers，支持 <code className="font-mono">env:VAR_NAME</code>）
+                </label>
+                <button
+                  type="button"
+                  onClick={() =>
+                    appendHeader({
+                      key: '',
+                      value: '',
+                      isMasked: false,
+                      originalKey: '',
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                >
+                  <Plus className="h-3 w-3 text-[var(--accent)]" />
+                  添加请求头
+                </button>
+              </div>
+
+              {headerFields.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-3 text-xs text-[var(--text-secondary)]">
+                  暂无自定义请求头。点击右上角「添加请求头」可配置 Authorization 等认证头。
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {headerFields.map((field, index) => {
+                    const current = headersWatch[index];
+                    const isUnmodifiedMask =
+                      Boolean(current?.isMasked) &&
+                      current?.key.trim() === current?.originalKey &&
+                      (current?.value.trim() === '' ||
+                        current?.value.trim() === REDACTED_SECRET_PLACEHOLDER);
+                    const willOverwriteMask =
+                      Boolean(current?.isMasked) &&
+                      current?.key.trim() === current?.originalKey &&
+                      current?.value.trim() !== '' &&
+                      current?.value.trim() !== REDACTED_SECRET_PLACEHOLDER;
+                    const rowError = errors.headers?.[index];
+
+                    return (
+                      <div
+                        key={field.id}
+                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5"
+                      >
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_auto] sm:items-center">
+                          <input
+                            type="text"
+                            spellCheck={false}
+                            {...register(`headers.${index}.key`)}
+                            placeholder="例如 Authorization"
+                            className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                          />
+                          <div className="relative flex items-center">
+                            <input
+                              type="text"
+                              spellCheck={false}
+                              {...register(`headers.${index}.value`)}
+                              placeholder={
+                                current?.isMasked
+                                  ? `${REDACTED_SECRET_PLACEHOLDER}（已脱敏，留空保持原密钥不变）`
+                                  : '例如 Bearer env:MY_TOKEN'
+                              }
+                              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                            />
+                          </div>
+                          <div className="flex items-center justify-end gap-1.5">
+                            {isUnmodifiedMask && (
+                              <span
+                                title="后端已脱敏隐藏，提交时将自动保留原密钥不被覆写"
+                                className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]"
+                              >
+                                <Lock className="h-2.5 w-2.5" />
+                                保留原密钥
+                              </span>
+                            )}
+                            {willOverwriteMask && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--warning-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--warning)]">
+                                将覆写密钥
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => removeHeader(index)}
+                              aria-label="删除该请求头"
+                              className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                        {(rowError?.key || rowError?.value) && (
+                          <p className="mt-1.5 text-[11px] text-[var(--danger)]">
+                            {rowError.key?.message || rowError.value?.message}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                敏感凭据由后端自动脱敏为 <code className="font-mono">{REDACTED_SECRET_PLACEHOLDER}</code>；留空未修改的脱敏项在保存时不会覆盖原有密钥。
+              </p>
             </div>
           </>
         ) : (
@@ -1189,11 +1474,15 @@ function McpServerEditorCard({
               </label>
               <input
                 type="text"
-                value={command}
-                onChange={(e) => setCommand(e.target.value)}
+                {...register('command')}
                 placeholder="例如 npx / uvx / python"
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               />
+              {errors.command && (
+                <p className="mt-1 text-[11px] text-[var(--danger)]">
+                  {errors.command.message}
+                </p>
+              )}
             </div>
 
             <div>
@@ -1202,39 +1491,131 @@ function McpServerEditorCard({
               </label>
               <input
                 type="text"
-                value={cwd}
-                onChange={(e) => setCwd(e.target.value)}
+                {...register('cwd')}
                 placeholder="留空默认继承后端运行目录"
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               />
             </div>
 
-            <div>
+            <div className="sm:col-span-2">
               <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                 命令行参数（args，每行一个参数）
               </label>
               <textarea
-                rows={4}
+                rows={3}
                 spellCheck={false}
-                value={argsText}
-                onChange={(e) => setArgsText(e.target.value)}
+                {...register('argsText')}
                 placeholder={'-y\n@modelcontextprotocol/server-filesystem\nD:/data'}
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               />
             </div>
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                进程环境变量（env JSON，支持 env:VAR_NAME）
-              </label>
-              <textarea
-                rows={4}
-                spellCheck={false}
-                value={envText}
-                onChange={(e) => setEnvText(e.target.value)}
-                placeholder='{"API_KEY": "env:MY_MCP_KEY"}'
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-              />
+            <div className="sm:col-span-2">
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
+                  进程环境变量（env，支持 <code className="font-mono">env:VAR_NAME</code>）
+                </label>
+                <button
+                  type="button"
+                  onClick={() =>
+                    appendEnv({
+                      key: '',
+                      value: '',
+                      isMasked: false,
+                      originalKey: '',
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                >
+                  <Plus className="h-3 w-3 text-[var(--accent)]" />
+                  添加环境变量
+                </button>
+              </div>
+
+              {envFields.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-3 text-xs text-[var(--text-secondary)]">
+                  暂无进程环境变量。点击右上角「添加环境变量」可注入 API Key 或运行参数。
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {envFields.map((field, index) => {
+                    const current = envWatch[index];
+                    const isUnmodifiedMask =
+                      Boolean(current?.isMasked) &&
+                      current?.key.trim() === current?.originalKey &&
+                      (current?.value.trim() === '' ||
+                        current?.value.trim() === REDACTED_SECRET_PLACEHOLDER);
+                    const willOverwriteMask =
+                      Boolean(current?.isMasked) &&
+                      current?.key.trim() === current?.originalKey &&
+                      current?.value.trim() !== '' &&
+                      current?.value.trim() !== REDACTED_SECRET_PLACEHOLDER;
+                    const rowError = errors.env?.[index];
+
+                    return (
+                      <div
+                        key={field.id}
+                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5"
+                      >
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_auto] sm:items-center">
+                          <input
+                            type="text"
+                            spellCheck={false}
+                            {...register(`env.${index}.key`)}
+                            placeholder="例如 API_KEY"
+                            className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                          />
+                          <div className="relative flex items-center">
+                            <input
+                              type="text"
+                              spellCheck={false}
+                              {...register(`env.${index}.value`)}
+                              placeholder={
+                                current?.isMasked
+                                  ? `${REDACTED_SECRET_PLACEHOLDER}（已脱敏，留空保持原密钥不变）`
+                                  : '例如 env:MY_MCP_KEY'
+                              }
+                              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                            />
+                          </div>
+                          <div className="flex items-center justify-end gap-1.5">
+                            {isUnmodifiedMask && (
+                              <span
+                                title="后端已脱敏隐藏，提交时将自动保留原密钥不被覆写"
+                                className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]"
+                              >
+                                <Lock className="h-2.5 w-2.5" />
+                                保留原密钥
+                              </span>
+                            )}
+                            {willOverwriteMask && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--warning-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--warning)]">
+                                将覆写密钥
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => removeEnv(index)}
+                              aria-label="删除该环境变量"
+                              className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                        {(rowError?.key || rowError?.value) && (
+                          <p className="mt-1.5 text-[11px] text-[var(--danger)]">
+                            {rowError.key?.message || rowError.value?.message}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                敏感凭据由后端自动脱敏为 <code className="font-mono">{REDACTED_SECRET_PLACEHOLDER}</code>；留空未修改的脱敏项在保存时不会覆盖原有密钥。
+              </p>
             </div>
           </>
         )}
@@ -1272,8 +1653,7 @@ function McpServerEditorCard({
             </label>
             <input
               type="text"
-              value={imageToolsText}
-              onChange={(e) => setImageToolsText(e.target.value)}
+              {...register('imageToolsText')}
               placeholder="例如 generate_image"
               className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
@@ -1287,10 +1667,14 @@ function McpServerEditorCard({
               type="number"
               min={5}
               max={600}
-              value={readTimeout}
-              onChange={(e) => setReadTimeout(Number(e.target.value) || 60)}
+              {...register('readTimeout', { valueAsNumber: true })}
               className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
+            {errors.readTimeout && (
+              <p className="mt-1 text-[11px] text-[var(--danger)]">
+                {errors.readTimeout.message}
+              </p>
+            )}
           </div>
         </div>
 
@@ -1303,29 +1687,37 @@ function McpServerEditorCard({
               关闭后仅保留配置文件记录，不拉起进程或网络连接。
             </div>
           </div>
-          <Switch.Root
-            checked={enabled}
-            onCheckedChange={setEnabled}
-            aria-label="启用并立即建立常驻连接"
-            className={cn(
-              'relative inline-flex h-5.5 w-10 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors focus:outline-none',
-              enabled ? 'bg-[var(--accent)]' : 'bg-[var(--border-subtle)]',
+          <Controller
+            control={control}
+            name="enabled"
+            render={({ field }) => (
+              <Switch.Root
+                checked={field.value}
+                onCheckedChange={field.onChange}
+                aria-label="启用并立即建立常驻连接"
+                className={cn(
+                  'relative inline-flex h-5.5 w-10 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors focus:outline-none',
+                  field.value
+                    ? 'bg-[var(--accent)]'
+                    : 'bg-[var(--border-subtle)]',
+                )}
+              >
+                <Switch.Thumb
+                  className={cn(
+                    'pointer-events-none block h-4 w-4 rounded-full bg-white shadow transition-transform',
+                    field.value ? 'translate-x-5' : 'translate-x-0.5',
+                  )}
+                />
+              </Switch.Root>
             )}
-          >
-            <Switch.Thumb
-              className={cn(
-                'pointer-events-none block h-4 w-4 rounded-full bg-white shadow transition-transform',
-                enabled ? 'translate-x-5' : 'translate-x-0.5',
-              )}
-            />
-          </Switch.Root>
+          />
         </div>
       </div>
 
-      {formError && (
+      {submitError && (
         <div className="mt-3 flex items-start gap-2 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/55 px-3 py-2 text-xs text-[var(--danger)]">
           <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>{formError}</span>
+          <span>{submitError}</span>
         </div>
       )}
 

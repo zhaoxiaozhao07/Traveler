@@ -8,12 +8,15 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
+import pytest
 
 from app.llm.providers import (
     AnthropicMessagesDriver,
+    BaseDriver,
     GoogleGenAIDriver,
     OpenAICompletionsDriver,
     OpenAIResponsesDriver,
+    clamp_max_tokens_to_context,
     detect_openai_compat,
     resolve_openai_compat,
 )
@@ -497,8 +500,8 @@ async def test_anthropic_three_cache_breakpoints_thinking_temperature_mutex_and_
 
     _assert_no_partial_on_delta_events(events)
 
-    # 1. 验证 Adaptive Thinking 与 temperature 严格互斥
-    assert captured_body["thinking"] == {"type": "adaptive"}
+    # 1. 验证 Adaptive Thinking 显式下发 display="summarized" 与 temperature 严格互斥
+    assert captured_body["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert captured_body["output_config"] == {"effort": "high"}
     assert "temperature" not in captured_body
     assert captured_headers["x-api-key"] == "sk-ant-test"
@@ -1267,4 +1270,433 @@ def test_thinking_off_omit_vs_explicit_disabled_compat() -> None:
         resp_explicit, resp_model, ctx, StreamOptions(thinking_level="off")
     )
     assert rbody_explicit["reasoning"] == {"effort": "none"}
+
+
+# ==============================================================================
+# 6. 新增回归测试：动态上下文裁剪、密钥拦截、三家协议边界与 compat 驼峰别名
+# ==============================================================================
+
+
+async def test_base_clamp_max_tokens_to_context_and_resolve_api_key_guards() -> None:
+    """验证 clamp_max_tokens_to_context 15% 裕度动态收缩，以及 resolve_api_key 拒绝未解密/未解析占位。"""
+    model = ModelConfig(
+        id="openrouter/anthropic/claude-sonnet-4",
+        provider_id="openrouter",
+        model_name="anthropic/claude-sonnet-4",
+        context_window=32000,
+        max_output_tokens=8192,
+    )
+    # 余量充足时不收缩
+    assert clamp_max_tokens_to_context(None, model, estimated_input_tokens=2000) == 8192
+    # 高水位：26000 * 1.15 = 29900 -> 剩余 2100
+    assert clamp_max_tokens_to_context(8192, model, estimated_input_tokens=26000) == 2100
+    # 极端满窗：不返回 0 或负数，保底合理正整数 256
+    assert clamp_max_tokens_to_context(8192, model, estimated_input_tokens=31000) == 256
+    # 请求本身小于保底值时保持原请求
+    assert clamp_max_tokens_to_context(64, model, estimated_input_tokens=31000) == 64
+
+    # 驱动 build_request 自动接入上下文动态收缩
+    driver = OpenAICompletionsDriver()
+    provider = ProviderConfig(
+        id="openrouter",
+        api_type="openai-completions",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="sk-or",
+    )
+    big_text = "x" * (26000 * 4)  # 约 29715 tokens，叠加 15% 触发动态收缩
+    _, _, body, _ = driver.build_request(
+        provider,
+        model,
+        LLMContext(messages=[UserMessage(content=big_text)]),
+        StreamOptions(),
+    )
+    assert 256 <= body["max_completion_tokens"] < 8192
+
+    # resolve_api_key 拒绝未解密 enc: / 未解析 env: / 原始 Fernet 密文
+    for bad_enc in ("enc:gAAAAAB_demo_cipher", "env:OPENAI_API_KEY", "gAAAAAB_raw_fernet_token"):
+        bad_provider = ProviderConfig(
+            id="p_bad",
+            api_type="openai-completions",
+            base_url="https://api.example.com/v1",
+            api_key_enc=bad_enc,
+        )
+        with pytest.raises(ValueError):
+            BaseDriver.resolve_api_key(bad_provider)
+
+        # 经由 stream() 时统一收口为 StreamErrorEvent
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200))
+        ) as client:
+            events = [
+                ev
+                async for ev in driver.stream(
+                    bad_provider,
+                    model,
+                    LLMContext(messages=[UserMessage(content="hi")]),
+                    client=client,
+                )
+            ]
+        assert isinstance(events[-1], StreamErrorEvent)
+        assert events[-1].stop_reason == "error"
+
+
+async def test_google_genai_truncation_guard_and_model_thinking_clamps() -> None:
+    """验证 Google GenAI 流式无 finishReason 断流报错，以及 2.5 Pro / 3 Pro / xhigh 思考档位裁剪。"""
+    driver = GoogleGenAIDriver()
+    provider = ProviderConfig(
+        id="google",
+        api_type="google-genai",
+        base_url="https://generativelanguage.googleapis.com",
+        api_key="AIza-test",
+    )
+    ctx = LLMContext(messages=[UserMessage(content="测试")])
+
+    # 1. Gemini 2.5 Pro：off 回退至最低合法 budget 128；2.5 Flash：off 保持 0
+    g25_pro = ModelConfig(
+        id="google/gemini-2.5-pro",
+        provider_id="google",
+        model_name="gemini-2.5-pro",
+        supports_reasoning=True,
+    )
+    _, _, body_25p_off, _ = driver.build_request(
+        provider, g25_pro, ctx, StreamOptions(thinking_level="off")
+    )
+    assert body_25p_off["generationConfig"]["thinkingConfig"] == {
+        "includeThoughts": False,
+        "thinkingBudget": 128,
+    }
+
+    g25_flash = ModelConfig(
+        id="google/gemini-2.5-flash",
+        provider_id="google",
+        model_name="gemini-2.5-flash",
+        supports_reasoning=True,
+    )
+    _, _, body_25f_off, _ = driver.build_request(
+        provider, g25_flash, ctx, StreamOptions(thinking_level="off")
+    )
+    assert body_25f_off["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+
+    # 2. Gemini 3 Pro：off/minimal 回退 LOW，xhigh/max 裁剪到 HIGH
+    g3_pro = ModelConfig(
+        id="google/gemini-3-pro-preview",
+        provider_id="google",
+        model_name="gemini-3-pro-preview",
+        supports_reasoning=True,
+    )
+    _, _, body_3p_off, _ = driver.build_request(
+        provider, g3_pro, ctx, StreamOptions(thinking_level="off")
+    )
+    assert body_3p_off["generationConfig"]["thinkingConfig"] == {
+        "includeThoughts": False,
+        "thinkingLevel": "LOW",
+    }
+    _, _, body_3p_min, _ = driver.build_request(
+        provider, g3_pro, ctx, StreamOptions(thinking_level="minimal")
+    )
+    assert body_3p_min["generationConfig"]["thinkingConfig"] == {
+        "includeThoughts": True,
+        "thinkingLevel": "LOW",
+    }
+    _, _, body_3p_xhigh, _ = driver.build_request(
+        provider, g3_pro, ctx, StreamOptions(thinking_level="xhigh")
+    )
+    assert body_3p_xhigh["generationConfig"]["thinkingConfig"] == {
+        "includeThoughts": True,
+        "thinkingLevel": "HIGH",
+    }
+
+    # 3. Gemini 3 Flash：off 发 MINIMAL，xhigh 裁剪到 HIGH（不发 XHIGH）
+    g3_flash = ModelConfig(
+        id="google/gemini-3-flash-preview",
+        provider_id="google",
+        model_name="gemini-3-flash-preview",
+        supports_reasoning=True,
+    )
+    _, _, body_3f_off, _ = driver.build_request(
+        provider, g3_flash, ctx, StreamOptions(thinking_level="off")
+    )
+    assert body_3f_off["generationConfig"]["thinkingConfig"] == {
+        "includeThoughts": False,
+        "thinkingLevel": "MINIMAL",
+    }
+    _, _, body_3f_xhigh, _ = driver.build_request(
+        provider, g3_flash, ctx, StreamOptions(thinking_level="xhigh")
+    )
+    assert body_3f_xhigh["generationConfig"]["thinkingConfig"] == {
+        "includeThoughts": True,
+        "thinkingLevel": "HIGH",
+    }
+
+    # 4. 流式断流完整性校验：SSE 提前 EOF 无 finishReason 必须产出 StreamErrorEvent 并保留半截内容
+    truncated_sse = _sse_bytes(
+        [
+            'data: {"responseId":"gem_cut","candidates":[{"content":{"parts":[{"text":"半截未完"}]}}]}\n\n',
+        ]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, content=truncated_sse))
+    ) as client:
+        events = [ev async for ev in driver.stream(provider, g3_pro, ctx, StreamOptions(), client=client)]
+    err_ev = events[-1]
+    assert isinstance(err_ev, StreamErrorEvent)
+    assert err_ev.stop_reason == "error"
+    assert "finishReason" in err_ev.error_message
+    assert len(err_ev.message.content) == 1
+    assert isinstance(err_ev.message.content[0], TextBlock)
+    assert err_ev.message.content[0].text == "半截未完"
+
+
+def test_anthropic_thinking_disabled_inherited_budget_bounds_and_adaptive_display() -> None:
+    """验证 Anthropic 继承 default_thinking_level='off' 发 disabled、小 max_output_tokens 边界保护与 Adaptive display。"""
+    driver = AnthropicMessagesDriver()
+    ctx = LLMContext(messages=[UserMessage(content="测试")])
+
+    # 1. options.thinking_level=None 继承 model.default_thinking_level="off" 时仍尊重 send_thinking_disabled
+    provider_disabled = ProviderConfig(
+        id="anthropic",
+        api_type="anthropic-messages",
+        base_url="https://api.anthropic.com",
+        api_key="sk-ant",
+        compat_json={"send_thinking_disabled": True},
+    )
+    model_default_off = ModelConfig(
+        id="anthropic/claude-3-7-sonnet",
+        provider_id="anthropic",
+        model_name="claude-3-7-sonnet",
+        supports_reasoning=True,
+        default_thinking_level="off",
+    )
+    _, _, body_off, _, _ = driver.build_request(
+        provider_disabled,
+        model_default_off,
+        ctx,
+        StreamOptions(thinking_level=None),
+    )
+    assert body_off["thinking"] == {"type": "disabled"}
+
+    # 2. max_output_tokens <= 1024 时不启用非法 budget thinking（避免 budget >= max_tokens 触发 400）
+    provider_plain = ProviderConfig(
+        id="anthropic",
+        api_type="anthropic-messages",
+        base_url="https://api.anthropic.com",
+        api_key="sk-ant",
+    )
+    for tiny_limit in (1024, 512):
+        tiny_model = ModelConfig(
+            id="anthropic/claude-3-7-sonnet",
+            provider_id="anthropic",
+            model_name="claude-3-7-sonnet",
+            max_output_tokens=tiny_limit,
+            supports_reasoning=True,
+        )
+        _, headers_tiny, body_tiny, _, _ = driver.build_request(
+            provider_plain,
+            tiny_model,
+            ctx,
+            StreamOptions(thinking_level="high", temperature=0.5),
+        )
+        assert "thinking" not in body_tiny
+        assert body_tiny["max_tokens"] == tiny_limit
+        assert body_tiny["temperature"] == 0.5
+        assert "interleaved-thinking" not in headers_tiny.get("anthropic-beta", "")
+
+    # 3. 1024 < max_output_tokens < 2048 时收缩 budget 至 1024（严格满足 1024 <= budget < max_tokens）
+    mid_model = ModelConfig(
+        id="anthropic/claude-3-7-sonnet",
+        provider_id="anthropic",
+        model_name="claude-3-7-sonnet",
+        max_output_tokens=1500,
+        supports_reasoning=True,
+    )
+    _, _, body_mid, _, _ = driver.build_request(
+        provider_plain,
+        mid_model,
+        ctx,
+        StreamOptions(thinking_level="medium"),
+    )
+    assert body_mid["max_tokens"] == 1500
+    assert body_mid["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+
+    # 4. Adaptive 思考模式显式下发 display="summarized"
+    adaptive_model = ModelConfig(
+        id="anthropic/claude-opus-4-7",
+        provider_id="anthropic",
+        model_name="claude-opus-4-7",
+        supports_reasoning=True,
+    )
+    _, _, body_adaptive, _, _ = driver.build_request(
+        provider_plain,
+        adaptive_model,
+        ctx,
+        StreamOptions(thinking_level="medium"),
+    )
+    assert body_adaptive["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert body_adaptive["output_config"] == {"effort": "medium"}
+
+
+async def test_openai_completions_string_thinking_reasoning_details_and_compat_aliases() -> None:
+    """验证 string-thinking、OpenRouter reasoning_details 隔离与 signature、prompt_cache_key、zai/qwen/together 与驼峰别名。"""
+    driver = OpenAICompletionsDriver()
+    ctx = LLMContext(messages=[UserMessage(content="测试")])
+
+    # 1. string-thinking 开启发 effort、关闭发 "none"
+    p_str = ProviderConfig(
+        id="custom",
+        api_type="openai-completions",
+        base_url="https://custom.local/v1",
+        api_key="sk-c",
+        compat_json={"thinkingFormat": "string-thinking"},
+    )
+    m_str = ModelConfig(
+        id="custom/reason-1",
+        provider_id="custom",
+        model_name="reason-1",
+        supports_reasoning=True,
+    )
+    _, _, body_on, _ = driver.build_request(p_str, m_str, ctx, StreamOptions(thinking_level="xhigh"))
+    assert body_on["thinking"] == "high"
+    _, _, body_off, _ = driver.build_request(p_str, m_str, ctx, StreamOptions(thinking_level="off"))
+    assert body_off["thinking"] == "none"
+
+    # 2. zai / qwen / together 叠加支持 reasoning_effort
+    for fmt_name, expected_key in (
+        ("zai", "thinking"),
+        ("qwen", "enable_thinking"),
+        ("together", "reasoning"),
+    ):
+        p_fmt = ProviderConfig(
+            id="custom",
+            api_type="openai-completions",
+            base_url="https://custom.local/v1",
+            api_key="sk-c",
+            compat_json={
+                "thinkingFormat": fmt_name,
+                "supportsReasoningEffort": True,
+            },
+        )
+        _, _, b_fmt, _ = driver.build_request(p_fmt, m_str, ctx, StreamOptions(thinking_level="low"))
+        assert expected_key in b_fmt
+        assert b_fmt["reasoning_effort"] == "low"
+
+    # 3. prompt_cache_key auto 分支校验 supports_long_cache_retention
+    p_no_long = ProviderConfig(
+        id="together",
+        api_type="openai-completions",
+        base_url="https://api.together.xyz/v1",
+        api_key="sk-t",
+    )
+    m_long = ModelConfig(
+        id="together/llama",
+        provider_id="together",
+        model_name="llama",
+        cache_retention="long",
+    )
+    _, _, b_no_key, _ = driver.build_request(
+        p_no_long, m_long, ctx, StreamOptions(session_id="sess_together")
+    )
+    assert "prompt_cache_key" not in b_no_key
+
+    # 4. requires_reasoning_content_on_assistant 使用自定义 reasoning_content_field + pi-ai camelCase 别名
+    p_camel = ProviderConfig(
+        id="custom_camel",
+        api_type="openai-completions",
+        base_url="https://camel.local/v1",
+        api_key="sk-camel",
+        compat_json={
+            "supportsDeveloperRole": True,
+            "supportsStore": False,
+            "maxTokensField": "max_tokens",
+            "requiresReasoningContentOnAssistantMessages": True,
+            "reasoningContentField": "reasoning",
+            "supportsLongCacheRetention": True,
+            "promptCacheKeyMode": "auto",
+            "openRouterRouting": {"order": ["anthropic"]},
+            "vllmPriority": 5,
+            "supportsThinkingTokenBudget": True,
+        },
+    )
+    m_camel = ModelConfig(
+        id="custom_camel/r1",
+        provider_id="custom_camel",
+        model_name="r1",
+        supports_reasoning=True,
+        cache_retention="long",
+    )
+    resolved_camel = resolve_openai_compat(p_camel, m_camel)
+    assert resolved_camel.supports_developer_role is True
+    assert resolved_camel.supports_store is False
+    assert resolved_camel.max_tokens_field == "max_tokens"
+    assert resolved_camel.requires_reasoning_content_on_assistant is True
+    assert resolved_camel.reasoning_content_field == "reasoning"
+    assert resolved_camel.thinking_token_budget_field == "thinking_token_budget"
+    assert resolved_camel.openrouter_routing == {"order": ["anthropic"]}
+    assert resolved_camel.vllm_priority == 5
+
+    _, _, b_camel, _ = driver.build_request(
+        p_camel,
+        m_camel,
+        LLMContext(
+            system_prompt="sys",
+            messages=[
+                UserMessage(content="问"),
+                AssistantMessage(
+                    provider_id="custom_camel",
+                    api_type="openai-completions",
+                    model_name="r1",
+                    stop_reason="stop",
+                    content=[TextBlock(text="答")],
+                ),
+                UserMessage(content="续"),
+            ],
+        ),
+        StreamOptions(session_id="sess_camel", thinking_level="low"),
+    )
+    assert b_camel["messages"][0]["role"] == "developer"
+    assert b_camel["messages"][2]["reasoning"] == ""
+    assert "reasoning_content" not in b_camel["messages"][2]
+    assert b_camel["prompt_cache_key"] == "sess_camel"
+    assert b_camel["provider"] == {"order": ["anthropic"]}
+    assert b_camel["priority"] == 5
+
+    # 5. OpenRouter 流式 reasoning_details 合并：保留 signature，且无 index 时隔离 reasoning.text 与 reasoning.encrypted
+    or_sse = _sse_bytes(
+        [
+            'data: {"id":"or-mix","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","text":"第一步"}]}}]}\n\n',
+            'data: {"id":"or-mix","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","text":"第二步","signature":"SIG_TEXT_001"}]}}]}\n\n',
+            'data: {"id":"or-mix","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"ENC_BLOB_AAA"}]}}]}\n\n',
+            'data: {"id":"or-mix","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"ENC_BLOB_BBB"}]}}]}\n\n',
+            'data: {"id":"or-mix","choices":[{"index":0,"delta":{"content":"最终答复"},"finish_reason":"stop"}]}\n\n',
+            "data: [DONE]\n\n",
+        ]
+    )
+    p_or = ProviderConfig(
+        id="openrouter",
+        api_type="openai-completions",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="sk-or",
+    )
+    m_or = ModelConfig(
+        id="openrouter/anthropic/claude-sonnet-4",
+        provider_id="openrouter",
+        model_name="anthropic/claude-sonnet-4",
+        supports_reasoning=True,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, content=or_sse))
+    ) as client:
+        or_msg = await driver.complete(p_or, m_or, ctx, StreamOptions(thinking_level="medium"), client=client)
+
+    assert or_msg.stop_reason == "stop"
+    tb = or_msg.content[0]
+    assert isinstance(tb, ThinkingBlock)
+    assert tb.thinking == "第一步第二步"
+    assert tb.thinking_signature is not None
+    details = json.loads(tb.thinking_signature)
+    assert len(details) == 3
+    text_detail = next(d for d in details if d["type"] == "reasoning.text")
+    assert text_detail["text"] == "第一步第二步"
+    assert text_detail["signature"] == "SIG_TEXT_001"
+    enc_details = [d for d in details if d["type"] == "reasoning.encrypted"]
+    assert [d["data"] for d in enc_details] == ["ENC_BLOB_AAA", "ENC_BLOB_BBB"]
 

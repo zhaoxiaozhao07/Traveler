@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { getModelSlots, queryKeys } from '@/api/endpoints';
 import { GLOBAL_SCOPE_ID, type CardRecord } from '@/api/types';
+import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { cn } from '@/lib/utils';
 import { useUIStore, type ActiveView } from '@/stores/useUIStore';
 
@@ -34,12 +35,29 @@ export function TopBar({ activeCard }: TopBarProps) {
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
   const workspaceDrawerOpen = useUIStore((s) => s.workspaceDrawerOpen);
+  const workspaceDirty = useUIStore((s) => s.workspaceDirty);
   const setSidebarOpen = useUIStore((s) => s.setSidebarOpen);
   const setMobileSidebarOpen = useUIStore((s) => s.setMobileSidebarOpen);
   const toggleDirectorDebugMode = useUIStore((s) => s.toggleDirectorDebugMode);
-  const toggleWorkspaceDrawer = useUIStore((s) => s.toggleWorkspaceDrawer);
+  const setWorkspaceDrawerOpen = useUIStore((s) => s.setWorkspaceDrawerOpen);
+  const setWorkspaceDirty = useUIStore((s) => s.setWorkspaceDirty);
+
+  const [closeWorkspaceConfirmOpen, setCloseWorkspaceConfirmOpen] =
+    useState(false);
 
   const isChatView = activeView === 'chat';
+
+  const handleToggleWorkspaceDrawer = () => {
+    if (workspaceDrawerOpen) {
+      if (workspaceDirty) {
+        setCloseWorkspaceConfirmOpen(true);
+        return;
+      }
+      setWorkspaceDrawerOpen(false);
+    } else {
+      setWorkspaceDrawerOpen(true);
+    }
+  };
 
   const { data: globalSlots } = useQuery({
     queryKey: queryKeys.modelSlots(GLOBAL_SCOPE_ID),
@@ -156,11 +174,16 @@ export function TopBar({ activeCard }: TopBarProps) {
             <span className="hidden sm:inline">
               {directorDebugMode ? '导演视角 · 含剧透' : '导演视角'}
             </span>
+            {directorDebugMode && (
+              <span className="inline text-[11px] font-semibold sm:hidden">
+                含剧透
+              </span>
+            )}
           </button>
 
           <button
             type="button"
-            onClick={toggleWorkspaceDrawer}
+            onClick={handleToggleWorkspaceDrawer}
             aria-pressed={workspaceDrawerOpen}
             aria-label={workspaceDrawerOpen ? '关闭工作区文件抽屉' : '打开工作区文件抽屉'}
             title={workspaceDrawerOpen ? '关闭工作区文件抽屉' : '打开工作区文件抽屉'}
@@ -176,6 +199,22 @@ export function TopBar({ activeCard }: TopBarProps) {
           </button>
         </div>
       )}
+
+      {/* 关闭右侧工作区抽屉前存在未保存文件时的二次确认 */}
+      <ConfirmDialog
+        open={closeWorkspaceConfirmOpen}
+        onOpenChange={setCloseWorkspaceConfirmOpen}
+        variant="danger"
+        title="放弃未保存的工作区修改？"
+        description="右侧工作区编辑器中存在未保存的文件改动，关闭抽屉后这些修改将会丢失，确定关闭吗？"
+        confirmText="放弃并关闭"
+        cancelText="继续编辑"
+        onConfirm={() => {
+          setCloseWorkspaceConfirmOpen(false);
+          setWorkspaceDirty(false);
+          setWorkspaceDrawerOpen(false);
+        }}
+      />
     </header>
   );
 }

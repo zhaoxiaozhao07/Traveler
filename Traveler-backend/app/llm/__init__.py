@@ -18,8 +18,10 @@ from app.llm.providers import (
     OpenAICompletionsDriver,
     OpenAIResponsesDriver,
     StreamAccumulator,
+    clamp_max_tokens_to_context,
     create_default_drivers,
     detect_openai_compat,
+    estimate_context_input_tokens,
     resolve_openai_compat,
 )
 from app.llm.registry import (
@@ -154,10 +156,12 @@ __all__ = [
     "UserMessage",
     "build_fernet_from_secret",
     "calculate_usage_cost",
+    "clamp_max_tokens_to_context",
     "clamp_openai_prompt_cache_key",
     "create_default_drivers",
     "detect_openai_compat",
     "encrypt_api_key",
+    "estimate_context_input_tokens",
     "is_context_overflow",
     "is_context_overflow_error",
     "is_same_model_origin",

@@ -22,7 +22,12 @@ from typing import Any
 import httpx
 
 from app.llm.handoff import is_same_model_origin, prepare_messages_for_model
-from app.llm.providers.base import DEFAULT_THINKING_BUDGETS, BaseDriver, StreamAccumulator
+from app.llm.providers.base import (
+    DEFAULT_THINKING_BUDGETS,
+    BaseDriver,
+    StreamAccumulator,
+    estimate_context_input_tokens,
+)
 from app.llm.types import (
     AnthropicCompat,
     AssistantMessage,
@@ -195,16 +200,20 @@ class AnthropicMessagesDriver(BaseDriver):
 
         thinking_level = self.resolve_thinking_level(model, options)
         # Anthropic 协议禁止强制 tool_choice 与 thinking 同时开启
-        forced_tool_mode = isinstance(effective_tool_choice, dict) and effective_tool_choice.get("type") in (
-            "tool",
-            "any",
-        )
-        if forced_tool_mode or effective_tool_choice == "required":
+        forced_tool_mode = (
+            isinstance(effective_tool_choice, dict)
+            and effective_tool_choice.get("type") in ("tool", "any")
+        ) or effective_tool_choice == "required"
+        if forced_tool_mode:
             thinking_level = "off"
 
         thinking_enabled = model.supports_reasoning and thinking_level != "off"
         is_adaptive = _resolve_adaptive_thinking(provider, model, compat)
-        max_tokens = self.clamp_max_tokens(model, options)
+        estimated_input = estimate_context_input_tokens(context)
+        max_tokens = self.clamp_max_tokens_to_context(options.max_tokens, model, estimated_input)
+        max_allowed_output = self.clamp_max_tokens_to_context(
+            model.max_output_tokens, model, estimated_input
+        )
 
         wire_messages = self._convert_messages(cleaned_messages, model, compat)
         # 断点 3：最后一条 role=="user" 消息的末块挂 cache_control
@@ -238,28 +247,37 @@ class AnthropicMessagesDriver(BaseDriver):
         # Thinking 双模式配置
         if thinking_enabled:
             if is_adaptive:
-                body["thinking"] = {"type": "adaptive"}
+                # 显式下发 display="summarized"，避免 Claude Opus 4.7+ 默认省略思考摘要
+                body["thinking"] = {"type": "adaptive", "display": "summarized"}
                 body.setdefault("output_config", {})["effort"] = _map_adaptive_effort(thinking_level)
             else:
-                raw_budget = (
-                    options.thinking_budget_tokens
-                    if options.thinking_budget_tokens is not None
-                    else DEFAULT_THINKING_BUDGETS.get(thinking_level, 2048)
-                )
-                budget = max(1024, raw_budget)
-                # Budget 模式下 max_tokens 必须严格大于 budget_tokens
-                if max_tokens <= budget:
-                    expanded = min(model.max_output_tokens, budget + 1024)
-                    if expanded > budget:
-                        max_tokens = expanded
+                # Anthropic Budget 硬约束：1024 <= budget_tokens < max_tokens
+                if max_allowed_output <= 1024:
+                    # 当模型或剩余上下文输出上限 <= 1024 时无法满足硬约束，安全回退为不启用思考预算
+                    thinking_enabled = False
+                else:
+                    raw_budget = (
+                        options.thinking_budget_tokens
+                        if options.thinking_budget_tokens is not None
+                        else DEFAULT_THINKING_BUDGETS.get(thinking_level, 2048)
+                    )
+                    budget = max(1024, raw_budget)
+                    if max_tokens <= budget:
+                        expanded = min(max_allowed_output, budget + 1024)
+                        if expanded > budget:
+                            max_tokens = expanded
+                        else:
+                            max_tokens = max(max_tokens, max_allowed_output)
+                            budget = max(1024, min(budget, max_tokens - 1024))
+                        body["max_tokens"] = max_tokens
+                    if 1024 <= budget < max_tokens:
+                        body["thinking"] = {"type": "enabled", "budget_tokens": budget}
                     else:
-                        budget = max(1024, max_tokens - 1024)
-                    body["max_tokens"] = max_tokens
-                body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                        thinking_enabled = False
         elif (
             model.supports_reasoning
             and not forced_tool_mode
-            and options.thinking_level == "off"
+            and thinking_level == "off"
             and compat.send_thinking_disabled
         ):
             body["thinking"] = {"type": "disabled"}

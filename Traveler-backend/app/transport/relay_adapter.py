@@ -15,8 +15,8 @@ DEFAULT_RELAY_MAX_FRAME_BYTES = 32 * 1024 * 1024 - 14
 
 
 @runtime_checkable
-class ClientChannel(Protocol):
-    """直连 WebSocket 与未来 Relay 解密通道的统一抽象，彻底隔离业务与传输层。"""
+class OutboundChannel(Protocol):
+    """仅出站客户端通道协议，用于向后兼容只实现发送接口的既有测试 Mock。"""
 
     channel_id: str
     transport_kind: TransportKind
@@ -36,6 +36,15 @@ class ClientChannel(Protocol):
 
     def is_open(self) -> bool:
         """返回当前通道是否仍处于可写打开状态。"""
+        ...
+
+
+@runtime_checkable
+class ClientChannel(OutboundChannel, Protocol):
+    """直连 WebSocket 与未来 Relay 解密通道的统一双向抽象，彻底隔离业务与传输层。"""
+
+    async def receive_json(self) -> dict[str, Any]:
+        """从客户端接收一条入站 JSON 文本消息。"""
         ...
 
 

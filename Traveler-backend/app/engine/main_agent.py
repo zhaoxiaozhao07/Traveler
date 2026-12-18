@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import fnmatch
+import inspect
 import json
 import logging
+import re
+from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -36,7 +41,7 @@ from app.llm.types import (
 from app.llm.utils import AbortError
 from app.sandbox.mcp_hub import MCPExposedTool, MCPHub
 from app.sandbox.script_runner import ScriptRunner
-from app.sandbox.skill_loader import discover_skills, load_l2_skill
+from app.sandbox.skill_loader import SkillMeta, discover_skills, load_l2_skill
 from app.sandbox.vfs import AgentRole, CardVFS
 from app.transport.ws_manager import WSManager
 from app.workers.media_worker import MediaWorker
@@ -45,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 # MainAgent 单轮最大工具循环步数，防止工具调用死循环
 MAX_MAIN_TOOL_STEPS = 6
+_ALLOWED_TOOL_TOKEN_RE = re.compile(r"[\s,]+")
 
 
 class MainAgentResult(BaseModel):
@@ -55,6 +61,7 @@ class MainAgentResult(BaseModel):
     tool_trace: list[dict[str, Any]] = Field(default_factory=list)
     usage: dict[str, Any] = Field(default_factory=dict)
     model_used: str = ""
+    api_type_used: ApiType | None = None
     status: Literal["completed", "aborted", "error"] = "completed"
     error_message: str | None = None
 
@@ -98,9 +105,108 @@ def _usage_is_nonzero(usage: Usage | None) -> bool:
     )
 
 
-def _build_builtin_main_tools() -> list[ToolDef]:
-    """构造 MainAgent 专属内置工具箱（严格不含 delete_file 与任何导演目录权限）。"""
-    return [
+def _parse_allowed_tools_patterns(raw_spec: str | None) -> list[str]:
+    """解析技能 Frontmatter 的 allowed-tools 声明为工具名匹配模式列表。"""
+    if not raw_spec or not isinstance(raw_spec, str):
+        return []
+    patterns: list[str] = []
+    seen: set[str] = set()
+    for raw_token in _ALLOWED_TOOL_TOKEN_RE.split(raw_spec.strip()):
+        token = raw_token.strip()
+        if not token:
+            continue
+        if "(" in token and token.endswith(")"):
+            token = token.split("(", 1)[0].strip()
+        if token and token not in seen:
+            seen.add(token)
+            patterns.append(token)
+    return patterns
+
+
+def _check_activated_skills_tool_policy(
+    tool_name: str,
+    activated_skills: Sequence[SkillMeta],
+) -> tuple[bool, list[str]]:
+    """校验待调用工具是否符合已激活技能声明的 allowed-tools 白名单。"""
+    constrained_patterns: list[str] = []
+    seen: set[str] = set()
+    for skill in activated_skills:
+        for pat in _parse_allowed_tools_patterns(skill.allowed_tools):
+            if pat not in seen:
+                seen.add(pat)
+                constrained_patterns.append(pat)
+
+    if not constrained_patterns or tool_name == "read_skill":
+        return True, constrained_patterns
+
+    for pat in constrained_patterns:
+        if tool_name == pat or fnmatch.fnmatchcase(tool_name, pat):
+            return True, constrained_patterns
+    return False, constrained_patterns
+
+
+def _accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    """检查目标可调用对象是否支持指定关键字参数或 **kwargs。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+async def _await_with_abort(
+    coro: Awaitable[Any],
+    abort_event: asyncio.Event | None,
+    *,
+    abort_message: str,
+) -> Any:
+    """配合 abort_event 等待阻塞工具调用，中断时立即取消子任务并抛 AbortError。"""
+    if abort_event is None:
+        return await coro
+    if abort_event.is_set():
+        task_to_close = asyncio.ensure_future(coro)
+        task_to_close.cancel()
+        try:
+            await task_to_close
+        except BaseException:
+            pass
+        raise AbortError(abort_message)
+
+    exec_task = asyncio.ensure_future(coro)
+    abort_task = asyncio.create_task(abort_event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {exec_task, abort_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for p in pending:
+            p.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if abort_task in done and not exec_task.done():
+            raise AbortError(abort_message)
+        if exec_task.cancelled():
+            raise AbortError(abort_message)
+        return exec_task.result()
+    except BaseException:
+        for task in (exec_task, abort_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(exec_task, abort_task, return_exceptions=True)
+        raise
+
+
+def _build_builtin_main_tools(skill_names: Sequence[str] | None = None) -> list[ToolDef]:
+    """动态构造 MainAgent 专属内置工具箱（严格不含 delete_file；无技能时不注册技能工具，有技能时注入 enum）。"""
+    tools: list[ToolDef] = [
         ToolDef(
             name="read_file",
             description="读取角色自身工作区（MainAgentWorkSpace）内的文本文件（如设定、记忆或共享只读技能）。",
@@ -154,36 +260,56 @@ def _build_builtin_main_tools() -> list[ToolDef]:
                 },
             },
         ),
-        ToolDef(
-            name="read_skill",
-            description="按需加载角色可用技能的 L2 完整 SKILL.md 指南及附属资源清单。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "技能名称。"},
-                },
-                "required": ["name"],
-            },
-        ),
-        ToolDef(
-            name="run_skill_script",
-            description="在沙箱隔离环境下运行角色可用技能的 L3 脚本（工作目录锁定在 MainAgentWorkSpace）。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "skill_name": {"type": "string", "description": "技能名称。"},
-                    "script_rel_path": {"type": "string", "description": "技能 scripts/ 下的脚本相对路径。"},
-                    "args": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "传递给脚本的命令行参数列表。",
-                        "default": [],
-                    },
-                },
-                "required": ["skill_name", "script_rel_path"],
-            },
-        ),
     ]
+
+    valid_skill_names = sorted({s.strip() for s in (skill_names or ()) if s and s.strip()})
+    if valid_skill_names:
+        tools.extend(
+            [
+                ToolDef(
+                    name="read_skill",
+                    description="按需加载角色可用技能的 L2 完整 SKILL.md 指南及附属资源清单。",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": "技能名称。",
+                                "enum": valid_skill_names,
+                            },
+                        },
+                        "required": ["name"],
+                    },
+                ),
+                ToolDef(
+                    name="run_skill_script",
+                    description="在沙箱隔离环境下运行角色可用技能的 L3 脚本（工作目录锁定在 MainAgentWorkSpace）。",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "skill_name": {
+                                "type": "string",
+                                "description": "技能名称。",
+                                "enum": valid_skill_names,
+                            },
+                            "script_rel_path": {
+                                "type": "string",
+                                "description": "技能 scripts/ 下的脚本相对路径。",
+                            },
+                            "args": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "传递给脚本的命令行参数列表。",
+                                "default": [],
+                            },
+                        },
+                        "required": ["skill_name", "script_rel_path"],
+                    },
+                ),
+            ]
+        )
+
+    return tools
 
 
 def _extract_image_prompt_summary(arguments: dict[str, Any]) -> str:
@@ -264,14 +390,34 @@ class MainAgentExecutor:
         self.script_runner = script_runner
         self.ws_manager = ws_manager
 
-    def build_tool_defs(self) -> list[ToolDef]:
-        """构造当前可供 MainAgent 调用的全部工具定义（内置工具 + 授权的 MCP 工具）。"""
-        tool_defs, _ = self._collect_tools()
+    def _discover_main_skills(self, card_dir: Path | None = None) -> dict[str, SkillMeta]:
+        """发现当前角色卡演员侧可用技能（含全局共享技能）。"""
+        if card_dir is not None:
+            return discover_skills(
+                card_dir / "MainAgentWorkSpace" / "Skills",
+                self.settings.global_skills_dir,
+            )
+        return discover_skills(self.settings.global_skills_dir, self.settings.global_skills_dir)
+
+    def build_tool_defs(
+        self,
+        *,
+        vfs: CardVFS | None = None,
+        card_dir: Path | None = None,
+    ) -> list[ToolDef]:
+        """动态构造当前可供 MainAgent 调用的全部工具定义（内置工具 + 按需技能工具 + 授权 MCP 工具）。"""
+        resolved_card_dir = card_dir if card_dir is not None else (vfs.card_dir if vfs is not None else None)
+        tool_defs, _ = self._collect_tools(card_dir=resolved_card_dir)
         return tool_defs
 
-    def _collect_tools(self) -> tuple[list[ToolDef], dict[str, MCPExposedTool]]:
-        """收集 MainAgent 内置工具及 mcp_hub 暴露给 main 角色的工具映射。"""
-        tool_defs = _build_builtin_main_tools()
+    def _collect_tools(
+        self,
+        *,
+        card_dir: Path | None = None,
+    ) -> tuple[list[ToolDef], dict[str, MCPExposedTool]]:
+        """收集 MainAgent 动态内置工具及 mcp_hub 暴露给 main 角色的工具映射。"""
+        skills = self._discover_main_skills(card_dir)
+        tool_defs = _build_builtin_main_tools(list(skills.keys()))
         mcp_map: dict[str, MCPExposedTool] = {}
         if self.mcp_hub is not None:
             for mcp_tool in self.mcp_hub.list_tools_for_agent("main"):
@@ -293,6 +439,8 @@ class MainAgentExecutor:
         turn_id: str,
         tool_call: ToolCallBlock,
         mcp_map: dict[str, MCPExposedTool],
+        activated_skills: list[SkillMeta],
+        abort_event: asyncio.Event | None = None,
     ) -> tuple[ToolResultMessage, dict[str, Any], dict[str, Any] | None]:
         """执行单个 MainAgent 工具调用，并在执行前后广播 tool_start / tool_end 瞬态事件。
 
@@ -315,8 +463,10 @@ class MainAgentExecutor:
                 turn_id=turn_id,
                 tool_call=tool_call,
                 mcp_map=mcp_map,
+                activated_skills=activated_skills,
+                abort_event=abort_event,
             )
-        except AbortError as exc:
+        except (AbortError, asyncio.CancelledError) as exc:
             await self.ws_manager.broadcast_transient(
                 "tool_end",
                 {
@@ -359,8 +509,10 @@ class MainAgentExecutor:
         turn_id: str,
         tool_call: ToolCallBlock,
         mcp_map: dict[str, MCPExposedTool],
+        activated_skills: list[SkillMeta],
+        abort_event: asyncio.Event | None = None,
     ) -> tuple[ToolResultMessage, dict[str, Any], dict[str, Any] | None]:
-        """执行单个 MainAgent 工具核心逻辑，严格经 AgentRole.MAIN 路径监狱与生图异步拦截。"""
+        """执行单个 MainAgent 工具核心逻辑，严格经 AgentRole.MAIN 路径监狱、技能约束与生图异步拦截。"""
         name = tool_call.name
         args = tool_call.arguments
 
@@ -383,6 +535,35 @@ class MainAgentExecutor:
                 },
                 None,
             )
+
+        # Skill 运行时契约：若已激活技能声明了 allowed-tools，强制校验工具是否在允许范围内
+        allowed, allowed_patterns = _check_activated_skills_tool_policy(name, activated_skills)
+        if not allowed:
+            err_text = (
+                f"工具 '{name}' 被已激活技能的 allowed-tools 策略拦截"
+                f"（仅允许: {', '.join(allowed_patterns)}）"
+            )
+            return (
+                ToolResultMessage(
+                    tool_call_id=tool_call.id,
+                    tool_name=name,
+                    content=[TextBlock(text=err_text)],
+                    is_error=True,
+                ),
+                {
+                    "agent": "main",
+                    "tool_call_id": tool_call.id,
+                    "tool_name": name,
+                    "arguments": args,
+                    "is_error": True,
+                    "blocked_by_skill_allowed_tools": True,
+                    "allowed_tools": allowed_patterns,
+                    "result_preview": err_text[:300],
+                },
+                None,
+            )
+
+        extra_trace: dict[str, Any] = {}
 
         try:
             if name == "read_file":
@@ -417,6 +598,11 @@ class MainAgentExecutor:
                 if skill is None:
                     raise FileNotFoundError(f"未找到名为 '{skill_name}' 的可用技能")
                 result_text = load_l2_skill(skill)
+                if all(existing.name != skill.name for existing in activated_skills):
+                    activated_skills.append(skill)
+                extra_trace["activated_skill"] = skill.name
+                if skill.allowed_tools:
+                    extra_trace["allowed_tools"] = _parse_allowed_tools_patterns(skill.allowed_tools)
 
             elif name == "run_skill_script":
                 skill_name = str(args.get("skill_name", "")).strip()
@@ -430,12 +616,21 @@ class MainAgentExecutor:
                 skill = skills.get(skill_name)
                 if skill is None:
                     raise FileNotFoundError(f"未找到名为 '{skill_name}' 的可用技能")
-                run_res = await self.script_runner.run_skill_script(
-                    skill=skill,
-                    script_rel_path=script_rel_path,
-                    args=script_args,
-                    cwd=vfs.get_workspace_dir(AgentRole.MAIN),
-                    caller_role=AgentRole.MAIN,
+                run_kwargs: dict[str, Any] = {
+                    "skill": skill,
+                    "script_rel_path": script_rel_path,
+                    "args": script_args,
+                    "cwd": vfs.get_workspace_dir(AgentRole.MAIN),
+                    "caller_role": AgentRole.MAIN,
+                }
+                if abort_event is not None and _accepts_kwarg(
+                    self.script_runner.run_skill_script, "abort_event"
+                ):
+                    run_kwargs["abort_event"] = abort_event
+                run_res = await _await_with_abort(
+                    self.script_runner.run_skill_script(**run_kwargs),
+                    abort_event,
+                    abort_message="MainAgent 技能脚本执行被中断",
                 )
                 result_text = json.dumps(
                     {
@@ -492,7 +687,16 @@ class MainAgentExecutor:
 
                 if self.mcp_hub is None:
                     raise RuntimeError("MCPHub 未初始化")
-                mcp_res = await self.mcp_hub.call_exposed_tool(mcp_tool.exposed_name, args)
+                call_kwargs: dict[str, Any] = {}
+                if abort_event is not None and _accepts_kwarg(
+                    self.mcp_hub.call_exposed_tool, "abort_event"
+                ):
+                    call_kwargs["abort_event"] = abort_event
+                mcp_res = await _await_with_abort(
+                    self.mcp_hub.call_exposed_tool(mcp_tool.exposed_name, args, **call_kwargs),
+                    abort_event,
+                    abort_message="MainAgent MCP 工具执行被中断",
+                )
                 content_blocks: list[UserContentBlock] = []
                 if mcp_res.text:
                     content_blocks.append(TextBlock(text=mcp_res.text))
@@ -540,6 +744,7 @@ class MainAgentExecutor:
                     "arguments": args,
                     "is_error": False,
                     "result_preview": result_text[:300],
+                    **extra_trace,
                 },
                 None,
             )
@@ -590,15 +795,17 @@ class MainAgentExecutor:
         except Exception:
             pass
 
-        builtin_and_mcp_defs, mcp_map = self._collect_tools()
+        builtin_and_mcp_defs, mcp_map = self._collect_tools(card_dir=vfs.card_dir)
         active_tools = list(context.tools) if context.tools else builtin_and_mcp_defs
         working_messages: list[Message] = list(context.messages)
 
         total_usage = _empty_usage_dict()
         tool_trace: list[dict[str, Any]] = []
         media_refs: list[dict[str, Any]] = []
+        activated_skills: list[SkillMeta] = []
         accumulated_non_tool_blocks: list[AssistantContentBlock] = []
         last_assistant_msg: AssistantMessage | None = None
+        api_type_used: ApiType | None = resolved_api_type if model_used else None
 
         def _make_aborted_result(
             *,
@@ -630,6 +837,7 @@ class MainAgentExecutor:
                 tool_trace=tool_trace,
                 usage=total_usage,
                 model_used=model_used,
+                api_type_used=aborted_msg.api_type or api_type_used,
                 status="aborted",
                 error_message=err_msg,
             )
@@ -721,6 +929,8 @@ class MainAgentExecutor:
                 err_msg_obj = step_error.message
                 if err_msg_obj.provider_id and err_msg_obj.model_name:
                     model_used = f"{err_msg_obj.provider_id}/{err_msg_obj.model_name}"
+                if err_msg_obj.api_type:
+                    api_type_used = err_msg_obj.api_type
                 _accumulate_usage(total_usage, err_msg_obj.usage)
 
                 if step_error.stop_reason == "aborted" or (
@@ -752,6 +962,7 @@ class MainAgentExecutor:
                     tool_trace=tool_trace,
                     usage=total_usage,
                     model_used=model_used,
+                    api_type_used=api_type_used,
                     status="error",
                     error_message=step_error.error_message or err_msg_obj.error_message or "模型流式输出异常",
                 )
@@ -775,6 +986,7 @@ class MainAgentExecutor:
                     tool_trace=tool_trace,
                     usage=total_usage,
                     model_used=model_used,
+                    api_type_used=api_type_used,
                     status="error",
                     error_message="模型流提前结束且未返回 done 事件",
                 )
@@ -783,6 +995,8 @@ class MainAgentExecutor:
             last_assistant_msg = step_msg
             if step_msg.provider_id and step_msg.model_name:
                 model_used = f"{step_msg.provider_id}/{step_msg.model_name}"
+            if step_msg.api_type:
+                api_type_used = step_msg.api_type
 
             usage_to_add = step_done.usage if _usage_is_nonzero(step_done.usage) else step_msg.usage
             _accumulate_usage(total_usage, usage_to_add)
@@ -804,6 +1018,7 @@ class MainAgentExecutor:
                     tool_trace=tool_trace,
                     usage=total_usage,
                     model_used=model_used,
+                    api_type_used=api_type_used,
                     status="completed",
                     error_message=None,
                 )
@@ -830,6 +1045,8 @@ class MainAgentExecutor:
                         turn_id=turn_id,
                         tool_call=tc,
                         mcp_map=mcp_map,
+                        activated_skills=activated_skills,
+                        abort_event=abort_event,
                     )
                     tool_trace.append(trace_entry)
                     if maybe_media_ref is not None:
@@ -859,6 +1076,7 @@ class MainAgentExecutor:
             tool_trace=tool_trace,
             usage=total_usage,
             model_used=model_used,
+            api_type_used=api_type_used,
             status="completed",
             error_message=None,
         )

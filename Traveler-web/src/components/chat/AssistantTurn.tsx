@@ -1,5 +1,10 @@
-import { useCallback, useMemo, useState, type MouseEvent } from 'react';
-import * as Dialog from '@radix-ui/react-dialog';
+import {
+  memo,
+  useCallback,
+  useMemo,
+  useState,
+  type MouseEvent,
+} from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   AlertCircle,
@@ -15,11 +20,11 @@ import {
   SlidersHorizontal,
   Sparkles,
   Wrench,
-  X,
 } from 'lucide-react';
 import type {
   AgentToolTraceEntry,
   DirectorTier,
+  MediaErrorTraceEntry,
   MediaRefContentBlock,
   MediaStatus,
   ThinkingContentBlock,
@@ -28,8 +33,8 @@ import type {
   TurnUsage,
   UsageDetail,
 } from '@/api/types';
-import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
+import { copyToClipboard } from '@/lib/clipboard';
 import {
   cn,
   formatCostUsd,
@@ -39,7 +44,7 @@ import {
 import type { CardStreamState } from '@/stores/useStreamStore';
 import { useUIStore } from '@/stores/useUIStore';
 import { MarkdownBlock } from './MarkdownBlock';
-import { ThinkingBlock } from './ThinkingBlock';
+import { ThinkingBlock, type ThinkingSegment } from './ThinkingBlock';
 import {
   extractPromptFromArgs,
   ToolCallCard,
@@ -69,6 +74,19 @@ function isMediaBackfillTrace(
     entry !== null &&
     'type' in entry &&
     entry.type === 'media_backfill' &&
+    'media_id' in entry &&
+    typeof entry.media_id === 'string'
+  );
+}
+
+function isMediaErrorTrace(
+  entry: ToolTraceEntry,
+): entry is MediaErrorTraceEntry {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'type' in entry &&
+    entry.type === 'media_error' &&
     'media_id' in entry &&
     typeof entry.media_id === 'string'
   );
@@ -167,12 +185,13 @@ function UsageMetricsRow({
   label: string;
   detail: UsageDetail;
 }) {
+  const inputTokens = detail.input ?? 0;
+  const cacheReadTokens = detail.cache_read ?? 0;
+  const totalPromptTokens = inputTokens + cacheReadTokens;
+  // 修复 input === 0 && cache_read > 0（100% 缓存命中）时漏显命中率的问题
   const cacheHitRate =
-    detail.input && detail.cache_read
-      ? Math.min(
-          100,
-          Math.round((detail.cache_read / (detail.input + detail.cache_read)) * 100),
-        )
+    cacheReadTokens > 0 && totalPromptTokens > 0
+      ? Math.min(100, Math.round((cacheReadTokens / totalPromptTokens) * 100))
       : null;
 
   return (
@@ -180,9 +199,9 @@ function UsageMetricsRow({
       <span className="font-medium text-[var(--text-primary)]">{label}</span>
       <span>输入 {formatTokenCount(detail.input)}</span>
       <span>输出 {formatTokenCount(detail.output)}</span>
-      {Boolean(detail.cache_read) && (
+      {cacheReadTokens > 0 && (
         <span className="text-[var(--success)]">
-          缓存命中 {formatTokenCount(detail.cache_read)}
+          缓存命中 {formatTokenCount(cacheReadTokens)}
           {cacheHitRate !== null ? ` (${cacheHitRate}%)` : ''}
         </span>
       )}
@@ -257,7 +276,14 @@ function DirectorDetailsPanel({
       {(turn.model_used_main || turn.model_used_back) && (
         <div className="mt-2.5 flex flex-wrap gap-2">
           {turn.model_used_main && (
-            <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 px-2.5 py-1 text-[11px] text-[var(--text-secondary)]">
+            <span
+              title={
+                turn.api_type_used_main
+                  ? `协议类型：${turn.api_type_used_main}`
+                  : undefined
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 px-2.5 py-1 text-[11px] text-[var(--text-secondary)]"
+            >
               <span className="font-medium text-[var(--text-primary)]">主模型</span>
               <span className="font-mono">{turn.model_used_main}</span>
             </span>
@@ -335,33 +361,40 @@ export interface AssistantTurnProps {
   isLatestTurn?: boolean;
   /** 当前角色卡是否正处于生成/重生成/回退忙碌态 */
   isBusy?: boolean;
-  /** 触发重生成回调 */
+  /** 直接触发重生成回调（用于仅重生成回复） */
   onRegenerate?: (
     mode: 'main_only' | 'full_turn',
     hint?: string | null,
   ) => Promise<void> | void;
-  /** 触发时空回退回调 */
+  /** 请求父级打开单例「连同导演重生成」弹窗 */
+  onRequestFullRegenerate?: (turn: TurnRecord) => void;
+  /** 直接触发回退回调（向后兼容） */
   onRewind?: (turnIndex: number) => Promise<void> | void;
+  /** 请求父级打开单例「时空回退确认」弹窗 */
+  onRequestRewind?: (turn: TurnRecord) => void;
   className?: string;
 }
 
 /**
- * 角色完整回复轮次组件，严格遵循手册 4.2 节渲染顺序：
+ * 角色完整回复轮次组件（已做 React.memo 缓存，重生成/回退弹窗提升至 MessageList 单例复用）：
  * 1. 主动消息标识（origin === 'proactive'）
  * 2. 阶段指示器（director_thinking / tool_running）
- * 3. 可折叠流式思考块（ThinkingBlock）
- * 4. 工具调用与异步生图卡片（ToolCallCard）
+ * 3. 稳定挂载的可折叠流式思考块（ThinkingBlock，流式结束不卸载重挂载）
+ * 4. 工具调用与异步生图卡片（ToolCallCard，支持 media_error 与历史 pending 兜底校验）
  * 5. 高性能富文本正文（MarkdownBlock）与中断/错误状态标签
- * 6. 消息操作栏（复制正文、重生成与连同导演重生成、回退到此轮、导演详情）
+ * 6. 消息操作栏（局域网兼容复制、重生成与连同导演重生成、回退到此轮、导演详情）
  */
-export function AssistantTurn({
+export const AssistantTurn = memo(function AssistantTurn({
+  cardId,
   cardName,
   turn,
   stream,
   isLatestTurn = false,
   isBusy = false,
   onRegenerate,
+  onRequestFullRegenerate,
   onRewind,
+  onRequestRewind,
   className,
 }: AssistantTurnProps) {
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
@@ -369,21 +402,18 @@ export function AssistantTurn({
   const [copied, setCopied] = useState(false);
   const [actionBarPinned, setActionBarPinned] = useState(false);
   const [regenMenuOpen, setRegenMenuOpen] = useState(false);
-  const [fullRegenDialogOpen, setFullRegenDialogOpen] = useState(false);
-  const [directorHint, setDirectorHint] = useState('');
-  const [rewindDialogOpen, setRewindDialogOpen] = useState(false);
-  const [isRewinding, setIsRewinding] = useState(false);
   const [directorDetailsOpen, setDirectorDetailsOpen] = useState(false);
 
   const isLiveStreaming = Boolean(stream?.isStreaming);
 
-  // 1. 提取持久化记录中的思考块、正文文本、媒体引用、工具调用与错误说明
+  // 1. 提取持久化记录中的思考块、正文文本、媒体引用、工具调用、生图错误与常规错误
   const parsedTurn = useMemo(() => {
     const thinkingBlocks: ThinkingContentBlock[] = [];
     const textParts: string[] = [];
     const mediaRefs: MediaRefContentBlock[] = [];
     const agentTools: AgentToolTraceEntry[] = [];
     const backfilledMediaIds = new Set<string>();
+    const mediaErrorMap = new Map<string, string>();
     const proactiveMedias: Array<{ media_id: string; status?: MediaStatus }> = [];
     const worldRecallSnapshots: string[] = [];
     const errorMessages: string[] = [];
@@ -406,6 +436,11 @@ export function AssistantTurn({
           agentTools.push(entry);
         } else if (isMediaBackfillTrace(entry)) {
           backfilledMediaIds.add(entry.media_id);
+        } else if (isMediaErrorTrace(entry)) {
+          mediaErrorMap.set(
+            entry.media_id,
+            entry.error?.trim() || '配图生成失败，请检查生图服务日志',
+          );
         } else if (isProactiveMediaTrace(entry)) {
           proactiveMedias.push(entry);
         } else if (isWorldRecallTrace(entry)) {
@@ -426,6 +461,7 @@ export function AssistantTurn({
       mediaRefs,
       agentTools,
       backfilledMediaIds,
+      mediaErrorMap,
       proactiveMedias,
       worldRecallSnapshots,
       errorMessages,
@@ -437,7 +473,55 @@ export function AssistantTurn({
     ? stream?.responseText ?? ''
     : parsedTurn.responseText || stream?.responseText || '';
 
-  // 3. 合并并按 media_id 去重工具调用与异步生图卡片
+  // 3. 统一构造 ThinkingBlock 属性，保持组件实例稳定不随流式结束销毁重挂载
+  const thinkingProps = useMemo(() => {
+    if (isLiveStreaming && stream) {
+      const liveSegments: ThinkingSegment[] =
+        stream.thinkingSegments.length > 0
+          ? stream.thinkingSegments.map((seg) => ({
+              content: seg.content,
+              redacted: false,
+            }))
+          : stream.thinkingText
+            ? [{ content: stream.thinkingText, redacted: false }]
+            : [];
+
+      if (liveSegments.length === 0) {
+        return null;
+      }
+
+      const isCurrentlyThinking = stream.isActivelyThinking;
+      return {
+        segments: liveSegments,
+        isThinking: isCurrentlyThinking,
+        hasResponseStarted:
+          !isCurrentlyThinking && stream.responseText.length > 0,
+        startedAt: stream.thinkingStartedAt,
+        baseElapsedMs: stream.thinkingAccumulatedMs,
+        durationMs: isCurrentlyThinking ? null : stream.thinkingDurationMs,
+        defaultExpanded: undefined as boolean | undefined,
+      };
+    }
+
+    if (parsedTurn.thinkingBlocks.length > 0) {
+      return {
+        segments: parsedTurn.thinkingBlocks.map((block) => ({
+          content: block.thinking,
+          redacted: Boolean(block.redacted),
+        })),
+        isThinking: false,
+        hasResponseStarted: true,
+        startedAt: null as number | null,
+        baseElapsedMs: 0,
+        durationMs: null as number | null,
+        defaultExpanded: false as boolean | undefined,
+      };
+    }
+
+    return null;
+  }, [isLiveStreaming, parsedTurn.thinkingBlocks, stream]);
+
+  // 4. 合并并按 media_id 去重工具调用与异步生图卡片
   const visibleToolItems = useMemo<NormalizedToolCallItem[]>(() => {
     const items: NormalizedToolCallItem[] = [];
     const seenMediaIds = new Set<string>();
@@ -455,6 +539,7 @@ export function AssistantTurn({
         }
         items.push({
           key: t.id,
+          cardId,
           toolName: t.toolName,
           agent: t.agent,
           status: t.status,
@@ -469,7 +554,7 @@ export function AssistantTurn({
       return items;
     }
 
-    // 历史持久化模式：先聚合 media_ref 的状态映射
+    // 历史持久化模式：聚合 media_ref、proactive_media 与 media_error 状态映射
     const mediaRefStatusMap = new Map<string, MediaStatus>();
     for (const ref of parsedTurn.mediaRefs) {
       if (ref.status) {
@@ -481,6 +566,23 @@ export function AssistantTurn({
         mediaRefStatusMap.set(pm.media_id, pm.status);
       }
     }
+
+    const resolveHistoricalMediaStatus = (
+      mediaId: string,
+      fallbackRaw?: string | null,
+    ): MediaStatus => {
+      if (parsedTurn.backfilledMediaIds.has(mediaId)) {
+        return 'ready';
+      }
+      if (parsedTurn.mediaErrorMap.has(mediaId)) {
+        return 'failed';
+      }
+      return (
+        mediaRefStatusMap.get(mediaId) ??
+        normalizeRawMediaStatus(fallbackRaw) ??
+        'pending'
+      );
+    };
 
     for (let i = 0; i < parsedTurn.agentTools.length; i += 1) {
       const entry = parsedTurn.agentTools[i];
@@ -497,20 +599,14 @@ export function AssistantTurn({
         seenMediaIds.add(mediaId);
       }
 
-      let initialMediaStatus: MediaStatus | undefined;
-      if (mediaId) {
-        if (parsedTurn.backfilledMediaIds.has(mediaId)) {
-          initialMediaStatus = 'ready';
-        } else {
-          initialMediaStatus =
-            mediaRefStatusMap.get(mediaId) ??
-            normalizeRawMediaStatus(entry.media_status) ??
-            'pending';
-        }
-      }
+      const initialMediaStatus = mediaId
+        ? resolveHistoricalMediaStatus(mediaId, entry.media_status)
+        : undefined;
+      const mediaError = mediaId ? parsedTurn.mediaErrorMap.get(mediaId) : undefined;
 
       items.push({
         key: entry.tool_call_id || `trace-${i}-${entry.tool_name}`,
+        cardId,
         toolName: entry.tool_name,
         agent: entry.agent,
         status: entry.is_error ? 'error' : 'done',
@@ -519,6 +615,7 @@ export function AssistantTurn({
         isImageTool: isImg,
         mediaId,
         initialMediaStatus,
+        mediaError,
         promptSummary: extractPromptFromArgs(entry.arguments),
       });
     }
@@ -529,19 +626,16 @@ export function AssistantTurn({
         continue;
       }
       seenMediaIds.add(ref.media_id);
-      const resolvedStatus: MediaStatus = parsedTurn.backfilledMediaIds.has(
-        ref.media_id,
-      )
-        ? 'ready'
-        : ref.status ?? 'pending';
       items.push({
         key: `media-ref-${ref.media_id}`,
+        cardId,
         toolName: '应景配图',
         agent: 'main',
         status: 'done',
         isImageTool: true,
         mediaId: ref.media_id,
-        initialMediaStatus: resolvedStatus,
+        initialMediaStatus: resolveHistoricalMediaStatus(ref.media_id, ref.status),
+        mediaError: parsedTurn.mediaErrorMap.get(ref.media_id),
       });
     }
 
@@ -550,26 +644,23 @@ export function AssistantTurn({
         continue;
       }
       seenMediaIds.add(pm.media_id);
-      const resolvedStatus: MediaStatus = parsedTurn.backfilledMediaIds.has(
-        pm.media_id,
-      )
-        ? 'ready'
-        : pm.status ?? 'pending';
       items.push({
         key: `proactive-media-${pm.media_id}`,
+        cardId,
         toolName: '主动配图',
         agent: 'main',
         status: 'done',
         isImageTool: true,
         mediaId: pm.media_id,
-        initialMediaStatus: resolvedStatus,
+        initialMediaStatus: resolveHistoricalMediaStatus(pm.media_id, pm.status),
+        mediaError: parsedTurn.mediaErrorMap.get(pm.media_id),
       });
     }
 
     return items;
-  }, [directorDebugMode, isLiveStreaming, parsedTurn, stream]);
+  }, [cardId, directorDebugMode, isLiveStreaming, parsedTurn, stream]);
 
-  // 4. 阶段指示器展示逻辑
+  // 5. 阶段指示器展示逻辑
   const phaseIndicator = useMemo(() => {
     if (!isLiveStreaming || !stream) {
       return null;
@@ -595,7 +686,7 @@ export function AssistantTurn({
       };
     }
 
-    // 进入 main_streaming 后，一旦正文开始吐字立即消隐
+    // 进入 main_streaming 后，一旦正文或思考开始输出立即消隐
     if (stream.phase === 'main_streaming') {
       if (stream.responseText.length > 0 || stream.thinkingText.length > 0) {
         return null;
@@ -617,7 +708,7 @@ export function AssistantTurn({
     return null;
   }, [isLiveStreaming, stream]);
 
-  // 5. 导演调试详情可见条件
+  // 6. 导演调试详情可见条件
   const hasDirectorDetails = useMemo(() => {
     if (!directorDebugMode || !turn) {
       return false;
@@ -632,48 +723,54 @@ export function AssistantTurn({
     );
   }, [directorDebugMode, parsedTurn.worldRecallSnapshots.length, turn]);
 
-  // 6. 交互动作
+  // 7. 交互动作
   const handleCopyText = useCallback(async () => {
     const textToCopy = displayText.trim();
     if (!textToCopy) {
       toast.info('当前轮次没有可复制的正文内容');
       return;
     }
-    try {
-      await navigator.clipboard.writeText(textToCopy);
+    const ok = await copyToClipboard(textToCopy);
+    if (ok) {
       setCopied(true);
       toast.success('已复制正文内容');
       window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      toast.error('复制失败，请检查浏览器剪贴板权限');
+    } else {
+      toast.error('复制失败，请检查浏览器剪贴板权限或手动复制');
     }
   }, [displayText]);
 
-  const handleConfirmFullRegenerate = useCallback(async () => {
-    if (!onRegenerate) {
+  const handleTriggerFullRegenerate = useCallback(() => {
+    if (!turn) {
       return;
     }
-    const trimmedHint = directorHint.trim();
-    setFullRegenDialogOpen(false);
-    setDirectorHint('');
-    await onRegenerate('full_turn', trimmedHint || null);
-  }, [directorHint, onRegenerate]);
+    if (onRequestFullRegenerate) {
+      onRequestFullRegenerate(turn);
+      return;
+    }
+    void onRegenerate?.('full_turn', null);
+  }, [onRegenerate, onRequestFullRegenerate, turn]);
 
-  const handleConfirmRewind = useCallback(async () => {
-    if (!turn || !onRewind) {
+  const handleTriggerRewind = useCallback(() => {
+    if (!turn) {
       return;
     }
-    setIsRewinding(true);
-    try {
-      await onRewind(turn.turn_index);
-      setRewindDialogOpen(false);
-    } finally {
-      setIsRewinding(false);
+    if (onRequestRewind) {
+      onRequestRewind(turn);
+      return;
     }
-  }, [onRewind, turn]);
+    void onRewind?.(turn.turn_index);
+  }, [onRequestRewind, onRewind, turn]);
 
   const handleBodyClick = useCallback((e: MouseEvent<HTMLDivElement>) => {
-    // 移动端轻点正文区切换操作栏高亮可见；避免干扰文本选区与内部按钮/链接点击
+    // 仅在无 hover 能力的触控设备上点击正文展开操作栏，桌面端点击正文空白不误固定
+    const isTouchDevice =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(hover: none)').matches;
+    if (!isTouchDevice) {
+      return;
+    }
     const selection = window.getSelection()?.toString();
     if (selection) {
       return;
@@ -687,6 +784,10 @@ export function AssistantTurn({
 
   const isProactive = turn?.origin === 'proactive';
   const showActionBar = !isLiveStreaming && Boolean(turn) && turn?.status !== 'running';
+  const canRegenerate = Boolean(
+    isLatestTurn && !isBusy && (onRegenerate || onRequestFullRegenerate),
+  );
+  const canRewind = Boolean(onRequestRewind || onRewind);
 
   return (
     <article
@@ -727,28 +828,17 @@ export function AssistantTurn({
         </div>
       )}
 
-      {/* 3) 可折叠流式思考块（同一回合的多步推理统一整合到单个面板中） */}
-      {isLiveStreaming && stream && stream.thinkingText ? (
+      {/* 3) 稳定挂载的可折叠思考块（流式到落库保持同一位置与实例，绝不强行重置展开态） */}
+      {thinkingProps && (
         <ThinkingBlock
-          content={stream.thinkingText}
-          isThinking={stream.isStreaming && stream.responseText.length === 0}
-          hasResponseStarted={stream.responseText.length > 0}
-          startedAt={stream.thinkingStartedAt}
-          durationMs={stream.thinkingDurationMs}
+          segments={thinkingProps.segments}
+          isThinking={thinkingProps.isThinking}
+          hasResponseStarted={thinkingProps.hasResponseStarted}
+          startedAt={thinkingProps.startedAt}
+          baseElapsedMs={thinkingProps.baseElapsedMs}
+          durationMs={thinkingProps.durationMs}
+          defaultExpanded={thinkingProps.defaultExpanded}
         />
-      ) : (
-        parsedTurn.thinkingBlocks.length > 0 && (
-          <ThinkingBlock
-            key={`thinking-${turn?.id ?? 'live'}`}
-            segments={parsedTurn.thinkingBlocks.map((block) => ({
-              content: block.thinking,
-              redacted: Boolean(block.redacted),
-            }))}
-            isThinking={false}
-            hasResponseStarted
-            defaultExpanded={false}
-          />
-        )
       )}
 
       {/* 4) 工具调用与异步生图卡片 */}
@@ -821,11 +911,11 @@ export function AssistantTurn({
           </button>
 
           {/* 重生成（仅最新一轮且非流式/非忙碌态显示） */}
-          {isLatestTurn && !isBusy && onRegenerate && (
+          {canRegenerate && (
             <div className="inline-flex items-center overflow-hidden rounded-lg border border-transparent hover:border-[var(--border-subtle)]">
               <button
                 type="button"
-                onClick={() => void onRegenerate('main_only')}
+                onClick={() => void onRegenerate?.('main_only')}
                 title="保留当前导演判定，仅重新生成角色回复"
                 className="inline-flex items-center gap-1 px-2 py-1 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
@@ -854,7 +944,7 @@ export function AssistantTurn({
                     className="z-50 min-w-[220px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-floating)]"
                   >
                     <DropdownMenu.Item
-                      onSelect={() => void onRegenerate('main_only')}
+                      onSelect={() => void onRegenerate?.('main_only')}
                       className="flex cursor-pointer flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                     >
                       <span className="text-xs font-medium text-[var(--text-primary)]">
@@ -866,10 +956,7 @@ export function AssistantTurn({
                     </DropdownMenu.Item>
 
                     <DropdownMenu.Item
-                      onSelect={() => {
-                        setDirectorHint('');
-                        setFullRegenDialogOpen(true);
-                      }}
+                      onSelect={handleTriggerFullRegenerate}
                       className="mt-0.5 flex cursor-pointer flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
                     >
                       <span className="text-xs font-medium text-[var(--text-primary)]">
@@ -886,11 +973,11 @@ export function AssistantTurn({
           )}
 
           {/* 回退到此轮 */}
-          {onRewind && (
+          {canRewind && (
             <button
               type="button"
               disabled={isBusy}
-              onClick={() => setRewindDialogOpen(true)}
+              onClick={handleTriggerRewind}
               className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--danger)] disabled:cursor-not-allowed disabled:opacity-45"
             >
               <History className="h-3.5 w-3.5" />
@@ -929,89 +1016,6 @@ export function AssistantTurn({
           worldRecallSnapshots={parsedTurn.worldRecallSnapshots}
         />
       )}
-
-      {/* 连同导演重生成（full_turn）临时引导弹窗 */}
-      <Dialog.Root
-        open={fullRegenDialogOpen}
-        onOpenChange={setFullRegenDialogOpen}
-      >
-        <Dialog.Portal>
-          <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/45 backdrop-blur-[1px]" />
-          <Dialog.Content className="fixed left-1/2 top-1/2 z-[71] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-floating)] focus:outline-none sm:p-6">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <Dialog.Title className="flex items-center gap-2 text-base font-semibold text-[var(--text-primary)]">
-                  <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-                  <span>连同导演重生成</span>
-                </Dialog.Title>
-                <Dialog.Description className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-                  将先回退本轮的导演工作区改动，再重新触发幕后导演与角色演绎。可填写临时剧情引导，留空则由导演自由判定。
-                </Dialog.Description>
-              </div>
-              <Dialog.Close asChild>
-                <button
-                  type="button"
-                  aria-label="关闭弹窗"
-                  className="rounded-lg p-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </Dialog.Close>
-            </div>
-
-            <div className="mt-4">
-              <label
-                htmlFor={`director-hint-${turn?.id ?? 'latest'}`}
-                className="mb-1.5 block text-xs font-medium text-[var(--text-primary)]"
-              >
-                临时剧情引导（可选）
-              </label>
-              <textarea
-                id={`director-hint-${turn?.id ?? 'latest'}`}
-                value={directorHint}
-                onChange={(e) => setDirectorHint(e.target.value)}
-                rows={3}
-                placeholder="例如：希望角色态度更细腻一些，或者顺着刚才提到的线索展开对话…"
-                className="w-full resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/70 focus:border-[var(--accent)] focus:outline-none"
-              />
-            </div>
-
-            <div className="mt-5 flex items-center justify-end gap-2.5">
-              <Dialog.Close asChild>
-                <button
-                  type="button"
-                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 text-sm font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                >
-                  取消
-                </button>
-              </Dialog.Close>
-              <button
-                type="button"
-                onClick={() => void handleConfirmFullRegenerate()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-92 dark:text-[#131314]"
-              >
-                <RotateCw className="h-3.5 w-3.5" />
-                <span>开始重生成</span>
-              </button>
-            </div>
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
-
-      {/* 回退到此轮二次确认弹窗 */}
-      {turn && (
-        <ConfirmDialog
-          open={rewindDialogOpen}
-          onOpenChange={setRewindDialogOpen}
-          variant="danger"
-          title={`确认回退到第 ${turn.turn_index} 轮？`}
-          description={`此操作将通过 Git 同步回档该角色卡的工作区记忆与世界书快照至第 ${turn.turn_index} 轮结束时的状态。第 ${turn.turn_index} 轮之后的全部对话记录、失效的上下文压缩与待执行后台任务将被永久清除，无法撤销。`}
-          confirmText="确认回退"
-          cancelText="取消"
-          loading={isRewinding}
-          onConfirm={handleConfirmRewind}
-        />
-      )}
     </article>
   );
-}
+});

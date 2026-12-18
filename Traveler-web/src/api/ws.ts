@@ -1,3 +1,4 @@
+import { verifyAuthToken } from '@/api/client';
 import type {
   WsClientMessage,
   WsConnectionStatus,
@@ -27,6 +28,8 @@ class TravelerWebSocketManager {
   private shouldStayConnected = false;
   private hasConnectedOnce = false;
   private reconnectAttempt = 0;
+  private consecutiveAbnormalCloses = 0;
+  private authProbeInFlight = false;
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private lastPongAt = 0;
@@ -83,6 +86,7 @@ class TravelerWebSocketManager {
    */
   public disconnect(): void {
     this.shouldStayConnected = false;
+    this.consecutiveAbnormalCloses = 0;
     this.clearReconnectTimer();
     this.stopHeartbeat();
 
@@ -112,6 +116,7 @@ class TravelerWebSocketManager {
    */
   public reconnectNow(): void {
     this.reconnectAttempt = 0;
+    this.consecutiveAbnormalCloses = 0;
     this.clearReconnectTimer();
     this.stopHeartbeat();
     if (this.socket) {
@@ -170,6 +175,7 @@ class TravelerWebSocketManager {
       const wasReconnect = this.hasConnectedOnce;
       this.hasConnectedOnce = true;
       this.reconnectAttempt = 0;
+      this.consecutiveAbnormalCloses = 0;
       this.lastPongAt = Date.now();
       this.setStatus('connected');
       this.startHeartbeat();
@@ -226,6 +232,7 @@ class TravelerWebSocketManager {
       // 服务端明确返回 1008（Unauthorized），触发鉴权弹窗并暂停盲目重连
       if (event.code === 1008) {
         this.shouldStayConnected = false;
+        this.consecutiveAbnormalCloses = 0;
         this.setStatus('disconnected');
         useAuthStore.getState().markUnauthorized();
         return;
@@ -236,8 +243,47 @@ class TravelerWebSocketManager {
         return;
       }
 
+      // 浏览器在 WS 握手阶段被服务端 403/1008 拒绝时往往仅上报 1006；
+      // 连续出现 1006 时触发轻量 HTTP 鉴权探测，防止拿不到 1008 陷入无限重连
+      if (event.code === 1006) {
+        this.consecutiveAbnormalCloses += 1;
+        if (
+          this.consecutiveAbnormalCloses >= 2 &&
+          this.consecutiveAbnormalCloses % 2 === 0
+        ) {
+          void this.probeAuthOnAbnormalClose();
+        }
+      } else {
+        this.consecutiveAbnormalCloses = 0;
+      }
+
       this.scheduleReconnect();
     };
+  }
+
+  /**
+   * 连续遇到 1006 异常断连时轻探测受保护接口，确认是否因鉴权失效被拒绝握手。
+   */
+  private async probeAuthOnAbnormalClose(): Promise<void> {
+    if (this.authProbeInFlight || !this.shouldStayConnected) {
+      return;
+    }
+    this.authProbeInFlight = true;
+    try {
+      const ok = await verifyAuthToken(useAuthStore.getState().token);
+      if (!ok && this.shouldStayConnected) {
+        this.shouldStayConnected = false;
+        this.consecutiveAbnormalCloses = 0;
+        this.clearReconnectTimer();
+        this.stopHeartbeat();
+        this.setStatus('disconnected');
+        useAuthStore.getState().markUnauthorized();
+      }
+    } catch {
+      // 网络暂不可达或服务端重启中，保留指数退避重连
+    } finally {
+      this.authProbeInFlight = false;
+    }
   }
 
   private scheduleReconnect(): void {

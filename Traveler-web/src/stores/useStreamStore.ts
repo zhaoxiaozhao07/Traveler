@@ -22,13 +22,40 @@ export interface StreamToolItem {
   endedAt?: number;
 }
 
+/**
+ * 流式内容分段结构：按 ReAct 工具循环步数与模型返回的 content_index 精确分组，
+ * 保证流式渲染与落库持久化后的多步思考和正文分段排版一致。
+ */
+export interface StreamContentSegment {
+  key: string;
+  stepIndex: number;
+  contentIndex: number;
+  content: string;
+}
+
 export interface CardStreamState {
   cardId: string;
   phase: StreamPhase | null;
   turnId: string | null;
+  /** 当前 ReAct 工具循环步数，每经历一次工具执行后进入下一轮输出时递增 */
+  stepIndex: number;
+  /** 本步是否已触发工具执行，用于下一次流式输出前推进 stepIndex */
+  hasToolInCurrentStep: boolean;
+  /** 按 (stepIndex, contentIndex) 顺序维护的思考分段列表 */
+  thinkingSegments: StreamContentSegment[];
+  /** 按 (stepIndex, contentIndex) 顺序维护的正文分段列表 */
+  textSegments: StreamContentSegment[];
+  /** 合并后的思考全文 */
   thinkingText: string;
+  /** 按双换行合并后的正文全文（与 AssistantTurn 落库拼接规则保持一致） */
   responseText: string;
+  /** 当前是否正处于深度思考输出阶段（兼容多步 ReAct 中的后续思考） */
+  isActivelyThinking: boolean;
+  /** 当前思考段的起始时间戳（毫秒） */
   thinkingStartedAt: number | null;
+  /** 已完成思考阶段的累计耗时（毫秒） */
+  thinkingAccumulatedMs: number;
+  /** 截至目前的思考耗时汇总（毫秒） */
   thinkingDurationMs: number | null;
   tools: StreamToolItem[];
   isStreaming: boolean;
@@ -58,16 +85,19 @@ export interface StreamStoreState {
     phase: StreamPhase | null,
     turnId?: string | null,
     toolNames?: string[],
+    mode?: string,
   ) => void;
   appendThinkingDelta: (
     cardId: string,
     delta: string,
     turnId?: string | null,
+    contentIndex?: number,
   ) => void;
   appendTextDelta: (
     cardId: string,
     delta: string,
     turnId?: string | null,
+    contentIndex?: number,
   ) => void;
   handleToolStart: (cardId: string, payload: WsToolStartPayload) => void;
   handleToolEnd: (cardId: string, payload: WsToolEndPayload) => void;
@@ -80,25 +110,121 @@ export interface StreamStoreState {
   handleTransientFrame: (frame: WsTransientFrame) => void;
 }
 
-interface PendingDeltaBuffer {
-  turnId: string | null;
-  thinking: string;
-  text: string;
+interface PendingDeltaItem {
+  kind: 'thinking' | 'text';
+  contentIndex: number;
+  delta: string;
 }
 
-function createEmptyCardStream(cardId: string): CardStreamState {
+interface PendingDeltaBuffer {
+  turnId: string | null;
+  items: PendingDeltaItem[];
+}
+
+export function createEmptyCardStream(cardId: string): CardStreamState {
   return {
     cardId,
     phase: null,
     turnId: null,
+    stepIndex: 0,
+    hasToolInCurrentStep: false,
+    thinkingSegments: [],
+    textSegments: [],
     thinkingText: '',
     responseText: '',
+    isActivelyThinking: false,
     thinkingStartedAt: null,
+    thinkingAccumulatedMs: 0,
     thinkingDurationMs: null,
     tools: [],
     isStreaming: false,
     updatedAt: Date.now(),
   };
+}
+
+/**
+ * 判断 phase 事件是否属于后台心跳检查或空闲收尾态，此类事件不得将前台输入框锁入流式态。
+ */
+function shouldIgnorePhaseEvent(
+  phase: StreamPhase | null,
+  mode?: string,
+): boolean {
+  return (
+    mode === 'heartbeat' ||
+    phase === 'heartbeat_checking' ||
+    phase === 'idle'
+  );
+}
+
+/**
+ * 结算当前正在进行中的思考段耗时，便于多步 ReAct 累计真实思考时长。
+ */
+function settleActiveThinkingTiming(
+  isActivelyThinking: boolean,
+  thinkingStartedAt: number | null,
+  thinkingAccumulatedMs: number,
+  thinkingDurationMs: number | null,
+  now: number,
+): {
+  isActivelyThinking: boolean;
+  thinkingStartedAt: number | null;
+  thinkingAccumulatedMs: number;
+  thinkingDurationMs: number | null;
+} {
+  if (!isActivelyThinking || thinkingStartedAt === null) {
+    return {
+      isActivelyThinking: false,
+      thinkingStartedAt: null,
+      thinkingAccumulatedMs,
+      thinkingDurationMs,
+    };
+  }
+  const nextAccumulated =
+    thinkingAccumulatedMs + Math.max(0, now - thinkingStartedAt);
+  return {
+    isActivelyThinking: false,
+    thinkingStartedAt: null,
+    thinkingAccumulatedMs: nextAccumulated,
+    thinkingDurationMs: nextAccumulated,
+  };
+}
+
+function appendSegmentDelta(
+  segments: StreamContentSegment[],
+  stepIndex: number,
+  contentIndex: number,
+  delta: string,
+): StreamContentSegment[] {
+  const key = `${stepIndex}:${contentIndex}`;
+  const existingIdx = segments.findIndex((seg) => seg.key === key);
+  if (existingIdx >= 0) {
+    return segments.map((seg, idx) =>
+      idx === existingIdx ? { ...seg, content: seg.content + delta } : seg,
+    );
+  }
+  return [
+    ...segments,
+    {
+      key,
+      stepIndex,
+      contentIndex,
+      content: delta,
+    },
+  ];
+}
+
+function joinThinkingSegments(segments: StreamContentSegment[]): string {
+  return segments
+    .map((seg) => seg.content)
+    .filter((text) => text.length > 0)
+    .join('\n\n');
+}
+
+function joinTextSegments(segments: StreamContentSegment[]): string {
+  return segments
+    .map((seg) => seg.content)
+    .filter((text) => text.length > 0)
+    .join('\n\n');
 }
 
 // 模块级高频 Delta 合并缓冲队列（由 requestAnimationFrame 统一合批刷入 Store）
@@ -126,6 +252,46 @@ function scheduleBufferFlush(): void {
   }
 }
 
+function enqueueDeltaItem(
+  cardId: string,
+  kind: 'thinking' | 'text',
+  delta: string,
+  turnId: string | null,
+  contentIndex: number,
+): void {
+  const normalizedIdx =
+    Number.isFinite(contentIndex) && contentIndex >= 0
+      ? Math.floor(contentIndex)
+      : 0;
+
+  const existing = pendingBuffers.get(cardId);
+  if (existing) {
+    if (turnId && existing.turnId && turnId !== existing.turnId) {
+      flushSingleCardBuffer(cardId);
+      pendingBuffers.set(cardId, {
+        turnId,
+        items: [{ kind, contentIndex: normalizedIdx, delta }],
+      });
+    } else {
+      if (turnId) {
+        existing.turnId = turnId;
+      }
+      const last = existing.items[existing.items.length - 1];
+      if (last && last.kind === kind && last.contentIndex === normalizedIdx) {
+        last.delta += delta;
+      } else {
+        existing.items.push({ kind, contentIndex: normalizedIdx, delta });
+      }
+    }
+  } else {
+    pendingBuffers.set(cardId, {
+      turnId,
+      items: [{ kind, contentIndex: normalizedIdx, delta }],
+    });
+  }
+  scheduleBufferFlush();
+}
+
 function applyBufferedDeltaToCard(
   prev: CardStreamState | undefined,
   cardId: string,
@@ -136,35 +302,79 @@ function applyBufferedDeltaToCard(
     Boolean(buf.turnId && prev?.turnId && buf.turnId !== prev.turnId);
   const base = !prev || isNewTurn ? createEmptyCardStream(cardId) : prev;
 
+  let stepIndex = base.stepIndex;
+  let hasToolInCurrentStep = base.hasToolInCurrentStep;
+  let thinkingSegments = base.thinkingSegments;
+  let textSegments = base.textSegments;
+  let isActivelyThinking = base.isActivelyThinking;
   let thinkingStartedAt = base.thinkingStartedAt;
+  let thinkingAccumulatedMs = base.thinkingAccumulatedMs;
   let thinkingDurationMs = base.thinkingDurationMs;
   let nextPhase = base.phase;
 
-  if (buf.thinking) {
-    if (thinkingStartedAt === null) {
-      thinkingStartedAt = now;
-    }
-    if (nextPhase === null || nextPhase === 'director_thinking') {
-      nextPhase = 'main_streaming';
-    }
+  // 若刚经历工具阶段并开始新一步流式输出，先推进步数防止新 step 的 content_index=0 与旧段粘连
+  if (hasToolInCurrentStep && buf.items.length > 0) {
+    stepIndex += 1;
+    hasToolInCurrentStep = false;
   }
 
-  if (buf.text) {
-    if (thinkingStartedAt !== null && thinkingDurationMs === null) {
-      thinkingDurationMs = Math.max(0, now - thinkingStartedAt);
+  for (const item of buf.items) {
+    if (!item.delta) {
+      continue;
     }
-    nextPhase = 'main_streaming';
+    if (item.kind === 'thinking') {
+      thinkingSegments = appendSegmentDelta(
+        thinkingSegments,
+        stepIndex,
+        item.contentIndex,
+        item.delta,
+      );
+      if (!isActivelyThinking) {
+        isActivelyThinking = true;
+        thinkingStartedAt = now;
+      }
+      if (
+        nextPhase === null ||
+        nextPhase === 'director_thinking' ||
+        nextPhase === 'tool_running'
+      ) {
+        nextPhase = 'main_streaming';
+      }
+    } else {
+      textSegments = appendSegmentDelta(
+        textSegments,
+        stepIndex,
+        item.contentIndex,
+        item.delta,
+      );
+      const settled = settleActiveThinkingTiming(
+        isActivelyThinking,
+        thinkingStartedAt,
+        thinkingAccumulatedMs,
+        thinkingDurationMs,
+        now,
+      );
+      isActivelyThinking = settled.isActivelyThinking;
+      thinkingStartedAt = settled.thinkingStartedAt;
+      thinkingAccumulatedMs = settled.thinkingAccumulatedMs;
+      thinkingDurationMs = settled.thinkingDurationMs;
+      nextPhase = 'main_streaming';
+    }
   }
 
   return {
     ...base,
     turnId: buf.turnId ?? base.turnId,
     phase: nextPhase,
-    thinkingText: buf.thinking
-      ? base.thinkingText + buf.thinking
-      : base.thinkingText,
-    responseText: buf.text ? base.responseText + buf.text : base.responseText,
+    stepIndex,
+    hasToolInCurrentStep,
+    thinkingSegments,
+    textSegments,
+    thinkingText: joinThinkingSegments(thinkingSegments),
+    responseText: joinTextSegments(textSegments),
+    isActivelyThinking,
     thinkingStartedAt,
+    thinkingAccumulatedMs,
     thinkingDurationMs,
     isStreaming: true,
     updatedAt: now,
@@ -182,7 +392,7 @@ function flushAllDeltaBuffers(): void {
   useStreamStore.setState((state) => {
     const nextStreams = { ...state.streamsByCard };
     for (const [cardId, buf] of snapshot) {
-      if (!buf.thinking && !buf.text) {
+      if (buf.items.length === 0) {
         continue;
       }
       nextStreams[cardId] = applyBufferedDeltaToCard(
@@ -202,7 +412,7 @@ function flushSingleCardBuffer(cardId: string): void {
     return;
   }
   pendingBuffers.delete(cardId);
-  if (!buf.thinking && !buf.text) {
+  if (buf.items.length === 0) {
     return;
   }
   const now = Date.now();
@@ -224,7 +434,7 @@ function discardSingleCardBuffer(cardId: string): void {
 }
 
 /**
- * 流式状态管理 Store（按 cardId 严格隔离，内置 rAF 帧合并队列防高频卡顿）。
+ * 流式状态管理 Store（按 cardId 严格隔离，内置 rAF 帧合并队列与多步 ReAct 分段累积）。
  */
 export const useStreamStore = create<StreamStoreState>((set, get) => ({
   wsStatus: 'disconnected',
@@ -238,7 +448,12 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
     set({ wsStatus });
   },
 
-  setPhase: (cardId, phase, turnId = null, toolNames) => {
+  setPhase: (cardId, phase, turnId = null, toolNames, mode) => {
+    // 忽略后台心跳检查与空闲状态事件，防止心跳 SKIP 永久锁死前台输入框
+    if (shouldIgnorePhaseEvent(phase, mode)) {
+      return;
+    }
+
     flushSingleCardBuffer(cardId);
     const now = Date.now();
 
@@ -250,37 +465,63 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
 
       const base = !prev || isNewTurn ? createEmptyCardStream(cardId) : prev;
       let nextTools = base.tools;
+      let nextStepIndex = base.stepIndex;
+      let nextHasToolInCurrentStep = base.hasToolInCurrentStep;
+      let timing = {
+        isActivelyThinking: base.isActivelyThinking,
+        thinkingStartedAt: base.thinkingStartedAt,
+        thinkingAccumulatedMs: base.thinkingAccumulatedMs,
+        thinkingDurationMs: base.thinkingDurationMs,
+      };
 
       // 兼容后端 phase='tool_running' 附带 tools 名称列表的场景
-      if (phase === 'tool_running' && toolNames && toolNames.length > 0) {
-        const existingRunningNames = new Set(
-          base.tools
-            .filter((item) => item.status === 'running')
-            .map((item) => item.toolName),
+      if (phase === 'tool_running') {
+        nextHasToolInCurrentStep = true;
+        // 思考完直接发起工具调用时，及时结算本步思考耗时
+        timing = settleActiveThinkingTiming(
+          timing.isActivelyThinking,
+          timing.thinkingStartedAt,
+          timing.thinkingAccumulatedMs,
+          timing.thinkingDurationMs,
+          now,
         );
-        const appended: StreamToolItem[] = [];
-        for (let i = 0; i < toolNames.length; i += 1) {
-          const name = toolNames[i];
-          if (!existingRunningNames.has(name)) {
-            appended.push({
-              id: `phase-tool-${now}-${i}-${name}`,
-              toolName: name,
-              agent: 'main',
-              status: 'running',
-              startedAt: now,
-            });
+
+        if (toolNames && toolNames.length > 0) {
+          const existingRunningNames = new Set(
+            base.tools
+              .filter((item) => item.status === 'running')
+              .map((item) => item.toolName),
+          );
+          const appended: StreamToolItem[] = [];
+          for (let i = 0; i < toolNames.length; i += 1) {
+            const name = toolNames[i];
+            if (!existingRunningNames.has(name)) {
+              appended.push({
+                id: `phase-tool-${now}-${i}-${name}`,
+                toolName: name,
+                agent: 'main',
+                status: 'running',
+                startedAt: now,
+              });
+            }
+          }
+          if (appended.length > 0) {
+            nextTools = [...base.tools, ...appended];
           }
         }
-        if (appended.length > 0) {
-          nextTools = [...base.tools, ...appended];
+      } else if (phase === 'main_streaming') {
+        if (base.phase === 'tool_running') {
+          // 进入下一轮流式输出时，将未收到独立 tool_end 的工具收口为完成态
+          nextTools = base.tools.map((item) =>
+            item.status === 'running'
+              ? { ...item, status: 'done', endedAt: now }
+              : item,
+          );
         }
-      } else if (phase === 'main_streaming' && base.phase === 'tool_running') {
-        // 进入下一轮流式正文输出时，将未收到独立 tool_end 的工具收口为完成态
-        nextTools = base.tools.map((item) =>
-          item.status === 'running'
-            ? { ...item, status: 'done', endedAt: now }
-            : item,
-        );
+        if (nextHasToolInCurrentStep) {
+          nextStepIndex += 1;
+          nextHasToolInCurrentStep = false;
+        }
       }
 
       return {
@@ -290,6 +531,12 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
             ...base,
             phase,
             turnId: turnId ?? base.turnId,
+            stepIndex: nextStepIndex,
+            hasToolInCurrentStep: nextHasToolInCurrentStep,
+            isActivelyThinking: timing.isActivelyThinking,
+            thinkingStartedAt: timing.thinkingStartedAt,
+            thinkingAccumulatedMs: timing.thinkingAccumulatedMs,
+            thinkingDurationMs: timing.thinkingDurationMs,
             tools: nextTools,
             isStreaming: phase !== null,
             updatedAt: now,
@@ -299,46 +546,18 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
     });
   },
 
-  appendThinkingDelta: (cardId, delta, turnId = null) => {
+  appendThinkingDelta: (cardId, delta, turnId = null, contentIndex = 0) => {
     if (!delta) {
       return;
     }
-    const existing = pendingBuffers.get(cardId);
-    if (existing) {
-      if (turnId && existing.turnId && turnId !== existing.turnId) {
-        flushSingleCardBuffer(cardId);
-        pendingBuffers.set(cardId, { turnId, thinking: delta, text: '' });
-      } else {
-        existing.thinking += delta;
-        if (turnId) {
-          existing.turnId = turnId;
-        }
-      }
-    } else {
-      pendingBuffers.set(cardId, { turnId, thinking: delta, text: '' });
-    }
-    scheduleBufferFlush();
+    enqueueDeltaItem(cardId, 'thinking', delta, turnId, contentIndex);
   },
 
-  appendTextDelta: (cardId, delta, turnId = null) => {
+  appendTextDelta: (cardId, delta, turnId = null, contentIndex = 0) => {
     if (!delta) {
       return;
     }
-    const existing = pendingBuffers.get(cardId);
-    if (existing) {
-      if (turnId && existing.turnId && turnId !== existing.turnId) {
-        flushSingleCardBuffer(cardId);
-        pendingBuffers.set(cardId, { turnId, thinking: '', text: delta });
-      } else {
-        existing.text += delta;
-        if (turnId) {
-          existing.turnId = turnId;
-        }
-      }
-    } else {
-      pendingBuffers.set(cardId, { turnId, thinking: '', text: delta });
-    }
-    scheduleBufferFlush();
+    enqueueDeltaItem(cardId, 'text', delta, turnId, contentIndex);
   },
 
   handleToolStart: (cardId, payload) => {
@@ -353,6 +572,14 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
         payload.turn_id && prev?.turnId && payload.turn_id !== prev.turnId,
       );
       const base = !prev || isNewTurn ? createEmptyCardStream(cardId) : prev;
+
+      const timing = settleActiveThinkingTiming(
+        base.isActivelyThinking,
+        base.thinkingStartedAt,
+        base.thinkingAccumulatedMs,
+        base.thinkingDurationMs,
+        now,
+      );
 
       const idx = base.tools.findIndex(
         (t) =>
@@ -383,6 +610,11 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
             ...base,
             phase: 'tool_running',
             turnId: payload.turn_id ?? base.turnId,
+            hasToolInCurrentStep: true,
+            isActivelyThinking: timing.isActivelyThinking,
+            thinkingStartedAt: timing.thinkingStartedAt,
+            thinkingAccumulatedMs: timing.thinkingAccumulatedMs,
+            thinkingDurationMs: timing.thinkingDurationMs,
             tools: nextTools,
             isStreaming: true,
             updatedAt: now,
@@ -450,6 +682,7 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
           [cardId]: {
             ...prev,
             turnId: payload.turn_id ?? prev.turnId,
+            hasToolInCurrentStep: true,
             tools: nextTools,
             updatedAt: now,
           },
@@ -464,6 +697,14 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
     }
     set((state) => {
       const prev = state.mediaStatusMap[mediaId];
+      // 严禁迟到或重放的 media_pending 覆写已进入终态（ready / failed）的媒体记录
+      if (
+        entry.status === 'pending' &&
+        prev &&
+        (prev.status === 'ready' || prev.status === 'failed')
+      ) {
+        return state;
+      }
       return {
         mediaStatusMap: {
           ...state.mediaStatusMap,
@@ -525,6 +766,7 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
           frame.payload.phase,
           frame.payload.turn_id ?? null,
           frame.payload.tools,
+          frame.payload.mode,
         );
         break;
       case 'thinking_delta':
@@ -532,6 +774,7 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
           cardId,
           frame.payload.delta,
           frame.payload.turn_id ?? null,
+          frame.payload.content_index,
         );
         break;
       case 'text_delta':
@@ -539,6 +782,7 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
           cardId,
           frame.payload.delta,
           frame.payload.turn_id ?? null,
+          frame.payload.content_index,
         );
         break;
       case 'tool_start':

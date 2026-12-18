@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from app.config import Settings
 from app.db.database import Database
@@ -639,3 +641,143 @@ def test_strip_internal_tags_helper() -> None:
     )
     assert strip_internal_tags(raw) == "你好世界"
     assert now_ts() > 0
+
+
+async def test_compactor_structured_variants_extracted_facts_global_inherit_and_running_filter(
+    tmp_path: Path,
+) -> None:
+    """验证结构化 P1/P2/P3 + importance + extracted_facts 兜底写盘、compact_ratio=None 继承与过滤 running 轮次。"""
+    payload = {
+        "importance": 88,
+        "p1_detailed": "第1至2轮详细摘要：双方在银钟塔下确认了共同寻找星盘碎片的约定。",
+        "p2_compact": "双方约定共同寻找星盘碎片。",
+        "p3_milestone": "确立寻找星盘的约定。",
+        "extracted_facts": ["主角与艾琳约定共同寻找星盘碎片", "艾琳对肉桂香气有好感"],
+    }
+    driver = _FakeDriver(lambda ctx, opts, idx: json.dumps(payload, ensure_ascii=False))
+    settings, db, repo, registry, runtime, ws_manager, _ = await _setup_env(
+        tmp_path,
+        driver,
+        context_window=1000,
+    )
+
+    try:
+        # 1. 全局默认压缩比例真继承校验（card.compact_ratio=None）
+        await repo.set_app_setting("default_compact_ratio", 0.50)
+        await repo.upsert_card(
+            CardRecord(
+                id="Card_001",
+                name="艾琳",
+                compact_ratio=None,
+                compact_max_tokens=None,
+            )
+        )
+        compactor = ContextCompactor(settings, repo, registry, runtime, ws_manager)
+        _, _, threshold_50 = await compactor.should_compact("Card_001")
+        assert threshold_50 == 500
+
+        await repo.set_app_setting("default_compact_ratio", 0.75)
+        _, _, threshold_75 = await compactor.should_compact("Card_001")
+        assert threshold_75 == 750
+
+        # 2. 创建 3 轮已完成 + 1 轮 running（running 必须被过滤，不进入折叠候选）
+        ts = 1777593600  # 2026-05-01 UTC
+        for idx in (1, 2, 3):
+            await repo.create_turn(
+                TurnRecord(
+                    card_id="Card_001",
+                    turn_index=idx,
+                    user_content=[{"type": "text", "text": f"第{idx}轮已完成用户输入。"}],
+                    assistant_content=[{"type": "text", "text": f"第{idx}轮已完成角色回复。"}],
+                    pre_turn_commit="a" * 40,
+                    post_back_commit="a" * 40,
+                    post_turn_commit="a" * 40,
+                    status="completed",
+                    created_at=ts + idx * 60,
+                )
+            )
+        running_turn = await repo.create_turn(
+            TurnRecord(
+                card_id="Card_001",
+                turn_index=4,
+                user_content=[{"type": "text", "text": "第4轮正在流式输出中"}],
+                assistant_content=[],
+                pre_turn_commit="a" * 40,
+                post_back_commit="a" * 40,
+                post_turn_commit="a" * 40,
+                status="running",
+                created_at=ts + 400,
+            )
+        )
+
+        saved = await compactor.compact_card("Card_001", force=True)
+        assert saved is not None
+        assert saved.importance == 88
+        assert saved.variants["p1_detailed"] == payload["p1_detailed"]
+        assert saved.variants["p2_compact"] == payload["p2_compact"]
+        assert saved.variants["p3_milestone"] == payload["p3_milestone"]
+
+        # 确认 running 轮次绝对未被折叠
+        running_after = await repo.get_turn(running_turn.id)
+        assert running_after is not None and running_after.is_compacted is False
+
+        # 确认 extracted_facts 已通过 SHADOW_MEMORY_EXTRACTOR 兜底写入演员每日日志
+        vfs = runtime.get_card_vfs("Card_001")
+        daily_files = await vfs.list_dir(AgentRole.MAIN, "Memories/daily")
+        assert len(daily_files) == 1
+        daily_text = await vfs.read_file(AgentRole.MAIN, f"Memories/daily/{daily_files[0]['name']}")
+        assert "主角与艾琳约定共同寻找星盘碎片" in daily_text
+        assert "艾琳对肉桂香气有好感" in daily_text
+    finally:
+        await db.close()
+
+
+async def test_compactor_expansion_guard_retries_once_then_rejects(tmp_path: Path) -> None:
+    """验证摘要膨胀 >=85% 时先以严苛压缩指令重试 1 次，仍膨胀则拒绝提交并保持原轮次未折叠。"""
+    bloated_text = "这是一段异常冗长且毫无压缩效果的重复复述内容，用来触发膨胀护栏。" * 35
+    driver = _FakeDriver(
+        lambda ctx, opts, idx: json.dumps(
+            {
+                "importance": 50,
+                "p1_detailed": bloated_text,
+                "p2_compact": "精简",
+                "p3_milestone": "里程碑",
+                "extracted_facts": [],
+            },
+            ensure_ascii=False,
+        )
+    )
+    settings, db, repo, registry, runtime, ws_manager, _ = await _setup_env(
+        tmp_path,
+        driver,
+        context_window=8000,
+    )
+
+    try:
+        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
+        for idx in (1, 2, 3):
+            await repo.create_turn(
+                TurnRecord(
+                    card_id="Card_001",
+                    turn_index=idx,
+                    user_content=[{"type": "text", "text": f"第{idx}轮对话内容。" * 25}],
+                    assistant_content=[{"type": "text", "text": f"第{idx}轮角色回应。" * 25}],
+                    pre_turn_commit="a" * 40,
+                    post_back_commit="a" * 40,
+                    post_turn_commit="a" * 40,
+                    status="completed",
+                )
+            )
+        compactor = ContextCompactor(settings, repo, registry, runtime, ws_manager)
+        with pytest.raises(RuntimeError, match="仍严重膨胀"):
+            await compactor.compact_card("Card_001", force=True)
+
+        # 验证共触发了 2 次 LLM 调用（首次 + 严苛重试 1 次），且第二次提示词含严苛压缩指令
+        assert len(driver.calls) == 2
+        assert "严苛压缩重试" in str(driver.calls[1].context.messages[0].content)
+        # 验证未写入脏压缩记录且轮次保持未折叠
+        assert await repo.list_compactions("Card_001") == []
+        assert all(not t.is_compacted for t in await repo.list_turns("Card_001"))
+    finally:
+        await db.close()
+

@@ -154,26 +154,31 @@ body,
 }
 
 /* ============================================================================
- * 触控设备消息操作栏可见性规则（移动端/平板无 hover）
+ * 触控设备消息操作栏与侧边栏单卡操作按钮可见性规则（移动端/平板无 hover）
+ * 置于 @layer components 中，避免在 Tailwind v4 层叠规则下覆盖工具类
  * ============================================================================ */
-.message-action-bar {
-  opacity: 0;
-  transition: opacity 150ms ease;
-}
-
-.group:hover .message-action-bar,
-.group:focus-within .message-action-bar,
-.message-action-bar[data-visible="true"] {
-  opacity: 1;
-}
-
-@media (hover: none) {
+@layer components {
   .message-action-bar {
-    opacity: 0.72;
+    opacity: 0;
+    transition: opacity 150ms ease;
   }
 
+  .group:hover .message-action-bar,
+  .group:focus-within .message-action-bar,
+  .group\/card:hover .message-action-bar,
+  .group\/card:focus-within .message-action-bar,
   .message-action-bar[data-visible="true"] {
     opacity: 1;
+  }
+
+  @media (hover: none) {
+    .message-action-bar {
+      opacity: 0.72;
+    }
+
+    .message-action-bar[data-visible="true"] {
+      opacity: 1;
+    }
   }
 }
 

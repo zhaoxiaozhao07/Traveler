@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 from datetime import datetime
@@ -76,8 +75,8 @@ ACTOR_EXTRACTION_SYSTEM_PROMPT = (
 class CardRuntimeProtocol(Protocol):
     """单卡运行时协作者低耦合协议（由应用装配层注入 TurnOrchestrator 实现）。"""
 
-    def get_card_lock(self, card_id: str) -> asyncio.Lock:
-        """获取指定角色卡的互斥异步锁。"""
+    def get_card_lock(self, card_id: str) -> Any:
+        """获取指定角色卡的互斥异步锁（兼容 asyncio.Lock 与 CardLeaseLock）。"""
         ...
 
     def get_card_generation(self, card_id: str) -> int:

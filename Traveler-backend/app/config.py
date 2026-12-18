@@ -5,11 +5,26 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from cryptography.fernet import Fernet
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_workspace_dir() -> Path:
+    """推导默认运行时主工作区目录，避免随启动 cwd 漂移产生分裂数据库。
+
+    优先级：
+    1. 已存在的 Traveler-backend/MainWorkSpace（向后兼容既有本地运行实例）；
+    2. 否则锚定至 Monorepo 根目录下的 Traveler/workspace。
+    """
+    backend_root = Path(__file__).resolve().parents[1]
+    legacy_dir = backend_root / "MainWorkSpace"
+    if legacy_dir.exists():
+        return legacy_dir
+    return backend_root.parent / "workspace"
 
 
 class Settings(BaseSettings):
@@ -25,7 +40,7 @@ class Settings(BaseSettings):
     host: str = Field(default="127.0.0.1", description="HTTP/WS 服务监听地址")
     port: int = Field(default=8000, description="HTTP/WS 服务监听端口")
     workspace_dir: Path = Field(
-        default=Path("MainWorkSpace"),
+        default_factory=_default_workspace_dir,
         description="运行时主工作区根目录（含 data/media/Skills/CharacterCards）",
     )
     auth_token: str = Field(default="", description="接口与 WebSocket 鉴权令牌，留空则关闭鉴权")
@@ -35,6 +50,12 @@ class Settings(BaseSettings):
     )
     log_level: str = Field(default="INFO", description="全局日志级别")
     enable_scheduler: bool = Field(default=True, description="是否在应用启动时启用空闲后台调度循环")
+
+    # 预留 paseo-relay 中转配置边界（当前版本默认关闭）
+    relay_enabled: bool = Field(default=False, description="是否启用 paseo-relay 公网 E2EE 中转")
+    relay_endpoint: str = Field(default="", description="paseo-relay 服务端点地址")
+    relay_use_tls: bool = Field(default=True, description="连接 paseo-relay 时是否启用 TLS")
+    relay_server_id: str = Field(default="", description="在 paseo-relay 注册的唯一 serverId")
 
     # 脚本沙箱与工具护栏默认值
     script_timeout_seconds: int = Field(default=45, description="Skill 脚本默认执行超时时间（秒）")
@@ -120,4 +141,9 @@ class Settings(BaseSettings):
 
         key_bytes = Fernet.generate_key()
         self.master_key_path.write_bytes(key_bytes)
+        if os.name != "nt":
+            try:
+                os.chmod(self.master_key_path, 0o600)
+            except OSError:
+                pass
         return Fernet(key_bytes)

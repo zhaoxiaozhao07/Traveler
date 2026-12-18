@@ -24,6 +24,7 @@ from app.db.models import (
     ModelSlotRecord,
     ProviderRecord,
     ScheduledJobRecord,
+    TurnRecord,
 )
 from app.db.repositories import Repository
 from app.engine.context_assembler import assemble_main_context, build_user_message_from_blocks
@@ -430,19 +431,29 @@ async def test_context_assembler_media_ref_and_base64_image_compat(tmp_path: Pat
     media_dir.mkdir(parents=True)
 
     try:
-        # 1) 直接调用 build_user_message_from_blocks（兼测既有 image 与 media_ref）
+        # 1) 直接调用 build_user_message_from_blocks（兼测既有 image 与经 card_id+media_assets_map 校验的 media_ref）
         direct_file = media_dir / "direct_m1.png"
         direct_file.write_bytes(_TINY_PNG)
         inline_b64 = base64.b64encode(b"inline-img").decode("ascii")
+        direct_asset = MediaAssetRecord(
+            id="direct_m1",
+            card_id="Card_Direct",
+            mime_type="image/png",
+            rel_path="direct_m1.png",
+            status="ready",
+        )
 
-        msg = build_user_message_from_blocks(
+        msg = await build_user_message_from_blocks(
             [
                 {"type": "text", "text": "看看这两张图"},
                 {"type": "image", "data": inline_b64, "mime_type": "image/jpeg"},
                 {"type": "media_ref", "media_id": "direct_m1"},
             ],
             media_dir=media_dir,
+            card_id="Card_Direct",
+            media_assets_map={"direct_m1": direct_asset},
         )
+        assert msg is not None
         assert isinstance(msg.content, list)
         img_blocks = [b for b in msg.content if isinstance(b, ImageBlock)]
         assert len(img_blocks) == 2
@@ -722,7 +733,7 @@ def test_rest_api_patch_endpoints_and_runtime_settings_persistence(
                     "display_name": "Demo",
                     "api_type": "openai-completions",
                     "base_url": "https://api.example.com/v1",
-                    "api_key": "plain:k",
+                    "api_key": "sk-patch-demo-key",
                 },
             ).status_code
             == 201
@@ -863,7 +874,10 @@ def test_rest_api_patch_endpoints_and_runtime_settings_persistence(
 
         media_list = client.get("/api/v1/media?card_id=Card_A&status=ready&limit=10", headers=headers)
         assert media_list.status_code == 200
-        items = media_list.json()
+        media_page = media_list.json()
+        assert media_page["total"] == 1
+        assert media_page["has_more"] is False
+        items = media_page["items"]
         assert len(items) == 1
         assert items[0]["id"] == mid1
         assert items[0]["url"] == f"/api/v1/media/{mid1}"
@@ -923,11 +937,21 @@ def test_spa_static_hosting_fallback_and_traversal_guard(
         assert spa_resp.status_code == 200
         assert "TRAVELER_SPA_ROOT" in spa_resp.text
 
-        # 静态资源直接返回原文件，/assets/* 带缓存头
+        # 静态资源直接返回原文件，/assets/* 带缓存头，且支持 HEAD 请求
         asset_resp = client.get("/assets/app.12345.js")
         assert asset_resp.status_code == 200
         assert asset_resp.text == "console.log('traveler');"
         assert "max-age=31536000" in asset_resp.headers.get("cache-control", "")
+
+        head_root = client.head("/")
+        assert head_root.status_code == 200
+        head_asset = client.head("/assets/app.12345.js")
+        assert head_asset.status_code == 200
+
+        # 缺失的 /assets/* 必须返回 404，绝不回退 200 index.html
+        missing_asset = client.get("/assets/nonexistent.99999.js")
+        assert missing_asset.status_code == 404
+        assert "TRAVELER_SPA_ROOT" not in missing_asset.text
 
         robots_resp = client.get("/robots.txt")
         assert robots_resp.status_code == 200
@@ -1197,7 +1221,7 @@ def test_critical_job_failure_audit_recovery_and_retry_endpoints(
                     "display_name": "Flaky",
                     "api_type": "openai-completions",
                     "base_url": "https://flaky.local/v1",
-                    "api_key": "plain:k",
+                    "api_key": "sk-flaky-test-key",
                 },
             ).status_code
             == 201
@@ -1332,13 +1356,13 @@ async def test_media_worker_url_download_and_auto_retry(tmp_path: Path) -> None:
                 if attempts["count"] == 1:
                     return MCPCallResult(text="上游生图队列繁忙，请稍候", is_error=True)
                 return MCPCallResult(
-                    text="https://img.example.local/out/lyra_harbor.png",
+                    text="https://93.184.216.34/out/lyra_harbor.png",
                     images=[],
                     is_error=False,
                 )
 
         def _img_handler(request: httpx.Request) -> httpx.Response:
-            if str(request.url) == "https://img.example.local/out/lyra_harbor.png":
+            if str(request.url) == "https://93.184.216.34/out/lyra_harbor.png":
                 return httpx.Response(200, content=_TINY_PNG, headers={"Content-Type": "image/png"})
             return httpx.Response(404)
 
@@ -1513,7 +1537,7 @@ def test_json_output_mode_probe_and_driver_priority(
                     "display_name": "ProbeVendor",
                     "api_type": "openai-completions",
                     "base_url": "https://probe.local/v1",
-                    "api_key": "plain:k",
+                    "api_key": "sk-probe-test-key",
                 },
             ).status_code
             == 201
@@ -1601,9 +1625,12 @@ def test_import_skill_folders_global_and_card_recursive(
         assert "scripts/nested" in g_data["imported_skills"][0]["subdirs"]
         assert (settings.global_skills_dir / "weather-pack" / "scripts" / "nested" / "query.py").is_file()
         assert not (settings.global_skills_dir / "weather-pack" / "__pycache__").exists()
-        # 角色卡中已自动同步可见
+        # 角色卡中已自动同步可见，且 frozen_system_prompt 已立即重建刷新
         card_skills = client.get("/api/v1/skills?card_id=Card_Skill&agent=main").json()
         assert any(s["name"] == "weather-pack" for s in card_skills)
+        card_after_global = client.get("/api/v1/cards/Card_Skill").json()
+        assert card_after_global["prefix_dirty"] is False
+        assert "weather-pack" in (card_after_global["frozen_system_prompt"] or "")
 
         # 2. 同名不开启覆盖 -> 409 冲突；开启 overwrite=true -> 201 成功
         r_conflict = client.post(
@@ -1659,6 +1686,176 @@ def test_import_skill_folders_global_and_card_recursive(
             files=[("files", ("SKILL.md", b"---\nname: evil\ndescription: bad\n---\n", "text/markdown"))],
         )
         assert r_bad.status_code == 400
+
+        # 校验单卡专属导入后 frozen_system_prompt 已立即包含新技能且无脏标记
+        card_after_local = client.get("/api/v1/cards/Card_Skill").json()
+        assert card_after_local["prefix_dirty"] is False
+        assert "alpha-skill" in (card_after_local["frozen_system_prompt"] or "")
+
+
+def test_main_lifespan_startup_recovery_rewind_heartbeat_and_script_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 main.py 启动僵尸恢复、ScriptRunner 动态脱敏注入、Relay 配置、Rewind 重排心跳与停机排空。"""
+    workspace = tmp_path / "MainWorkSpace"
+    monkeypatch.setenv("WEB_DIST_DIR", str(tmp_path / "no_dist"))
+
+    settings = Settings(
+        workspace_dir=workspace,
+        auth_token="super-auth-token-999",
+        secret_key="super-secret-master-key-888",
+        enable_scheduler=False,
+        relay_enabled=False,
+        relay_endpoint="relay.traveler.local:443",
+        relay_use_tls=True,
+        relay_server_id="srv-test-01",
+    )
+    settings.ensure_workspace_layout()
+
+    cdir = settings.cards_dir / "Card_Life"
+    (cdir / "MainAgentWorkSpace").mkdir(parents=True)
+    (cdir / "card.yaml").write_text(
+        "id: Card_Life\nname: 生命周期测试\nheartbeat_config:\n  enabled: true\n  min_idle_min: 10\n  max_idle_min: 20\n",
+        encoding="utf-8",
+    )
+
+    headers = {"Authorization": "Bearer super-auth-token-999"}
+    drain_called = {"count": 0}
+
+    # 1. 首次启动：创建供应商、插入僵尸 running turn 与僵尸 pending media，并注册自定义停机排空探针
+    driver1 = _PatchFakeDriver()
+    reg1 = LLMRegistry(fernet=settings.get_fernet(), drivers={"openai-completions": driver1})
+    app1 = create_app(settings=settings, llm_registry=reg1)
+    with TestClient(app1) as client1:
+        rt1 = app1.state.runtime
+        assert rt1.relay_adapter.config.endpoint == "relay.traveler.local:443"
+        assert rt1.relay_adapter.config.server_id == "srv-test-01"
+        assert rt1.relay_adapter.config.use_tls is True
+
+        assert (
+            client1.post(
+                "/api/v1/providers",
+                headers=headers,
+                json={
+                    "id": "secret-v",
+                    "display_name": "SecretVendor",
+                    "api_type": "openai-completions",
+                    "base_url": "https://secret.local/v1",
+                    "api_key": "sk-provider-live-secret-7777",
+                },
+            ).status_code
+            == 201
+        )
+        assert (
+            client1.post(
+                "/api/v1/models",
+                headers=headers,
+                json={"provider_id": "secret-v", "model_name": "m1", "context_window": 32000},
+            ).status_code
+            == 201
+        )
+        assert (
+            client1.put(
+                "/api/v1/model-slots/__global__",
+                headers=headers,
+                json={
+                    "slots": [
+                        {"slot_name": "main", "model_id": "secret-v/m1"},
+                        {"slot_name": "back", "model_id": "secret-v/m1"},
+                    ]
+                },
+            ).status_code
+            == 200
+        )
+
+        # 验证 ScriptRunner.extra_secrets_provider 聚合了供应商解密密钥及全局 auth_token / secret_key
+        assert rt1.script_runner.extra_secrets_provider is not None
+        collected_secrets = list(rt1.script_runner.extra_secrets_provider())
+        assert "sk-provider-live-secret-7777" in collected_secrets
+        assert "super-auth-token-999" in collected_secrets
+        assert "super-secret-master-key-888" in collected_secrets
+
+        # 跑 1 轮正常对话并验证 Rewind 回调自动重排心跳任务
+        t1 = client1.post(
+            "/api/v1/cards/Card_Life/turns",
+            headers=headers,
+            json={"content": "你好"},
+        )
+        assert t1.status_code == 200
+        rewind_resp = client1.post(
+            "/api/v1/cards/Card_Life/rewind",
+            headers=headers,
+            json={"target_turn_index": 0},
+        )
+        assert rewind_resp.status_code == 200
+        hb_after_rewind = client1.get(
+            "/api/v1/jobs?card_id=Card_Life&job_type=heartbeat&status=pending",
+            headers=headers,
+        ).json()
+        assert len(hb_after_rewind) == 1
+
+        # 人为写入一条僵尸 running turn 与一条僵尸 pending media，用于验证重启恢复
+        assert client1.portal is not None
+        head_sha = client1.portal.call(rt1.orchestrator.get_git_tracker("Card_Life").head_commit)
+        client1.portal.call(
+            rt1.repo.create_turn,
+            TurnRecord(
+                id="stale-turn-1",
+                card_id="Card_Life",
+                turn_index=1,
+                origin="user",
+                user_content=[{"type": "text", "text": "断电前"}],
+                pre_turn_commit=head_sha,
+                post_back_commit=head_sha,
+                post_turn_commit=head_sha,
+                status="running",
+            ),
+        )
+        client1.portal.call(
+            rt1.repo.create_media_asset,
+            MediaAssetRecord(
+                id="stale-media-1",
+                card_id="Card_Life",
+                turn_id="stale-turn-1",
+                mime_type="image/png",
+                rel_path="Card_Life/202612/stale-media-1.png",
+                prompt_used="断电前生图",
+                status="pending",
+            ),
+        )
+
+        # 包裹 drain_active_turns 验证停机时必被调用
+        orig_drain = rt1.orchestrator.drain_active_turns
+
+        async def _spy_drain(timeout: float = 10.0) -> int:
+            drain_called["count"] += 1
+            return await orig_drain(timeout=timeout)
+
+        rt1.orchestrator.drain_active_turns = _spy_drain  # type: ignore[method-assign]
+
+    assert drain_called["count"] == 1
+
+    # 2. 模拟服务重启：lifespan 自动收敛僵尸 running turn 为 aborted、僵尸 pending media 为 failed
+    app2 = create_app(settings=settings)
+    with TestClient(app2) as client2:
+        rt2 = app2.state.runtime
+        assert client2.portal is not None
+        recovered_turn = client2.portal.call(rt2.repo.get_turn, "stale-turn-1")
+        assert recovered_turn is not None
+        assert recovered_turn.status == "aborted"
+
+        recovered_media = client2.portal.call(rt2.repo.get_media_asset, "stale-media-1")
+        assert recovered_media is not None
+        assert recovered_media.status == "failed"
+
+        sync_data = client2.get("/api/v1/sync?after_seq=0&limit=200", headers=headers).json()
+        assert any(
+            ev["event_type"] == "media_ready"
+            and ev["payload"].get("media_id") == "stale-media-1"
+            and ev["payload"].get("status") == "failed"
+            for ev in sync_data["events"]
+        )
 
 
 

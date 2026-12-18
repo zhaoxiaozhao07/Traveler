@@ -21,6 +21,23 @@ export interface AuthImageProps {
   onClick?: () => void;
 }
 
+const LOCAL_MEDIA_PATH_RE = /^\/api\/v1\/media\/([^/?#]+)$/;
+
+function extractMediaIdFromSrc(src?: string | null): string | undefined {
+  if (!src) {
+    return undefined;
+  }
+  const directMatch = LOCAL_MEDIA_PATH_RE.exec(src);
+  if (directMatch) {
+    try {
+      return decodeURIComponent(directMatch[1]);
+    } catch {
+      return directMatch[1];
+    }
+  }
+  return undefined;
+}
+
 /**
  * 带 Bearer 鉴权的图片组件，内置加载骨架、失败兜底与点击灯箱放大能力。
  */
@@ -103,11 +120,12 @@ export function AuthImage({
       return;
     }
     if (zoomable) {
+      const resolvedMediaId = mediaId ?? extractMediaIdFromSrc(rawSrc);
       openLightbox({
         src,
         alt,
         caption,
-        mediaId: mediaId ?? undefined,
+        mediaId: resolvedMediaId,
       });
     }
   };

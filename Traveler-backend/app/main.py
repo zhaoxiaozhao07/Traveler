@@ -22,7 +22,7 @@ from app.sandbox.mcp_hub import MCPHub
 from app.sandbox.script_runner import ScriptRunner
 from app.transport.relay_adapter import RelayAdapter, RelayConfig
 from app.transport.rest_api import build_api_router, register_ws_route
-from app.transport.ws_manager import WSManager
+from app.transport.ws_manager import ChannelSessionHandler, WSManager
 from app.workers.compactor import ContextCompactor
 from app.workers.dreamer import MemoryDreamer
 from app.workers.media_worker import MediaWorker
@@ -42,6 +42,7 @@ class AppRuntime:
     llm_registry: LLMRegistry
     mcp_hub: MCPHub
     ws_manager: WSManager
+    channel_session_handler: ChannelSessionHandler
     relay_adapter: RelayAdapter
     script_runner: ScriptRunner
     media_worker: MediaWorker
@@ -68,10 +69,18 @@ def create_app(
         )
         cfg.ensure_workspace_layout()
 
-        # 1. 初始化 SQLite WAL 与仓储层
+        # 1. 初始化 SQLite WAL 与仓储层，并恢复上次异常退出的僵尸回合与待生图资产
         db = Database(cfg.db_path)
         await db.connect()
         repo = Repository(db)
+
+        recovered_turns = await repo.recover_stale_running_turns()
+        if recovered_turns:
+            logger.info("启动恢复：已将 %d 条遗留的 running 对话轮次收敛为 aborted", recovered_turns)
+
+        stale_pending_media = await repo.fail_stale_pending_media()
+        if stale_pending_media:
+            logger.info("启动恢复：已将 %d 条遗留的 pending 媒体资产标记为 failed", len(stale_pending_media))
 
         # 启动时从 app_settings 恢复持久化全局运行策略（如 default_dream_cron）
         saved_dream_cron = await repo.get_app_setting("default_dream_cron")
@@ -86,15 +95,48 @@ def create_app(
         registry = llm_registry or LLMRegistry(fernet=cfg.get_fernet())
         await registry.reload_from_db(db)
 
-        # 3. 初始化传输层、安全执行器、MCPHub 与异步生图 Worker
+        # 3. 初始化传输层（WSManager / 统一会话分发器 / RelayAdapter）、安全执行器、MCPHub 与异步生图 Worker
         ws_manager = WSManager()
-        relay_adapter = RelayAdapter(RelayConfig(enabled=False))
+        channel_session_handler = ChannelSessionHandler(ws_manager)
+        relay_adapter = RelayAdapter(
+            RelayConfig(
+                enabled=cfg.relay_enabled,
+                endpoint=cfg.relay_endpoint,
+                use_tls=cfg.relay_use_tls,
+                server_id=cfg.relay_server_id,
+            )
+        )
+
+        # 为启动恢复置为 failed 的遗留媒体补记同步事件，方便离线重连端更新占位状态
+        for stale_asset in stale_pending_media:
+            await ws_manager.emit_sync_event(
+                repo,
+                "media_ready",
+                {
+                    "media_id": stale_asset.id,
+                    "turn_id": stale_asset.turn_id,
+                    "status": "failed",
+                    "error": "服务重启导致未完成生图任务已终止",
+                },
+                card_id=stale_asset.card_id,
+            )
+
         mcp_hub = MCPHub(cfg.mcp_config_path)
         await mcp_hub.start()
+
+        def _collect_runtime_secrets() -> list[str]:
+            """动态汇总所有供应商已解密密钥及全局鉴权/加密密钥供脚本沙箱流式脱敏。"""
+            secrets = list(registry.iter_decrypted_api_keys())
+            for candidate in (cfg.auth_token, cfg.secret_key):
+                cleaned = (candidate or "").strip()
+                if cleaned and cleaned not in secrets:
+                    secrets.append(cleaned)
+            return secrets
 
         script_runner = ScriptRunner(
             default_timeout_seconds=cfg.script_timeout_seconds,
             max_output_bytes=cfg.script_max_output_bytes,
+            extra_secrets_provider=_collect_runtime_secrets,
         )
         media_worker = MediaWorker(
             settings=cfg,
@@ -152,14 +194,21 @@ def create_app(
         async def _on_turn_completed(card_id: str, turn_id: str) -> None:
             await scheduler.schedule_post_turn_jobs(card_id, turn_id)
 
+        # 注入时空回退回调：Rewind 后按角色卡 heartbeat_config.enabled 重排或清理心跳任务
+        async def _on_card_rewound(card_id: str) -> None:
+            card = await repo.get_card(card_id)
+            if card is not None:
+                await scheduler.ensure_heartbeat_job(card, reset_existing=True)
+
         orchestrator.on_turn_completed = _on_turn_completed
+        orchestrator.on_card_rewound = _on_card_rewound
 
         # 启动时自动扫描工作区角色卡并初始化 Git/共享技能/FTS5
         await orchestrator.rescan_cards()
         if cfg.enable_scheduler:
             await scheduler.start()
 
-        await relay_adapter.start(ws_manager.register)
+        await relay_adapter.start(channel_session_handler.handle_channel)
 
         app.state.runtime = AppRuntime(
             settings=cfg,
@@ -168,6 +217,7 @@ def create_app(
             llm_registry=registry,
             mcp_hub=mcp_hub,
             ws_manager=ws_manager,
+            channel_session_handler=channel_session_handler,
             relay_adapter=relay_adapter,
             script_runner=script_runner,
             media_worker=media_worker,
@@ -181,7 +231,13 @@ def create_app(
         try:
             yield
         finally:
-            # 严格按逆序优雅停机：先停止后台派发与外设，再关闭在线通道，最后安全关闭 SQLite WAL
+            # 严格按逆序优雅停机：先排空在途前台对话，再停后台调度与外设，最后关闭在线通道与 SQLite WAL
+            drain_fn = getattr(orchestrator, "drain_active_turns", None)
+            if callable(drain_fn):
+                try:
+                    await drain_fn()
+                except Exception as exc:
+                    logger.warning("停机排空在途对话轮次时发生异常: %s", exc)
             await relay_adapter.stop()
             await scheduler.stop()
             await media_worker.shutdown()
@@ -215,9 +271,9 @@ def _resolve_web_dist_dir() -> Path:
 
 
 def _register_spa_static_routes(app: FastAPI, web_dist_dir: Path) -> None:
-    """挂载同机前端静态产物托管与 SPA 回退路由（严禁拦截 /api 与 /ws 命名空间）。"""
+    """挂载同机前端静态产物托管与 SPA 回退路由（严禁拦截 /api 与 /ws 命名空间，缺失 assets 返回 404）。"""
 
-    @app.get("/{full_path:path}", include_in_schema=False)
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     async def serve_spa_or_static(full_path: str) -> FileResponse:
         normalized_req = full_path.lstrip("/")
         if (
@@ -255,6 +311,9 @@ def _register_spa_static_routes(app: FastAPI, web_dist_dir: Path) -> None:
                     else None
                 )
                 return FileResponse(path=candidate, headers=headers)
+
+            if normalized_req == "assets" or normalized_req.startswith("assets/"):
+                raise HTTPException(status_code=404, detail="静态资源不存在")
 
         return FileResponse(
             path=index_file,

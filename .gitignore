@@ -14,9 +14,11 @@ node_modules/
 Traveler-web/dist/
 *.local
 
-# Runtime Workspace (严禁跟踪，防止与角色卡隐式 .git 仓库冲突)
+# Runtime Workspace & References (严禁跟踪，防止与角色卡隐式 .git 仓库冲突)
 workspace/
 MainWorkSpace/
+references/
+.master.key
 *.db
 *.db-wal
 *.db-shm

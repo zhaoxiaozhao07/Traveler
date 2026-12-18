@@ -1,7 +1,6 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import * as Tooltip from '@radix-ui/react-tooltip';
 import { ApiError } from '@/api/client';
 import App from '@/App';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
@@ -36,9 +35,7 @@ createRoot(rootEl).render(
   <StrictMode>
     <ErrorBoundary>
       <QueryClientProvider client={queryClient}>
-        <Tooltip.Provider delayDuration={300}>
-          <App />
-        </Tooltip.Provider>
+        <App />
       </QueryClientProvider>
     </ErrorBoundary>
   </StrictMode>,
