@@ -3,6 +3,7 @@ export {
   KEEPALIVE_CHANNEL_ID,
   KEEPALIVE_NOTIFICATION_ID,
   foregroundKeepAlive,
+  type NotificationPressHandler,
   type StopKeepAliveHandler,
 } from './ForegroundKeepAlive';
 

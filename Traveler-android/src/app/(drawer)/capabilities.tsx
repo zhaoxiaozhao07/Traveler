@@ -503,6 +503,17 @@ function SkillsTabContent({ cards }: { cards: CardRecord[] }) {
                         </Text>
                       </Text>
                     </View>
+                    {skill.metadata && Object.keys(skill.metadata).length > 0 ? (
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
+                        {Object.entries(skill.metadata).map(([k, v]) => (
+                          <PillBadge
+                            key={`meta-${k}`}
+                            label={`${k}: ${v}`}
+                            tone="neutral"
+                          />
+                        ))}
+                      </View>
+                    ) : null}
 
                     {skill.allowed_tools ? (
                       <View style={styles.inlineTopRow}>

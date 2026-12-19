@@ -58,6 +58,8 @@ export interface CommitConfirmModalProps {
   onResetStateValuesChange: (reset: boolean) => void;
   onSubmitCommit: (payload: ArchitectCommitRequest) => void;
   onGoToChat: (cardId: string) => void;
+  /** 点击 409 冲突文件列表项，直接跳转打开对应文件红绿 Diff 审阅器 */
+  onInspectConflictFile?: (relPath: string) => void;
   onClose: () => void;
 }
 
@@ -80,6 +82,7 @@ export function CommitConfirmModal({
   onResetStateValuesChange,
   onSubmitCommit,
   onGoToChat,
+  onInspectConflictFile,
   onClose,
 }: CommitConfirmModalProps) {
   const { colors, radii, spacing } = useTheme();
@@ -282,22 +285,53 @@ export function CommitConfirmModal({
           {conflict.conflictFiles.length > 0 ? (
             <SurfaceCard variant="card" style={{ gap: spacing.sm }}>
               <Text style={[styles.listTitle, { color: colors.foreground }]}>
-                冲突文件清单（共 {conflict.conflictFiles.length} 个）：
+                冲突文件清单（共 {conflict.conflictFiles.length} 个，点击查看 Diff）：
               </Text>
               <ScrollView style={styles.conflictList} nestedScrollEnabled>
                 {conflict.conflictFiles.map((filePath) => (
-                  <Text
+                  <Pressable
                     key={filePath}
-                    style={[
-                      styles.conflictFileItem,
+                    onPress={() => onInspectConflictFile?.(filePath)}
+                    disabled={!onInspectConflictFile}
+                    style={({ pressed }) => [
                       {
-                        color: colors.danger,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        borderBottomWidth: StyleSheet.hairlineWidth,
                         borderBottomColor: colors.borderSubtle,
+                        paddingVertical: 8,
+                        opacity: pressed ? 0.7 : 1,
                       },
                     ]}
                   >
-                    {filePath}
-                  </Text>
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.conflictFileItem,
+                        {
+                          color: colors.danger,
+                          borderBottomWidth: 0,
+                          paddingVertical: 0,
+                          flex: 1,
+                        },
+                      ]}
+                    >
+                      {filePath}
+                    </Text>
+                    {onInspectConflictFile ? (
+                      <Text
+                        style={{
+                          fontSize: 11.5,
+                          fontWeight: '600',
+                          color: colors.accent,
+                        }}
+                      >
+                        查看 Diff
+                      </Text>
+                    ) : null}
+                  </Pressable>
                 ))}
               </ScrollView>
             </SurfaceCard>

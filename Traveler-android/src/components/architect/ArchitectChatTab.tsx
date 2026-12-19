@@ -37,16 +37,13 @@ import type {
   ArchitectSession,
   ArchitectToolEvent,
 } from '@/api/types';
+import { MarkdownBlock, ThinkingBlock } from '@/components/chat';
 import { formatTimestamp } from '@/lib/utils';
 import {
   useArchitectStreamStore,
   type ArchitectStreamToolItem,
 } from '@/stores/useArchitectStreamStore';
 import { useTheme } from '@/theme';
-import {
-  ArchitectMarkdownText,
-  ArchitectThinkingBlock,
-} from './ArchitectMarkdownText';
 import {
   getShortDraftPath,
   getStageMeta,
@@ -470,7 +467,7 @@ export function ArchitectChatTab({
                     </View>
 
                     {msg.thinking ? (
-                      <ArchitectThinkingBlock
+                      <ThinkingBlock
                         content={msg.thinking}
                         defaultExpanded={false}
                       />
@@ -492,7 +489,7 @@ export function ArchitectChatTab({
                           },
                         ]}
                       >
-                        <ArchitectMarkdownText content={msg.content} compact />
+                        <MarkdownBlock content={msg.content} />
                       </View>
                     ) : null}
                   </View>
@@ -554,7 +551,7 @@ export function ArchitectChatTab({
                   </View>
 
                   {thinkingText || isActivelyThinking ? (
-                    <ArchitectThinkingBlock
+                    <ThinkingBlock
                       content={thinkingText}
                       isThinking={isActivelyThinking}
                       hasResponseStarted={Boolean(responseText)}
@@ -580,10 +577,9 @@ export function ArchitectChatTab({
                         },
                       ]}
                     >
-                      <ArchitectMarkdownText
+                      <MarkdownBlock
                         content={responseText}
                         isStreaming={isGenerating}
-                        compact
                       />
                     </View>
                   ) : isGenerating &&

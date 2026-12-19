@@ -46,6 +46,7 @@ import {
   appendQueryToPath,
   parseApiErrorFromText,
   resolveRequestTimeoutMs,
+  truncateUtf8Bytes,
   type HostProfile,
   type HostProfileSecrets,
   type TransportClient,
@@ -170,6 +171,7 @@ export function diagnoseRelayFailure(params: {
   socketErrorMessage?: string;
   phase: RelaySessionPhase;
   handshakeElapsedMs?: number;
+  hasConnectedOnce?: boolean;
 }): TransportError {
   const {
     closeCode,
@@ -177,6 +179,7 @@ export function diagnoseRelayFailure(params: {
     socketErrorMessage = '',
     phase,
     handshakeElapsedMs,
+    hasConnectedOnce = false,
   } = params;
   const reasonLower = closeReason.toLowerCase();
   const errLower = socketErrorMessage.toLowerCase();
@@ -192,10 +195,19 @@ export function diagnoseRelayFailure(params: {
     );
   }
 
+  if (closeCode === 1009) {
+    return new TransportError(
+      'MESSAGE_TOO_BIG',
+      '单帧数据超过中转节点允许的体积上限 (1009)，请使用分块上传',
+      { closeCode: 1009 },
+    );
+  }
+
   if (closeCode === 1012) {
-    // Relay 盲转发规范下，后端若在收到 e2ee_hello 后立即因静态公钥不匹配拒绝并关闭 Data WS，
-    // Relay 会很快（远小于 15s attach 超时）向客户端下发 1012；据此精准区分公钥错误与守护进程离线。
+    // 仅在首次建连（尚未验证过公钥匹配）且远小于 15s attach 超时即被断开时判定为公钥不匹配；
+    // 若此前已成功连通过，后续重连期遇到 1012 多为后端守护进程重启/闪断，应保持自动重连而非锁死断开态。
     if (
+      !hasConnectedOnce &&
       phase === 'handshaking' &&
       typeof handshakeElapsedMs === 'number' &&
       handshakeElapsedMs < 10_000
@@ -330,9 +342,15 @@ export class RelayTransportClient implements TransportClient {
   private activeCardId = '';
 
   private readonly pendingRequests = new Map<string, PendingTunnelEntry>();
+  /**
+   * 通道就绪等待队列：
+   * - failOnTransient=true（供 connect() 使用）：单次握手失败立即 reject，供连接测试即时报错；
+   * - failOnTransient=false（供 waitForChannelReady 5s 窗口使用）：瞬态重连不提前击穿，仅致命错或主动断连才 reject。
+   */
   private readyWaiters: Array<{
     resolve: () => void;
     reject: (err: Error) => void;
+    failOnTransient: boolean;
   }> = [];
 
   private readonly statusListeners = new Set<(status: WsConnectionStatus) => void>();
@@ -420,7 +438,7 @@ export class RelayTransportClient implements TransportClient {
       return Promise.resolve();
     }
     const waiterPromise = new Promise<void>((resolve, reject) => {
-      this.readyWaiters.push({ resolve, reject });
+      this.readyWaiters.push({ resolve, reject, failOnTransient: true });
     });
     if (
       !this.socket ||
@@ -466,7 +484,7 @@ export class RelayTransportClient implements TransportClient {
   ): Promise<T> {
     const fullPath = appendQueryToPath(path, options.query);
     const method = options.method ?? 'GET';
-    const timeoutMs = resolveRequestTimeoutMs(fullPath, options.timeoutMs);
+    const timeoutMs = resolveRequestTimeoutMs(fullPath, options.timeoutMs, method);
 
     await this.waitForChannelReady(READY_WAIT_WINDOW_MS, options.signal);
 
@@ -498,16 +516,55 @@ export class RelayTransportClient implements TransportClient {
     });
 
     try {
-      this.sendEncryptedJson({
-        type: 'http_request',
-        req_id: reqId,
-        method,
-        path: fullPath,
-        headers,
-        body_encoding: bodyEncoding,
-        body,
-      });
+      const bodyBytes = bodyEncoding === 'utf8' ? utf8ToBytes(body) : null;
+      if (bodyBytes && bodyBytes.byteLength > STREAM_CHUNK_SIZE) {
+        // 请求体超过 256 KiB 时按 Relay 规范切换模式二：http_request_start + "TR" 原生二进制分块流
+        this.sendEncryptedJson({
+          type: 'http_request_start',
+          req_id: reqId,
+          method,
+          path: fullPath,
+          headers,
+          total_bytes: bodyBytes.byteLength,
+        });
+        for (let offset = 0; offset < bodyBytes.byteLength; offset += STREAM_CHUNK_SIZE) {
+          if (options.signal?.aborted) {
+            throw new TransportError('ABORTED', '请求已取消');
+          }
+          const end = Math.min(offset + STREAM_CHUNK_SIZE, bodyBytes.byteLength);
+          const slice = bodyBytes.subarray(offset, end);
+          const isLast = end >= bodyBytes.byteLength;
+          this.sendEncryptedBinary(
+            encodeTunnelChunk(
+              STREAM_KIND_REQ_CHUNK,
+              isLast ? CHUNK_FLAG_EOF : 0,
+              reqId,
+              slice,
+            ),
+          );
+          if (!isLast) {
+            await yieldTick();
+          }
+        }
+      } else {
+        this.sendEncryptedJson({
+          type: 'http_request',
+          req_id: reqId,
+          method,
+          path: fullPath,
+          headers,
+          body_encoding: bodyEncoding,
+          body,
+        });
+      }
     } catch (err) {
+      if (err instanceof TransportError && err.code === 'ABORTED') {
+        try {
+          this.sendEncryptedJson({ type: 'http_abort', req_id: reqId });
+        } catch {
+          // 忽略发送中止帧异常
+        }
+      }
       this.failPendingRequest(
         reqId,
         err instanceof Error
@@ -524,7 +581,7 @@ export class RelayTransportClient implements TransportClient {
     destFileUri: string,
     options: TransportDownloadOptions = {},
   ): Promise<TransportDownloadResult> {
-    const timeoutMs = resolveRequestTimeoutMs(path, options.timeoutMs ?? 120_000);
+    const timeoutMs = resolveRequestTimeoutMs(path, options.timeoutMs ?? 120_000, 'GET');
     await this.waitForChannelReady(READY_WAIT_WINDOW_MS, options.signal);
 
     const reqId = `dl_${generateUuid().replace(/-/g, '').slice(0, 16)}`;
@@ -796,6 +853,7 @@ export class RelayTransportClient implements TransportClient {
     return new Promise<void>((resolve, reject) => {
       let finished = false;
       const waiter = {
+        failOnTransient: false,
         resolve: () => {
           if (finished) {
             return;
@@ -837,7 +895,11 @@ export class RelayTransportClient implements TransportClient {
     });
   }
 
-  private removeReadyWaiter(target: { resolve: () => void; reject: (err: Error) => void }): void {
+  private removeReadyWaiter(target: {
+    resolve: () => void;
+    reject: (err: Error) => void;
+    failOnTransient: boolean;
+  }): void {
     const idx = this.readyWaiters.indexOf(target);
     if (idx >= 0) {
       this.readyWaiters.splice(idx, 1);
@@ -861,7 +923,7 @@ export class RelayTransportClient implements TransportClient {
         { cause: err },
       );
       this.lastFatalError = wrapped;
-      this.rejectReadyWaiters(wrapped);
+      this.rejectReadyWaiters(wrapped, { transientOnly: true });
       this.scheduleReconnect();
       return;
     }
@@ -909,6 +971,7 @@ export class RelayTransportClient implements TransportClient {
           prevPhase === 'handshaking' && this.handshakeStartedAt > 0
             ? Date.now() - this.handshakeStartedAt
             : undefined,
+        hasConnectedOnce: this.hasConnectedOnce,
       });
 
       this.cleanupSessionStateOnly(diagnosed);
@@ -930,9 +993,10 @@ export class RelayTransportClient implements TransportClient {
         return;
       }
 
-      // 瞬态断连（如 1012 Daemon 重启、1006 弱网闪断）：保留重连能力
+      // 瞬态断连（如 1012 Daemon 重启、1006 弱网闪断）：仅通知 connect() 单次等待者，
+      // 保留 waitForChannelReady(5000) 等待窗口以便通道自动恢复后无缝放行请求。
       this.lastFatalError = diagnosed;
-      this.rejectReadyWaiters(diagnosed);
+      this.rejectReadyWaiters(diagnosed, { transientOnly: true });
       this.scheduleReconnect();
     };
   }
@@ -1581,7 +1645,12 @@ export class RelayTransportClient implements TransportClient {
     ) {
       this.shouldStayConnected = false;
     }
-    this.teardownSession(closeCode, err.message.slice(0, 100), err);
+    this.teardownSession(
+      closeCode,
+      truncateUtf8Bytes(err.message, 120),
+      err,
+      { transientOnly: this.shouldStayConnected },
+    );
     if (!this.shouldStayConnected) {
       this.setStatus('disconnected');
     } else {
@@ -1593,15 +1662,17 @@ export class RelayTransportClient implements TransportClient {
     closeCode: number,
     closeReason: string,
     err: Error,
+    options?: { transientOnly?: boolean },
   ): void {
     const ws = this.socket;
     this.cleanupSessionStateOnly(err);
-    this.rejectReadyWaiters(err);
+    this.rejectReadyWaiters(err, options);
     if (ws) {
       this.detachSocket(ws);
       try {
         if (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING) {
-          ws.close(closeCode, closeReason);
+          const safeReason = truncateUtf8Bytes(closeReason, 120);
+          ws.close(closeCode, safeReason);
         }
       } catch {
         // 忽略关闭异常
@@ -1731,8 +1802,35 @@ export class RelayTransportClient implements TransportClient {
     }
   }
 
-  private rejectReadyWaiters(err: Error): void {
+  private rejectReadyWaiters(
+    err: Error,
+    options?: { transientOnly?: boolean },
+  ): void {
     if (this.readyWaiters.length === 0) {
+      return;
+    }
+    if (options?.transientOnly) {
+      const toReject: Array<{
+        resolve: () => void;
+        reject: (err: Error) => void;
+        failOnTransient: boolean;
+      }> = [];
+      const toKeep: Array<{
+        resolve: () => void;
+        reject: (err: Error) => void;
+        failOnTransient: boolean;
+      }> = [];
+      for (const item of this.readyWaiters) {
+        if (item.failOnTransient) {
+          toReject.push(item);
+        } else {
+          toKeep.push(item);
+        }
+      }
+      this.readyWaiters = toKeep;
+      for (const item of toReject) {
+        item.reject(err);
+      }
       return;
     }
     const list = this.readyWaiters.splice(0);

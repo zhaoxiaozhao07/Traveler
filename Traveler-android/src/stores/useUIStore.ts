@@ -67,6 +67,8 @@ export interface UIStoreState {
   architectEntryPreset: ArchitectEntryPreset | null;
   lightbox: LightboxImage | null;
 
+  /** 异步降级存储水合完成后从 kvStorage 重载全部 UI 持久化偏好 */
+  hydrate: () => void;
   setTheme: (theme: ThemeMode) => void;
   setActiveCardId: (cardId: string | null) => void;
   selectCard: (cardId: string) => void;
@@ -104,6 +106,22 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
   pendingDeepLinkCardId: null,
   architectEntryPreset: null,
   lightbox: null,
+
+  hydrate: () => {
+    const theme = readStoredTheme();
+    const activeCardId = kvStorage.getString(ACTIVE_CARD_STORAGE_KEY) ?? null;
+    const backgroundKeepAliveEnabled =
+      kvStorage.getBoolean(KEEPALIVE_STORAGE_KEY) ?? false;
+    const hasCompletedOnboarding =
+      kvStorage.getBoolean(ONBOARDING_STORAGE_KEY) ?? false;
+    transportManager.setBackgroundKeepAliveEnabled(backgroundKeepAliveEnabled);
+    set({
+      theme,
+      activeCardId,
+      backgroundKeepAliveEnabled,
+      hasCompletedOnboarding,
+    });
+  },
 
   setTheme: (theme) => {
     kvStorage.setString(THEME_STORAGE_KEY, theme);

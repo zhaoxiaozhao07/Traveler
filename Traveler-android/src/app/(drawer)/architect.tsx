@@ -175,6 +175,9 @@ export default function ArchitectScreen() {
   const [activeTab, setActiveTab] = useState<MainTabKey>('chat');
   const [draftSubTab, setDraftSubTab] = useState<ArchitectDraftSubTab>('files');
   const [editingFilePath, setEditingFilePath] = useState<string | null>(null);
+  const [editingFileInitialMode, setEditingFileInitialMode] = useState<
+    'preview' | 'edit' | 'diff'
+  >('preview');
   const [avatarVersion, setAvatarVersion] = useState<number>(1);
   const [startUploadProgress, setStartUploadProgress] = useState<number | null>(
     null,
@@ -1271,16 +1274,26 @@ export default function ArchitectScreen() {
           </Pressable>
 
           {groupedModels.length === 0 ? (
-            <Text
-              style={{
-                fontSize: 13,
-                color: colors.foregroundMuted,
-                textAlign: 'center',
-                paddingVertical: 16,
-              }}
-            >
-              当前尚未配置可用模型，请先前往「全局设置 -&gt; 供应商与模型」添加。
-            </Text>
+            <View style={{ alignItems: 'center', gap: 10, paddingVertical: 16 }}>
+              <Text
+                style={{
+                  fontSize: 13,
+                  color: colors.foregroundMuted,
+                  textAlign: 'center',
+                }}
+              >
+                当前尚未配置可用模型，请先前往「全局设置 -&gt; 供应商与模型」添加。
+              </Text>
+              <PrimaryButton
+                label="前往全局设置配置模型"
+                variant="secondary"
+                size="sm"
+                onPress={() => {
+                  setModelPickerOpen(false);
+                  router.push('/(drawer)/settings' as never);
+                }}
+              />
+            </View>
           ) : (
             groupedModels.map((group) => (
               <View key={group.providerId} style={{ gap: 6 }}>
@@ -1441,7 +1454,11 @@ export default function ArchitectScreen() {
         visible={Boolean(editingFilePath)}
         relPath={editingFilePath}
         fileMeta={editingFileMeta}
-        onClose={() => setEditingFilePath(null)}
+        initialMode={editingFileInitialMode}
+        onClose={() => {
+          setEditingFilePath(null);
+          setEditingFileInitialMode('preview');
+        }}
       />
 
       {/* 5. 阶段 4 落盘确认、409 乐观锁冲突与落盘成功双选项弹窗 */}
@@ -1465,6 +1482,13 @@ export default function ArchitectScreen() {
           onResetStateValuesChange={setResetStateValues}
           onSubmitCommit={(payload) => commitMutation.mutate(payload)}
           onGoToChat={handleGoToChat}
+          onInspectConflictFile={(relPath) => {
+            setCommitModalOpen(false);
+            setActiveTab('draft');
+            setDraftSubTab('files');
+            setEditingFileInitialMode('diff');
+            setEditingFilePath(relPath);
+          }}
           onClose={() => {
             setCommitModalOpen(false);
             setCommitConflict(null);
@@ -1485,9 +1509,9 @@ export default function ArchitectScreen() {
         loading={startMutation.isPending}
         onCancel={() => {
           setDirtyConflictPending(null);
-          if (session) {
-            setShowLauncher(false);
-          }
+          setShowLauncher(false);
+          // 若脏草稿由其他端（如 Web 端）创建且本地缓存为空，主动重拉远端草稿恢复工作台
+          void refetchSession();
         }}
         onConfirm={() => {
           if (!dirtyConflictPending) {

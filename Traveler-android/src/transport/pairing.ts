@@ -11,6 +11,10 @@ import type {
   MinimumSecurityMode,
 } from '@/transport/types';
 
+function getUtf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
 export interface ParsedPairingUri {
   version: string;
   mode: ConnectionMode;
@@ -196,8 +200,8 @@ export function parsePairingUri(rawUri: string): ParsedPairingUri {
   if (!relayServerId) {
     throw new Error('Relay 配对链接缺少必填的 sid (Server ID) 参数');
   }
-  if (relayServerId.length > 256) {
-    throw new Error('Server ID 长度不能超过 256 个字符');
+  if (getUtf8ByteLength(relayServerId) > 256) {
+    throw new Error('Server ID 的 UTF-8 字节长度不能超过 256 字节');
   }
 
   const daemonPublicKeyB64 = (params.get('pk') ?? '').trim();
@@ -214,6 +218,8 @@ export function parsePairingUri(rawUri: string): ParsedPairingUri {
   if (secRaw !== 'protected' && secRaw !== 'legacy') {
     throw new Error(`不支持的安全模式参数：sec=${secRaw}`);
   }
+  // 移动端始终强制使用 Noise_NK 受保护模式，即使外部链接携带 sec=legacy 也绝不降级
+  const enforcedSecurity: MinimumSecurityMode = 'protected';
 
   const rsecRaw = params.get('rsec')?.trim();
   const relayAuthSecret = rsecRaw ? rsecRaw : undefined;
@@ -225,7 +231,7 @@ export function parsePairingUri(rawUri: string): ParsedPairingUri {
     relayEndpoint,
     relayServerId,
     daemonPublicKeyB64,
-    minimumSecurity: secRaw,
+    minimumSecurity: enforcedSecurity,
     relayAuthSecret,
     authToken,
   };
@@ -262,8 +268,8 @@ export function buildPairingUri(
   } else {
     const normalizedRelay = normalizeRelayEndpoint(input.relayEndpoint ?? '');
     const sid = (input.relayServerId ?? '').trim();
-    if (!sid || sid.length > 256) {
-      throw new Error('Server ID 不能为空且长度不得超过 256');
+    if (!sid || getUtf8ByteLength(sid) > 256) {
+      throw new Error('Server ID 不能为空且 UTF-8 字节长度不得超过 256');
     }
     const pk = (input.daemonPublicKeyB64 ?? '').trim();
     validateX25519PublicKeyB64(pk);
@@ -329,8 +335,8 @@ export function validateHostProfileDraft(
   const relayServerId = (draft.relayServerId ?? '').trim();
   if (!relayServerId) {
     errors.relayServerId = '请输入后端 Server ID（例如 srv_...）';
-  } else if (relayServerId.length > 256) {
-    errors.relayServerId = 'Server ID 长度不能超过 256 个字符';
+  } else if (getUtf8ByteLength(relayServerId) > 256) {
+    errors.relayServerId = 'Server ID 的 UTF-8 字节长度不能超过 256 字节';
   }
 
   const daemonPublicKeyB64 = (draft.daemonPublicKeyB64 ?? '').trim();

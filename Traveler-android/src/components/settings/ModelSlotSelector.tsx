@@ -61,6 +61,7 @@ import {
   BottomSheetModal,
   PillBadge,
   PrimaryButton,
+  SliderField,
   SurfaceCard,
 } from '@/components/ui';
 import { formatTokenCount } from '@/lib/utils';
@@ -906,6 +907,22 @@ export function ModelSlotSelector({
                     </Pressable>
                   </View>
                 </View>
+
+                <SliderField
+                  testID={`slot-temp-slider-${slot}`}
+                  min={0}
+                  max={2}
+                  step={0.05}
+                  value={(() => {
+                    const parsed = parseTemperatureText(draft.temperatureText);
+                    return parsed.valid ? parsed.value : 0.7;
+                  })()}
+                  onChange={(nextVal) =>
+                    handleSlotChange(slot, {
+                      temperatureText: nextVal.toFixed(2).replace(/0$/, ''),
+                    })
+                  }
+                />
 
                 <View style={styles.presetRow}>
                   {TEMP_PRESETS.map((preset) => {

@@ -9,6 +9,13 @@ import {
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withSequence,
+  withTiming,
+} from 'react-native-reanimated';
 import {
   AlertCircle,
   CheckCircle2,
@@ -19,7 +26,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react-native';
-import { listMedia } from '@/api/endpoints';
+import { getMediaUrl, listMedia } from '@/api/endpoints';
 import { mediaCache } from '@/api/mediaCache';
 import type {
   AgentToolTraceEntry,
@@ -264,7 +271,7 @@ function AsyncImageCard({
     }
     const localUri = await mediaCache
       .getCachedMediaUri(mediaId)
-      .catch(() => `/api/v1/media/${encodeURIComponent(mediaId)}`);
+      .catch(() => getMediaUrl(mediaId));
     openLightbox({
       uri: localUri,
       mediaId,
@@ -274,74 +281,7 @@ function AsyncImageCard({
   }, [item.toolName, mediaId, openLightbox, promptText]);
 
   if (effectiveStatus === 'pending') {
-    return (
-      <View
-        style={[
-          styles.imageCard,
-          {
-            backgroundColor: colors.card,
-            borderColor: colors.border,
-            borderRadius: radii.card,
-          },
-          style,
-        ]}
-      >
-        <View
-          style={[
-            styles.skeletonCanvas,
-            { backgroundColor: colors.sidebar },
-          ]}
-        >
-          <View style={styles.skeletonBadgeWrap}>
-            <PillBadge
-              label="异步绘制中"
-              tone="running"
-              icon={<Sparkles size={11} color={colors.statusDotRunning} />}
-            />
-          </View>
-
-          <View
-            style={[
-              styles.skeletonIconBox,
-              {
-                backgroundColor: colors.background,
-                borderColor: colors.border,
-                borderRadius: radii.card,
-              },
-            ]}
-          >
-            <ActivityIndicator size="small" color={colors.accent} />
-          </View>
-
-          <Text
-            style={{
-              marginTop: 10,
-              fontSize: 14,
-              fontWeight: '600',
-              color: colors.foreground,
-            }}
-          >
-            应景配图绘制中...
-          </Text>
-
-          {promptText ? (
-            <Text
-              numberOfLines={2}
-              style={{
-                marginTop: 4,
-                fontSize: 12,
-                lineHeight: 17,
-                color: colors.foregroundMuted,
-                textAlign: 'center',
-                maxWidth: 260,
-              }}
-            >
-              {promptText}
-            </Text>
-          ) : null}
-        </View>
-      </View>
-    );
+    return <PendingImageSkeletonCard promptText={promptText} style={style} />;
   }
 
   if (effectiveStatus === 'failed') {
@@ -736,6 +676,102 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
           ) : null}
         </View>
       ) : null}
+    </View>
+  );
+});
+
+const PendingImageSkeletonCard = memo(function PendingImageSkeletonCard({
+  promptText,
+  style,
+}: {
+  promptText: string | null;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const { colors, radii } = useTheme();
+  const shimmerOpacity = useSharedValue(0.62);
+
+  useEffect(() => {
+    shimmerOpacity.value = withRepeat(
+      withSequence(
+        withTiming(1, { duration: 850 }),
+        withTiming(0.62, { duration: 850 }),
+      ),
+      -1,
+      false,
+    );
+  }, [shimmerOpacity]);
+
+  const pulseStyle = useAnimatedStyle(() => ({
+    opacity: shimmerOpacity.value,
+  }));
+
+  return (
+    <View
+      style={[
+        styles.imageCard,
+        {
+          backgroundColor: colors.card,
+          borderColor: colors.border,
+          borderRadius: radii.card,
+        },
+        style,
+      ]}
+    >
+      <Animated.View
+        style={[
+          styles.skeletonCanvas,
+          pulseStyle,
+          { backgroundColor: colors.sidebar },
+        ]}
+      >
+        <View style={styles.skeletonBadgeWrap}>
+          <PillBadge
+            label="异步绘制中"
+            tone="running"
+            icon={<Sparkles size={11} color={colors.statusDotRunning} />}
+          />
+        </View>
+
+        <View
+          style={[
+            styles.skeletonIconBox,
+            {
+              backgroundColor: colors.background,
+              borderColor: colors.border,
+              borderRadius: radii.card,
+            },
+          ]}
+        >
+          <ActivityIndicator size="small" color={colors.accent} />
+        </View>
+
+        <Text
+          style={{
+            marginTop: 10,
+            fontSize: 14,
+            fontWeight: '600',
+            color: colors.foreground,
+          }}
+        >
+          应景配图绘制中...
+        </Text>
+
+        {promptText ? (
+          <Text
+            numberOfLines={2}
+            style={{
+              marginTop: 4,
+              fontSize: 12,
+              lineHeight: 17,
+              color: colors.foregroundMuted,
+              textAlign: 'center',
+              maxWidth: 260,
+            }}
+          >
+            {promptText}
+          </Text>
+        ) : null}
+      </Animated.View>
     </View>
   );
 });

@@ -221,7 +221,7 @@ export class DirectTransportClient implements TransportClient {
     const fullPath = appendQueryToPath(path, options.query);
     const url = this.resolveHttpUrl(fullPath);
     const method = options.method ?? 'GET';
-    const timeoutMs = resolveRequestTimeoutMs(fullPath, options.timeoutMs);
+    const timeoutMs = resolveRequestTimeoutMs(fullPath, options.timeoutMs, method);
 
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -316,6 +316,7 @@ export class DirectTransportClient implements TransportClient {
 
     const expoFs = getExpoFileSystem();
     if (expoFs?.createDownloadResumable && isReactNativeRuntime()) {
+      const timeoutMs = resolveRequestTimeoutMs(path, options.timeoutMs ?? 120_000, 'GET');
       const tempUri = `${destFileUri}.dl.${generateUuid().slice(0, 8)}`;
       const parentIdx = destFileUri.lastIndexOf('/');
       if (parentIdx > 'file://'.length) {
@@ -325,6 +326,7 @@ export class DirectTransportClient implements TransportClient {
       }
 
       const resumable = expoFs.createDownloadResumable(url, tempUri, { headers });
+      let timedOut = false;
       const onAbort = () => {
         void resumable.cancelAsync().catch(() => {});
       };
@@ -334,9 +336,17 @@ export class DirectTransportClient implements TransportClient {
         }
         options.signal.addEventListener('abort', onAbort, { once: true });
       }
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        void resumable.cancelAsync().catch(() => {});
+      }, timeoutMs);
 
       try {
         const result = await resumable.downloadAsync();
+        if (timedOut) {
+          await deletePathIfExists(tempUri);
+          throw new TransportError('TIMEOUT', '媒体下载超时');
+        }
         if (!result) {
           await deletePathIfExists(tempUri);
           throw new TransportError('ABORTED', '下载已中断或未返回数据');
@@ -376,6 +386,9 @@ export class DirectTransportClient implements TransportClient {
         if (err instanceof ApiError || err instanceof TransportError) {
           throw err;
         }
+        if (timedOut) {
+          throw new TransportError('TIMEOUT', '媒体下载超时', { cause: err });
+        }
         if (options.signal?.aborted) {
           throw new TransportError('ABORTED', '下载已取消', { cause: err });
         }
@@ -383,12 +396,13 @@ export class DirectTransportClient implements TransportClient {
           cause: err,
         });
       } finally {
+        clearTimeout(timeoutTimer);
         options.signal?.removeEventListener('abort', onAbort);
       }
     }
 
     // Node / Vitest 或降级路径：通过 fetch 流式落盘至原子写入器
-    const timeoutMs = resolveRequestTimeoutMs(path, options.timeoutMs ?? 120_000);
+    const timeoutMs = resolveRequestTimeoutMs(path, options.timeoutMs ?? 120_000, 'GET');
     const { signal, cleanup, wasTimedOut } = this.createTimeoutAbortSignal(
       timeoutMs,
       options.signal,
@@ -461,7 +475,7 @@ export class DirectTransportClient implements TransportClient {
   ): Promise<T> {
     const url = this.resolveHttpUrl(path);
     const method = options.method ?? 'POST';
-    const timeoutMs = resolveRequestTimeoutMs(path, options.timeoutMs ?? 180_000);
+    const timeoutMs = resolveRequestTimeoutMs(path, options.timeoutMs ?? 180_000, method);
 
     // React Native 环境使用 XMLHttpRequest 支持真实上传字节进度回调与本地 URI 零拷贝上传
     if (isReactNativeRuntime() && typeof XMLHttpRequest !== 'undefined') {
@@ -589,6 +603,15 @@ export class DirectTransportClient implements TransportClient {
         } as unknown as Blob);
       }
 
+      let estimatedTotalBytes = 0;
+      for (const part of options.files) {
+        if (typeof part.sizeBytes === 'number' && part.sizeBytes > 0) {
+          estimatedTotalBytes += part.sizeBytes;
+        } else if (part.bytes) {
+          estimatedTotalBytes += part.bytes.byteLength;
+        }
+      }
+
       return await new Promise<T>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open(method, url, true);
@@ -614,8 +637,17 @@ export class DirectTransportClient implements TransportClient {
 
         if (xhr.upload && options.onProgress) {
           xhr.upload.onprogress = (ev) => {
-            const total = ev.lengthComputable ? ev.total : ev.loaded;
-            options.onProgress?.(ev.loaded, total);
+            if (ev.lengthComputable && ev.total > 0) {
+              options.onProgress?.(ev.loaded, ev.total);
+            } else if (estimatedTotalBytes > 0) {
+              options.onProgress?.(
+                Math.min(ev.loaded, estimatedTotalBytes),
+                estimatedTotalBytes,
+              );
+            } else {
+              // 无法获取总大小时不再虚报 100%，传入 total = 0 供 UI 展示不确定进度
+              options.onProgress?.(ev.loaded, 0);
+            }
           };
         }
 

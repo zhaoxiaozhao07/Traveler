@@ -7,7 +7,7 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import {
@@ -43,6 +43,7 @@ const WORKSPACE_TABS = [
  */
 export default function WorkspaceScreen() {
   const router = useRouter();
+  const navigation = useNavigation();
   const params = useLocalSearchParams<{ cardId?: string; tab?: string }>();
   const insets = useSafeAreaInsets();
   const queryClient = useQueryClient();
@@ -140,6 +141,18 @@ export default function WorkspaceScreen() {
     return () => sub.remove();
   }, [handleNavigateBack, selectedFile]);
 
+  // 拦截 React Navigation 离开事件（如侧滑或编程式导航），防止未保存文件改动静默丢失
+  useEffect(() => {
+    if (!selectedFile || !editorDirty) {
+      return;
+    }
+    const unsub = navigation.addListener('beforeRemove', (e) => {
+      e.preventDefault();
+      setLeaveConfirmOpen(true);
+    });
+    return unsub;
+  }, [editorDirty, navigation, selectedFile]);
+
   const handleRefreshAll = async () => {
     if (!cardId) {
       return;
@@ -167,7 +180,9 @@ export default function WorkspaceScreen() {
   };
 
   const card = cardQuery.data;
-  const effectiveTab: WorkspaceTab = hasSchema ? activeTab : 'files';
+  // 状态尚在首次加载时保持用户的 activeTab（避免先闪出文件页签再跳回状态页签）
+  const effectiveTab: WorkspaceTab =
+    stateQuery.isSuccess && !hasSchema ? 'files' : activeTab;
 
   return (
     <View
@@ -211,7 +226,11 @@ export default function WorkspaceScreen() {
                 color: colors.foreground,
               }}
             >
-              {card?.name ? `${card.name} · 工作区` : '角色工作区'}
+              {selectedFile
+                ? selectedFile.name
+                : card?.name
+                  ? `${card.name} · 工作区`
+                  : '角色工作区'}
             </Text>
           </View>
 
@@ -297,6 +316,7 @@ export default function WorkspaceScreen() {
           cardId={cardId}
           entry={selectedFile}
           directorDebugMode={directorDebugMode}
+          hideBackButton
           onBack={() => {
             setSelectedFile(null);
             setEditorDirty(false);

@@ -73,7 +73,8 @@ function tryCreateMmkv(id: string): MmkvLike | null {
     if (mod && typeof mod.MMKV === 'function') {
       return new mod.MMKV({ id });
     }
-  } catch {
+  } catch (err) {
+    console.warn('[storage] 原生 MMKV 初始化失败，降级至 AsyncStorage 缓存模式:', err);
     return null;
   }
   return null;
@@ -283,11 +284,20 @@ const nativeMmkv = tryCreateMmkv('traveler-kv-default');
 const fallbackStorage = nativeMmkv
   ? null
   : new MemoryFallbackStorage(tryLoadAsyncStorage());
+let kvHydrated = nativeMmkv !== null || fallbackStorage?.backend !== 'async-storage-cached';
 
 /** 全局统一同步 KV 存储实例 */
 export const kvStorage: KvStorage = nativeMmkv
   ? new MmkvBackedStorage(nativeMmkv)
   : (fallbackStorage as MemoryFallbackStorage);
+
+/**
+ * 判断 KV 存储当前是否已完成同步就绪（原生 MMKV 与纯内存测试环境恒为 true；
+ * 降级至 AsyncStorage 缓存模式时需等待 hydrateKvStorage() 完成）。
+ */
+export function isKvStorageSynchronouslyReady(): boolean {
+  return kvHydrated;
+}
 
 /**
  * 在降级至 AsyncStorage 缓存模式时执行启动期数据预热；
@@ -297,6 +307,7 @@ export async function hydrateKvStorage(): Promise<void> {
   if (fallbackStorage) {
     await fallbackStorage.hydrate();
   }
+  kvHydrated = true;
 }
 
 /**

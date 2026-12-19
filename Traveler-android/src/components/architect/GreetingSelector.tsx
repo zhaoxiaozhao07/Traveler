@@ -33,8 +33,8 @@ import {
   SurfaceCard,
   SwitchRow,
 } from '@/components/ui';
+import { MarkdownBlock } from '@/components/chat';
 import { useTheme } from '@/theme';
-import { ArchitectMarkdownText } from './ArchitectMarkdownText';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 
 export interface GreetingSelectorProps {
@@ -430,10 +430,7 @@ export function GreetingSelector({
                     ]}
                   >
                     {activeItem.cleaned_text.trim() ? (
-                      <ArchitectMarkdownText
-                        content={activeItem.cleaned_text}
-                        compact
-                      />
+                      <MarkdownBlock content={activeItem.cleaned_text} />
                     ) : (
                       <Text
                         style={{

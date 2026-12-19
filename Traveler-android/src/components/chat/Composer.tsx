@@ -379,8 +379,9 @@ export function Composer({
     setForceDirector((prev) => !prev);
   };
 
-  const composerOuterBg = isDark ? '#121216' : '#F4F6F9';
-  const capsuleSurfaceBg = isDark ? '#1A1A20' : '#FFFFFF';
+  const composerOuterBg = colors.background;
+  const capsuleSurfaceBg = colors.card;
+  const [isMultilineInput, setIsMultilineInput] = useState(false);
 
   return (
     <KeyboardStickyView
@@ -397,7 +398,7 @@ export function Composer({
             borderTopColor: colors.border,
             paddingHorizontal: spacing.md,
             paddingTop: 8,
-            paddingBottom: insets.bottom + 10,
+            paddingBottom: insets.bottom + 8,
           },
         ]}
       >
@@ -409,6 +410,7 @@ export function Composer({
             accessibilityState={{ checked: forceDirector }}
             accessibilityLabel="本轮推进剧情"
             disabled={isStreaming}
+            hitSlop={{ top: 7, bottom: 7, left: 4, right: 4 }}
             onPress={handleToggleForceDirector}
             style={({ pressed }) => [
               styles.controlPill,
@@ -443,6 +445,7 @@ export function Composer({
             testID="chat-model-picker-btn"
             accessibilityRole="button"
             accessibilityLabel="快捷切换当前角色主模型"
+            hitSlop={{ top: 7, bottom: 7, left: 4, right: 4 }}
             onPress={onOpenModelPicker}
             style={({ pressed }) => [
               styles.controlPill,
@@ -551,7 +554,9 @@ export function Composer({
             {
               backgroundColor: capsuleSurfaceBg,
               borderColor: isFocused ? colors.accent : colors.border,
-              borderRadius: radii.composerExpanded,
+              borderRadius: isMultilineInput
+                ? radii.composerExpanded
+                : radii.pill,
             },
           ]}
         >
@@ -561,6 +566,7 @@ export function Composer({
             accessibilityRole="button"
             accessibilityLabel="添加图片附件"
             disabled={isStreaming}
+            hitSlop={{ top: 3, bottom: 3, left: 3, right: 3 }}
             onPress={() => setAttachSheetOpen(true)}
             style={({ pressed }) => [
               styles.sideCircleBtn,
@@ -578,7 +584,16 @@ export function Composer({
             testID="chat-composer-input"
             accessibilityLabel="对话消息输入框"
             value={text}
-            onChangeText={setText}
+            onChangeText={(next) => {
+              setText(next);
+              if (!next.includes('\n') && next.length < 24) {
+                setIsMultilineInput(false);
+              }
+            }}
+            onContentSizeChange={(e) => {
+              const h = e.nativeEvent.contentSize?.height ?? 38;
+              setIsMultilineInput(h > 46);
+            }}
             onFocus={() => setIsFocused(true)}
             onBlur={() => setIsFocused(false)}
             multiline
@@ -599,6 +614,7 @@ export function Composer({
               accessibilityRole="button"
               accessibilityLabel="停止生成"
               disabled={isAborting}
+              hitSlop={{ top: 3, bottom: 3, left: 3, right: 3 }}
               onPress={() => void handleAbort()}
               style={({ pressed }) => [
                 styles.sendCircleBtn,
@@ -620,6 +636,7 @@ export function Composer({
               accessibilityRole="button"
               accessibilityLabel="发送消息"
               disabled={!canSubmit}
+              hitSlop={{ top: 3, bottom: 3, left: 3, right: 3 }}
               onPress={() => void handleSubmit()}
               style={({ pressed }) => [
                 styles.sendCircleBtn,
@@ -795,29 +812,28 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingHorizontal: 7,
     paddingVertical: 6,
-    borderWidth: 1,
-    elevation: 2,
+    borderWidth: StyleSheet.hairlineWidth * 2,
   },
   sideCircleBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     alignItems: 'center',
     justifyContent: 'center',
   },
   textInput: {
     flex: 1,
-    minHeight: 38,
+    minHeight: 40,
     maxHeight: 140,
     fontSize: 15,
     lineHeight: 22,
-    paddingVertical: 7,
+    paddingVertical: 8,
     paddingHorizontal: 2,
   },
   sendCircleBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     alignItems: 'center',
     justifyContent: 'center',
   },

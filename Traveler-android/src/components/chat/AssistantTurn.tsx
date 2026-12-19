@@ -483,9 +483,9 @@ export const AssistantTurn = memo(function AssistantTurn({
     return slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
   }, [turn?.model_used_main]);
 
-  const turnCardBg = isDark ? '#16161A' : '#FFFFFF';
-  const turnCardBorder = isDark ? '#26262D' : '#E7E9EF';
-  const actionBtnBg = isDark ? '#1F1F25' : '#F4F5F8';
+  const turnCardBg = colors.background;
+  const turnCardBorder = colors.border;
+  const actionBtnBg = colors.sidebar;
 
   return (
     <Pressable
@@ -534,7 +534,7 @@ export const AssistantTurn = memo(function AssistantTurn({
           {
             backgroundColor: turnCardBg,
             borderColor: turnCardBorder,
-            borderRadius: 16,
+            borderRadius: radii.card,
           },
         ]}
       >
@@ -941,11 +941,10 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth * 2,
   },
   turnCard: {
-    borderWidth: 1,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
+    borderWidth: StyleSheet.hairlineWidth * 2,
+    paddingHorizontal: 15,
+    paddingVertical: 13,
     gap: 11,
-    elevation: 1,
   },
   roleHeader: {
     flexDirection: 'row',
@@ -1028,7 +1027,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 4.5,
     paddingHorizontal: 10,
-    paddingVertical: 5.5,
-    minHeight: 30,
+    paddingVertical: 6,
+    minHeight: 34,
   },
 });

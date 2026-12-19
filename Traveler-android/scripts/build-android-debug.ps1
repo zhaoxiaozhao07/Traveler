@@ -1,26 +1,43 @@
-﻿# Traveler Android Debug APK 一键构建脚本（Windows）
+﻿# Traveler Android APK 一键构建脚本（Windows）
 # 说明：
-# 1. 自动配置 Android Studio JBR (Java 21)、Android SDK 与 Gradle JDK 17 Toolchain；
+# 1. 自动从环境变量与常见安装路径探测 JDK (Java 17/21) 与 Android SDK，避免硬编码本机绝对路径；
 # 2. 通过 Windows subst 将项目根目录临时映射为短盘符，彻底规避 RN New Architecture CMake/Ninja 260 字符路径上限；
-# 3. 支持可选 -Prebuild 参数在编译前重新执行 expo prebuild --platform android --clean。
+# 3. 默认打包 Debug APK；传入 -Release 可一键打包 Release APK（配合 TRAVELER_RELEASE_* 环境变量启用正式签名）。
 
 param(
   [switch]$Prebuild,
+  [switch]$Release,
   [string]$Architectures = ""
 )
 
 $ErrorActionPreference = "Stop"
 
 $projectDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$javaHome = "D:\Program Files\Android\Android Studio\jbr"
-$androidSdk = "C:\Users\zz710\AppData\Local\Android\Sdk"
+
+# 1. 自动探测 JAVA_HOME（优先环境变量，其次常见 Android Studio JBR 安装路径）
+$javaCandidates = @(
+  $env:JAVA_HOME,
+  "C:\Program Files\Android\Android Studio\jbr",
+  "D:\Program Files\Android\Android Studio\jbr",
+  "$env:LOCALAPPDATA\Programs\Android Studio\jbr"
+) | Where-Object { $_ -and (Test-Path "$_\bin\java.exe") }
+$javaHome = $javaCandidates | Select-Object -First 1
+
+# 2. 自动探测 Android SDK（优先 ANDROID_HOME / ANDROID_SDK_ROOT，其次 LOCALAPPDATA 默认目录）
+$sdkCandidates = @(
+  $env:ANDROID_HOME,
+  $env:ANDROID_SDK_ROOT,
+  "$env:LOCALAPPDATA\Android\Sdk"
+) | Where-Object { $_ -and (Test-Path $_) }
+$androidSdk = $sdkCandidates | Select-Object -First 1
+
 $jdk17Dir = (Get-ChildItem "$env:USERPROFILE\.gradle\jdks" -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "jdk-17*" } | Select-Object -First 1).FullName
 
-if (-not (Test-Path "$javaHome\bin\java.exe")) {
-  throw "未找到 Android Studio JBR (Java 21)：$javaHome"
+if (-not $javaHome) {
+  throw "未找到可用 JDK（请设置 JAVA_HOME 或安装 Android Studio）"
 }
-if (-not (Test-Path $androidSdk)) {
-  throw "未找到 Android SDK：$androidSdk"
+if (-not $androidSdk) {
+  throw "未找到 Android SDK（请设置 ANDROID_HOME 或安装至 %LOCALAPPDATA%\Android\Sdk）"
 }
 
 $env:JAVA_HOME = $javaHome
@@ -60,6 +77,8 @@ if ($LASTEXITCODE -ne 0) {
   throw "subst 挂载短盘符 $driveLetter 失败"
 }
 
+$buildTask = if ($Release) { "assembleRelease" } else { "assembleDebug" }
+
 try {
   # 清理长路径下可能残留的 .cxx 缓存，避免 CMake 指向旧路径
   $cxxTargets = @(
@@ -78,7 +97,7 @@ try {
     }
   }
 
-  $gradleArgs = @("assembleDebug", "--console=plain", "--no-daemon")
+  $gradleArgs = @($buildTask, "--console=plain", "--no-daemon")
   if ($jdk17Dir) {
     $gradleArgs += "-Porg.gradle.java.installations.paths=$jdk17Dir"
     $gradleArgs += "-Dorg.gradle.java.installations.paths=$jdk17Dir"
@@ -86,6 +105,9 @@ try {
   }
   if ($Architectures) {
     $gradleArgs += "-PreactNativeArchitectures=$Architectures"
+  } elseif ($Release) {
+    # Release 默认仅打主流真机 arm64-v8a 减小安装包体积
+    $gradleArgs += "-PreactNativeArchitectures=arm64-v8a"
   }
 
   Push-Location "$driveLetter\android"
@@ -103,10 +125,15 @@ try {
   subst $driveLetter /D | Out-Null
 }
 
-$apkPath = Join-Path $projectDir "android\app\build\outputs\apk\debug\app-debug.apk"
+$apkSubPath = if ($Release) {
+  "android\app\build\outputs\apk\release\app-release.apk"
+} else {
+  "android\app\build\outputs\apk\debug\app-debug.apk"
+}
+$apkPath = Join-Path $projectDir $apkSubPath
 if (-not (Test-Path $apkPath)) {
   throw "构建未产出预期 APK：$apkPath"
 }
 
 $apkSizeMb = [math]::Round((Get-Item $apkPath).Length / 1MB, 2)
-Write-Host "[Traveler] Debug APK 构建成功：$apkPath ($apkSizeMb MB)"
+Write-Host "[Traveler] APK 构建成功：$apkPath ($apkSizeMb MB)"

@@ -43,10 +43,10 @@ import type {
   ArchitectDraftFileMeta,
   ArchitectUpdateFileResponse,
 } from '@/api/types';
+import { MarkdownBlock } from '@/components/chat';
 import { ConfirmDialog, LoadingSpinner, toast } from '@/components/common';
 import { PillBadge, PrimaryButton, SegmentedTabs } from '@/components/ui';
 import { useTheme } from '@/theme';
-import { ArchitectMarkdownText } from './ArchitectMarkdownText';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 import {
   getDraftFileStatusBadge,
@@ -272,7 +272,7 @@ export function DraftFileEditorModal({
       onRequestClose={handleRequestClose}
     >
       <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         style={[
           styles.root,
           {
@@ -546,7 +546,7 @@ export function DraftFileEditorModal({
             >
               {relPath && isMarkdownPath(relPath) ? (
                 effectiveDraftContent.trim() ? (
-                  <ArchitectMarkdownText content={effectiveDraftContent} />
+                  <MarkdownBlock content={effectiveDraftContent} />
                 ) : (
                   <Text
                     style={{

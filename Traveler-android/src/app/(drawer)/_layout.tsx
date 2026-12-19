@@ -738,6 +738,10 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
       <HostSwitcherSheet
         visible={hostSheetOpen}
         onClose={() => setHostSheetOpen(false)}
+        onManualSync={() => {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.architectSession });
+        }}
         onOpenConnectPage={() => {
           navigation.closeDrawer();
           router.push('/connect');

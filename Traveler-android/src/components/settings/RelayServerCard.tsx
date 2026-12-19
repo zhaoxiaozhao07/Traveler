@@ -17,6 +17,8 @@ import {
 } from 'react-native';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Clipboard from 'expo-clipboard';
+import QRCode from 'qrcode';
+import Svg, { Path, Rect } from 'react-native-svg';
 import {
   AlertTriangle,
   Check,
@@ -180,6 +182,73 @@ function maskPairingUriToken(uri: string): string {
   return uri.replace(/([?&](?:token|rsec)=)([^&]+)/gi, '$1********');
 }
 
+/** 纯前端高对比度白底 SVG 二维码组件（单 Path 渲染，扫码识别极快） */
+function PairingQrCodeSvg({
+  value,
+  size = 196,
+}: {
+  value: string;
+  size?: number;
+}) {
+  const qrData = useMemo(() => {
+    try {
+      const qr = QRCode.create(value, { errorCorrectionLevel: 'M' });
+      const count = qr.modules.size;
+      const data = qr.modules.data;
+      const margin = 3;
+      const parts: string[] = [];
+      for (let row = 0; row < count; row += 1) {
+        for (let col = 0; col < count; col += 1) {
+          if (data[row * count + col]) {
+            const x = col + margin;
+            const y = row + margin;
+            parts.push(`M${x},${y}h1v1h-1z`);
+          }
+        }
+      }
+      return {
+        viewBoxSize: count + margin * 2,
+        pathData: parts.join(''),
+      };
+    } catch {
+      return null;
+    }
+  }, [value]);
+
+  if (!qrData) {
+    return null;
+  }
+
+  return (
+    <View
+      testID="relay-pairing-qr-svg"
+      style={{
+        alignSelf: 'center',
+        backgroundColor: '#FFFFFF',
+        padding: 10,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: '#E4E4E7',
+      }}
+    >
+      <Svg
+        width={size}
+        height={size}
+        viewBox={`0 0 ${qrData.viewBoxSize} ${qrData.viewBoxSize}`}
+      >
+        <Rect
+          x="0"
+          y="0"
+          width={qrData.viewBoxSize}
+          height={qrData.viewBoxSize}
+          fill="#FFFFFF"
+        />
+        <Path d={qrData.pathData} fill="#18181B" />
+      </Svg>
+    </View>
+  );
+}
+
 export function RelayServerCard() {
   const { colors, radii } = useTheme();
   const queryClient = useQueryClient();
@@ -199,10 +268,11 @@ export function RelayServerCard() {
   >(null);
   const [confirmRotateOpen, setConfirmRotateOpen] = useState(false);
 
-  // 配对链接选项
+  // 配对链接选项（私有中转节点默认包含 rsec 接入密钥，对齐 Relay 手册 3.6 节）
   const [pairingMode, setPairingMode] = useState<RelayPairingMode>('relay');
   const [includeToken, setIncludeToken] = useState(false);
-  const [includeRelaySecret, setIncludeRelaySecret] = useState(false);
+  const [includeRelaySecret, setIncludeRelaySecret] = useState(true);
+  const [relaySecretOptionTouched, setRelaySecretOptionTouched] = useState(false);
   const [directUrlInput, setDirectUrlInput] = useState(
     activeProfile?.directBaseUrl ?? '',
   );
@@ -231,7 +301,10 @@ export function RelayServerCard() {
       setFormInitialized(true);
       setFormDirty(false);
     }
-  }, [relayStatus, formInitialized, formDirty]);
+    if (!relaySecretOptionTouched) {
+      setIncludeRelaySecret(Boolean(relayStatus.has_auth_secret));
+    }
+  }, [relayStatus, formInitialized, formDirty, relaySecretOptionTouched]);
 
   const hasUnsavedChanges = useMemo(() => {
     if (!relayStatus || !formInitialized) {
@@ -854,7 +927,10 @@ export function RelayServerCard() {
                 title="附带 Relay 节点接入密钥（rsec）"
                 description="允许被配对设备一键接入开启了认证密钥的私有中转节点"
                 value={includeRelaySecret}
-                onValueChange={setIncludeRelaySecret}
+                onValueChange={(next) => {
+                  setRelaySecretOptionTouched(true);
+                  setIncludeRelaySecret(next);
+                }}
               />
             ) : null}
 
@@ -879,7 +955,18 @@ export function RelayServerCard() {
                   : '生成配对链接失败'}
               </Text>
             ) : pairingOffer?.uri ? (
-              <View style={{ gap: 8 }}>
+              <View style={{ gap: 10 }}>
+                <PairingQrCodeSvg value={pairingOffer.uri} size={196} />
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    color: colors.foregroundMuted,
+                    textAlign: 'center',
+                  }}
+                >
+                  使用另一台设备的 Traveler 扫描上方二维码即可一键完成配对
+                </Text>
+
                 <View
                   style={[
                     styles.uriBox,

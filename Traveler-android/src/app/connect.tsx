@@ -1,14 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  KeyboardAvoidingView,
-  Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { KeyboardAwareScrollView } from 'react-native-keyboard-controller';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
@@ -17,6 +15,7 @@ import {
   Check,
   ClipboardPaste,
   Compass,
+  KeyRound,
   Pencil,
   QrCode,
   Radio,
@@ -28,7 +27,13 @@ import {
   QRScannerModal,
   type HostProfileEditorDraft,
 } from '@/components/connection';
-import { PillBadge, PrimaryButton, SurfaceCard } from '@/components/ui';
+import {
+  BottomSheetModal,
+  FormField,
+  PillBadge,
+  PrimaryButton,
+  SurfaceCard,
+} from '@/components/ui';
 import { ConfirmDialog, toast } from '@/components/common';
 import { formatRelativeTime } from '@/lib/utils';
 import { useHostStore, useUIStore } from '@/stores';
@@ -87,6 +92,9 @@ export default function ConnectScreen() {
   );
   const [draftVersion, setDraftVersion] = useState(0);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [tokenPromptOpen, setTokenPromptOpen] = useState(false);
+  const [tokenPromptSource, setTokenPromptSource] = useState('');
+  const [tokenPromptValue, setTokenPromptValue] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<HostProfile | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [activatingId, setActivatingId] = useState<string | null>(null);
@@ -107,7 +115,15 @@ export default function ConnectScreen() {
         authToken: parsed.authToken ?? '',
       });
       setDraftVersion((v) => v + 1);
-      toast.success(`已从${sourceLabel}自动填充连接参数，请点击测试并保存`);
+      if (!parsed.authToken) {
+        // 配对码默认不含业务访问令牌时，自动弹出极简令牌引导框完成最后一步认证
+        setTokenPromptSource(sourceLabel);
+        setTokenPromptValue('');
+        setTokenPromptOpen(true);
+        toast.info(`已从${sourceLabel}导入连接参数，如需鉴权请输入访问令牌`);
+      } else {
+        toast.success(`已从${sourceLabel}自动填充连接参数，请点击测试并保存`);
+      }
     } catch (err) {
       const msg =
         err instanceof Error && err.message
@@ -116,6 +132,18 @@ export default function ConnectScreen() {
       toast.error(msg);
     }
   }, []);
+
+  const handleConfirmTokenPrompt = useCallback(() => {
+    const trimmed = tokenPromptValue.trim();
+    setDraft((prev) => ({ ...prev, authToken: trimmed }));
+    setDraftVersion((v) => v + 1);
+    setTokenPromptOpen(false);
+    if (trimmed) {
+      toast.success('已填入访问令牌，请点击「测试连接并保存」');
+    } else {
+      toast.info('已按免密模式保留空白令牌，请点击「测试连接并保存」');
+    }
+  }, [tokenPromptValue]);
 
   // 处理深度链接传入的 ?uri=...
   useEffect(() => {
@@ -230,20 +258,18 @@ export default function ConnectScreen() {
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.background }]}>
-      <KeyboardAvoidingView
+      <KeyboardAwareScrollView
         style={styles.flex}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        bottomOffset={24}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{
+          paddingTop: insets.top + spacing.md,
+          paddingBottom: insets.bottom + spacing.xxxl,
+          paddingHorizontal: spacing.lg,
+          gap: spacing.lg,
+        }}
       >
-        <ScrollView
-          keyboardShouldPersistTaps="handled"
-          showsVerticalScrollIndicator={false}
-          contentContainerStyle={{
-            paddingTop: insets.top + spacing.md,
-            paddingBottom: insets.bottom + spacing.xxxl,
-            paddingHorizontal: spacing.lg,
-            gap: spacing.lg,
-          }}
-        >
           {/* 顶部导航与品牌头 */}
           <View style={styles.headerRow}>
             {canGoBack ? (
@@ -504,8 +530,51 @@ export default function ConnectScreen() {
               })}
             </View>
           ) : null}
-        </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAwareScrollView>
+
+      {/* 未携带 token 配对导入时的访问令牌极简引导抽屉 */}
+      <BottomSheetModal
+        testID="connect-token-prompt-sheet"
+        visible={tokenPromptOpen}
+        onClose={() => setTokenPromptOpen(false)}
+        title="请输入访问令牌"
+        subtitle={`已从${tokenPromptSource || '配对码'}导入连接参数。若后端启用了 RP_AUTH_TOKEN，请在此补充；免密模式可直接跳过。`}
+        maxHeightRatio={0.55}
+        footer={
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <PrimaryButton
+              label="免密跳过"
+              variant="secondary"
+              size="md"
+              onPress={() => {
+                setTokenPromptOpen(false);
+                toast.info('已保留免密模式，请点击「测试连接并保存」');
+              }}
+              style={{ flex: 1 }}
+            />
+            <PrimaryButton
+              testID="connect-token-prompt-confirm"
+              label="填入令牌"
+              variant="primary"
+              size="md"
+              icon={<KeyRound size={15} color={colors.primaryFg} />}
+              onPress={handleConfirmTokenPrompt}
+              style={{ flex: 1.5 }}
+            />
+          </View>
+        }
+      >
+        <FormField
+          label="访问令牌（RP_AUTH_TOKEN）"
+          placeholder="请输入后端访问令牌，留空代表免密访问"
+          value={tokenPromptValue}
+          onChangeText={setTokenPromptValue}
+          secureTextEntry
+          autoCapitalize="none"
+          autoCorrect={false}
+          autoFocus
+        />
+      </BottomSheetModal>
 
       {/* 扫码配对全屏模态框 */}
       <QRScannerModal

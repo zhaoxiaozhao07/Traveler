@@ -6,8 +6,12 @@ import React, {
   useMemo,
   useState,
 } from 'react';
-import { Appearance, type ColorSchemeName } from 'react-native';
-import { kvStorage } from '@/lib/storage';
+import {
+  Appearance,
+  useWindowDimensions,
+  type ColorSchemeName,
+} from 'react-native';
+import { useUIStore } from '@/stores/useUIStore';
 import {
   getTheme,
   lightTheme,
@@ -16,16 +20,14 @@ import {
   type ThemeMode,
 } from './tokens';
 
-const THEME_MODE_STORAGE_KEY = 'traveler:theme_mode';
+export type BreakpointName = 'compact' | 'medium' | 'expanded';
 
-function isValidThemeMode(value: string | undefined): value is ThemeMode {
-  return value === 'light' || value === 'dark' || value === 'system';
-}
-
-/** 启动首帧同步读取持久化主题偏好，默认明亮模式（Light First） */
-function readPersistedThemeMode(): ThemeMode {
-  const saved = kvStorage.getString(THEME_MODE_STORAGE_KEY);
-  return isValidThemeMode(saved) ? saved : 'light';
+export interface BreakpointInfo {
+  width: number;
+  height: number;
+  breakpoint: BreakpointName;
+  isTablet: boolean;
+  isLandscape: boolean;
 }
 
 function resolveColorScheme(
@@ -64,13 +66,17 @@ export interface ThemeProviderProps {
 
 /**
  * 全局主题上下文提供器：
- * - 首帧通过 kvStorage 同步读取偏好，切换无闪烁；
+ * - 以 useUIStore.theme 作为唯一单一数据源，杜绝双源状态不同步与反复双写；
  * - 支持 'light' | 'dark' | 'system' 三态切换与实时监听系统外观变化。
  */
 export function ThemeProvider({ children, initialMode }: ThemeProviderProps) {
-  const [mode, setModeState] = useState<ThemeMode>(
-    () => initialMode ?? readPersistedThemeMode(),
+  const storeTheme = useUIStore((s) => s.theme);
+  const setStoreTheme = useUIStore((s) => s.setTheme);
+  const [overrideMode, setOverrideMode] = useState<ThemeMode | undefined>(
+    initialMode,
   );
+  const mode = overrideMode ?? storeTheme;
+
   const [systemScheme, setSystemScheme] = useState<ColorSchemeName>(() =>
     Appearance.getColorScheme(),
   );
@@ -84,10 +90,15 @@ export function ThemeProvider({ children, initialMode }: ThemeProviderProps) {
     };
   }, []);
 
-  const setMode = useCallback((nextMode: ThemeMode) => {
-    setModeState(nextMode);
-    kvStorage.setString(THEME_MODE_STORAGE_KEY, nextMode);
-  }, []);
+  const setMode = useCallback(
+    (nextMode: ThemeMode) => {
+      if (overrideMode !== undefined) {
+        setOverrideMode(nextMode);
+      }
+      setStoreTheme(nextMode);
+    },
+    [overrideMode, setStoreTheme],
+  );
 
   const resolvedMode = resolveColorScheme(mode, systemScheme);
 
@@ -123,4 +134,23 @@ export function useThemeMode() {
   const { mode, resolvedMode, isDark, setMode, toggleMode } =
     useContext(ThemeContext);
   return { mode, resolvedMode, isDark, setMode, toggleMode };
+}
+
+/**
+ * 响应式自适应断点 Hook（对标 Material 3 / Unistyles 断点阶梯）：
+ * - compact: < 600dp（常规竖屏手机）
+ * - medium: 600dp ~ 839dp（大屏折叠屏 / 小尺寸平板）
+ * - expanded: >= 840dp（横屏平板 / 桌面分屏）
+ */
+export function useBreakpoint(): BreakpointInfo {
+  const { width, height } = useWindowDimensions();
+  const breakpoint: BreakpointName =
+    width >= 840 ? 'expanded' : width >= 600 ? 'medium' : 'compact';
+  return {
+    width,
+    height,
+    breakpoint,
+    isTablet: width >= 600,
+    isLandscape: width > height,
+  };
 }

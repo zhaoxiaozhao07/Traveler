@@ -110,40 +110,44 @@ export function VfsFileTreeTab({
     directorDebugMode ? '.' : MAIN_WS_NAME,
   );
 
-  // 关闭导演调试视角时强制回到安全台前工作区，并清理 debug 缓存防止剧透残留
+  // 联动导演调试视角：
+  // - 开启调试视角时自动切回根目录 `.`，使 BackAgentWorkSpace/ 与 State/ 立即可见；
+  // - 关闭调试视角时强制回到安全台前工作区，并清理 debug 缓存防止剧透残留。
   useEffect(() => {
-    if (!directorDebugMode) {
-      if (currentPath !== '.' && !isSafeMainPath(currentPath)) {
-        setCurrentPath(MAIN_WS_NAME);
-      }
-      queryClient.removeQueries({
-        predicate: (query) => {
-          const key = query.queryKey;
-          if (!Array.isArray(key) || key[0] !== 'cards' || key[1] !== cardId) {
-            return false;
-          }
-          const category = key[2];
-          if (category === 'state') {
-            return key[3] === 'debug';
-          }
-          if (key[4] === 'debug') {
-            return true;
-          }
-          const targetPath = key[3];
-          if (typeof targetPath !== 'string') {
-            return false;
-          }
-          if (category === 'files') {
-            return targetPath !== '.' && !isSafeMainPath(targetPath);
-          }
-          if (category === 'fileContent') {
-            return !isSafeMainPath(targetPath);
-          }
-          return false;
-        },
-      });
+    if (directorDebugMode) {
+      setCurrentPath('.');
+      return;
     }
-  }, [cardId, currentPath, directorDebugMode, queryClient]);
+    if (currentPath !== '.' && !isSafeMainPath(currentPath)) {
+      setCurrentPath(MAIN_WS_NAME);
+    }
+    queryClient.removeQueries({
+      predicate: (query) => {
+        const key = query.queryKey;
+        if (!Array.isArray(key) || key[0] !== 'cards' || key[1] !== cardId) {
+          return false;
+        }
+        const category = key[2];
+        if (category === 'state') {
+          return key[3] === 'debug';
+        }
+        if (key[4] === 'debug') {
+          return true;
+        }
+        const targetPath = key[3];
+        if (typeof targetPath !== 'string') {
+          return false;
+        }
+        if (category === 'files') {
+          return targetPath !== '.' && !isSafeMainPath(targetPath);
+        }
+        if (category === 'fileContent') {
+          return !isSafeMainPath(targetPath);
+        }
+        return false;
+      },
+    });
+  }, [cardId, directorDebugMode, queryClient]);
 
   // 切卡重置当前目录
   useEffect(() => {

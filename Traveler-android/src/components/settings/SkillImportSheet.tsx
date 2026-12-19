@@ -117,7 +117,12 @@ export function SkillImportSheet({
       }
       const asset = res.assets[0];
       if (!asset.name.toLowerCase().endsWith('.zip')) {
-        toast.warn('建议选择 .zip 格式的技能压缩包');
+        toast.error('仅支持选择 .zip 格式的技能压缩包，请重新选择');
+        return;
+      }
+      if (typeof asset.size === 'number' && asset.size > 35 * 1024 * 1024) {
+        toast.error('技能压缩包超过 35 MB 限制');
+        return;
       }
       setPickedZip({
         uri: asset.uri,
@@ -192,11 +197,24 @@ export function SkillImportSheet({
           },
         });
       } else {
-        const cleanDir = skillDirName
-          .trim()
-          .replace(/[\\/]+/g, '')
-          .replace(/\s+/g, '-');
-        const folderPrefix = cleanDir || `skill-${Date.now()}`;
+        const rawDir = skillDirName.trim();
+        let folderPrefix = `skill-${Date.now()}`;
+        if (rawDir) {
+          // 严格对齐后端 skill_loader.py 目录命名规范：仅允许小写字母、数字与连字符，不得以 - 开头或结尾
+          const normalizedDir = rawDir
+            .toLowerCase()
+            .replace(/[\\/\s_.]+/g, '-')
+            .replace(/[^a-z0-9-]/g, '')
+            .replace(/-+/g, '-')
+            .replace(/^-+|-+$/g, '');
+          if (!normalizedDir) {
+            toast.error('技能目录名仅支持小写英文、数字与连字符（例如 my-skill）');
+            setImporting(false);
+            setUploadProgress(null);
+            return;
+          }
+          folderPrefix = normalizedDir;
+        }
         const items: SkillUploadItem[] = pickedFiles.map((file) => ({
           relativePath: `${folderPrefix}/${file.name}`,
           fileName: file.name,

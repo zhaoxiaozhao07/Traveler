@@ -1010,6 +1010,8 @@ export default function SchedulerScreen() {
                   typeof job.payload.retry_count === 'number'
                     ? job.payload.retry_count
                     : 0;
+                const isManualRecovery = Boolean(job.payload.manual_recovery);
+                const needsCatchup = Boolean(job.payload.needs_catchup);
                 const isExpanded = expandedJobIds.has(job.id);
                 const canRetry =
                   job.status === 'failed' ||
@@ -1040,6 +1042,12 @@ export default function SchedulerScreen() {
                               label={`已重试 ${retryCount} 次`}
                               tone="neutral"
                             />
+                          ) : null}
+                          {isManualRecovery ? (
+                            <PillBadge label="补偿续跑" tone="warn" />
+                          ) : null}
+                          {needsCatchup ? (
+                            <PillBadge label="待补跑" tone="accent" />
                           ) : null}
                         </View>
                         <Text

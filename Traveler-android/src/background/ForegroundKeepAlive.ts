@@ -11,6 +11,14 @@ export const KEEPALIVE_CHANNEL_ID = 'traveler-keepalive';
 export const KEEPALIVE_NOTIFICATION_ID = 'traveler-keepalive-fg';
 export const ACTION_STOP_KEEPALIVE = 'traveler_stop_keepalive';
 
+interface NotifeeEventLike {
+  type: number;
+  detail?: {
+    pressAction?: { id?: string };
+    notification?: { id?: string; data?: Record<string, unknown> };
+  };
+}
+
 interface NotifeeModuleLike {
   createChannel(channel: {
     id: string;
@@ -25,18 +33,8 @@ interface NotifeeModuleLike {
   stopForegroundService(): Promise<void>;
   cancelNotification(id: string): Promise<void>;
   registerForegroundService(runner: (notification: unknown) => Promise<void>): void;
-  onForegroundEvent(
-    observer: (event: {
-      type: number;
-      detail?: { pressAction?: { id?: string } };
-    }) => void,
-  ): () => void;
-  onBackgroundEvent(
-    observer: (event: {
-      type: number;
-      detail?: { pressAction?: { id?: string } };
-    }) => Promise<void>,
-  ): void;
+  onForegroundEvent(observer: (event: NotifeeEventLike) => void): () => void;
+  onBackgroundEvent(observer: (event: NotifeeEventLike) => Promise<void>): void;
 }
 
 interface NotifeePackageLike {
@@ -85,16 +83,22 @@ function isAndroidPlatform(): boolean {
 }
 
 export type StopKeepAliveHandler = () => void;
+export type NotificationPressHandler = (data: Record<string, unknown>) => void;
 
 /**
  * 前台服务保活控制器单例。
+ * 同时承担应用内唯一的 Notifee onBackgroundEvent / onForegroundEvent 中枢分发职责，
+ * 避免多个模块重复注册 onBackgroundEvent 导致后台通知点击事件被覆盖丢失。
  */
 class ForegroundKeepAliveController {
   private active = false;
   private initialized = false;
+  private lastError: string | null = null;
   private foregroundPromiseResolve: (() => void) | null = null;
   private unsubForegroundEvent: (() => void) | null = null;
   private readonly stopListeners = new Set<StopKeepAliveHandler>();
+  private readonly pressListeners = new Set<NotificationPressHandler>();
+  private readonly pendingPressQueue: Array<Record<string, unknown>> = [];
 
   /**
    * 订阅用户点击通知栏「断开后台保活」快捷按钮的事件。
@@ -106,12 +110,63 @@ class ForegroundKeepAliveController {
     };
   }
 
+  /**
+   * 订阅任意 Notifee 通知点击事件（包含 App 处于后台保活/Headless 状态下的点击）；
+   * 若在订阅前已缓存待消费的后台点击载荷，立即按序回放。
+   */
+  public onNotificationPress(handler: NotificationPressHandler): () => void {
+    this.pressListeners.add(handler);
+    if (this.pendingPressQueue.length > 0) {
+      const queued = this.pendingPressQueue.splice(0);
+      for (const data of queued) {
+        try {
+          handler(data);
+        } catch {
+          // 隔离订阅者异常
+        }
+      }
+    }
+    return () => {
+      this.pressListeners.delete(handler);
+    };
+  }
+
   public isRunning(): boolean {
     return this.active;
   }
 
+  public getLastError(): string | null {
+    return this.lastError;
+  }
+
   /**
-   * 幂等初始化 Notifee 前台服务 Runner 与事件监听（应在应用入口或首次启用前调用）。
+   * 供单元测试与事件分发复用的统一 Notifee 事件入口。
+   */
+  public handleNotifeeEvent(
+    event: NotifeeEventLike,
+    eventTypes?: { actionPress?: number; press?: number },
+  ): void {
+    const actionPressType = eventTypes?.actionPress ?? 2;
+    const pressType = eventTypes?.press ?? 1;
+
+    if (
+      event.type === actionPressType &&
+      event.detail?.pressAction?.id === ACTION_STOP_KEEPALIVE
+    ) {
+      this.notifyUserRequestedStop();
+      return;
+    }
+
+    if (event.type === pressType) {
+      const data = event.detail?.notification?.data;
+      if (data && typeof data === 'object' && typeof data.cardId === 'string' && data.cardId.trim()) {
+        this.emitNotificationPress(data);
+      }
+    }
+  }
+
+  /**
+   * 幂等初始化 Notifee 前台服务 Runner 与事件监听（在应用入口 index.ts 顶层调用）。
    */
   public initialize(): void {
     if (this.initialized) {
@@ -125,7 +180,10 @@ class ForegroundKeepAliveController {
       return;
     }
 
-    const actionPressType = pkg?.EventType?.ACTION_PRESS ?? 2;
+    const eventTypes = {
+      actionPress: pkg?.EventType?.ACTION_PRESS ?? 2,
+      press: pkg?.EventType?.PRESS ?? 1,
+    };
 
     try {
       notifee.registerForegroundService(
@@ -138,27 +196,17 @@ class ForegroundKeepAliveController {
       // 忽略重复注册异常
     }
 
-    const handleActionEvent = (event: {
-      type: number;
-      detail?: { pressAction?: { id?: string } };
-    }) => {
-      if (
-        event.type === actionPressType &&
-        event.detail?.pressAction?.id === ACTION_STOP_KEEPALIVE
-      ) {
-        this.notifyUserRequestedStop();
-      }
-    };
-
     try {
-      this.unsubForegroundEvent = notifee.onForegroundEvent(handleActionEvent);
+      this.unsubForegroundEvent = notifee.onForegroundEvent((event) => {
+        this.handleNotifeeEvent(event, eventTypes);
+      });
     } catch {
       // 忽略原生订阅异常
     }
 
     try {
       notifee.onBackgroundEvent(async (event) => {
-        handleActionEvent(event);
+        this.handleNotifeeEvent(event, eventTypes);
       });
     } catch {
       // 忽略原生订阅异常
@@ -170,6 +218,7 @@ class ForegroundKeepAliveController {
    */
   public async start(options?: { modeLabel?: string }): Promise<boolean> {
     this.initialize();
+    this.lastError = null;
     const pkg = getNotifee();
     const notifee = pkg?.default;
     if (!notifee || !isAndroidPlatform()) {
@@ -221,8 +270,13 @@ class ForegroundKeepAliveController {
       });
       this.active = true;
       return true;
-    } catch {
+    } catch (err) {
       this.active = false;
+      this.lastError =
+        err instanceof Error && err.message
+          ? err.message
+          : '启动 Android 前台保活服务失败';
+      console.warn('[ForegroundKeepAlive] 启动前台服务失败:', this.lastError);
       return false;
     }
   }
@@ -261,6 +315,25 @@ class ForegroundKeepAliveController {
       this.unsubForegroundEvent = null;
     }
     this.stopListeners.clear();
+    this.pressListeners.clear();
+    this.pendingPressQueue.length = 0;
+  }
+
+  private emitNotificationPress(data: Record<string, unknown>): void {
+    if (this.pressListeners.size === 0) {
+      this.pendingPressQueue.push(data);
+      if (this.pendingPressQueue.length > 10) {
+        this.pendingPressQueue.shift();
+      }
+      return;
+    }
+    for (const listener of this.pressListeners) {
+      try {
+        listener(data);
+      } catch {
+        // 隔离订阅者异常
+      }
+    }
   }
 
   private notifyUserRequestedStop(): void {

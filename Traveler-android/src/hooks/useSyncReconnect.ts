@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
+  getCard,
   getSyncEvents,
   listTurns,
   markCardRead,
@@ -126,6 +127,10 @@ export function useSyncReconnect(
         return false;
       }
       const normalized = incomingEpoch.trim();
+      transportManager.registerServerSyncEpoch(
+        prevServerKeyRef.current,
+        normalized,
+      );
       if (epochRef.current === null) {
         epochRef.current = normalized;
         storageRef.current.setString(SYNC_EPOCH_KEY, normalized);
@@ -191,7 +196,14 @@ export function useSyncReconnect(
       const turnId =
         typeof eventPayload.turn_id === 'string' ? eventPayload.turn_id : null;
       const cachedCards = queryClient.getQueryData<CardRecord[]>(queryKeys.cards);
-      const card = cachedCards?.find((c) => c.id === cardId);
+      let card = cachedCards?.find((c) => c.id === cardId) ?? null;
+      if (!card) {
+        try {
+          card = await getCard(cardId);
+        } catch {
+          card = null;
+        }
+      }
       const cardName =
         card?.name ||
         (typeof eventPayload.card_name === 'string' && eventPayload.card_name.trim()
@@ -338,6 +350,7 @@ export function useSyncReconnect(
           if (cardId) {
             streamActions.resetCardStream(cardId);
             useStateHighlightStore.getState().clearCardHighlights(cardId);
+            uiState.clearUnread(cardId);
             void queryClient.invalidateQueries({
               queryKey: queryKeys.turns(cardId),
             });
@@ -523,19 +536,33 @@ export function useSyncReconnect(
         ) {
           const probe = await getSyncEvents({ after_seq: 0, limit: 1 });
           handleEpochChangeIfNeeded(probe.epoch);
+          // 首次建连窗口期可能有新在线帧落入 syncBufferRef：
+          // 推进游标到 probe.head_seq 前，先补执行窗口期内到达的缓冲帧，避免漏应用。
+          const bufferedDuringProbe = syncBufferRef.current.filter(
+            (ev) => ev.seq_id <= probe.head_seq,
+          );
           if (probe.head_seq > 0) {
             advanceSeqId(probe.head_seq);
           }
           cursorInitializedRef.current = true;
+          for (const ev of bufferedDuringProbe) {
+            handleSyncEvent(ev);
+          }
+          syncBufferRef.current = syncBufferRef.current.filter(
+            (ev) => ev.seq_id > lastSeqRef.current,
+          );
           return;
         }
 
         let cursor = lastSeqRef.current;
         let safetyPages = 0;
+        let truncatedBySafetyLimit = false;
+        let lastKnownHeadSeq = cursor;
 
         while (safetyPages < 50) {
           safetyPages += 1;
           const res = await getSyncEvents({ after_seq: cursor, limit: 200 });
+          lastKnownHeadSeq = Math.max(lastKnownHeadSeq, res.head_seq);
 
           if (handleEpochChangeIfNeeded(res.epoch)) {
             if (res.head_seq > 0) {
@@ -563,6 +590,18 @@ export function useSyncReconnect(
             }
             break;
           }
+
+          if (safetyPages >= 50 && res.has_more) {
+            truncatedBySafetyLimit = true;
+          }
+        }
+
+        // 若单次离线堆积超过 10,000 条（50 页上限），推进至最新 head_seq 并全量刷新视图兜底
+        if (truncatedBySafetyLimit) {
+          if (lastKnownHeadSeq > lastSeqRef.current) {
+            advanceSeqId(lastKnownHeadSeq);
+          }
+          void queryClient.invalidateQueries();
         }
       } catch {
         // 补拉失败保留旧游标，待下次重连或切回前台继续补拉
@@ -587,20 +626,39 @@ export function useSyncReconnect(
     ],
   );
 
-  // 切换后端主机时，切换隔离的 scopedStorage 并清空跨主机缓存避免串台
+  // 切换后端主机时，切换隔离的 scopedStorage；
+  // 若目标档案与前一个档案已验证属于同一台后端（sync_epoch 一致，如同一主机的局域网直连 <-> Relay 中转切换），
+  // 则无缝复用当前内存对话缓存与媒体缓存，仅在切换至不同后端时彻底清空防止串台。
   useEffect(() => {
     const prevKey = prevServerKeyRef.current;
     if (prevKey !== serverIdentityKey) {
+      const prevEpoch =
+        epochRef.current ?? transportManager.getKnownSyncEpoch(prevKey);
+      const nextStorage = getScopedSyncStorage(serverIdentityKey);
+      const nextEpoch =
+        readScopedEpoch(nextStorage) ??
+        transportManager.getKnownSyncEpoch(serverIdentityKey);
+      const isSameBackendByEpoch = Boolean(
+        prevEpoch && nextEpoch && prevEpoch === nextEpoch,
+      );
+      const prevLastSeq = lastSeqRef.current;
+
       prevServerKeyRef.current = serverIdentityKey;
-      storageRef.current = getScopedSyncStorage(serverIdentityKey);
-      lastSeqRef.current = readScopedSeqId(storageRef.current);
-      epochRef.current = readScopedEpoch(storageRef.current);
+      storageRef.current = nextStorage;
+      const storedNextSeq = readScopedSeqId(nextStorage);
+      lastSeqRef.current = isSameBackendByEpoch
+        ? Math.max(storedNextSeq, prevLastSeq)
+        : storedNextSeq;
+      if (isSameBackendByEpoch && lastSeqRef.current > storedNextSeq) {
+        nextStorage.setNumber(LAST_SEQ_KEY, lastSeqRef.current);
+      }
+      epochRef.current = nextEpoch;
       cursorInitializedRef.current = lastSeqRef.current > 0;
       syncBufferRef.current = [];
       isSyncingRef.current = false;
       pendingResyncRef.current = false;
 
-      if (prevKey && prevKey !== 'unconfigured') {
+      if (prevKey && prevKey !== 'unconfigured' && !isSameBackendByEpoch) {
         queryClient.clear();
         useStreamStore.getState().resetAllStreams();
         useArchitectStreamStore.getState().resetStream();

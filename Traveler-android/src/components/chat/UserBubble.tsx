@@ -8,6 +8,7 @@ import {
   type ViewStyle,
 } from 'react-native';
 import { ChevronDown, ChevronUp } from 'lucide-react-native';
+import { getMediaUrl } from '@/api/endpoints';
 import { mediaCache } from '@/api/mediaCache';
 import type {
   ImageContentBlock,
@@ -44,15 +45,15 @@ export const UserBubble = memo(function UserBubble({
   isOptimistic = false,
   style,
 }: UserBubbleProps) {
-  const { colors, isDark, radii } = useTheme();
+  const { colors, radii, typography } = useTheme();
   const openLightbox = useUIStore((s) => s.openLightbox);
   const [expanded, setExpanded] = useState(false);
 
-  // 现代高对比气泡色：明亮模式深石板墨黑配清透白字，深色模式温润深蓝配柔和白字
-  const bubbleBg = isDark ? '#1E3A5F' : '#18181B';
-  const bubbleBorder = isDark ? '#2B4F81' : '#27272A';
-  const bubbleTextColor = '#F8FAFC';
-  const expandAccentColor = isDark ? '#93C5FD' : '#93C5FD';
+  // 严格遵循设计令牌：用户气泡采用 surface2 (sidebar) 底色与 1dp 精细边框
+  const bubbleBg = colors.sidebar;
+  const bubbleBorder = colors.border;
+  const bubbleTextColor = colors.foreground;
+  const expandAccentColor = colors.accent;
 
   const { text, mediaRefs, inlineImages } = useMemo(() => {
     const textParts: string[] = [];
@@ -92,7 +93,7 @@ export const UserBubble = memo(function UserBubble({
     async (mediaId: string) => {
       const localUri = await mediaCache
         .getCachedMediaUri(mediaId)
-        .catch(() => `/api/v1/media/${encodeURIComponent(mediaId)}`);
+        .catch(() => getMediaUrl(mediaId));
       openLightbox({
         uri: localUri,
         mediaId,
@@ -166,22 +167,22 @@ export const UserBubble = memo(function UserBubble({
             {
               backgroundColor: bubbleBg,
               borderColor: bubbleBorder,
-              borderTopLeftRadius: 18,
-              borderTopRightRadius: 18,
-              borderBottomLeftRadius: 18,
-              borderBottomRightRadius: 5,
+              borderTopLeftRadius: radii.card,
+              borderTopRightRadius: radii.card,
+              borderBottomLeftRadius: radii.card,
+              borderBottomRightRadius: radii.xs,
             },
           ]}
         >
           <Text
             selectable
             numberOfLines={isLongText && !expanded ? COLLAPSE_MAX_LINES : undefined}
-            style={{
-              fontSize: 15,
-              lineHeight: 24,
-              letterSpacing: 0.15,
-              color: bubbleTextColor,
-            }}
+            style={[
+              typography.body,
+              {
+                color: bubbleTextColor,
+              },
+            ]}
           >
             {text}
           </Text>
@@ -252,10 +253,9 @@ const styles = StyleSheet.create({
   },
   bubble: {
     maxWidth: '84%',
-    borderWidth: 1,
-    paddingHorizontal: 15,
-    paddingVertical: 11,
-    elevation: 1,
+    borderWidth: StyleSheet.hairlineWidth * 2,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
   },
   expandToggle: {
     marginTop: 6,

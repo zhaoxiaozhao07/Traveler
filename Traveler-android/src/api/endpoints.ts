@@ -613,25 +613,83 @@ function guessSkillFileMimeType(fileName: string): string {
   return 'application/octet-stream';
 }
 
+const MAX_SKILL_ZIP_FILES = 500;
+const MAX_SKILL_ZIP_TOTAL_BYTES = 35 * 1024 * 1024; // 35 MiB 解压总字节硬上限（防止 Zip Bomb 导致 OOM）
+const IGNORED_SKILL_ZIP_DIRS = new Set([
+  '__MACOSX',
+  '.git',
+  'node_modules',
+  '__pycache__',
+  '.venv',
+  'venv',
+]);
+
 /**
  * 将 .zip 技能压缩包字节在内存中通过 fflate 解压为 SkillUploadItem 列表。
- * 自动忽略目录项、__MACOSX 与 .DS_Store 杂项文件。
+ * 内置客户端安全护栏：
+ * 1. 拦截含 `..`、空字节或 Windows 盘符前缀的路径穿越条目；
+ * 2. 自动忽略目录项、__MACOSX、.DS_Store、.git、node_modules、__pycache__ 等杂项；
+ * 3. 限制总文件数（<= 500）与解压总字节数（<= 35 MiB），防恶意 Zip Bomb 撑爆手机内存。
  */
 export function extractSkillItemsFromZipBytes(zipBytes: Uint8Array): SkillUploadItem[] {
-  const entries = unzipSync(zipBytes);
+  if (zipBytes.byteLength > MAX_SKILL_ZIP_TOTAL_BYTES) {
+    throw new Error('技能压缩包体积超过 35 MB 上限');
+  }
+
+  let extractedCount = 0;
+  let extractedTotalBytes = 0;
+  let zipError: string | null = null;
+
+  const entries = unzipSync(zipBytes, {
+    filter: (file) => {
+      const normalized = file.name.replace(/\\/g, '/');
+      if (!normalized || normalized.endsWith('/')) {
+        return false;
+      }
+      if (normalized.includes('\0') || /^[A-Za-z]:/.test(normalized) || normalized.startsWith('/')) {
+        zipError = `技能压缩包包含不安全的绝对或盘符路径：${file.name}`;
+        return false;
+      }
+      const segments = normalized.split('/').filter(Boolean);
+      if (segments.some((seg) => seg === '..' || seg === '.')) {
+        zipError = `技能压缩包包含非法路径穿越条目：${file.name}`;
+        return false;
+      }
+      if (
+        segments.some((seg) => IGNORED_SKILL_ZIP_DIRS.has(seg)) ||
+        segments[segments.length - 1] === '.DS_Store'
+      ) {
+        return false;
+      }
+      extractedCount += 1;
+      if (extractedCount > MAX_SKILL_ZIP_FILES) {
+        zipError = `技能压缩包有效文件数量超过上限（最多 ${MAX_SKILL_ZIP_FILES} 个）`;
+        return false;
+      }
+      extractedTotalBytes += file.originalSize || 0;
+      if (extractedTotalBytes > MAX_SKILL_ZIP_TOTAL_BYTES) {
+        zipError = '技能压缩包解压后总体积超过 35 MB 上限，已拦截以防内存溢出';
+        return false;
+      }
+      return true;
+    },
+  });
+
+  if (zipError) {
+    throw new Error(zipError);
+  }
+
   const items: SkillUploadItem[] = [];
+  let actualTotalBytes = 0;
 
   for (const [rawPath, content] of Object.entries(entries)) {
     const normalized = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (
-      !normalized ||
-      normalized.endsWith('/') ||
-      normalized.startsWith('__MACOSX/') ||
-      normalized.includes('/__MACOSX/') ||
-      normalized.endsWith('/.DS_Store') ||
-      normalized === '.DS_Store'
-    ) {
+    if (!normalized || normalized.endsWith('/')) {
       continue;
+    }
+    actualTotalBytes += content.byteLength;
+    if (actualTotalBytes > MAX_SKILL_ZIP_TOTAL_BYTES) {
+      throw new Error('技能压缩包解压后总体积超过 35 MB 上限，已拦截以防内存溢出');
     }
     const segs = normalized.split('/').filter(Boolean);
     const fileName = segs[segs.length - 1] ?? 'file';

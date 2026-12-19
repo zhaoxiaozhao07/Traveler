@@ -114,6 +114,7 @@ export function TopBar({
           testID="drawer-menu-btn"
           accessibilityRole="button"
           accessibilityLabel="打开左侧导航抽屉"
+          hitSlop={{ top: 2, bottom: 2, left: 2, right: 2 }}
           onPress={onOpenDrawer}
           style={({ pressed }) => [
             styles.iconBtn,
@@ -205,6 +206,7 @@ export function TopBar({
               accessibilityLabel={
                 directorDebugMode ? '关闭导演调试视角' : '开启导演调试视角'
               }
+              hitSlop={{ top: 2, bottom: 2, left: 2, right: 2 }}
               onPress={handleToggleDebug}
               style={({ pressed }) => [
                 styles.iconBtn,
@@ -234,6 +236,7 @@ export function TopBar({
               testID="chat-workspace-btn"
               accessibilityRole="button"
               accessibilityLabel="打开角色工作区"
+              hitSlop={{ top: 2, bottom: 2, left: 2, right: 2 }}
               onPress={onOpenWorkspace}
               style={({ pressed }) => [
                 styles.iconBtn,
@@ -251,6 +254,7 @@ export function TopBar({
               testID="chat-more-btn"
               accessibilityRole="button"
               accessibilityLabel="更多对话操作"
+              hitSlop={{ top: 2, bottom: 2, left: 2, right: 2 }}
               onPress={() => setMoreMenuOpen(true)}
               style={({ pressed }) => [
                 styles.iconBtn,
@@ -396,8 +400,8 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   iconBtn: {
-    width: 40,
-    height: 40,
+    width: 42,
+    height: 42,
     alignItems: 'center',
     justifyContent: 'center',
   },

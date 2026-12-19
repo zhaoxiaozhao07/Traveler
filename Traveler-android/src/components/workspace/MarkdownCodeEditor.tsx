@@ -58,6 +58,8 @@ export interface MarkdownCodeEditorProps {
   cardId: string;
   entry: CardFileEntry;
   directorDebugMode: boolean;
+  /** 当外层页面已有统一返回顶栏时隐藏内层重复返回按钮，避免双返回栏 */
+  hideBackButton?: boolean;
   onBack: () => void;
   onDirtyChange?: (dirty: boolean) => void;
   onOpenCardSettings?: () => void;
@@ -73,6 +75,7 @@ export function MarkdownCodeEditor({
   cardId,
   entry,
   directorDebugMode,
+  hideBackButton = false,
   onBack,
   onDirtyChange,
   onOpenCardSettings,
@@ -80,7 +83,8 @@ export function MarkdownCodeEditor({
   const { colors, radii, spacing, touchTarget, typography } = useTheme();
   const queryClient = useQueryClient();
 
-  const isReadOnly = Boolean(entry.read_only || isStateCurrentPath(entry.path));
+  const isStateCurrent = isStateCurrentPath(entry.path);
+  const isReadOnly = Boolean(entry.read_only || isStateCurrent);
   const isMarkdown = isMarkdownFile(entry.path);
   const isCardYaml = isCardYamlPath(entry.path);
 
@@ -199,7 +203,7 @@ export function MarkdownCodeEditor({
     <KeyboardAvoidingView
       testID="workspace-file-editor"
       style={[styles.container, { backgroundColor: colors.background }]}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       {/* 文件工具栏 */}
       <View
@@ -212,22 +216,24 @@ export function MarkdownCodeEditor({
           },
         ]}
       >
-        <Pressable
-          testID="workspace-editor-back-btn"
-          accessibilityRole="button"
-          accessibilityLabel="返回文件目录"
-          onPress={handleRequestBack}
-          hitSlop={touchTarget.hitSlop}
-          style={({ pressed }) => [
-            styles.backBtn,
-            {
-              borderRadius: radii.md,
-              backgroundColor: pressed ? colors.surfaceActive : 'transparent',
-            },
-          ]}
-        >
-          <ArrowLeft size={18} color={colors.foreground} />
-        </Pressable>
+        {!hideBackButton ? (
+          <Pressable
+            testID="workspace-editor-back-btn"
+            accessibilityRole="button"
+            accessibilityLabel="返回文件目录"
+            onPress={handleRequestBack}
+            hitSlop={touchTarget.hitSlop}
+            style={({ pressed }) => [
+              styles.backBtn,
+              {
+                borderRadius: radii.md,
+                backgroundColor: pressed ? colors.surfaceActive : 'transparent',
+              },
+            ]}
+          >
+            <ArrowLeft size={18} color={colors.foreground} />
+          </Pressable>
+        ) : null}
 
         <View style={styles.pathCol}>
           <View style={styles.nameRow}>
@@ -370,6 +376,27 @@ export function MarkdownCodeEditor({
               </Text>
             </Pressable>
           </View>
+        </View>
+      ) : null}
+
+      {/* State/current.json 运行态只读专项提示条（与 Web 端对齐） */}
+      {isStateCurrent ? (
+        <View style={{ paddingHorizontal: spacing.md, paddingTop: spacing.sm }}>
+          <SurfaceCard variant="warn" style={{ padding: 10 }}>
+            <View style={styles.tipRow}>
+              <Lock size={14} color={colors.directorWarn} />
+              <Text
+                style={{
+                  flex: 1,
+                  fontSize: 12,
+                  lineHeight: 17,
+                  color: colors.foreground,
+                }}
+              >
+                State/current.json 为结构化状态运行态快照，每轮对话后由 StateAgent 自动校验结算并生成 Git 记录，不支持手动修改。
+              </Text>
+            </View>
+          </SurfaceCard>
         </View>
       ) : null}
 

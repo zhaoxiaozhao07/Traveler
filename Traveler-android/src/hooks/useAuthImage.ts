@@ -4,6 +4,7 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
+import { getMediaUrl } from '@/api/endpoints';
 import { mediaCache } from '@/api/mediaCache';
 import { useHostStore } from '@/stores/useHostStore';
 import { getServerIdentityKey } from '@/transport/types';
@@ -21,6 +22,8 @@ export interface UseAuthImageResult {
   localUri: string | null;
   loading: boolean;
   error: Error | null;
+  /** 当 forceRefresh 覆写同路径磁盘文件时递增，用于通知 expo-image 打破旧图缓存 */
+  cacheKey: string | undefined;
   reload: (options?: { forceRefresh?: boolean }) => void;
 }
 
@@ -80,7 +83,7 @@ export function useAuthImage({
     // 2. 推导需要经传输层鉴权下载的相对路径
     let targetPath = '';
     if (trimmedMediaId) {
-      targetPath = `/api/v1/media/${encodeURIComponent(trimmedMediaId)}`;
+      targetPath = getMediaUrl(trimmedMediaId);
     } else if (trimmedPath) {
       targetPath = trimmedPath;
     } else if (trimmedUri.startsWith('/')) {
@@ -132,5 +135,9 @@ export function useAuthImage({
     };
   }, [uri, path, mediaId, serverIdentityKey, reloadTick]);
 
-  return { localUri, loading, error, reload };
+  const cacheKey = localUri
+    ? `${localUri}#v${reloadTick.tick}`
+    : undefined;
+
+  return { localUri, loading, error, cacheKey, reload };
 }

@@ -142,6 +142,7 @@ export type TransportErrorCode =
   | 'HANDSHAKE_FAILED'
   | 'RECORD_FAILURE'
   | 'AUTH_INVALID'
+  | 'MESSAGE_TOO_BIG'
   | 'TIMEOUT'
   | 'ABORTED'
   | 'PROTOCOL_ERROR';
@@ -280,43 +281,78 @@ export function appendQueryToPath(
   return `${path}${qs}`;
 }
 
+/**
+ * 按 UTF-8 字节长度安全截断字符串（用于 WebSocket Close Reason 严守 RFC 6455 123 字节上限，避免中文截断越界抛 RangeError）。
+ */
+export function truncateUtf8Bytes(input: string, maxBytes = 120): string {
+  if (!input || maxBytes <= 0) {
+    return '';
+  }
+  const encoder = new TextEncoder();
+  const fullBytes = encoder.encode(input);
+  if (fullBytes.byteLength <= maxBytes) {
+    return input;
+  }
+  // 逐字符按码点累加 UTF-8 字节数，绝不截断代理对或多字节 UTF-8 序列
+  let result = '';
+  let usedBytes = 0;
+  for (const ch of input) {
+    const chBytes = encoder.encode(ch).byteLength;
+    if (usedBytes + chBytes > maxBytes) {
+      break;
+    }
+    result += ch;
+    usedBytes += chBytes;
+  }
+  return result;
+}
+
 /** 默认普通 REST 请求超时时间（60 秒） */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
-/** 长耗时接口（模型探测/拉取、心跳、回退、提交落盘等）超时时间（180 秒） */
+/** 长耗时接口（模型探测/拉取、回退、提交落盘、技能导入等）超时时间（180 秒） */
 export const LONG_REQUEST_TIMEOUT_MS = 180_000;
-/** 多轮 Agent 自主工具循环与流式生成接口（构建师对话、主对话、做梦、压缩）超时时间（600 秒） */
+/** 多轮 Agent 自主工具循环与同步执行接口（构建师对话、主对话发送/重生成、做梦、压缩、同步心跳与任务立即重试）超时时间（600 秒） */
 export const AGENT_LOOP_TIMEOUT_MS = 600_000;
 
-const AGENT_LOOP_PATH_PATTERNS = [
+const AGENT_LOOP_WRITE_PATTERNS = [
   '/architect/session/chat',
   '/turns',
   '/dream',
   '/compact',
+  '/heartbeat/trigger',
+  '/retry',
 ];
 
 const LONG_PATH_PATTERNS = [
   '/architect',
   '/probe-json',
   '/fetch-models',
-  '/heartbeat/trigger',
   '/rewind',
   '/skills/import',
 ];
 
 /**
- * 按路径自动选择合理请求超时时间。
+ * 按路径与 HTTP 方法自动选择合理请求超时时间：
+ * - GET 读接口（如 GET /api/v1/cards/{id}/turns 拉历史列表）绝不误用 600s Agent 超时；
+ * - POST 同步执行任务（含 /turns 发送/重生成、/heartbeat/trigger、/jobs/{id}/retry?run_now=true、/dream、/compact、/architect/session/chat）启用 600s 超时。
  */
 export function resolveRequestTimeoutMs(
   path: string,
   explicitTimeoutMs?: number,
+  method?: string,
 ): number {
   if (typeof explicitTimeoutMs === 'number' && explicitTimeoutMs > 0) {
     return explicitTimeoutMs;
   }
   const cleanPath = path.split('?', 1)[0] ?? path;
-  for (const pattern of AGENT_LOOP_PATH_PATTERNS) {
-    if (cleanPath.includes(pattern) && !cleanPath.endsWith('/abort')) {
-      return AGENT_LOOP_TIMEOUT_MS;
+  const upperMethod = (method || 'POST').toUpperCase();
+  const isReadMethod = upperMethod === 'GET' || upperMethod === 'HEAD';
+
+  if (!isReadMethod) {
+    for (const pattern of AGENT_LOOP_WRITE_PATTERNS) {
+      if (cleanPath.includes(pattern) && !cleanPath.endsWith('/abort')) {
+        return AGENT_LOOP_TIMEOUT_MS;
+      }
     }
   }
   for (const pattern of LONG_PATH_PATTERNS) {

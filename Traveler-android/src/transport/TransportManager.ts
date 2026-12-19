@@ -9,6 +9,7 @@
 
 import type { CardRecord, WsConnectionStatus, WsServerFrame } from '@/api/types';
 import { foregroundKeepAlive } from '@/background/ForegroundKeepAlive';
+import { kvStorage } from '@/lib/storage';
 import { DirectTransportClient } from '@/transport/DirectTransportClient';
 import { RelayTransportClient } from '@/transport/RelayTransportClient';
 import { isReactNativeRuntime } from '@/transport/fileAdapter';
@@ -31,6 +32,8 @@ import {
 const FOREGROUND_HEARTBEAT_MS = 25_000;
 const BACKGROUND_KEEPALIVE_HEARTBEAT_MS = 45_000;
 const BACKGROUND_IDLE_DISCONNECT_MS = 15_000;
+const EPOCH_BY_SERVER_KEY_STORAGE = 'traveler:sync:epoch_by_server';
+const CANONICAL_CACHE_BY_EPOCH_STORAGE = 'traveler:sync:canonical_cache_by_epoch';
 
 type AppLifecycleState = 'active' | 'background' | 'inactive' | string;
 
@@ -101,6 +104,66 @@ export class TransportManager {
     return getServerIdentityKey(this.activeProfile);
   }
 
+  /**
+   * 获取媒体磁盘缓存使用的规范命名空间键：
+   * - 若同一台后端的 Direct 档案与 Relay 档案已验证拥有相同 sync_epoch，则自动映射至同一缓存目录，实现无感跨模式图片复用；
+   * - 不同后端（或尚未校验过 epoch 时）按各自 server_identity_key 严格隔离。
+   */
+  public getMediaCacheNamespace(serverIdentityKey?: string): string {
+    const key = serverIdentityKey ?? this.getServerIdentityKey();
+    if (!key || key === 'unconfigured') {
+      return 'unconfigured';
+    }
+    const epochMap =
+      kvStorage.getJson<Record<string, string>>(EPOCH_BY_SERVER_KEY_STORAGE) ?? {};
+    const knownEpoch = epochMap[key];
+    if (knownEpoch) {
+      const canonicalMap =
+        kvStorage.getJson<Record<string, string>>(CANONICAL_CACHE_BY_EPOCH_STORAGE) ?? {};
+      if (canonicalMap[knownEpoch]) {
+        return canonicalMap[knownEpoch];
+      }
+    }
+    return key;
+  }
+
+  /**
+   * 查询指定 server_identity_key 上次记录的 sync_epoch（用于直连/中转切换判同）。
+   */
+  public getKnownSyncEpoch(serverIdentityKey?: string): string | null {
+    const key = serverIdentityKey ?? this.getServerIdentityKey();
+    if (!key || key === 'unconfigured') {
+      return null;
+    }
+    const epochMap =
+      kvStorage.getJson<Record<string, string>>(EPOCH_BY_SERVER_KEY_STORAGE) ?? {};
+    const found = epochMap[key];
+    return typeof found === 'string' && found.trim() ? found.trim() : null;
+  }
+
+  /**
+   * 登记 server_identity_key 与后端 sync_epoch 的对应关系，并关联统一缓存命名空间。
+   */
+  public registerServerSyncEpoch(serverIdentityKey: string, syncEpoch: string): void {
+    const key = (serverIdentityKey || '').trim();
+    const epoch = (syncEpoch || '').trim();
+    if (!key || key === 'unconfigured' || !epoch) {
+      return;
+    }
+    const epochMap =
+      kvStorage.getJson<Record<string, string>>(EPOCH_BY_SERVER_KEY_STORAGE) ?? {};
+    if (epochMap[key] !== epoch) {
+      epochMap[key] = epoch;
+      kvStorage.setJson(EPOCH_BY_SERVER_KEY_STORAGE, epochMap);
+    }
+    const canonicalMap =
+      kvStorage.getJson<Record<string, string>>(CANONICAL_CACHE_BY_EPOCH_STORAGE) ?? {};
+    if (!canonicalMap[epoch]) {
+      canonicalMap[epoch] = key;
+      kvStorage.setJson(CANONICAL_CACHE_BY_EPOCH_STORAGE, canonicalMap);
+    }
+  }
+
   public getStatus(): WsConnectionStatus {
     return this.status;
   }
@@ -109,8 +172,12 @@ export class TransportManager {
     return this.currentAppState;
   }
 
+  /**
+   * 仅在真正退入系统后台（background）时视为后台态；
+   * Android 弹出权限对话框或下拉状态栏触发的 inactive 不应误判为后台。
+   */
   public isBackground(): boolean {
-    return this.currentAppState !== 'active';
+    return this.currentAppState === 'background';
   }
 
   public isBackgroundKeepAliveEnabled(): boolean {
@@ -277,6 +344,47 @@ export class TransportManager {
         method: 'GET',
         timeoutMs: 15_000,
       });
+      if (profile.mode === 'direct') {
+        // 直连模式下顺带探测 /ws 通道可达性，避免反向代理未开 WebSocket Upgrade 时误判就绪
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const finish = (err?: Error) => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            clearTimeout(wsTimer);
+            unsubOpen();
+            unsubStatus();
+            if (err) {
+              reject(err);
+            } else {
+              resolve();
+            }
+          };
+          const unsubOpen = probeClient!.subscribeAuthenticatedOpen(() => finish());
+          const unsubStatus = probeClient!.subscribeStatus((st) => {
+            if (st === 'connected') {
+              finish();
+            }
+          });
+          const wsTimer = setTimeout(() => {
+            finish(
+              new TransportError(
+                'NETWORK_ERROR',
+                'HTTP 接口可访问，但 WebSocket (/ws) 握手超时，请检查反向代理或防火墙配置',
+              ),
+            );
+          }, 6_000);
+          void probeClient!.connect().catch((err) => {
+            finish(
+              err instanceof Error
+                ? err
+                : new TransportError('NETWORK_ERROR', 'WebSocket (/ws) 握手失败'),
+            );
+          });
+        });
+      }
       return {
         ok: true,
         latencyMs: Math.max(1, Date.now() - startedAt),
@@ -528,7 +636,12 @@ export class TransportManager {
       if (this.client) {
         this.client.setHeartbeatIntervalMs?.(FOREGROUND_HEARTBEAT_MS);
         const currentStatus = this.client.getStatus();
-        if (currentStatus === 'disconnected' || currentStatus === 'reconnecting') {
+        if (
+          currentStatus === 'disconnected' ||
+          currentStatus === 'reconnecting' ||
+          currentStatus === 'connecting'
+        ) {
+          // 回前台时若处于断连、重连或可能卡在半开握手的 connecting 态，统一立即重建连接
           this.client.reconnectNow();
         } else if (currentStatus === 'connected') {
           this.client.pingNow?.();

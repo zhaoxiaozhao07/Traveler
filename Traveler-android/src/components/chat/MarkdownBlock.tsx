@@ -15,8 +15,10 @@ import * as Haptics from 'expo-haptics';
 import { Check, Copy } from 'lucide-react-native';
 import { AuthImage, toast } from '@/components/common';
 import { mediaCache } from '@/api/mediaCache';
+import { getSyntaxPalette, highlightCode } from '@/lib/syntaxHighlight';
 import { useUIStore } from '@/stores';
 import { useTheme } from '@/theme';
+import { formatInlineLatex, MathFormulaBlock } from './MathFormulaView';
 
 // =============================================================================
 // 顶层 Markdown 安全分块切分器（对齐 Traveler-web/src/components/chat/MarkdownBlock.tsx）
@@ -221,22 +223,17 @@ function InlineRichText({
   text: string;
   style?: StyleProp<TextStyle>;
 }) {
-  const { colors, isDark } = useTheme();
+  const { colors, typography } = useTheme();
   const tokens = useMemo(() => tokenizeInline(text), [text]);
-
-  // 现代沉浸阅读色彩分层：旁白温润柔炭灰，台词清晰深墨黑，心理斜体柔和青灰
-  // 注：Android 中文默认字体对 fontWeight: '500' 会回退为全加粗，故台词改由明度对比精准分层
-  const narrativeColor = isDark ? '#B8BCC8' : '#3E4450';
-  const dialogueColor = isDark ? '#FAFAFA' : '#09090B';
-  const italicThoughtColor = isDark ? '#8F99AE' : '#5E687B';
+  const narrativeColor = colors.foreground;
+  const dialogueColor = colors.foreground;
+  const italicThoughtColor = colors.foregroundMuted;
 
   return (
     <Text
       style={[
+        typography.body,
         {
-          fontSize: 15.5,
-          lineHeight: 27.5,
-          letterSpacing: 0.25,
           color: narrativeColor,
         },
         style,
@@ -318,13 +315,13 @@ function InlineRichText({
               <Text
                 key={key}
                 style={{
-                  fontFamily: 'monospace',
-                  fontSize: 13.5,
+                  fontFamily: 'serif',
+                  fontSize: 15,
                   backgroundColor: colors.accentSoft,
                   color: colors.accent,
                 }}
               >
-                {` ${tok.content} `}
+                {` ${formatInlineLatex(tok.content)} `}
               </Text>
             );
           case 'link':
@@ -365,10 +362,12 @@ const CodeFenceBlock = memo(function CodeFenceBlock({
   code: string;
   language: string;
 }) {
-  const { colors, radii, typography } = useTheme();
+  const { colors, isDark, radii, touchTarget, typography } = useTheme();
   const [copied, setCopied] = useState(false);
 
   const displayLang = (language || 'text').trim().toUpperCase();
+  const syntaxTokens = useMemo(() => highlightCode(code, language), [code, language]);
+  const palette = useMemo(() => getSyntaxPalette(isDark), [isDark]);
 
   const handleCopy = useCallback(async () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
@@ -417,7 +416,7 @@ const CodeFenceBlock = memo(function CodeFenceBlock({
           accessibilityRole="button"
           accessibilityLabel="复制代码"
           onPress={() => void handleCopy()}
-          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          hitSlop={touchTarget.hitSlop}
           style={({ pressed }) => [
             styles.copyCodeBtn,
             pressed && { opacity: 0.7 },
@@ -458,14 +457,20 @@ const CodeFenceBlock = memo(function CodeFenceBlock({
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.codeScrollContent}
       >
-        <Text
-          selectable
-          style={[
-            typography.code,
-            { color: colors.foreground },
-          ]}
-        >
-          {code}
+        <Text selectable style={[typography.code, { color: palette.plain }]}>
+          {syntaxTokens.map((tok, idx) => (
+            <Text
+              key={`st-${idx}`}
+              style={{
+                color: palette[tok.kind],
+                fontStyle: tok.kind === 'comment' ? 'italic' : 'normal',
+                fontWeight:
+                  tok.kind === 'keyword' || tok.kind === 'diffHunk' ? '600' : '400',
+              }}
+            >
+              {tok.text}
+            </Text>
+          ))}
         </Text>
       </ScrollView>
     </View>
@@ -668,30 +673,7 @@ const MarkdownChunk = memo(function MarkdownChunk({
       .replace(/^\$\$/, '')
       .replace(/\$\$$/, '')
       .trim();
-    return (
-      <View
-        style={[
-          styles.mathBlock,
-          {
-            backgroundColor: colors.card,
-            borderColor: colors.border,
-            borderRadius: radii.md,
-          },
-        ]}
-      >
-        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-          <Text
-            selectable
-            style={[
-              typography.code,
-              { color: colors.foreground, fontSize: 14 },
-            ]}
-          >
-            {formula}
-          </Text>
-        </ScrollView>
-      </View>
-    );
+    return <MathFormulaBlock formula={formula} />;
   }
 
   // 3. 分割线（精致居中装饰线）
@@ -889,7 +871,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   }
 
   return (
-    <View style={[{ gap: 13 }, style]}>
+    <View style={[{ gap: typography.paragraphGap }, style]}>
       {blocks.map((chunk, index) => (
         <MarkdownChunk key={`md-block-${index}`} chunk={chunk} />
       ))}

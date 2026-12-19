@@ -147,8 +147,8 @@ export function MessageList({
   onRegenerate,
   onRewind,
 }: MessageListProps) {
-  const { colors, isDark, radii, spacing } = useTheme();
-  const canvasBg = isDark ? '#0D0D10' : '#F4F6F9';
+  const { colors, radii, spacing } = useTheme();
+  const canvasBg = colors.background;
   const queryClient = useQueryClient();
   const stream = useStreamStore((s) => s.streamsByCard[card.id]);
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
@@ -898,11 +898,10 @@ const styles = StyleSheet.create({
     position: 'absolute',
     right: 14,
     bottom: 12,
-    width: 36,
-    height: 36,
+    width: 44,
+    height: 44,
     borderWidth: StyleSheet.hairlineWidth * 2,
     alignItems: 'center',
     justifyContent: 'center',
-    elevation: 2,
   },
 });

@@ -66,8 +66,12 @@ export default function ChatScreen() {
 
   const activeProfileId = useHostStore((s) => s.activeProfileId);
   const activeCardId = useUIStore((s) => s.activeCardId);
+  const pendingDeepLinkCardId = useUIStore((s) => s.pendingDeepLinkCardId);
   const setActiveView = useUIStore((s) => s.setActiveView);
   const setActiveCardId = useUIStore((s) => s.setActiveCardId);
+  const consumePendingDeepLinkCardId = useUIStore(
+    (s) => s.consumePendingDeepLinkCardId,
+  );
 
   const { data: cards = [], isLoading: isLoadingCards } = useQuery({
     queryKey: queryKeys.cards,
@@ -84,12 +88,27 @@ export default function ChatScreen() {
     return unsubscribe;
   }, [navigation, setActiveView]);
 
+  // 消费来自主动消息通知点击或深链的 pendingDeepLinkCardId，确保准确切换至目标角色卡
+  useEffect(() => {
+    if (!pendingDeepLinkCardId) {
+      return;
+    }
+    const targetCardId = consumePendingDeepLinkCardId();
+    if (targetCardId && cards.some((c) => c.id === targetCardId)) {
+      setActiveCardId(targetCardId);
+    }
+  }, [pendingDeepLinkCardId, cards, consumePendingDeepLinkCardId, setActiveCardId]);
+
   // 自动回退选中第一张可用角色卡
   useEffect(() => {
-    if (cards.length > 0 && (!activeCardId || !cards.some((c) => c.id === activeCardId))) {
+    if (
+      !pendingDeepLinkCardId &&
+      cards.length > 0 &&
+      (!activeCardId || !cards.some((c) => c.id === activeCardId))
+    ) {
       setActiveCardId(cards[0].id);
     }
-  }, [activeCardId, cards, setActiveCardId]);
+  }, [activeCardId, cards, pendingDeepLinkCardId, setActiveCardId]);
 
   const activeCard = useMemo<CardRecord | null>(
     () => (activeCardId ? cards.find((c) => c.id === activeCardId) ?? null : null),

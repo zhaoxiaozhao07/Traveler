@@ -1,12 +1,26 @@
 import { zipSync } from 'fflate';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { extractSkillItemsFromZipBytes } from '@/api/endpoints';
+import { mediaCache } from '@/api/mediaCache';
+import {
+  ACTION_STOP_KEEPALIVE,
+  foregroundKeepAlive,
+} from '@/background/ForegroundKeepAlive';
 import {
   buildProactiveDeepLink,
   extractPlainTextSummary,
 } from '@/background/ProactiveNotifier';
+import { detectImageExtensionFromHeader } from '@/lib/imageFormat';
 import { formatStatePatch } from '@/lib/stateFormat';
 import { kvStorage } from '@/lib/storage';
+import { highlightCode } from '@/lib/syntaxHighlight';
+import { diagnoseRelayFailure } from '@/transport/RelayTransportClient';
+import {
+  AGENT_LOOP_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  resolveRequestTimeoutMs,
+  truncateUtf8Bytes,
+} from '@/transport/types';
 import {
   flushArchitectDeltaBuffer,
   useArchitectStreamStore,
@@ -267,14 +281,160 @@ describe('TR 二进制隧道分块、Zip 技能解压与核心 Zustand Stores', 
     expect(useUIStore.getState().pendingDeepLinkCardId).toBeNull();
 
     const summary = extractPlainTextSummary(
-      '<director_note>隐藏</director_note>```ts\nconst x=1;\n``` **晚上好**，今天雨停了，要不要一起去买一杯热可可？'.repeat(3),
+      '<director_note>隐藏幕后指令</director_note><think>内部思考</think>```ts\nconst x=1;\n``` **晚上好**，今天雨停了，要不要一起去买一杯热可可？'.repeat(3),
       80,
     );
     expect(summary.length).toBeLessThanOrEqual(80);
     expect(summary).not.toContain('```');
     expect(summary).not.toContain('<director_note>');
+    expect(summary).not.toContain('隐藏幕后指令');
+    expect(summary).not.toContain('内部思考');
     expect(buildProactiveDeepLink('Card Lyra')).toBe(
       'traveler://(drawer)?cardId=Card%20Lyra',
     );
+  });
+
+  it('ForegroundKeepAlive 统一事件中枢支持后台点击缓存回放与停止动作分发', () => {
+    // 在尚无订阅者时模拟后台点击通知，事件应被缓存并在订阅时立刻回放
+    foregroundKeepAlive.handleNotifeeEvent({
+      type: 1,
+      detail: {
+        notification: {
+          data: { cardId: 'card_bg_press', turnId: 'turn_99' },
+        },
+      },
+    });
+
+    const received: Array<Record<string, unknown>> = [];
+    const unsubPress = foregroundKeepAlive.onNotificationPress((data) => {
+      received.push(data);
+    });
+    expect(received.length).toBe(1);
+    expect(received[0].cardId).toBe('card_bg_press');
+    unsubPress();
+
+    let stopCount = 0;
+    const unsubStop = foregroundKeepAlive.onUserRequestStop(() => {
+      stopCount += 1;
+    });
+    foregroundKeepAlive.handleNotifeeEvent({
+      type: 2,
+      detail: { pressAction: { id: ACTION_STOP_KEEPALIVE } },
+    });
+    expect(stopCount).toBe(1);
+    unsubStop();
+  });
+
+  it('传输超时策略区分 HTTP Method、Close Reason UTF-8 123B 截断与 1009/1012 诊断', () => {
+    // GET 历史轮次走普通 60s 超时，POST 发消息与任务立即重试/心跳走 600s 超时
+    expect(resolveRequestTimeoutMs('/api/v1/cards/c1/turns', undefined, 'GET')).toBe(
+      DEFAULT_REQUEST_TIMEOUT_MS,
+    );
+    expect(resolveRequestTimeoutMs('/api/v1/cards/c1/turns', undefined, 'POST')).toBe(
+      AGENT_LOOP_TIMEOUT_MS,
+    );
+    expect(
+      resolveRequestTimeoutMs('/api/v1/jobs/job_1/retry?run_now=true', undefined, 'POST'),
+    ).toBe(AGENT_LOOP_TIMEOUT_MS);
+    expect(
+      resolveRequestTimeoutMs('/api/v1/cards/c1/heartbeat/trigger', undefined, 'POST'),
+    ).toBe(AGENT_LOOP_TIMEOUT_MS);
+
+    // 中文长关闭原因严格控制在 120 UTF-8 字节以内（低于 RFC 6455 123B 上限）
+    const longZh = '端到端加密通道异常断开请检查网络连接并重试'.repeat(5);
+    const truncated = truncateUtf8Bytes(longZh, 120);
+    expect(new TextEncoder().encode(truncated).byteLength).toBeLessThanOrEqual(120);
+
+    // 1009 诊断与已连接后的重连期 1012 不误锁死公钥失败
+    const err1009 = diagnoseRelayFailure({ closeCode: 1009, phase: 'ready' });
+    expect(err1009.code).toBe('MESSAGE_TOO_BIG');
+    const err1012Reconnect = diagnoseRelayFailure({
+      closeCode: 1012,
+      phase: 'handshaking',
+      handshakeElapsedMs: 500,
+      hasConnectedOnce: true,
+    });
+    expect(err1012Reconnect.code).toBe('DAEMON_OFFLINE');
+  });
+
+  it('Zip 技能包拦截路径穿越并过滤 .git / node_modules 与魔数图片后缀识别', () => {
+    const evilZip = zipSync({
+      '../escape.txt': utf8ToBytes('evil'),
+    });
+    expect(() => extractSkillItemsFromZipBytes(evilZip)).toThrow(/穿越/);
+
+    const cleanZip = zipSync({
+      'my-skill/SKILL.md': utf8ToBytes('# demo'),
+      'my-skill/.git/config': utf8ToBytes('ignored'),
+      'my-skill/node_modules/a/index.js': utf8ToBytes('ignored'),
+      'my-skill/__pycache__/x.pyc': utf8ToBytes('ignored'),
+    });
+    const extracted = extractSkillItemsFromZipBytes(cleanZip);
+    expect(extracted.map((x) => x.relativePath)).toEqual(['my-skill/SKILL.md']);
+
+    // 图片文件头魔数检测
+    expect(
+      detectImageExtensionFromHeader(
+        new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      ),
+    ).toBe('png');
+    expect(detectImageExtensionFromHeader(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]))).toBe('jpg');
+    expect(
+      detectImageExtensionFromHeader(
+        new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]),
+      ),
+    ).toBe('webp');
+    expect(detectImageExtensionFromHeader(new Uint8Array([0x47, 0x49, 0x46, 0x38]))).toBe('gif');
+  });
+
+  it('语法高亮分词与 mediaCache 并发取消隔离（防取消传染）', async () => {
+    const tsTokens = highlightCode('const x: number = 42; // 注释', 'ts');
+    expect(tsTokens.some((t) => t.kind === 'keyword' && t.text === 'const')).toBe(true);
+    expect(tsTokens.some((t) => t.kind === 'number' && t.text === '42')).toBe(true);
+    expect(tsTokens.some((t) => t.kind === 'comment')).toBe(true);
+
+    // 模拟两个组件并发下载同一媒体：首个组件卸载 abort 时，第二个组件必须正常拿到结果
+    let resolveDownload!: (val: { mimeType: string; sizeBytes: number }) => void;
+    const downloadSpy = vi
+      .spyOn(transportManager, 'downloadToFile')
+      .mockImplementation(
+        (_path, _dest, opts) =>
+          new Promise((resolve, reject) => {
+            opts?.signal?.addEventListener('abort', () => {
+              reject(new Error('underlying aborted'));
+            });
+            resolveDownload = resolve;
+          }),
+      );
+
+    try {
+      const ctrlA = new AbortController();
+      const ctrlB = new AbortController();
+      const pA = mediaCache.getCachedPathUri('/api/v1/media/shared_test_1', {
+        serverIdentityKey: 'direct:http://127.0.0.1:8000',
+        forceRefresh: true,
+        signal: ctrlA.signal,
+      });
+      const pB = mediaCache.getCachedPathUri('/api/v1/media/shared_test_1', {
+        serverIdentityKey: 'direct:http://127.0.0.1:8000',
+        signal: ctrlB.signal,
+      });
+
+      // 等待 ensureDirectory 异步微任务执行完毕进入 downloadToFile
+      await new Promise((r) => setTimeout(r, 30));
+
+      // 仅合并为 1 次底层下载
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
+      // 取消 A，不应中断 B
+      ctrlA.abort();
+      await expect(pA).rejects.toThrow();
+
+      resolveDownload({ mimeType: 'image/png', sizeBytes: 1024 });
+      const uriB = await pB;
+      expect(uriB).toContain('traveler-media');
+    } finally {
+      downloadSpy.mockRestore();
+      await mediaCache.clearCache();
+    }
   });
 });

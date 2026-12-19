@@ -63,12 +63,15 @@ import {
 } from '@/components/common';
 import { ModelSlotSelector } from '@/components/settings';
 import {
+  BottomSheetModal,
   EmptyState,
   FormField,
   PillBadge,
   PrimaryButton,
+  SliderField,
   SurfaceCard,
   SwitchRow,
+  TimeWheelPicker,
 } from '@/components/ui';
 import {
   cronToTime,
@@ -932,6 +935,109 @@ function DirectorTriggerSection({
 // 页签 4：主动心跳配置
 // =============================================================================
 
+function parseHourMinuteOrDefault(
+  hhmm: string,
+  fallbackHour: number,
+  fallbackMinute: number,
+): { hour: number; minute: number } {
+  const m = /^(\d{1,2}):(\d{1,2})$/.exec(hhmm.trim());
+  if (!m) {
+    return { hour: fallbackHour, minute: fallbackMinute };
+  }
+  const h = Number.parseInt(m[1], 10);
+  const min = Number.parseInt(m[2], 10);
+  if (h >= 0 && h <= 23 && min >= 0 && min <= 59) {
+    return { hour: h, minute: min };
+  }
+  return { hour: fallbackHour, minute: fallbackMinute };
+}
+
+function QuietHoursWheelRow({
+  quietStart,
+  quietEnd,
+  onChangeStart,
+  onChangeEnd,
+}: {
+  quietStart: string;
+  quietEnd: string;
+  onChangeStart: (v: string) => void;
+  onChangeEnd: (v: string) => void;
+}) {
+  const { colors, radii } = useTheme();
+  const [editingTarget, setEditingTarget] = useState<'start' | 'end' | null>(null);
+
+  const currentVal = editingTarget === 'end' ? quietEnd : quietStart;
+  const parsed = parseHourMinuteOrDefault(
+    currentVal,
+    editingTarget === 'end' ? 8 : 23,
+    0,
+  );
+
+  return (
+    <>
+      <View style={styles.twoColRow}>
+        <PrimaryButton
+          label={`滚轮选择开始 (${quietStart || '23:00'})`}
+          variant="secondary"
+          size="sm"
+          onPress={() => setEditingTarget('start')}
+          style={{ flex: 1 }}
+        />
+        <PrimaryButton
+          label={`滚轮选择结束 (${quietEnd || '08:00'})`}
+          variant="secondary"
+          size="sm"
+          onPress={() => setEditingTarget('end')}
+          style={{ flex: 1 }}
+        />
+      </View>
+
+      <BottomSheetModal
+        visible={Boolean(editingTarget)}
+        onClose={() => setEditingTarget(null)}
+        title={editingTarget === 'end' ? '选择勿扰结束时间' : '选择勿扰开始时间'}
+        subtitle="滚动时/分滚轮选择精准时刻"
+        maxHeightRatio={0.55}
+        footer={
+          <PrimaryButton
+            label="完成"
+            variant="primary"
+            size="md"
+            fullWidth
+            onPress={() => setEditingTarget(null)}
+          />
+        }
+      >
+        <View style={{ paddingVertical: 8, gap: 10 }}>
+          <TimeWheelPicker
+            hour={parsed.hour}
+            minute={parsed.minute}
+            onChange={(h, m) => {
+              const formatted = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+              if (editingTarget === 'end') {
+                onChangeEnd(formatted);
+              } else {
+                onChangeStart(formatted);
+              }
+            }}
+          />
+          <Text
+            style={{
+              textAlign: 'center',
+              fontSize: 12,
+              color: colors.foregroundMuted,
+              borderRadius: radii.sm,
+            }}
+          >
+            当前选择：{String(parsed.hour).padStart(2, '0')}:
+            {String(parsed.minute).padStart(2, '0')}
+          </Text>
+        </View>
+      </BottomSheetModal>
+    </>
+  );
+}
+
 function HeartbeatConfigSection({
   card,
   onDirtyChange,
@@ -1139,6 +1245,13 @@ function HeartbeatConfigSection({
             />
           </View>
         </View>
+
+        <QuietHoursWheelRow
+          quietStart={quietStart}
+          quietEnd={quietEnd}
+          onChangeStart={setQuietStart}
+          onChangeEnd={setQuietEnd}
+        />
 
         <View style={styles.presetRow}>
           {[
@@ -1565,31 +1678,20 @@ function DreamAndCompactSection({
               },
             ]}
           >
-            <View style={styles.sectionHeaderBetween}>
-              <Text style={{ fontSize: 12.5, fontWeight: '600', color: colors.foreground }}>
-                每日执行时刻：{derivedTime}
-              </Text>
-              <View style={styles.miniStepGroup}>
-                <Pressable
-                  onPress={() => stepCustomTime(-1, 0)}
-                  style={[styles.miniStepBtn, { backgroundColor: colors.sidebar, borderRadius: radii.sm }]}
-                >
-                  <Text style={{ fontSize: 11.5, color: colors.foreground }}>-1h</Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => stepCustomTime(1, 0)}
-                  style={[styles.miniStepBtn, { backgroundColor: colors.sidebar, borderRadius: radii.sm }]}
-                >
-                  <Text style={{ fontSize: 11.5, color: colors.foreground }}>+1h</Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => stepCustomTime(0, 15)}
-                  style={[styles.miniStepBtn, { backgroundColor: colors.sidebar, borderRadius: radii.sm }]}
-                >
-                  <Text style={{ fontSize: 11.5, color: colors.foreground }}>+15m</Text>
-                </Pressable>
-              </View>
-            </View>
+            <TimeWheelPicker
+              hour={(() => {
+                const [h] = derivedTime.split(':').map((n) => Number.parseInt(n, 10));
+                return Number.isFinite(h) ? h : 2;
+              })()}
+              minute={(() => {
+                const [, m] = derivedTime.split(':').map((n) => Number.parseInt(n, 10));
+                return Number.isFinite(m) ? m : 0;
+              })()}
+              onChange={(nextH, nextM) => {
+                const hhmm = `${String(nextH).padStart(2, '0')}:${String(nextM).padStart(2, '0')}`;
+                setCustomCron(timeToCron(hhmm, customCron));
+              }}
+            />
 
             <View style={styles.sectionHeaderBetween}>
               <PillBadge label={customCron} tone="neutral" />
@@ -1707,46 +1809,55 @@ function DreamAndCompactSection({
         </View>
 
         {overrideCompactRatio ? (
-          <View style={styles.inlineAddRow}>
-            <Pressable
-              onPress={() => {
-                const cur = Number.parseInt(compactPercentText, 10) || 90;
-                setCompactPercentText(String(Math.max(10, cur - 5)));
-              }}
-              style={[
-                styles.stepBtn,
-                { backgroundColor: colors.background, borderColor: colors.border, borderWidth: 1, borderRadius: radii.sm },
-              ]}
-            >
-              <Minus size={14} color={colors.foreground} />
-            </Pressable>
-            <View style={{ flex: 1 }}>
-              <FormField
-                monospace
-                keyboardType="number-pad"
-                value={compactPercentText}
-                onChangeText={setCompactPercentText}
-                placeholder="50 ~ 100"
-                rightElement={
-                  <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>
-                    %
-                  </Text>
-                }
-                error={errors.compactPercent}
-              />
+          <View style={{ gap: 8 }}>
+            <SliderField
+              min={10}
+              max={100}
+              step={1}
+              value={Math.min(100, Math.max(10, Number.parseInt(compactPercentText, 10) || 90))}
+              onChange={(nextPct) => setCompactPercentText(String(nextPct))}
+            />
+            <View style={styles.inlineAddRow}>
+              <Pressable
+                onPress={() => {
+                  const cur = Number.parseInt(compactPercentText, 10) || 90;
+                  setCompactPercentText(String(Math.max(10, cur - 5)));
+                }}
+                style={[
+                  styles.stepBtn,
+                  { backgroundColor: colors.background, borderColor: colors.border, borderWidth: 1, borderRadius: radii.sm },
+                ]}
+              >
+                <Minus size={14} color={colors.foreground} />
+              </Pressable>
+              <View style={{ flex: 1 }}>
+                <FormField
+                  monospace
+                  keyboardType="number-pad"
+                  value={compactPercentText}
+                  onChangeText={setCompactPercentText}
+                  placeholder="10 ~ 100"
+                  rightElement={
+                    <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>
+                      %
+                    </Text>
+                  }
+                  error={errors.compactPercent}
+                />
+              </View>
+              <Pressable
+                onPress={() => {
+                  const cur = Number.parseInt(compactPercentText, 10) || 90;
+                  setCompactPercentText(String(Math.min(100, cur + 5)));
+                }}
+                style={[
+                  styles.stepBtn,
+                  { backgroundColor: colors.background, borderColor: colors.border, borderWidth: 1, borderRadius: radii.sm },
+                ]}
+              >
+                <Plus size={14} color={colors.foreground} />
+              </Pressable>
             </View>
-            <Pressable
-              onPress={() => {
-                const cur = Number.parseInt(compactPercentText, 10) || 90;
-                setCompactPercentText(String(Math.min(100, cur + 5)));
-              }}
-              style={[
-                styles.stepBtn,
-                { backgroundColor: colors.background, borderColor: colors.border, borderWidth: 1, borderRadius: radii.sm },
-              ]}
-            >
-              <Plus size={14} color={colors.foreground} />
-            </Pressable>
           </View>
         ) : null}
 
@@ -1854,6 +1965,32 @@ function DreamAndCompactSection({
               >
                 {dreamResult.main_summary}
               </Text>
+            ) : null}
+            {dreamResult.written_files && dreamResult.written_files.length > 0 ? (
+              <View style={{ gap: 4 }}>
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: '600',
+                    color: colors.foregroundMuted,
+                  }}
+                >
+                  本次写入文件（{dreamResult.written_files.length} 个）：
+                </Text>
+                {dreamResult.written_files.map((relPath) => (
+                  <Text
+                    key={relPath}
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 11.5,
+                      fontFamily: 'monospace',
+                      color: colors.foreground,
+                    }}
+                  >
+                    • {relPath}
+                  </Text>
+                ))}
+              </View>
             ) : null}
             {dreamResult.warnings && dreamResult.warnings.length > 0 ? (
               <View style={{ gap: 4 }}>

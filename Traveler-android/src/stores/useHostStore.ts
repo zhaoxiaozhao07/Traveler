@@ -6,8 +6,9 @@
  */
 
 import { create } from 'zustand';
+import { mediaCache } from '@/api/mediaCache';
 import type { WsConnectionStatus } from '@/api/types';
-import { kvStorage } from '@/lib/storage';
+import { isKvStorageSynchronouslyReady, kvStorage } from '@/lib/storage';
 import { generateUuid } from '@/lib/utils';
 import { transportManager } from '@/transport/TransportManager';
 import { isReactNativeRuntime } from '@/transport/fileAdapter';
@@ -94,8 +95,9 @@ async function writeSecretItem(key: string, value: string | undefined): Promise<
   if (store) {
     try {
       await store.setItemAsync(key, trimmed);
-    } catch {
-      // 写入硬件 Keystore 失败时保留内存副本，避免当前会话中断
+    } catch (err) {
+      // 写入硬件 Keystore 失败时保留内存副本，避免当前会话中断，并输出告警便于诊断
+      console.warn('[useHostStore] 写入 SecureStore 凭据失败，已回退内存态:', key, err);
     }
   }
 }
@@ -230,7 +232,7 @@ export const useHostStore = create<HostStoreState>((set, get) => ({
   connectionStatus: 'disconnected',
   lastError: null,
   authError: null,
-  isHydrated: true,
+  isHydrated: isKvStorageSynchronouslyReady(),
 
   getActiveProfile: () => {
     const { profiles, activeProfileId } = get();
@@ -348,8 +350,9 @@ export const useHostStore = create<HostStoreState>((set, get) => ({
   },
 
   removeProfile: async (profileId) => {
-    await deleteHostSecrets(profileId);
     const prev = get();
+    const removedProfile = prev.profiles.find((p) => p.id === profileId) ?? null;
+    await deleteHostSecrets(profileId);
     const nextProfiles = prev.profiles.filter((p) => p.id !== profileId);
     const wasActive = prev.activeProfileId === profileId;
     const nextActiveId = wasActive
@@ -363,6 +366,17 @@ export const useHostStore = create<HostStoreState>((set, get) => ({
       lastError: wasActive ? null : prev.lastError,
       authError: wasActive ? null : prev.authError,
     });
+
+    // 若没有其他档案共享同一 serverIdentityKey，自动清理该主机磁盘媒体缓存避免孤儿文件堆积
+    if (removedProfile) {
+      const removedKey = getServerIdentityKey(removedProfile);
+      const stillReferenced = nextProfiles.some(
+        (p) => getServerIdentityKey(p) === removedKey,
+      );
+      if (!stillReferenced && removedKey && removedKey !== 'unconfigured') {
+        void mediaCache.clearCache(removedKey).catch(() => {});
+      }
+    }
 
     if (wasActive) {
       if (nextActiveId) {

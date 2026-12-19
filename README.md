@@ -9,7 +9,8 @@ Traveler/
 ├── docs/                       # 架构规格书与全栈各端开发手册
 ├── Traveler-backend/           # Python 3.12 + FastAPI + SQLite WAL/FTS5 + uv + MCP 后端守护进程
 ├── Traveler-web/               # React 19 + TypeScript 5 + Vite 6 + Tailwind CSS v4 Web 前端
-└── Traveler-relay/             # Go 1.23+ 单二进制零信任 WebSocket 中转服务 (兼容 paseo-relay v2)
+├── Traveler-relay/             # Go 1.23+ 单二进制零信任 WebSocket 中转服务 (兼容 paseo-relay v2)
+└── Traveler-android/           # Expo SDK 53 + React Native 0.79 + TypeScript 安卓移动端（双模式直连 / Noise_NK 加密中转）
 ```
 
 ## 核心文档
@@ -55,6 +56,19 @@ cd Traveler-relay
 docker compose up -d --build
 ```
 
+### 5. 启动与构建 Android 移动端
+
+```powershell
+Set-Location Traveler-android
+npm install
+# 开发模式（Metro）
+npm run start
+# 本地打包 Debug APK（自动规避 Windows 长路径）
+npm run build:apk:debug
+# 本地打包正式 Release APK（可选通过 TRAVELER_RELEASE_* 环境变量注入签名密钥库）
+npm run build:apk:release
+```
+
 ## 测试与质量检查
 
 ```powershell
@@ -72,4 +86,9 @@ npm run build
 Set-Location ..\Traveler-relay
 go vet ./...
 go test -race -count=1 ./...
+
+# Android 移动端类型检查与单元测试
+Set-Location ..\Traveler-android
+npm run typecheck
+npm run test
 ```

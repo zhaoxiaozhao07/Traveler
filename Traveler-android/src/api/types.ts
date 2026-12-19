@@ -203,6 +203,7 @@ export interface WsStateUpdatedPayload {
   values: Record<string, unknown>;
   visible_patches: StatePatchRecord[];
   has_hidden_changes: boolean;
+  rewound?: boolean;
 }
 
 export interface CardRecord {
@@ -252,6 +253,7 @@ export interface MarkCardReadResponse {
   card_id: string;
   ui_unread_proactive_count: number;
   unread_proactive_count?: number;
+  changed?: boolean;
 }
 
 export interface RescanCardsResponse {
@@ -456,6 +458,9 @@ export interface RewindResponse {
   commit_sha: string;
   generation: number;
   seq_id: number;
+  failed_media?: number;
+  frozen_prompt_version?: number;
+  restored_initial_greeting?: boolean;
 }
 
 // =============================================================================
@@ -500,6 +505,7 @@ export interface ProviderPatchRequest {
 export interface DeleteResponse {
   deleted: boolean;
   id: string;
+  cleared_slots?: number;
 }
 
 export interface ModelRecord {
@@ -705,6 +711,14 @@ export interface DreamRunResponse {
   back_summary?: string;
   main_summary?: string;
   warnings?: string[];
+  archived_files?: string[];
+  last_dream_at?: number;
+  back_conflicts_resolved?: string[];
+  back_expired_items?: string[];
+  main_conflicts_resolved?: string[];
+  main_expired_items?: string[];
+  back_tool_calls_used?: number;
+  main_tool_calls_used?: number;
 }
 
 export interface CompactionRecord {
@@ -789,6 +803,8 @@ export interface MediaListPageResponse {
   items: MediaAssetWithUrl[];
   total?: number;
   has_more?: boolean;
+  limit?: number;
+  offset?: number;
 }
 
 export interface JobsListQueryParams {
@@ -881,6 +897,7 @@ export interface MCPServerRecord {
   status: MCPServerStatus;
   last_error: string | null;
   expose_to: string[];
+  has_secret?: boolean;
   config?: MCPServerConfigPayload;
   tools: MCPServerToolSummary[];
 }
@@ -1129,6 +1146,9 @@ export interface ArchitectChatRequest {
 export interface ArchitectChatResponse {
   session: ArchitectSession;
   message?: ArchitectChatMessage;
+  status?: 'completed' | 'aborted' | 'error';
+  error?: string | null;
+  usage?: UsageDetail;
 }
 
 export interface ArchitectAbortResponse {

@@ -145,7 +145,7 @@ export interface HostProfile {
   // --- Direct 模式专用字段 ---
   directBaseUrl?: string;           // 如 "http://192.168.1.100:8000" 或 "https://rp.example.com"
   // --- Relay 模式专用字段 ---
-  relayEndpoint?: string;           // 如 "wss://relay.example.com" 或 "ws://192.168.10.57:4000"
+  relayEndpoint?: string;           // 如 "wss://relay.example.com" 或 "ws://192.168.1.100:4000"
   relayServerId?: string;           // 如 "srv_9d81f03a7c2b4e19a650c812"
   daemonPublicKeyB64?: string;      // 32 字节 X25519 静态公钥 (标准 Base64)
   minimumSecurity?: 'protected' | 'legacy'; // 默认固定为 'protected' (Noise_NK)

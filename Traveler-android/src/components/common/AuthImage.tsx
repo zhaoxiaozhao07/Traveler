@@ -51,11 +51,11 @@ export function AuthImage({
   testID,
 }: AuthImageProps) {
   const { colors } = useTheme();
-  const { localUri, loading } = useAuthImage({ uri, path, mediaId });
+  const { localUri, loading, cacheKey } = useAuthImage({ uri, path, mediaId });
 
   const inner = localUri ? (
     <Image
-      source={{ uri: localUri }}
+      source={{ uri: localUri, cacheKey }}
       contentFit={contentFit}
       transition={140}
       cachePolicy="disk"

@@ -62,6 +62,7 @@ import {
   probeRegisteredModelJson,
   queryKeys,
 } from '@/api/endpoints';
+import { mediaCache, type MediaCacheStats } from '@/api/mediaCache';
 import {
   GLOBAL_SCOPE_ID,
   type ApiType,
@@ -95,8 +96,10 @@ import {
   FormField,
   PillBadge,
   PrimaryButton,
+  SliderField,
   SurfaceCard,
   SwitchRow,
+  TimeWheelPicker,
 } from '@/components/ui';
 import { cronToTime, formatTokenCount, timeToCron } from '@/lib/utils';
 import { useHostStore } from '@/stores/useHostStore';
@@ -1096,9 +1099,13 @@ function ProvidersAndModelsTab() {
 // =============================================================================
 
 const DREAM_TIME_PRESETS = ['02:00', '03:00', '04:00', '05:00'] as const;
-const COMPACT_RATIO_PRESETS = [50, 75, 85, 90, 95] as const;
+const COMPACT_RATIO_PRESETS = [50, 75, 85, 90, 95, 100] as const;
 
-function RuntimeSettingsTab() {
+function RuntimeSettingsTab({
+  onDirtyChange,
+}: {
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
   const { colors, radii } = useTheme();
   const queryClient = useQueryClient();
 
@@ -1132,6 +1139,33 @@ function RuntimeSettingsTab() {
     setRatioPercentText(String(Number((safeRatio * 100).toFixed(1))));
   }, [runtimeSettings]);
 
+  const isDirty = useMemo(() => {
+    if (!runtimeSettings) {
+      return false;
+    }
+    const baselineCron = (runtimeSettings.default_dream_cron || '0 2 * * *').trim();
+    const baselinePct = Number(
+      (
+        (Number.isFinite(runtimeSettings.default_compact_ratio)
+          ? runtimeSettings.default_compact_ratio
+          : 0.9) * 100
+      ).toFixed(1),
+    );
+    const currentPct = Number(ratioPercentText.trim());
+    return (
+      cronText.trim() !== baselineCron ||
+      !Number.isFinite(currentPct) ||
+      Math.abs(currentPct - baselinePct) > 0.05
+    );
+  }, [cronText, ratioPercentText, runtimeSettings]);
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [isDirty, onDirtyChange]);
+
   const saveMutation = useMutation({
     mutationFn: patchRuntimeSettings,
     onSuccess: (updated) => {
@@ -1152,22 +1186,10 @@ function RuntimeSettingsTab() {
     setCronError(null);
   };
 
-  const stepDreamHour = (delta: number) => {
-    const { hour, minute } = parseHHMM(dreamTimeText);
-    void Haptics.selectionAsync().catch(() => {});
-    applyTime(formatHHMM(hour + delta, minute));
-  };
-
-  const stepDreamMinute = (delta: number) => {
-    const { hour, minute } = parseHHMM(dreamTimeText);
-    void Haptics.selectionAsync().catch(() => {});
-    applyTime(formatHHMM(hour, minute + delta));
-  };
-
   const stepRatio = (deltaPct: number) => {
     const cur = Number(ratioPercentText);
     const base = Number.isFinite(cur) ? cur : 90;
-    const next = Math.min(95, Math.max(10, Math.round(base + deltaPct)));
+    const next = Math.min(100, Math.max(10, Math.round(base + deltaPct)));
     void Haptics.selectionAsync().catch(() => {});
     setRatioPercentText(String(next));
     setRatioError(null);
@@ -1191,9 +1213,9 @@ function RuntimeSettingsTab() {
       !/^\d+(\.\d+)?$/.test(trimmedPct) ||
       !Number.isFinite(pctNum) ||
       pctNum < 10 ||
-      pctNum > 95
+      pctNum > 100
     ) {
-      setRatioError('上下文压缩比例必须在 10% ~ 95%（0.10 ~ 0.95）之间');
+      setRatioError('上下文压缩比例必须在 10% ~ 100%（0.10 ~ 1.00）之间');
       valid = false;
     } else {
       setRatioError(null);
@@ -1245,124 +1267,15 @@ function RuntimeSettingsTab() {
           </View>
         </View>
 
-        {/* 小时与分钟直观步进器 */}
-        <View style={styles.timeStepperRow}>
-          <View
-            style={[
-              styles.timeUnitBox,
-              {
-                backgroundColor: colors.background,
-                borderColor: colors.border,
-                borderRadius: radii.md,
-              },
-            ]}
-          >
-            <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
-              小时（00-23）
-            </Text>
-            <View style={styles.unitCtrlRow}>
-              <Pressable
-                onPress={() => stepDreamHour(-1)}
-                style={[
-                  styles.stepBtn,
-                  {
-                    backgroundColor: colors.sidebar,
-                    borderRadius: radii.sm,
-                  },
-                ]}
-              >
-                <Minus size={14} color={colors.foreground} />
-              </Pressable>
-              <Text
-                style={{
-                  fontSize: 18,
-                  fontFamily: 'monospace',
-                  fontWeight: '700',
-                  color: colors.foreground,
-                  minWidth: 32,
-                  textAlign: 'center',
-                }}
-              >
-                {String(parseHHMM(dreamTimeText).hour).padStart(2, '0')}
-              </Text>
-              <Pressable
-                onPress={() => stepDreamHour(1)}
-                style={[
-                  styles.stepBtn,
-                  {
-                    backgroundColor: colors.sidebar,
-                    borderRadius: radii.sm,
-                  },
-                ]}
-              >
-                <Plus size={14} color={colors.foreground} />
-              </Pressable>
-            </View>
-          </View>
-
-          <Text
-            style={{
-              fontSize: 20,
-              fontWeight: '700',
-              color: colors.foregroundMuted,
-            }}
-          >
-            :
-          </Text>
-
-          <View
-            style={[
-              styles.timeUnitBox,
-              {
-                backgroundColor: colors.background,
-                borderColor: colors.border,
-                borderRadius: radii.md,
-              },
-            ]}
-          >
-            <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
-              分钟（00-59）
-            </Text>
-            <View style={styles.unitCtrlRow}>
-              <Pressable
-                onPress={() => stepDreamMinute(-5)}
-                style={[
-                  styles.stepBtn,
-                  {
-                    backgroundColor: colors.sidebar,
-                    borderRadius: radii.sm,
-                  },
-                ]}
-              >
-                <Minus size={14} color={colors.foreground} />
-              </Pressable>
-              <Text
-                style={{
-                  fontSize: 18,
-                  fontFamily: 'monospace',
-                  fontWeight: '700',
-                  color: colors.foreground,
-                  minWidth: 32,
-                  textAlign: 'center',
-                }}
-              >
-                {String(parseHHMM(dreamTimeText).minute).padStart(2, '0')}
-              </Text>
-              <Pressable
-                onPress={() => stepDreamMinute(5)}
-                style={[
-                  styles.stepBtn,
-                  {
-                    backgroundColor: colors.sidebar,
-                    borderRadius: radii.sm,
-                  },
-                ]}
-              >
-                <Plus size={14} color={colors.foreground} />
-              </Pressable>
-            </View>
-          </View>
-        </View>
+        {/* 双列滚动时间滚轮选择器（支持 00-23 / 00-59 精准选择） */}
+        <TimeWheelPicker
+          testID="settings-dream-time-wheel"
+          hour={parseHHMM(dreamTimeText).hour}
+          minute={parseHHMM(dreamTimeText).minute}
+          onChange={(nextHour, nextMinute) =>
+            applyTime(formatHHMM(nextHour, nextMinute))
+          }
+        />
 
         <View style={styles.presetRow}>
           {DREAM_TIME_PRESETS.map((preset) => {
@@ -1448,7 +1361,7 @@ function RuntimeSettingsTab() {
               默认上下文压缩比例
             </Text>
             <Text style={[styles.cardDesc, { color: colors.foregroundMuted }]}>
-              对话估算 Token 超过模型窗口该比例时自动生成前情摘要（0.10 ~ 0.95）。
+              对话估算 Token 超过模型窗口该比例时自动生成前情摘要（0.10 ~ 1.00）。
             </Text>
           </View>
         </View>
@@ -1518,24 +1431,18 @@ function RuntimeSettingsTab() {
           </Pressable>
         </View>
 
-        {/* 进度条可视化水位 */}
-        <View
-          style={[
-            styles.progressTrack,
-            { backgroundColor: colors.sidebar, borderRadius: radii.pill },
-          ]}
-        >
-          <View
-            style={[
-              styles.progressFill,
-              {
-                width: `${progressPct}%`,
-                backgroundColor: colors.accent,
-                borderRadius: radii.pill,
-              },
-            ]}
-          />
-        </View>
+        {/* 可拖动压缩比例滑块 */}
+        <SliderField
+          testID="settings-compact-ratio-slider"
+          min={10}
+          max={100}
+          step={1}
+          value={progressPct}
+          onChange={(nextPct) => {
+            setRatioPercentText(String(nextPct));
+            setRatioError(null);
+          }}
+        />
 
         <View style={styles.presetRow}>
           {COMPACT_RATIO_PRESETS.map((pct) => {
@@ -1697,16 +1604,34 @@ function AppearanceAndConnectionTab() {
     }
   };
 
+  const [cacheStats, setCacheStats] = useState<MediaCacheStats>(() =>
+    mediaCache.getCacheStats(),
+  );
+  const [clearingCache, setClearingCache] = useState(false);
+
+  const handleClearMediaCache = async () => {
+    setClearingCache(true);
+    try {
+      await mediaCache.clearCache();
+      setCacheStats(mediaCache.getCacheStats());
+      toast.success('已清空本地图片与头像缓存');
+    } catch {
+      toast.error('清理本地图片缓存失败');
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
   const handleToggleKeepAlive = async (next: boolean) => {
     if (next) {
       const granted = await requestNotificationPermission();
       setPermStatus(granted);
       if (granted === 'denied') {
-        toast.warn('系统通知权限被拒绝，请前往系统设置开启通知以接收主动消息');
+        toast.warn('系统通知权限已被拒绝，请先在系统设置中开启通知权限后再启用后台保活');
+        return;
       }
     }
     setKeepAliveEnabled(next);
-    transportManager.setBackgroundKeepAliveEnabled(next);
     toast.success(
       next
         ? '已开启后台常驻保活与角色主动消息通知'
@@ -2047,7 +1972,31 @@ function AppearanceAndConnectionTab() {
         </View>
       </SurfaceCard>
 
-      {/* 4. 服务端 Relay 运行状态与配对管理 */}
+      {/* 4. 本地媒体磁盘缓存管理 */}
+      <SurfaceCard variant="card" style={{ gap: 10 }}>
+        <View style={styles.sectionHeaderBetween}>
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.cardTitle, { color: colors.foreground }]}>
+              本地图片与头像缓存
+            </Text>
+            <Text style={[styles.cardDesc, { color: colors.foregroundMuted }]}>
+              当前已缓存 {cacheStats.fileCount} 个文件，约{' '}
+              {(cacheStats.totalBytes / (1024 * 1024)).toFixed(2)} MB（自动按 150 MB LRU 上限回收）
+            </Text>
+          </View>
+          <PrimaryButton
+            testID="settings-clear-media-cache-btn"
+            label="清理缓存"
+            variant="secondary"
+            size="sm"
+            loading={clearingCache}
+            disabled={cacheStats.fileCount === 0}
+            onPress={() => void handleClearMediaCache()}
+          />
+        </View>
+      </SurfaceCard>
+
+      {/* 5. 服务端 Relay 运行状态与配对管理 */}
       <RelayServerCard />
 
       <ConfirmDialog
@@ -2092,6 +2041,15 @@ export default function GlobalSettingsScreen() {
       : 'providers';
 
   const [activeTab, setActiveTab] = useState<GlobalSettingsTab>(initialTab);
+  const [slotsDirty, setSlotsDirty] = useState(false);
+  const [runtimeDirty, setRuntimeDirty] = useState(false);
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<
+    { type: 'back' } | { type: 'tab'; tab: GlobalSettingsTab } | null
+  >(null);
+
+  const hasUnsaved =
+    (activeTab === 'slots' && slotsDirty) ||
+    (activeTab === 'runtime' && runtimeDirty);
 
   useEffect(() => {
     if (
@@ -2104,12 +2062,32 @@ export default function GlobalSettingsScreen() {
     }
   }, [params.tab]);
 
-  const handleBack = () => {
+  const executeBack = () => {
     if (router.canGoBack()) {
       router.back();
     } else {
       router.replace('/(drawer)' as Href);
     }
+  };
+
+  const handleBack = () => {
+    if (hasUnsaved) {
+      setPendingLeaveAction({ type: 'back' });
+      return;
+    }
+    executeBack();
+  };
+
+  const handleSelectTab = (nextTab: GlobalSettingsTab) => {
+    if (nextTab === activeTab) {
+      return;
+    }
+    void Haptics.selectionAsync().catch(() => {});
+    if (hasUnsaved) {
+      setPendingLeaveAction({ type: 'tab', tab: nextTab });
+      return;
+    }
+    setActiveTab(nextTab);
   };
 
   return (
@@ -2175,10 +2153,7 @@ export default function GlobalSettingsScreen() {
                 accessibilityRole="tab"
                 accessibilityState={{ selected: active }}
                 accessibilityLabel={tab.label}
-                onPress={() => {
-                  void Haptics.selectionAsync().catch(() => {});
-                  setActiveTab(tab.id);
-                }}
+                onPress={() => handleSelectTab(tab.id)}
                 style={[
                   styles.capsuleTab,
                   {
@@ -2232,15 +2207,39 @@ export default function GlobalSettingsScreen() {
             <ModelSlotSelector
               mode="global"
               scopeId={GLOBAL_SCOPE_ID}
-              onGoProviders={() => setActiveTab('providers')}
+              onDirtyChange={setSlotsDirty}
+              onGoProviders={() => handleSelectTab('providers')}
             />
           </ScrollView>
         ) : null}
 
-        {activeTab === 'runtime' ? <RuntimeSettingsTab /> : null}
+        {activeTab === 'runtime' ? (
+          <RuntimeSettingsTab onDirtyChange={setRuntimeDirty} />
+        ) : null}
 
         {activeTab === 'appearance' ? <AppearanceAndConnectionTab /> : null}
       </View>
+
+      <ConfirmDialog
+        visible={Boolean(pendingLeaveAction)}
+        destructive
+        title="存在未保存的设置更改"
+        description="离开当前页签将放弃尚未保存的修改，确认继续吗？"
+        confirmLabel="放弃修改"
+        cancelLabel="留在此页"
+        onCancel={() => setPendingLeaveAction(null)}
+        onConfirm={() => {
+          const action = pendingLeaveAction;
+          setPendingLeaveAction(null);
+          setSlotsDirty(false);
+          setRuntimeDirty(false);
+          if (action?.type === 'tab') {
+            setActiveTab(action.tab);
+          } else {
+            executeBack();
+          }
+        }}
+      />
     </View>
   );
 }

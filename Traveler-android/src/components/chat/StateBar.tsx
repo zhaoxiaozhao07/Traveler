@@ -7,6 +7,14 @@ import {
   Text,
   View,
 } from 'react-native';
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withSequence,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
 import { useQuery } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import {
@@ -40,6 +48,90 @@ export interface StateBarProps {
   card: CardRecord;
   /** 点击右侧箭头跳转至角色工作区「状态」页签 */
   onOpenStateWorkspace: () => void;
+}
+
+/** 变动角标弹性弹入动画胶囊（如 +2 / -1） */
+function AnimatedDeltaBadge({
+  text,
+  bg,
+  fg,
+  pillRadius,
+  mono = true,
+}: {
+  text: string;
+  bg: string;
+  fg: string;
+  pillRadius: number;
+  mono?: boolean;
+}) {
+  const scale = useSharedValue(0.6);
+  const opacity = useSharedValue(0);
+
+  useEffect(() => {
+    scale.value = withSpring(1, { damping: 14, stiffness: 260 });
+    opacity.value = withTiming(1, { duration: 180 });
+  }, [opacity, scale, text]);
+
+  const animStyle = useAnimatedStyle(() => ({
+    opacity: opacity.value,
+    transform: [{ scale: scale.value }],
+  }));
+
+  return (
+    <Animated.View
+      style={[
+        styles.deltaBadge,
+        animStyle,
+        {
+          backgroundColor: bg,
+          borderRadius: pillRadius,
+        },
+      ]}
+    >
+      <Text
+        style={{
+          fontFamily: mono ? 'monospace' : undefined,
+          fontSize: 10,
+          fontWeight: '700',
+          color: fg,
+        }}
+      >
+        {text}
+      </Text>
+    </Animated.View>
+  );
+}
+
+/** 状态胶囊变动时的 1.4s 微光呼吸容器 */
+function AnimatedCapsuleShell({
+  highlighted,
+  children,
+}: {
+  highlighted: boolean;
+  children: React.ReactNode;
+}) {
+  const pulse = useSharedValue(1);
+
+  useEffect(() => {
+    if (highlighted) {
+      pulse.value = withRepeat(
+        withSequence(
+          withTiming(1.03, { duration: 350 }),
+          withTiming(1, { duration: 350 }),
+        ),
+        2,
+        false,
+      );
+    } else {
+      pulse.value = withTiming(1, { duration: 150 });
+    }
+  }, [highlighted, pulse]);
+
+  const animStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: pulse.value }],
+  }));
+
+  return <Animated.View style={animStyle}>{children}</Animated.View>;
 }
 
 /**
@@ -266,100 +358,87 @@ export function StateBar({ card, onOpenStateWorkspace }: StateBarProps) {
               : null;
 
             return (
-              <Pressable
-                key={field.key}
-                testID={`state-capsule-${field.key}`}
-                onPress={() => setInspectFieldKey(field.key)}
-                style={[
-                  styles.gaugeCapsule,
-                  {
-                    backgroundColor: capsuleBg,
-                    borderColor: capsuleBorder,
-                    borderWidth: isHighlighted ? 1.5 : StyleSheet.hairlineWidth * 2,
-                    borderRadius: radii.md,
-                  },
-                ]}
-              >
-                <View style={styles.gaugeHeader}>
-                  <View style={styles.labelInline}>
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        fontSize: 11,
-                        fontWeight: '500',
-                        color: colors.foregroundMuted,
-                      }}
-                    >
-                      {field.label}
-                    </Text>
-                    {isHidden ? (
-                      <EyeOff size={10} color={colors.directorWarn} />
-                    ) : null}
-                  </View>
-
-                  <View style={styles.valueInline}>
-                    <Text
-                      style={{
-                        fontFamily: 'monospace',
-                        fontSize: 11.5,
-                        fontWeight: '700',
-                        color: colors.foreground,
-                      }}
-                    >
-                      {formatNumericValue(numVal)}
+              <AnimatedCapsuleShell key={field.key} highlighted={isHighlighted}>
+                <Pressable
+                  testID={`state-capsule-${field.key}`}
+                  onPress={() => setInspectFieldKey(field.key)}
+                  style={[
+                    styles.gaugeCapsule,
+                    {
+                      backgroundColor: capsuleBg,
+                      borderColor: capsuleBorder,
+                      borderWidth: isHighlighted ? 1.5 : StyleSheet.hairlineWidth * 2,
+                      borderRadius: radii.card,
+                    },
+                  ]}
+                >
+                  <View style={styles.gaugeHeader}>
+                    <View style={styles.labelInline}>
                       <Text
+                        numberOfLines={1}
                         style={{
-                          fontWeight: '400',
+                          fontSize: 11,
+                          fontWeight: '500',
                           color: colors.foregroundMuted,
                         }}
                       >
-                        /{formatNumericValue(maxVal)}
+                        {field.label}
                       </Text>
-                    </Text>
-                    {formattedActive && deltaColors ? (
-                      <View
-                        style={[
-                          styles.deltaBadge,
-                          {
-                            backgroundColor: deltaColors.bg,
-                            borderRadius: radii.pill,
-                          },
-                        ]}
+                      {isHidden ? (
+                        <EyeOff size={10} color={colors.directorWarn} />
+                      ) : null}
+                    </View>
+
+                    <View style={styles.valueInline}>
+                      <Text
+                        style={{
+                          fontFamily: 'monospace',
+                          fontSize: 11.5,
+                          fontWeight: '700',
+                          color: colors.foreground,
+                        }}
                       >
+                        {formatNumericValue(numVal)}
                         <Text
                           style={{
-                            fontFamily: 'monospace',
-                            fontSize: 10,
-                            fontWeight: '700',
-                            color: deltaColors.fg,
+                            fontWeight: '400',
+                            color: colors.foregroundMuted,
                           }}
                         >
-                          {formattedActive.deltaText}
+                          /{formatNumericValue(maxVal)}
                         </Text>
-                      </View>
-                    ) : null}
+                      </Text>
+                      {formattedActive && deltaColors ? (
+                        <AnimatedDeltaBadge
+                          text={formattedActive.deltaText}
+                          bg={deltaColors.bg}
+                          fg={deltaColors.fg}
+                          pillRadius={radii.pill}
+                        />
+                      ) : null}
+                    </View>
                   </View>
-                </View>
 
-                <View
-                  style={[
-                    styles.progressTrack,
-                    { backgroundColor: colors.sidebar },
-                  ]}
-                >
                   <View
                     style={[
-                      styles.progressFill,
-                      {
-                        width: `${percent}%`,
-                        backgroundColor: isHidden
-                          ? colors.directorWarn
-                          : colors.accent,
-                      },
+                      styles.progressTrack,
+                      { backgroundColor: colors.sidebar },
                     ]}
-                  />
-                </View>
-              </Pressable>
+                  >
+                    <View
+                      style={[
+                        styles.progressFill,
+                        {
+                          width: `${percent}%`,
+                          backgroundColor: isHidden
+                            ? colors.directorWarn
+                            : colors.accent,
+                        },
+                      ]}
+                    />
+                  </View>
+                </Pressable>
+              </AnimatedCapsuleShell>
             );
           }
 
@@ -370,64 +449,51 @@ export function StateBar({ card, onOpenStateWorkspace }: StateBarProps) {
               : null;
 
             return (
+              <AnimatedCapsuleShell key={field.key} highlighted={isHighlighted}>
                 <Pressable
-                key={field.key}
-                testID={`state-capsule-${field.key}`}
-                onPress={() => setInspectFieldKey(field.key)}
-                style={[
-                  styles.compactCapsule,
-                  {
-                    backgroundColor: capsuleBg,
-                    borderColor: capsuleBorder,
-                    borderWidth: isHighlighted ? 1.5 : StyleSheet.hairlineWidth * 2,
-                    borderRadius: radii.md,
-                  },
-                ]}
-              >
-                {renderSemanticIcon(field)}
-                <Text
-                  style={{
-                    fontSize: 11.5,
-                    fontWeight: '500',
-                    color: colors.foregroundMuted,
-                  }}
+                  testID={`state-capsule-${field.key}`}
+                  onPress={() => setInspectFieldKey(field.key)}
+                  style={[
+                    styles.compactCapsule,
+                    {
+                      backgroundColor: capsuleBg,
+                      borderColor: capsuleBorder,
+                      borderWidth: isHighlighted ? 1.5 : StyleSheet.hairlineWidth * 2,
+                      borderRadius: radii.pill,
+                    },
+                  ]}
                 >
-                  {field.label}
-                </Text>
-                {isHidden ? <EyeOff size={10} color={colors.directorWarn} /> : null}
-                <Text
-                  style={{
-                    fontFamily: 'monospace',
-                    fontSize: 12.5,
-                    fontWeight: '700',
-                    color: colors.foreground,
-                  }}
-                >
-                  {formatNumericValue(numVal)}
-                </Text>
-                {formattedActive && deltaColors ? (
-                  <View
-                    style={[
-                      styles.deltaBadge,
-                      {
-                        backgroundColor: deltaColors.bg,
-                        borderRadius: radii.pill,
-                      },
-                    ]}
+                  {renderSemanticIcon(field)}
+                  <Text
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: '500',
+                      color: colors.foregroundMuted,
+                    }}
                   >
-                    <Text
-                      style={{
-                        fontFamily: 'monospace',
-                        fontSize: 10,
-                        fontWeight: '700',
-                        color: deltaColors.fg,
-                      }}
-                    >
-                      {formattedActive.deltaText}
-                    </Text>
-                  </View>
-                ) : null}
-              </Pressable>
+                    {field.label}
+                  </Text>
+                  {isHidden ? <EyeOff size={10} color={colors.directorWarn} /> : null}
+                  <Text
+                    style={{
+                      fontFamily: 'monospace',
+                      fontSize: 12.5,
+                      fontWeight: '700',
+                      color: colors.foreground,
+                    }}
+                  >
+                    {formatNumericValue(numVal)}
+                  </Text>
+                  {formattedActive && deltaColors ? (
+                    <AnimatedDeltaBadge
+                      text={formattedActive.deltaText}
+                      bg={deltaColors.bg}
+                      fg={deltaColors.fg}
+                      pillRadius={radii.pill}
+                    />
+                  ) : null}
+                </Pressable>
+              </AnimatedCapsuleShell>
             );
           }
 
@@ -440,8 +506,98 @@ export function StateBar({ card, onOpenStateWorkspace }: StateBarProps) {
               : null;
 
             return (
+              <AnimatedCapsuleShell key={field.key} highlighted={isHighlighted}>
                 <Pressable
-                key={field.key}
+                  testID={`state-capsule-${field.key}`}
+                  onPress={() => setInspectFieldKey(field.key)}
+                  style={[
+                    styles.compactCapsule,
+                    {
+                      backgroundColor: capsuleBg,
+                      borderColor: capsuleBorder,
+                      borderWidth: isHighlighted ? 1.5 : StyleSheet.hairlineWidth * 2,
+                      borderRadius: radii.pill,
+                    },
+                  ]}
+                >
+                  {renderSemanticIcon(field)}
+                  <Text
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: '500',
+                      color: colors.foregroundMuted,
+                    }}
+                  >
+                    {field.label}
+                  </Text>
+                  {isHidden ? <EyeOff size={10} color={colors.directorWarn} /> : null}
+                  {visibleTags.length === 0 ? (
+                    <Text
+                      style={{
+                        fontSize: 11.5,
+                        color: colors.foregroundExtraMuted,
+                      }}
+                    >
+                      无
+                    </Text>
+                  ) : (
+                    <View style={styles.tagsRow}>
+                      {visibleTags.map((tag) => (
+                        <View
+                          key={tag}
+                          style={[
+                            styles.tagChip,
+                            {
+                              backgroundColor: colors.sidebar,
+                              borderRadius: radii.sm,
+                            },
+                          ]}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 11,
+                              fontWeight: '500',
+                              color: colors.foreground,
+                              maxWidth: 72,
+                            }}
+                          >
+                            {tag}
+                          </Text>
+                        </View>
+                      ))}
+                      {restCount > 0 ? (
+                        <Text
+                          style={{
+                            fontFamily: 'monospace',
+                            fontSize: 10.5,
+                            color: colors.foregroundMuted,
+                          }}
+                        >
+                          +{restCount}
+                        </Text>
+                      ) : null}
+                    </View>
+                  )}
+                  {formattedActive && deltaColors ? (
+                    <AnimatedDeltaBadge
+                      text={formattedActive.deltaText}
+                      bg={deltaColors.bg}
+                      fg={deltaColors.fg}
+                      pillRadius={radii.pill}
+                      mono={false}
+                    />
+                  ) : null}
+                </Pressable>
+              </AnimatedCapsuleShell>
+            );
+          }
+
+          // text 字段
+          const textVal = formatStateScalar(resolveFieldValue(field, values));
+          return (
+            <AnimatedCapsuleShell key={field.key} highlighted={isHighlighted}>
+              <Pressable
                 testID={`state-capsule-${field.key}`}
                 onPress={() => setInspectFieldKey(field.key)}
                 style={[
@@ -450,7 +606,7 @@ export function StateBar({ card, onOpenStateWorkspace }: StateBarProps) {
                     backgroundColor: capsuleBg,
                     borderColor: capsuleBorder,
                     borderWidth: isHighlighted ? 1.5 : StyleSheet.hairlineWidth * 2,
-                    borderRadius: radii.md,
+                    borderRadius: radii.pill,
                   },
                 ]}
               >
@@ -465,124 +621,24 @@ export function StateBar({ card, onOpenStateWorkspace }: StateBarProps) {
                   {field.label}
                 </Text>
                 {isHidden ? <EyeOff size={10} color={colors.directorWarn} /> : null}
-                {visibleTags.length === 0 ? (
-                  <Text
-                    style={{
-                      fontSize: 11.5,
-                      color: colors.foregroundExtraMuted,
-                    }}
-                  >
-                    无
-                  </Text>
-                ) : (
-                  <View style={styles.tagsRow}>
-                    {visibleTags.map((tag) => (
-                      <View
-                        key={tag}
-                        style={[
-                          styles.tagChip,
-                          {
-                            backgroundColor: colors.sidebar,
-                            borderRadius: radii.sm,
-                          },
-                        ]}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            fontSize: 11,
-                            fontWeight: '500',
-                            color: colors.foreground,
-                            maxWidth: 72,
-                          }}
-                        >
-                          {tag}
-                        </Text>
-                      </View>
-                    ))}
-                    {restCount > 0 ? (
-                      <Text
-                        style={{
-                          fontFamily: 'monospace',
-                          fontSize: 10.5,
-                          color: colors.foregroundMuted,
-                        }}
-                      >
-                        +{restCount}
-                      </Text>
-                    ) : null}
-                  </View>
-                )}
-                {formattedActive && deltaColors ? (
-                  <View
-                    style={[
-                      styles.deltaBadge,
-                      {
-                        backgroundColor: deltaColors.bg,
-                        borderRadius: radii.pill,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        fontSize: 10,
-                        fontWeight: '700',
-                        color: deltaColors.fg,
-                      }}
-                    >
-                      {formattedActive.deltaText}
-                    </Text>
-                  </View>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 12,
+                    fontWeight: '600',
+                    color: colors.foreground,
+                    maxWidth: 110,
+                  }}
+                >
+                  {textVal}
+                </Text>
+                {formattedActive ? (
+                  <PillBadge label="已更新" tone={isHidden ? 'warn' : 'accent'} />
+                ) : lastPatch?.reason ? (
+                  <Sparkles size={11} color={colors.foregroundExtraMuted} />
                 ) : null}
               </Pressable>
-            );
-          }
-
-          // text 字段
-          const textVal = formatStateScalar(resolveFieldValue(field, values));
-          return (
-            <Pressable
-              key={field.key}
-              testID={`state-capsule-${field.key}`}
-              onPress={() => setInspectFieldKey(field.key)}
-              style={[
-                styles.compactCapsule,
-                {
-                  backgroundColor: capsuleBg,
-                  borderColor: capsuleBorder,
-                  borderWidth: isHighlighted ? 1.5 : StyleSheet.hairlineWidth * 2,
-                  borderRadius: radii.md,
-                },
-              ]}
-            >
-              {renderSemanticIcon(field)}
-              <Text
-                style={{
-                  fontSize: 11.5,
-                  fontWeight: '500',
-                  color: colors.foregroundMuted,
-                }}
-              >
-                {field.label}
-              </Text>
-              {isHidden ? <EyeOff size={10} color={colors.directorWarn} /> : null}
-              <Text
-                numberOfLines={1}
-                style={{
-                  fontSize: 12,
-                  fontWeight: '600',
-                  color: colors.foreground,
-                  maxWidth: 110,
-                }}
-              >
-                {textVal}
-              </Text>
-              {formattedActive ? (
-                <PillBadge label="已更新" tone={isHidden ? 'warn' : 'accent'} />
-              ) : lastPatch?.reason ? (
-                <Sparkles size={11} color={colors.foregroundExtraMuted} />
-              ) : null}
-            </Pressable>
+            </AnimatedCapsuleShell>
           );
         })}
       </ScrollView>

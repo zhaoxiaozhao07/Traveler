@@ -44,12 +44,10 @@ export const StateChangesCard = memo(function StateChangesCard({
 
   const hasHidden = patches.some((p) => p.hidden);
 
-  const cardBg = isDark ? '#1B1B20' : '#F8FAFC';
-  const headerBg = isDark ? '#202027' : '#F1F5F9';
-  const quoteBg = isDark ? 'rgba(96, 165, 250, 0.09)' : 'rgba(37, 99, 235, 0.05)';
-  const hiddenQuoteBg = isDark
-    ? 'rgba(251, 191, 36, 0.10)'
-    : 'rgba(217, 119, 6, 0.06)';
+  const cardBg = colors.card;
+  const headerBg = colors.sidebar;
+  const quoteBg = colors.accentSoft;
+  const hiddenQuoteBg = colors.warnSoft;
 
   return (
     <View

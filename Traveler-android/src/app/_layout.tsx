@@ -50,18 +50,23 @@ function GlobalImageLightboxHost() {
   const lightbox = useUIStore((s) => s.lightbox);
   const closeLightbox = useUIStore((s) => s.closeLightbox);
 
-  const { localUri } = useAuthImage({
+  const { localUri, loading: authImageLoading } = useAuthImage({
     uri: lightbox?.uri ?? null,
     mediaId: lightbox?.mediaId ?? null,
   });
 
-  const resolvedUri = localUri ?? lightbox?.uri ?? null;
+  // 若原始 URI 是受鉴权的相对路径（如 /api/v1/media/{id}），等待 useAuthImage 落盘后再传给灯箱展示，避免闪烁或保存失败
+  const isProtectedRelative = Boolean(
+    lightbox?.uri && lightbox.uri.trim().startsWith('/'),
+  );
+  const resolvedUri = localUri ?? (isProtectedRelative ? null : (lightbox?.uri ?? null));
 
   return (
     <ImageLightbox
       testID="global-image-lightbox"
       visible={Boolean(lightbox)}
       imageUri={resolvedUri}
+      loading={Boolean(lightbox) && !resolvedUri && (authImageLoading || isProtectedRelative)}
       title={lightbox?.title}
       caption={lightbox?.caption}
       onClose={closeLightbox}
@@ -97,13 +102,14 @@ function RootBootstrap() {
     onNavigateToCard: handleNavigateToCard,
   });
 
-  // 1. 启动期水合 KV 存储、主机档案与主题偏好
+  // 1. 启动期水合 KV 存储、主机档案与 UI 偏好（含降级 AsyncStorage 模式）
   useEffect(() => {
     let mounted = true;
     void (async () => {
       try {
         await hydrateKvStorage();
         useHostStore.getState().hydrate();
+        useUIStore.getState().hydrate();
         const persistedTheme = useUIStore.getState().theme;
         setThemeProviderMode(persistedTheme);
       } finally {
@@ -136,10 +142,17 @@ function RootBootstrap() {
       const lower = trimmed.toLowerCase();
       if (lower.startsWith('traveler://pair')) {
         lastHandledUrlRef.current = trimmed;
-        router.push({
-          pathname: '/connect',
+        const hasHost = useHostStore.getState().profiles.length > 0;
+        const navParams = {
+          pathname: '/connect' as const,
           params: { uri: trimmed },
-        });
+        };
+        // 若尚未配置任何主机，根路由已导向 /connect，使用 replace 避免重复叠加两层 /connect 栈
+        if (hasHost) {
+          router.push(navParams);
+        } else {
+          router.replace(navParams);
+        }
         return;
       }
 
@@ -148,6 +161,7 @@ function RootBootstrap() {
         if (cardId) {
           lastHandledUrlRef.current = trimmed;
           useUIStore.getState().selectCard(cardId);
+          useUIStore.getState().setPendingDeepLinkCardId(cardId);
           void markCardAsUiRead(cardId, { force: true });
           router.replace('/(drawer)');
         }

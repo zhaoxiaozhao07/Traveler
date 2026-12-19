@@ -57,9 +57,9 @@ export const ThinkingBlock = memo(function ThinkingBlock({
   defaultExpanded,
   style,
 }: ThinkingBlockProps) {
-  const { colors, isDark, radii, typography } = useTheme();
-  const blockBg = isDark ? '#1D1E24' : '#F6F8FB';
-  const blockBorder = isThinking ? colors.accent : isDark ? '#2B2C35' : '#E5E9F0';
+  const { colors, radii, typography } = useTheme();
+  const blockBg = colors.card;
+  const blockBorder = isThinking ? colors.accent : colors.border;
 
   const initialExpanded =
     defaultExpanded !== undefined
@@ -147,7 +147,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({
         {
           backgroundColor: blockBg,
           borderColor: blockBorder,
-          borderRadius: radii.md,
+          borderRadius: radii.card,
         },
         style,
       ]}
@@ -257,7 +257,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({
           <View
             style={[
               styles.bodyGuideWrap,
-              { borderLeftColor: isDark ? '#323542' : '#CBD5E1' },
+              { borderLeftColor: colors.border },
             ]}
           >
             <ScrollView
