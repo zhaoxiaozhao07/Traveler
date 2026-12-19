@@ -21,6 +21,8 @@ Traveler-relay/*.exe
 
 # Runtime Workspace & References (严禁跟踪，防止与角色卡隐式 .git 仓库冲突)
 workspace/
+!Traveler-android/src/app/(drawer)/workspace/
+!Traveler-android/src/components/workspace/
 MainWorkSpace/
 references/
 .master.key

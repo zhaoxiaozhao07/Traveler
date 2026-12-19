@@ -1,0 +1,1284 @@
+/**
+ * Traveler Android 移动端强类型领域契约定义。
+ * 100% 对齐 Traveler-web/src/api/types.ts 与 Traveler-backend/app/db/models.py、rest_api.py、ws_manager.py。
+ */
+
+import type { MultipartFilePart } from '@/transport/types';
+
+export type { MultipartFilePart } from '@/transport/types';
+
+// =============================================================================
+// 基础枚举与联合类型
+// =============================================================================
+
+export type ApiType =
+  | 'openai-completions'
+  | 'openai-responses'
+  | 'anthropic-messages'
+  | 'google-genai';
+
+export type SlotName =
+  | 'main'
+  | 'back'
+  | 'memory'
+  | 'compact'
+  | 'heartbeat'
+  | 'state'
+  | 'architect';
+
+export const ALL_SLOT_NAMES: readonly SlotName[] = [
+  'main',
+  'back',
+  'memory',
+  'compact',
+  'heartbeat',
+  'state',
+  'architect',
+] as const;
+
+/** 单卡设置中允许覆写的模型槽位列表（不含全局专属的 architect 槽位） */
+export const CARD_SLOT_NAMES: readonly SlotName[] = [
+  'main',
+  'back',
+  'memory',
+  'compact',
+  'heartbeat',
+  'state',
+] as const;
+
+export const GLOBAL_SCOPE_ID = '__global__';
+
+export type ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max';
+
+export type CacheRetention = 'none' | 'short' | 'long' | 'auto';
+export type JsonOutputMode =
+  | 'auto'
+  | 'json_schema'
+  | 'json_object'
+  | 'tool_forcing'
+  | 'prompt';
+
+export type TurnOrigin = 'user' | 'proactive';
+
+export type DirectorTier = 'PASS' | 'VIBE' | 'NUDGE' | 'STATE_SHIFT';
+
+export type TurnStatus = 'running' | 'completed' | 'aborted' | 'error';
+
+export type JobType = 'heartbeat' | 'dream' | 'memory_extract' | 'compact';
+
+export type JobStatus = 'pending' | 'running' | 'done' | 'cancelled' | 'failed';
+
+export type MediaStatus = 'pending' | 'ready' | 'failed';
+
+export type SyncEventType =
+  | 'turn_created'
+  | 'turn_updated'
+  | 'turn_completed'
+  | 'rewound'
+  | 'media_pending'
+  | 'media_ready'
+  | 'card_updated'
+  | 'state_updated';
+
+export type StreamPhase =
+  | 'director_thinking'
+  | 'main_streaming'
+  | 'tool_running'
+  | 'heartbeat_checking'
+  | 'idle';
+
+export type MCPServerStatus =
+  | 'stopped'
+  | 'connecting'
+  | 'connected'
+  | 'degraded'
+  | 'failed';
+
+export type WsConnectionStatus =
+  | 'connected'
+  | 'connecting'
+  | 'reconnecting'
+  | 'disconnected';
+
+// =============================================================================
+// 角色卡配置与领域模型
+// =============================================================================
+
+export interface TriggerConfig {
+  mode: 'fixed' | 'random';
+  min_turns: number;
+  max_turns: number;
+  keywords: string[];
+  regexes: string[];
+}
+
+export interface HeartbeatConfig {
+  enabled: boolean;
+  min_idle_min: number;
+  max_idle_min: number;
+  quiet_start: string;
+  quiet_end: string;
+  max_unread: number;
+  allow_image: boolean;
+}
+
+export interface DreamConfig {
+  enabled: boolean;
+  cron_expr: string | null;
+}
+
+export interface StateConfig {
+  enabled: boolean;
+}
+
+// =============================================================================
+// 角色卡结构化状态引擎类型定义（StateAgent）
+// =============================================================================
+
+export type StateFieldType = 'gauge' | 'number' | 'text' | 'tags';
+
+export interface StateGroup {
+  id: string;
+  label: string;
+}
+
+export interface StateField {
+  key: string;
+  label: string;
+  type: StateFieldType;
+  group?: string | null;
+  default: unknown;
+  min?: number | null;
+  max?: number | null;
+  max_delta_per_turn?: number | null;
+  pinned?: boolean;
+  hidden?: boolean;
+  visible_to_main?: boolean;
+  update_rule?: string;
+}
+
+export interface StateSchema {
+  version: number;
+  groups: StateGroup[];
+  fields: StateField[];
+}
+
+export interface StatePatchRecord {
+  key: string;
+  label?: string;
+  op: 'delta' | 'set' | 'add' | 'remove' | string;
+  value: unknown;
+  effective_delta?: number | null;
+  before?: unknown;
+  after?: unknown;
+  reason?: string;
+  hidden?: boolean;
+}
+
+export interface StateCurrent {
+  values: Record<string, unknown>;
+  last_turn_index: number;
+  last_patches: StatePatchRecord[];
+}
+
+export interface CardStateResponse {
+  card_id: string;
+  enabled: boolean;
+  has_schema: boolean;
+  schema: StateSchema | null;
+  current: StateCurrent | null;
+}
+
+export interface WsStateUpdatedPayload {
+  card_id: string;
+  turn_id?: string;
+  turn_index?: number;
+  values: Record<string, unknown>;
+  visible_patches: StatePatchRecord[];
+  has_hidden_changes: boolean;
+}
+
+export interface CardRecord {
+  id: string;
+  name: string;
+  avatar_media_id: string | null;
+  trigger_config: TriggerConfig;
+  heartbeat_config: HeartbeatConfig;
+  dream_config: DreamConfig;
+  /** 单卡结构化状态追踪（StateAgent）开关配置 */
+  state_config?: StateConfig;
+  /** 单卡自定义压缩比例，null 表示继承全局默认压缩比例 */
+  compact_ratio: number | null;
+  /** 后端计算返回的实际生效压缩比例 */
+  effective_compact_ratio?: number;
+  compact_max_tokens: number | null;
+  retain_director_notes: boolean;
+  turns_since_back: number;
+  next_back_threshold: number;
+  /** 后台心跳熔断未读计数（仅用户发言回复时清零） */
+  unread_proactive_count: number;
+  /** 前端界面未读红点计数（点进角色卡阅读即清零） */
+  ui_unread_proactive_count?: number;
+  last_user_activity_at: number;
+  /** 最近一次离线做梦完成水位时间戳（Unix 秒） */
+  last_dream_at?: number;
+  frozen_system_prompt: string | null;
+  frozen_prompt_version: number;
+  prefix_dirty: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CardConfigPatchRequest {
+  name?: string;
+  avatar_media_id?: string | null;
+  trigger_config?: TriggerConfig;
+  heartbeat_config?: HeartbeatConfig;
+  dream_config?: DreamConfig;
+  state_config?: StateConfig;
+  compact_ratio?: number | null;
+  compact_max_tokens?: number | null;
+  retain_director_notes?: boolean;
+}
+
+export interface MarkCardReadResponse {
+  card_id: string;
+  ui_unread_proactive_count: number;
+  unread_proactive_count?: number;
+}
+
+export interface RescanCardsResponse {
+  count: number;
+  cards: CardRecord[];
+}
+
+// =============================================================================
+// 角色卡工作区文件（VFS）
+// =============================================================================
+
+export interface CardFileEntry {
+  name: string;
+  path: string;
+  type: 'dir' | 'file';
+  size: number;
+  read_only: boolean;
+}
+
+export interface CardFileReadResponse {
+  card_id: string;
+  path: string;
+  content: string;
+}
+
+export interface CardFileWriteResponse {
+  card_id: string;
+  path: string;
+  commit: string;
+}
+
+// =============================================================================
+// 内容块、工具调用轨迹、Token 用量与对话轮次
+// =============================================================================
+
+export interface TextContentBlock {
+  type: 'text';
+  text: string;
+  text_signature?: string | null;
+}
+
+export interface ThinkingContentBlock {
+  type: 'thinking';
+  thinking: string;
+  thinking_signature?: string | null;
+  redacted?: boolean;
+}
+
+export interface ImageContentBlock {
+  type: 'image';
+  data: string;
+  mime_type: string;
+}
+
+export interface MediaRefContentBlock {
+  type: 'media_ref';
+  media_id: string;
+  mime_type?: string;
+  status?: MediaStatus;
+}
+
+export interface ToolCallContentBlock {
+  type: 'tool_call';
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  thought_signature?: string | null;
+  arguments_error?: string | null;
+}
+
+export type UserContentBlock =
+  | TextContentBlock
+  | ImageContentBlock
+  | MediaRefContentBlock;
+
+export type AssistantContentBlock =
+  | TextContentBlock
+  | ThinkingContentBlock
+  | MediaRefContentBlock
+  | ToolCallContentBlock;
+
+export interface UsageDetail {
+  input?: number;
+  output?: number;
+  cache_read?: number;
+  cache_write?: number;
+  cache_write_1h?: number;
+  reasoning?: number;
+  total_tokens?: number;
+  cost?: number;
+}
+
+export interface TurnUsage extends UsageDetail {
+  main?: UsageDetail;
+  back?: UsageDetail;
+  state?: UsageDetail;
+}
+
+export interface AgentToolTraceEntry {
+  agent: 'main' | 'back';
+  tool_call_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  is_error: boolean;
+  result_preview?: string;
+  wrote_file?: boolean;
+  is_image_tool?: boolean;
+  media_status?: string;
+  media_id?: string | null;
+}
+
+export interface WorldRecallSnapshotTraceEntry {
+  type: 'world_recall_snapshot';
+  content: string;
+}
+
+export interface MediaBackfillTraceEntry {
+  type: 'media_backfill';
+  media_id: string;
+  rel_path: string;
+  mime_type: string;
+  completed_at: number;
+}
+
+export interface ProactiveMediaTraceEntry {
+  type: 'proactive_media';
+  media_id: string;
+  status: MediaStatus;
+}
+
+export interface MediaErrorTraceEntry {
+  type: 'media_error';
+  media_id: string;
+  error?: string;
+  failed_at?: number;
+}
+
+export interface ErrorTraceEntry {
+  type: 'error';
+  message: string;
+}
+
+export type ToolTraceEntry =
+  | AgentToolTraceEntry
+  | WorldRecallSnapshotTraceEntry
+  | MediaBackfillTraceEntry
+  | ProactiveMediaTraceEntry
+  | MediaErrorTraceEntry
+  | ErrorTraceEntry
+  | Record<string, unknown>;
+
+export interface TurnRecord {
+  id: string;
+  card_id: string;
+  turn_index: number;
+  origin: TurnOrigin;
+  user_content: UserContentBlock[];
+  director_tier: DirectorTier | null;
+  director_note: string | null;
+  assistant_content: AssistantContentBlock[] | null;
+  tool_trace: ToolTraceEntry[];
+  pre_turn_commit: string;
+  post_back_commit: string;
+  post_turn_commit: string;
+  status: TurnStatus;
+  is_compacted: boolean;
+  model_used_main: string | null;
+  api_type_used_main?: ApiType | null;
+  model_used_back: string | null;
+  usage: TurnUsage;
+  /** 本轮经 StateAgent 硬校验落盘的状态变动记录 */
+  state_patches?: StatePatchRecord[];
+  created_at: number;
+}
+
+export interface SubmitTurnRequest {
+  content: string | UserContentBlock[];
+  force_director?: boolean;
+  hint?: string | null;
+}
+
+export interface AbortTurnResponse {
+  card_id: string;
+  aborted: boolean;
+}
+
+export interface RegenerateRequest {
+  mode: 'main_only' | 'full_turn';
+  hint?: string | null;
+}
+
+export interface RewindRequest {
+  target_turn_index: number;
+}
+
+export interface RewindResponse {
+  card_id: string;
+  target_turn_index: number;
+  deleted_turns: number;
+  cancelled_jobs: number;
+  reindexed_docs: number;
+  commit_sha: string;
+  generation: number;
+  seq_id: number;
+}
+
+// =============================================================================
+// 供应商、模型、槽位与全局运行时策略
+// =============================================================================
+
+export interface ProviderSafeRecord {
+  id: string;
+  display_name: string;
+  api_type: ApiType;
+  base_url: string;
+  api_key_mode: 'env' | 'plain' | 'encrypted';
+  api_key_hint: string;
+  has_api_key: boolean;
+  extra_headers: Record<string, unknown>;
+  compat_json: Record<string, unknown>;
+  enabled: boolean;
+  updated_at: number;
+}
+
+export interface ProviderCreateRequest {
+  id: string;
+  display_name: string;
+  api_type: ApiType;
+  base_url: string;
+  api_key: string;
+  extra_headers?: Record<string, unknown>;
+  compat_json?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export interface ProviderPatchRequest {
+  display_name?: string;
+  api_type?: ApiType;
+  base_url?: string;
+  api_key?: string;
+  extra_headers?: Record<string, unknown>;
+  compat_json?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export interface DeleteResponse {
+  deleted: boolean;
+  id: string;
+}
+
+export interface ModelRecord {
+  id: string;
+  provider_id: string;
+  model_name: string;
+  context_window: number;
+  max_output_tokens: number;
+  supports_vision: boolean;
+  supports_reasoning: boolean;
+  default_thinking_level: ThinkingLevel;
+  cache_retention: CacheRetention;
+  json_output_mode?: JsonOutputMode;
+  input_price_per_m: number;
+  output_price_per_m: number;
+}
+
+export interface ModelCreateRequest {
+  id?: string | null;
+  provider_id: string;
+  model_name: string;
+  context_window: number;
+  max_output_tokens?: number;
+  supports_vision?: boolean;
+  supports_reasoning?: boolean;
+  default_thinking_level?: ThinkingLevel;
+  cache_retention?: CacheRetention;
+  json_output_mode?: JsonOutputMode;
+  input_price_per_m?: number;
+  output_price_per_m?: number;
+}
+
+export interface ModelPatchRequest {
+  context_window?: number;
+  max_output_tokens?: number;
+  supports_vision?: boolean;
+  supports_reasoning?: boolean;
+  default_thinking_level?: ThinkingLevel;
+  cache_retention?: CacheRetention;
+  json_output_mode?: JsonOutputMode;
+  input_price_per_m?: number;
+  output_price_per_m?: number;
+}
+
+export interface ProbeJsonAttempt {
+  mode: JsonOutputMode;
+  passed: boolean;
+  elapsed_ms: number;
+  error: string | null;
+  raw_preview: string;
+}
+
+export interface ProbeJsonResponse {
+  ok: boolean;
+  provider_id: string;
+  model_id: string;
+  model_name: string;
+  api_type: ApiType;
+  recommended_mode: JsonOutputMode | null;
+  supports_strict_json: boolean;
+  supports_native_json: boolean;
+  summary: string;
+  attempts: ProbeJsonAttempt[];
+  applied?: boolean;
+  model?: ModelRecord;
+}
+
+export interface RemoteModelCandidate {
+  model_name: string;
+  display_name: string | null;
+  owned_by: string | null;
+  suggested_context_window: number;
+  suggested_max_output_tokens: number;
+  supports_vision: boolean;
+  supports_reasoning: boolean;
+  default_thinking_level: ThinkingLevel;
+  already_added: boolean;
+}
+
+export interface FetchProviderModelsResponse {
+  provider_id: string;
+  endpoint: string;
+  count: number;
+  models: RemoteModelCandidate[];
+}
+
+export interface BatchCreateModelsResponse {
+  count: number;
+  models: ModelRecord[];
+}
+
+export interface ModelSlotRecord {
+  scope_id: string;
+  slot_name: SlotName;
+  model_id: string;
+  temperature: number;
+  thinking_level: ThinkingLevel | null;
+  updated_at: number;
+}
+
+export interface ModelSlotItemRequest {
+  slot_name: SlotName;
+  model_id: string | null;
+  temperature?: number;
+  thinking_level?: ThinkingLevel | null;
+}
+
+export interface ModelSlotsPutRequest {
+  slots: ModelSlotItemRequest[];
+}
+
+export interface RuntimeSettings {
+  default_dream_cron: string;
+  default_compact_ratio: number;
+}
+
+export interface RuntimeSettingsPatchRequest {
+  default_dream_cron?: string;
+  default_compact_ratio?: number;
+}
+
+// =============================================================================
+// 远程中转（Relay）与移动端扫码配对契约
+// =============================================================================
+
+export type RelayConnectionStatus =
+  | 'disabled'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'error';
+
+export type RelayPairingMode = 'relay' | 'direct';
+
+export type RelaySecurityMode = 'protected' | 'legacy';
+
+export interface RelayStatusResponse {
+  enabled: boolean;
+  status: RelayConnectionStatus;
+  endpoint: string;
+  use_tls: boolean;
+  server_id: string;
+  public_key_b64: string;
+  require_protected_mode: boolean;
+  has_auth_secret?: boolean;
+  active_relay_clients: number;
+  last_error: string | null;
+}
+
+export interface RelayConfigPatchRequest {
+  enabled?: boolean;
+  endpoint?: string;
+  use_tls?: boolean;
+  server_id?: string;
+  require_protected_mode?: boolean;
+  auth_secret?: string | null;
+}
+
+export interface RelayRotateIdentityRequest {
+  rotate_server_id?: boolean;
+  rotate_keypair?: boolean;
+}
+
+export interface RelayPairingOfferParams {
+  mode: RelayPairingMode;
+  include_token?: boolean;
+  include_relay_secret?: boolean;
+  direct_url?: string;
+  name?: string;
+}
+
+export interface RelayPairingOfferResponse {
+  mode: RelayPairingMode;
+  uri: string;
+  name: string;
+  include_token: boolean;
+  has_auth_token: boolean;
+  include_relay_secret?: boolean;
+  has_relay_secret?: boolean;
+  relay_url: string | null;
+  direct_url: string | null;
+  server_id: string;
+  public_key_b64: string;
+  security_mode: RelaySecurityMode;
+}
+
+// =============================================================================
+// 运维任务、多媒体、Skills、MCP 与增量同步
+// =============================================================================
+
+export interface DreamRunResponse {
+  status: 'completed' | 'skipped' | 'deferred' | 'aborted';
+  card_id: string;
+  manual?: boolean;
+  reason?: string;
+  defer_until?: number;
+  written_files?: string[];
+  commit_sha?: string | null;
+  fts_indexed_docs?: number;
+  frozen_prompt_version?: number;
+  back_skipped?: boolean;
+  main_skipped?: boolean;
+  back_summary?: string;
+  main_summary?: string;
+  warnings?: string[];
+}
+
+export interface CompactionRecord {
+  id: string;
+  card_id: string;
+  from_turn_index: number;
+  to_turn_index: number;
+  summary_text: string;
+  token_estimate: number;
+  importance?: number;
+  variants?: Record<string, string>;
+  created_at: number;
+}
+
+export interface CompactTriggerResponse {
+  compacted: boolean;
+  compaction: CompactionRecord | null;
+}
+
+export interface HeartbeatTriggerResponse {
+  card_id: string;
+  action: 'SKIP' | 'SEND' | string;
+  note: string;
+  request_image: boolean;
+  image_prompt: string;
+  media_id: string | null;
+  turn_id: string | null;
+  turn_index: number | null;
+  model_used_back: string | null;
+}
+
+export interface JobErrorHistoryEntry {
+  attempt: number;
+  at: number;
+  error_type: string;
+  message: string;
+}
+
+export interface ScheduledJobRecord {
+  id: string;
+  card_id: string | null;
+  job_type: JobType;
+  run_at: number;
+  cron_expr: string | null;
+  status: JobStatus;
+  payload: Record<string, unknown>;
+  last_error: string | null;
+  updated_at: number;
+}
+
+export interface RetryFailedJobsResponse {
+  count: number;
+  jobs: ScheduledJobRecord[];
+}
+
+export interface MediaAssetRecord {
+  id: string;
+  card_id: string;
+  turn_id: string | null;
+  mime_type: string;
+  rel_path: string;
+  prompt_used: string | null;
+  status: MediaStatus;
+  created_at: number;
+}
+
+export type MediaSourceFilter = 'generated' | 'uploaded';
+
+export interface MediaAssetWithUrl extends MediaAssetRecord {
+  url: string;
+}
+
+export interface MediaListQueryParams {
+  card_id?: string;
+  status?: MediaStatus;
+  source?: MediaSourceFilter;
+  limit?: number;
+  offset?: number;
+}
+
+export interface MediaListPageResponse {
+  items: MediaAssetWithUrl[];
+  total?: number;
+  has_more?: boolean;
+}
+
+export interface JobsListQueryParams {
+  card_id?: string;
+  job_type?: JobType;
+  status?: JobStatus;
+  limit?: number;
+  offset?: number;
+}
+
+export interface SkillIssue {
+  level: 'error' | 'warning' | 'info' | string;
+  message: string;
+}
+
+export interface SkillRecord {
+  name: string;
+  description: string;
+  license: string | null;
+  compatibility: string | null;
+  allowed_tools: string | null;
+  allowed_env: string[];
+  metadata: Record<string, string>;
+  is_shared: boolean;
+  issues: SkillIssue[];
+}
+
+export interface SkillsRefreshResponse {
+  synced_cards: number;
+  count: number;
+  skills: SkillRecord[];
+}
+
+export interface ImportedSkillSummary {
+  name: string;
+  dir_name: string;
+  file_count: number;
+  subdirs: string[];
+  issues: SkillIssue[];
+}
+
+export interface ImportSkillsResponse {
+  target_scope: 'global' | 'card';
+  card_id: string | null;
+  agent: 'main' | 'back' | 'both' | null;
+  imported_count: number;
+  total_files: number;
+  synced_cards: number;
+  imported_skills: ImportedSkillSummary[];
+  skills: SkillRecord[];
+}
+
+/** 移动端技能上传条目（兼容本地文件 URI 或内存字节数组） */
+export interface SkillUploadItem {
+  relativePath: string;
+  fileName: string;
+  mimeType?: string;
+  fileUri?: string;
+  bytes?: Uint8Array;
+}
+
+export interface MCPServerToolSummary {
+  exposed_name: string;
+  raw_name: string;
+  description: string;
+  is_image_tool: boolean;
+}
+
+export interface MCPServerConfigPayload {
+  transport: 'stdio' | 'streamable_http';
+  enabled: boolean;
+  mode?: 'auto' | 'legacy';
+  command?: string | null;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string | null;
+  url?: string | null;
+  headers?: Record<string, string>;
+  timeout?: number;
+  sse_read_timeout?: number;
+  expose_to: string[];
+  image_tools?: string[];
+  read_timeout_seconds?: number;
+}
+
+export interface MCPServerRecord {
+  id: string;
+  transport: 'stdio' | 'streamable_http';
+  enabled?: boolean;
+  status: MCPServerStatus;
+  last_error: string | null;
+  expose_to: string[];
+  config?: MCPServerConfigPayload;
+  tools: MCPServerToolSummary[];
+}
+
+export interface MCPServerMutationResponse {
+  server: MCPServerRecord;
+  servers: MCPServerRecord[];
+}
+
+export interface MCPServerDeleteResponse {
+  deleted: boolean;
+  id: string;
+  servers: MCPServerRecord[];
+}
+
+export interface SyncEventRecord {
+  seq_id: number;
+  card_id: string | null;
+  event_type: SyncEventType | string;
+  payload: Record<string, unknown>;
+  created_at: number;
+}
+
+export interface SyncEventsResponse {
+  events: SyncEventRecord[];
+  head_seq: number;
+  next_seq: number;
+  has_more: boolean;
+  /** 服务端数据库同步纪元标识，变更时客户端需重置本地游标并全量刷新 */
+  epoch?: string;
+}
+
+// =============================================================================
+// WebSocket 实时事件协议帧定义
+// =============================================================================
+
+export type WsClientMessage =
+  | { type: 'ping' }
+  | { type: 'presence'; card_id: string }
+  | { type: 'auth'; token: string };
+
+export interface WsControlPongFrame {
+  kind: 'control';
+  event_type: 'pong';
+  ts: number;
+}
+
+export interface WsControlAuthOkFrame {
+  kind: 'control';
+  event_type: 'auth_ok';
+  server_version?: string;
+  ts: number;
+}
+
+export interface WsControlAuthErrorFrame {
+  kind: 'control';
+  event_type: 'auth_error';
+  detail?: string;
+}
+
+export type WsControlFrame =
+  | WsControlPongFrame
+  | WsControlAuthOkFrame
+  | WsControlAuthErrorFrame;
+
+export interface WsPhasePayload {
+  phase: StreamPhase;
+  turn_id?: string;
+  tools?: string[];
+  /** 可选运行模式（如 'heartbeat'），用于区分后台心跳与前台对话流 */
+  mode?: string;
+}
+
+export interface WsDeltaPayload {
+  turn_id?: string;
+  content_index: number;
+  delta: string;
+}
+
+export interface WsToolStartPayload {
+  turn_id?: string;
+  tool_call_id?: string;
+  tool_name: string;
+  arguments?: Record<string, unknown>;
+  agent?: 'main' | 'back';
+}
+
+export interface WsToolEndPayload {
+  turn_id?: string;
+  tool_call_id?: string;
+  tool_name: string;
+  arguments?: Record<string, unknown>;
+  is_error?: boolean;
+  result_preview?: string;
+  is_image_tool?: boolean;
+  media_id?: string | null;
+  media_status?: string | null;
+  agent?: 'main' | 'back';
+}
+
+// =============================================================================
+// 角色卡构建师工作台（Architect）领域模型与接口契约
+// =============================================================================
+
+export type ArchitectMode = 'import_st' | 'from_scratch' | 'refactor';
+
+export type ArchitectStage = 1 | 2 | 3 | 4;
+
+export type ArchitectSourceType =
+  | 'converted'
+  | 'ai_supplemented'
+  | 'manual'
+  | 'existing';
+
+export type ArchitectReviewStatus = 'pending' | 'approved';
+
+export interface ArchitectGreetingItem {
+  index: number;
+  label: string;
+  raw_text: string;
+  cleaned_text: string;
+  was_cleaned: boolean;
+  strip_notes?: string[];
+}
+
+export interface ArchitectDraftFileMeta {
+  rel_path: string;
+  source_type: ArchitectSourceType;
+  review_status: ArchitectReviewStatus;
+  is_locked: boolean;
+  is_deleted: boolean;
+  summary: string;
+  char_count: number;
+  has_base_content: boolean;
+  is_modified_from_base: boolean;
+  updated_at: number;
+}
+
+export interface ArchitectDraftFileDetail {
+  rel_path: string;
+  base_content: string | null;
+  draft_content: string;
+  source_type: ArchitectSourceType;
+  review_status: ArchitectReviewStatus;
+  is_locked: boolean;
+  is_deleted: boolean;
+  summary: string;
+  char_count?: number;
+  has_base_content?: boolean;
+  is_modified_from_base?: boolean;
+  updated_at?: number;
+  session?: ArchitectSession;
+}
+
+export interface ArchitectWorldbookEntryView {
+  slug: string;
+  title: string;
+  keywords: string[];
+  constant: boolean;
+  in_back: boolean;
+  in_main: boolean;
+  back_path: string;
+  main_path: string | null;
+  source_type: ArchitectSourceType;
+  review_status: ArchitectReviewStatus;
+  char_count: number;
+  preview: string;
+}
+
+export interface ArchitectToolEvent {
+  tool_call_id?: string;
+  tool_name: string;
+  label: string;
+  target_path?: string | null;
+  is_error?: boolean;
+  summary?: string | null;
+  phase?: 'start' | 'end';
+}
+
+export interface ArchitectChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  thinking?: string | null;
+  tool_events?: ArchitectToolEvent[];
+  stage?: number;
+  created_at: number;
+}
+
+export interface ArchitectSession {
+  id: string;
+  mode: ArchitectMode;
+  target_card_id: string | null;
+  base_commit_sha: string | null;
+  stage: ArchitectStage;
+  status: 'drafting' | 'committed';
+  model_id: string | null;
+  raw_source: Record<string, unknown>;
+  has_avatar: boolean;
+  avatar_preview_url: string | null;
+  greetings: ArchitectGreetingItem[];
+  selected_greeting: string | null;
+  selected_greeting_index: number | null;
+  messages: ArchitectChatMessage[];
+  blueprint: Record<string, unknown>;
+  has_dirty_changes: boolean;
+  is_generating: boolean;
+  updated_at: number;
+  files: ArchitectDraftFileMeta[];
+  worldbook_entries: ArchitectWorldbookEntryView[];
+  state_enabled?: boolean;
+}
+
+export interface ArchitectSessionResponse {
+  session: ArchitectSession | null;
+}
+
+/** 移动端构建师开启会话参数（文件字段适配 MultipartFilePart 并支持上传进度回调） */
+export interface ArchitectStartSessionParams {
+  mode: ArchitectMode;
+  card_id?: string | null;
+  force?: boolean;
+  model_id?: string | null;
+  initial_idea?: string | null;
+  file?: Omit<MultipartFilePart, 'fieldName'> & { fieldName?: string } | null;
+  onProgress?: (sentBytes: number, totalBytes: number) => void;
+  signal?: AbortSignal;
+}
+
+export interface ArchitectPatchSessionRequest {
+  model_id?: string | null;
+  stage?: ArchitectStage;
+  selected_greeting?: string | null;
+  selected_greeting_index?: number | null;
+  greetings?: ArchitectGreetingItem[];
+  state_enabled?: boolean;
+}
+
+export interface ArchitectChatRequest {
+  message: string;
+  model_id?: string | null;
+  stage?: ArchitectStage;
+  auto_trigger?: boolean;
+}
+
+export interface ArchitectChatResponse {
+  session: ArchitectSession;
+  message?: ArchitectChatMessage;
+}
+
+export interface ArchitectAbortResponse {
+  aborted: boolean;
+}
+
+export interface ArchitectUpdateFileRequest {
+  content?: string;
+  review_status?: ArchitectReviewStatus;
+  is_locked?: boolean;
+  unlock_confirm?: boolean;
+  is_deleted?: boolean;
+  worldbook_unlock_to_main?: boolean;
+  summary?: string;
+}
+
+export interface ArchitectUpdateFileResponse extends Partial<ArchitectDraftFileDetail> {
+  file?: ArchitectDraftFileDetail;
+  session?: ArchitectSession;
+}
+
+export interface ArchitectCommitRequest {
+  force?: boolean;
+  reset_state_values?: boolean;
+  card_id?: string;
+  state_enabled?: boolean;
+}
+
+export interface ArchitectCommitResponse {
+  card_id: string;
+  mode: ArchitectMode;
+  commit_sha: string;
+  created_initial_greeting: boolean;
+  card: CardRecord;
+  session: ArchitectSession;
+}
+
+export interface ArchitectDeleteSessionResponse {
+  deleted: boolean;
+}
+
+export interface WsArchitectDeltaPayload {
+  session_id: string;
+  message_id: string;
+  kind: 'thinking' | 'text';
+  delta: string;
+}
+
+export interface WsArchitectToolPayload {
+  session_id: string;
+  message_id: string;
+  phase: 'start' | 'end';
+  tool_call_id: string;
+  tool_name: string;
+  label: string;
+  target_path?: string | null;
+  is_error?: boolean;
+  summary?: string | null;
+}
+
+export interface WsArchitectDraftUpdatedPayload {
+  session_id: string;
+  changed_paths: string[];
+  deleted_paths: string[];
+  greetings_updated?: boolean;
+  blueprint_updated?: boolean;
+}
+
+export interface WsArchitectDonePayload {
+  session_id: string;
+  message_id: string;
+  status: 'completed' | 'aborted' | 'error';
+  error?: string | null;
+  usage?: UsageDetail;
+}
+
+export type WsTransientFrame =
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'phase';
+      payload: WsPhasePayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'thinking_delta';
+      payload: WsDeltaPayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'text_delta';
+      payload: WsDeltaPayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'tool_start';
+      payload: WsToolStartPayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'tool_end';
+      payload: WsToolEndPayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'architect_delta';
+      payload: WsArchitectDeltaPayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'architect_tool';
+      payload: WsArchitectToolPayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'architect_draft_updated';
+      payload: WsArchitectDraftUpdatedPayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'architect_done';
+      payload: WsArchitectDonePayload;
+      ts: number;
+    };
+
+export interface WsSyncFrame {
+  kind: 'sync';
+  seq_id: number;
+  card_id: string | null;
+  event_type: SyncEventType | string;
+  payload: Record<string, unknown>;
+  created_at: number;
+  /** 服务端数据库同步纪元标识 */
+  epoch?: string;
+}
+
+export type WsServerFrame = WsControlFrame | WsTransientFrame | WsSyncFrame;

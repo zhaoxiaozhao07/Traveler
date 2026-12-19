@@ -1,0 +1,831 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { KeyboardStickyView } from 'react-native-keyboard-controller';
+import { Image } from 'expo-image';
+import * as ImagePicker from 'expo-image-picker';
+import * as Haptics from 'expo-haptics';
+import { useQuery } from '@tanstack/react-query';
+import {
+  AlertCircle,
+  ArrowUp,
+  Camera,
+  ChevronDown,
+  Cpu,
+  Image as ImageIcon,
+  Plus,
+  Sparkles,
+  Square,
+  X,
+} from 'lucide-react-native';
+import {
+  getModelSlots,
+  listModels,
+  queryKeys,
+  uploadMedia,
+} from '@/api/endpoints';
+import { GLOBAL_SCOPE_ID, type UserContentBlock } from '@/api/types';
+import { BottomSheetModal } from '@/components/ui';
+import { toast } from '@/components/common';
+import { useTheme } from '@/theme';
+import { getShortModelLabel } from './ModelQuickPickerSheet';
+
+interface MobileAttachmentItem {
+  localId: string;
+  fileUri: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes?: number;
+  status: 'uploading' | 'ready' | 'error';
+  progressPct: number;
+  mediaId?: string;
+  error?: string;
+}
+
+let mobileAttachmentSeq = 0;
+
+export interface ComposerProps {
+  cardId: string;
+  cardName?: string;
+  isStreaming: boolean;
+  isBusy: boolean;
+  onSubmit: (payload: {
+    content: UserContentBlock[];
+    forceDirector: boolean;
+  }) => Promise<boolean> | boolean;
+  onAbort: () => Promise<void> | void;
+  onOpenModelPicker: () => void;
+}
+
+/**
+ * 底部悬浮胶囊输入区（Composer）：
+ * - 基于 KeyboardStickyView 紧贴软键盘，收起时适配安全区 insets.bottom + 8dp；
+ * - 顶部单手拇指易触达控制条：「推进剧情」单轮开关 + 当前卡 main 模型快切胶囊；
+ * - 主胶囊栏：左侧 + 附件钮（相册选图 / 相机拍照，调 uploadMedia 实时展示进度）+ 最大高度 140dp 多行输入框 + 墨黑发送/红色停止中断圆钮。
+ */
+export function Composer({
+  cardId,
+  cardName,
+  isStreaming,
+  isBusy,
+  onSubmit,
+  onAbort,
+  onOpenModelPicker,
+}: ComposerProps) {
+  const insets = useSafeAreaInsets();
+  const { colors, isDark, radii, spacing } = useTheme();
+
+  const [text, setText] = useState('');
+  const [isFocused, setIsFocused] = useState(false);
+  const [forceDirector, setForceDirector] = useState(false);
+  const [attachments, setAttachments] = useState<MobileAttachmentItem[]>([]);
+  const [attachSheetOpen, setAttachSheetOpen] = useState(false);
+  const [isAborting, setIsAborting] = useState(false);
+
+  const activeCardIdRef = useRef(cardId);
+  activeCardIdRef.current = cardId;
+
+  // 切换角色卡时清理草稿、附件与单轮开关
+  useEffect(() => {
+    setText('');
+    setForceDirector(false);
+    setAttachments([]);
+  }, [cardId]);
+
+  const { data: models = [] } = useQuery({
+    queryKey: queryKeys.models(),
+    queryFn: () => listModels(),
+    staleTime: 30_000,
+  });
+
+  const { data: globalSlots = [] } = useQuery({
+    queryKey: queryKeys.modelSlots(GLOBAL_SCOPE_ID),
+    queryFn: () => getModelSlots(GLOBAL_SCOPE_ID),
+    staleTime: 30_000,
+  });
+
+  const { data: cardSlots = [] } = useQuery({
+    queryKey: queryKeys.modelSlots(cardId),
+    queryFn: () => getModelSlots(cardId),
+    staleTime: 15_000,
+  });
+
+  const cardMainSlot = useMemo(
+    () => cardSlots.find((s) => s.slot_name === 'main') ?? null,
+    [cardSlots],
+  );
+  const globalMainSlot = useMemo(
+    () => globalSlots.find((s) => s.slot_name === 'main') ?? null,
+    [globalSlots],
+  );
+
+  const isMainOverridden = Boolean(cardMainSlot?.model_id);
+  const effectiveModelId =
+    cardMainSlot?.model_id ?? globalMainSlot?.model_id ?? null;
+  const effectiveModelLabel = useMemo(
+    () => getShortModelLabel(effectiveModelId, models),
+    [effectiveModelId, models],
+  );
+
+  const uploadSingleAsset = useCallback(
+    async (item: MobileAttachmentItem, targetCardId: string) => {
+      try {
+        const uploaded = await uploadMedia(
+          targetCardId,
+          {
+            fileUri: item.fileUri,
+            fileName: item.fileName,
+            mimeType: item.mimeType,
+            sizeBytes: item.sizeBytes,
+          },
+          {
+            onProgress: (sent, total) => {
+              if (activeCardIdRef.current !== targetCardId) {
+                return;
+              }
+              const pct =
+                total > 0 ? Math.min(99, Math.round((sent / total) * 100)) : 0;
+              setAttachments((prev) =>
+                prev.map((att) =>
+                  att.localId === item.localId
+                    ? { ...att, progressPct: pct }
+                    : att,
+                ),
+              );
+            },
+          },
+        );
+
+        if (activeCardIdRef.current !== targetCardId) {
+          return;
+        }
+        setAttachments((prev) =>
+          prev.map((att) =>
+            att.localId === item.localId
+              ? {
+                  ...att,
+                  status: 'ready',
+                  progressPct: 100,
+                  mediaId: uploaded.id,
+                  mimeType: uploaded.mime_type || item.mimeType,
+                  error: undefined,
+                }
+              : att,
+          ),
+        );
+      } catch (err) {
+        if (activeCardIdRef.current !== targetCardId) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : '图片上传失败';
+        setAttachments((prev) =>
+          prev.map((att) =>
+            att.localId === item.localId
+              ? { ...att, status: 'error', error: msg }
+              : att,
+          ),
+        );
+        toast.error(msg);
+      }
+    },
+    [],
+  );
+
+  const enqueuePickerAssets = useCallback(
+    (assets: ImagePicker.ImagePickerAsset[]) => {
+      if (assets.length === 0) {
+        return;
+      }
+      const targetCardId = cardId;
+      const nextItems: MobileAttachmentItem[] = assets.map((asset) => {
+        mobileAttachmentSeq += 1;
+        const ext = (asset.mimeType?.split('/')[1] || 'jpg').replace(
+          'jpeg',
+          'jpg',
+        );
+        return {
+          localId: `att-${Date.now()}-${mobileAttachmentSeq}`,
+          fileUri: asset.uri,
+          fileName:
+            asset.fileName || `photo-${mobileAttachmentSeq}.${ext}`,
+          mimeType: asset.mimeType || 'image/jpeg',
+          sizeBytes: asset.fileSize,
+          status: 'uploading',
+          progressPct: 0,
+        };
+      });
+
+      setAttachments((prev) => [...prev, ...nextItems]);
+      for (const item of nextItems) {
+        void uploadSingleAsset(item, targetCardId);
+      }
+    },
+    [cardId, uploadSingleAsset],
+  );
+
+  const handlePickFromLibrary = async () => {
+    setAttachSheetOpen(false);
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        toast.warn('未授予相册访问权限，无法选择图片');
+        return;
+      }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsMultipleSelection: true,
+        selectionLimit: 6,
+        quality: 0.9,
+      });
+      if (!result.canceled && result.assets.length > 0) {
+        enqueuePickerAssets(result.assets);
+      }
+    } catch {
+      toast.error('打开系统相册失败');
+    }
+  };
+
+  const handleTakePhoto = async () => {
+    setAttachSheetOpen(false);
+    try {
+      const perm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!perm.granted) {
+        toast.warn('未授予相机权限，无法拍照上传');
+        return;
+      }
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ['images'],
+        quality: 0.9,
+      });
+      if (!result.canceled && result.assets.length > 0) {
+        enqueuePickerAssets(result.assets);
+      }
+    } catch {
+      toast.error('启动系统相机失败');
+    }
+  };
+
+  const handleRemoveAttachment = useCallback((localId: string) => {
+    setAttachments((prev) => prev.filter((item) => item.localId !== localId));
+  }, []);
+
+  const handleRetryAttachment = useCallback(
+    (item: MobileAttachmentItem) => {
+      setAttachments((prev) =>
+        prev.map((att) =>
+          att.localId === item.localId
+            ? { ...att, status: 'uploading', progressPct: 0, error: undefined }
+            : att,
+        ),
+      );
+      void uploadSingleAsset(item, cardId);
+    },
+    [cardId, uploadSingleAsset],
+  );
+
+  const hasUploading = attachments.some((a) => a.status === 'uploading');
+  const readyAttachments = attachments.filter(
+    (a) => a.status === 'ready' && Boolean(a.mediaId),
+  );
+  const canSubmit =
+    !isStreaming &&
+    !isBusy &&
+    !hasUploading &&
+    (text.trim().length > 0 || readyAttachments.length > 0);
+
+  const handleSubmit = useCallback(async () => {
+    if (isStreaming || isBusy) {
+      return;
+    }
+    if (hasUploading) {
+      toast.info('图片仍在上传中，请稍候再发送');
+      return;
+    }
+    const trimmed = text.trim();
+    const blocks: UserContentBlock[] = [];
+    for (const att of readyAttachments) {
+      if (att.mediaId) {
+        blocks.push({
+          type: 'media_ref',
+          media_id: att.mediaId,
+          mime_type: att.mimeType,
+          status: 'ready',
+        });
+      }
+    }
+    if (trimmed) {
+      blocks.push({ type: 'text', text: trimmed });
+    }
+    if (blocks.length === 0) {
+      return;
+    }
+
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+
+    const submitCardId = cardId;
+    const prevText = text;
+    const prevForceDirector = forceDirector;
+    const prevAttachments = attachments;
+
+    setText('');
+    setForceDirector(false);
+    setAttachments([]);
+
+    const accepted = await onSubmit({
+      content: blocks,
+      forceDirector: prevForceDirector,
+    });
+
+    if (!accepted && activeCardIdRef.current === submitCardId) {
+      setText(prevText);
+      setForceDirector(prevForceDirector);
+      setAttachments(prevAttachments);
+    }
+  }, [
+    attachments,
+    cardId,
+    forceDirector,
+    hasUploading,
+    isBusy,
+    isStreaming,
+    onSubmit,
+    readyAttachments,
+    text,
+  ]);
+
+  const handleAbort = useCallback(async () => {
+    if (isAborting) {
+      return;
+    }
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    setIsAborting(true);
+    try {
+      await onAbort();
+    } finally {
+      setIsAborting(false);
+    }
+  }, [isAborting, onAbort]);
+
+  const handleToggleForceDirector = () => {
+    void Haptics.selectionAsync().catch(() => {});
+    setForceDirector((prev) => !prev);
+  };
+
+  const composerOuterBg = isDark ? '#121216' : '#F4F6F9';
+  const capsuleSurfaceBg = isDark ? '#1A1A20' : '#FFFFFF';
+
+  return (
+    <KeyboardStickyView
+      offset={{
+        closed: 0,
+        opened: Math.max(0, insets.bottom - 4),
+      }}
+    >
+      <View
+        style={[
+          styles.outer,
+          {
+            backgroundColor: composerOuterBg,
+            borderTopColor: colors.border,
+            paddingHorizontal: spacing.md,
+            paddingTop: 8,
+            paddingBottom: insets.bottom + 10,
+          },
+        ]}
+      >
+        {/* 1. 顶部单手紧凑控制条：推进剧情单轮开关 + main 模型快切胶囊 */}
+        <View style={styles.controlsBar}>
+          <Pressable
+            testID="chat-force-director-btn"
+            accessibilityRole="switch"
+            accessibilityState={{ checked: forceDirector }}
+            accessibilityLabel="本轮推进剧情"
+            disabled={isStreaming}
+            onPress={handleToggleForceDirector}
+            style={({ pressed }) => [
+              styles.controlPill,
+              {
+                backgroundColor: forceDirector
+                  ? colors.accentSoft
+                  : pressed
+                    ? colors.surfaceActive
+                    : capsuleSurfaceBg,
+                borderColor: forceDirector ? colors.accent : colors.border,
+                borderRadius: radii.pill,
+                opacity: isStreaming ? 0.5 : 1,
+              },
+            ]}
+          >
+            <Sparkles
+              size={13}
+              color={forceDirector ? colors.accent : colors.foregroundMuted}
+            />
+            <Text
+              style={{
+                fontSize: 12,
+                fontWeight: '600',
+                color: forceDirector ? colors.accent : colors.foregroundMuted,
+              }}
+            >
+              推进剧情
+            </Text>
+          </Pressable>
+
+          <Pressable
+            testID="chat-model-picker-btn"
+            accessibilityRole="button"
+            accessibilityLabel="快捷切换当前角色主模型"
+            onPress={onOpenModelPicker}
+            style={({ pressed }) => [
+              styles.controlPill,
+              styles.modelPill,
+              {
+                backgroundColor: pressed ? colors.surfaceActive : capsuleSurfaceBg,
+                borderColor: isMainOverridden ? colors.accent : colors.border,
+                borderRadius: radii.pill,
+              },
+            ]}
+          >
+            <Cpu size={13} color={colors.accent} />
+            <Text
+              numberOfLines={1}
+              style={{
+                flexShrink: 1,
+                fontSize: 12,
+                fontWeight: '500',
+                color: isMainOverridden
+                  ? colors.foreground
+                  : colors.foregroundMuted,
+              }}
+            >
+              {effectiveModelLabel}
+            </Text>
+            {isMainOverridden ? (
+              <View
+                style={[
+                  styles.overrideDot,
+                  { backgroundColor: colors.accent },
+                ]}
+              />
+            ) : null}
+            <ChevronDown size={13} color={colors.foregroundMuted} />
+          </Pressable>
+        </View>
+
+        {/* 2. 已选图片附件横滑预览区 */}
+        {attachments.length > 0 ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.attachmentRow}
+          >
+            {attachments.map((att) => (
+              <View
+                key={att.localId}
+                style={[
+                  styles.attachmentThumbWrap,
+                  {
+                    borderColor:
+                      att.status === 'error' ? colors.danger : colors.border,
+                    borderRadius: radii.card,
+                    backgroundColor: colors.sidebar,
+                  },
+                ]}
+              >
+                <Image
+                  source={{ uri: att.fileUri }}
+                  contentFit="cover"
+                  style={[
+                    styles.attachmentThumb,
+                    att.status !== 'ready' && { opacity: 0.6 },
+                  ]}
+                />
+
+                {att.status === 'uploading' ? (
+                  <View style={styles.uploadOverlay}>
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                    {att.progressPct > 0 ? (
+                      <Text style={styles.progressText}>
+                        {att.progressPct}%
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {att.status === 'error' ? (
+                  <Pressable
+                    onPress={() => handleRetryAttachment(att)}
+                    style={styles.uploadOverlay}
+                  >
+                    <AlertCircle size={15} color="#FCA5A5" />
+                    <Text style={styles.progressText}>重试</Text>
+                  </Pressable>
+                ) : null}
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="移除附件图片"
+                  onPress={() => handleRemoveAttachment(att.localId)}
+                  hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                  style={styles.removeAttachBtn}
+                >
+                  <X size={11} color="#FFFFFF" />
+                </Pressable>
+              </View>
+            ))}
+          </ScrollView>
+        ) : null}
+
+        {/* 3. 主悬浮输入胶囊栏 */}
+        <View
+          style={[
+            styles.inputCapsule,
+            {
+              backgroundColor: capsuleSurfaceBg,
+              borderColor: isFocused ? colors.accent : colors.border,
+              borderRadius: radii.composerExpanded,
+            },
+          ]}
+        >
+          {/* 左侧 + 附件按钮 */}
+          <Pressable
+            testID="chat-attach-btn"
+            accessibilityRole="button"
+            accessibilityLabel="添加图片附件"
+            disabled={isStreaming}
+            onPress={() => setAttachSheetOpen(true)}
+            style={({ pressed }) => [
+              styles.sideCircleBtn,
+              {
+                backgroundColor: pressed ? colors.surfaceActive : colors.sidebar,
+                opacity: isStreaming ? 0.4 : 1,
+              },
+            ]}
+          >
+            <Plus size={19} color={colors.foregroundMuted} />
+          </Pressable>
+
+          {/* 自适应多行输入框（最大高度 140dp） */}
+          <TextInput
+            testID="chat-composer-input"
+            accessibilityLabel="对话消息输入框"
+            value={text}
+            onChangeText={setText}
+            onFocus={() => setIsFocused(true)}
+            onBlur={() => setIsFocused(false)}
+            multiline
+            placeholder={cardName ? `向 ${cardName} 发送消息...` : '输入消息...'}
+            placeholderTextColor={colors.foregroundExtraMuted}
+            selectionColor={colors.accent}
+            textAlignVertical="center"
+            style={[
+              styles.textInput,
+              { color: colors.foreground },
+            ]}
+          />
+
+          {/* 右侧发送 / 红色停止中断按钮 */}
+          {isStreaming ? (
+            <Pressable
+              testID="chat-abort-btn"
+              accessibilityRole="button"
+              accessibilityLabel="停止生成"
+              disabled={isAborting}
+              onPress={() => void handleAbort()}
+              style={({ pressed }) => [
+                styles.sendCircleBtn,
+                {
+                  backgroundColor: colors.danger,
+                  opacity: isAborting || pressed ? 0.78 : 1,
+                },
+              ]}
+            >
+              {isAborting ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <Square size={14} color="#FFFFFF" fill="#FFFFFF" />
+              )}
+            </Pressable>
+          ) : (
+            <Pressable
+              testID="chat-send-btn"
+              accessibilityRole="button"
+              accessibilityLabel="发送消息"
+              disabled={!canSubmit}
+              onPress={() => void handleSubmit()}
+              style={({ pressed }) => [
+                styles.sendCircleBtn,
+                {
+                  backgroundColor: canSubmit ? colors.primary : colors.surfaceActive,
+                  opacity: pressed && canSubmit ? 0.8 : 1,
+                },
+              ]}
+            >
+              <ArrowUp
+                size={18}
+                color={canSubmit ? colors.primaryFg : colors.foregroundExtraMuted}
+              />
+            </Pressable>
+          )}
+        </View>
+      </View>
+
+      {/* 图片来源选择抽屉（相册 / 拍照） */}
+      <BottomSheetModal
+        testID="chat-attach-sheet"
+        visible={attachSheetOpen}
+        onClose={() => setAttachSheetOpen(false)}
+        title="添加图片附件"
+        subtitle="图片将自动通过当前传输通道上传并附带到本轮消息"
+      >
+        <View style={{ gap: 10 }}>
+          <Pressable
+            testID="chat-attach-library-btn"
+            onPress={() => void handlePickFromLibrary()}
+            style={({ pressed }) => [
+              styles.attachOption,
+              {
+                backgroundColor: pressed ? colors.surfaceActive : colors.card,
+                borderColor: colors.border,
+                borderRadius: radii.card,
+              },
+            ]}
+          >
+            <ImageIcon size={18} color={colors.accent} />
+            <View style={{ flex: 1 }}>
+              <Text
+                style={{
+                  fontSize: 14.5,
+                  fontWeight: '600',
+                  color: colors.foreground,
+                }}
+              >
+                从系统相册选择
+              </Text>
+              <Text
+                style={{
+                  fontSize: 12,
+                  color: colors.foregroundMuted,
+                  marginTop: 2,
+                }}
+              >
+                支持多选最多 6 张图片
+              </Text>
+            </View>
+          </Pressable>
+
+          <Pressable
+            testID="chat-attach-camera-btn"
+            onPress={() => void handleTakePhoto()}
+            style={({ pressed }) => [
+              styles.attachOption,
+              {
+                backgroundColor: pressed ? colors.surfaceActive : colors.card,
+                borderColor: colors.border,
+                borderRadius: radii.card,
+              },
+            ]}
+          >
+            <Camera size={18} color={colors.accent} />
+            <View style={{ flex: 1 }}>
+              <Text
+                style={{
+                  fontSize: 14.5,
+                  fontWeight: '600',
+                  color: colors.foreground,
+                }}
+              >
+                拍摄照片上传
+              </Text>
+              <Text
+                style={{
+                  fontSize: 12,
+                  color: colors.foregroundMuted,
+                  marginTop: 2,
+                }}
+              >
+                调用系统相机即拍即发
+              </Text>
+            </View>
+          </Pressable>
+        </View>
+      </BottomSheetModal>
+    </KeyboardStickyView>
+  );
+}
+
+const styles = StyleSheet.create({
+  outer: {
+    borderTopWidth: StyleSheet.hairlineWidth * 2,
+    gap: 8,
+  },
+  controlsBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  controlPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    minHeight: 30,
+    borderWidth: StyleSheet.hairlineWidth * 2,
+  },
+  modelPill: {
+    maxWidth: '58%',
+  },
+  overrideDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  attachmentRow: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingVertical: 2,
+  },
+  attachmentThumbWrap: {
+    width: 64,
+    height: 64,
+    borderWidth: StyleSheet.hairlineWidth * 2,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  attachmentThumb: {
+    width: '100%',
+    height: '100%',
+  },
+  uploadOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0, 0, 0, 0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+  },
+  progressText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  removeAttachBtn: {
+    position: 'absolute',
+    top: 3,
+    right: 3,
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: 'rgba(9, 9, 11, 0.72)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inputCapsule: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 6,
+    borderWidth: 1,
+    elevation: 2,
+  },
+  sideCircleBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  textInput: {
+    flex: 1,
+    minHeight: 38,
+    maxHeight: 140,
+    fontSize: 15,
+    lineHeight: 22,
+    paddingVertical: 7,
+    paddingHorizontal: 2,
+  },
+  sendCircleBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  attachOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 13,
+    borderWidth: StyleSheet.hairlineWidth * 2,
+  },
+});

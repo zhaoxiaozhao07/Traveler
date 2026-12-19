@@ -1,0 +1,136 @@
+/**
+ * 受鉴权图片本地磁盘缓存加载 Hook（useAuthImage）。
+ * 消费 mediaCache 按 server_identity_key 隔离拉取并缓存图片，支持 mediaId / 相对路径 / 直传本地 URI。
+ */
+
+import { useCallback, useEffect, useState } from 'react';
+import { mediaCache } from '@/api/mediaCache';
+import { useHostStore } from '@/stores/useHostStore';
+import { getServerIdentityKey } from '@/transport/types';
+
+export interface UseAuthImageParams {
+  /** 已解析的本地 URI 或无需鉴权的直连 URI（如 file://、data:） */
+  uri?: string | null;
+  /** 受鉴权后端相对路径（如 /api/v1/media/{id} 或 /api/v1/architect/avatar?v=...） */
+  path?: string | null;
+  /** 媒体 ID 快捷标识 */
+  mediaId?: string | null;
+}
+
+export interface UseAuthImageResult {
+  localUri: string | null;
+  loading: boolean;
+  error: Error | null;
+  reload: (options?: { forceRefresh?: boolean }) => void;
+}
+
+function isDirectLocalUri(uri: string): boolean {
+  const trimmed = uri.trim();
+  return (
+    trimmed.startsWith('file://') ||
+    trimmed.startsWith('content://') ||
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('asset://')
+  );
+}
+
+export function useAuthImage({
+  uri,
+  path,
+  mediaId,
+}: UseAuthImageParams): UseAuthImageResult {
+  const activeProfile = useHostStore((s) =>
+    s.activeProfileId
+      ? s.profiles.find((p) => p.id === s.activeProfileId) ?? null
+      : null,
+  );
+  const serverIdentityKey = getServerIdentityKey(activeProfile);
+
+  const [localUri, setLocalUri] = useState<string | null>(() => {
+    const direct = uri?.trim();
+    return direct && isDirectLocalUri(direct) ? direct : null;
+  });
+  const [loading, setLoading] = useState<boolean>(false);
+  const [error, setError] = useState<Error | null>(null);
+  const [reloadTick, setReloadTick] = useState<{ tick: number; force: boolean }>({
+    tick: 0,
+    force: false,
+  });
+
+  const reload = useCallback((options?: { forceRefresh?: boolean }) => {
+    setReloadTick((prev) => ({
+      tick: prev.tick + 1,
+      force: Boolean(options?.forceRefresh),
+    }));
+  }, []);
+
+  useEffect(() => {
+    const trimmedUri = uri?.trim() || '';
+    const trimmedMediaId = mediaId?.trim() || '';
+    const trimmedPath = path?.trim() || '';
+
+    // 1. 本地文件或 data URI 直接渲染，不走网络缓存
+    if (trimmedUri && isDirectLocalUri(trimmedUri)) {
+      setLocalUri(trimmedUri);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+
+    // 2. 推导需要经传输层鉴权下载的相对路径
+    let targetPath = '';
+    if (trimmedMediaId) {
+      targetPath = `/api/v1/media/${encodeURIComponent(trimmedMediaId)}`;
+    } else if (trimmedPath) {
+      targetPath = trimmedPath;
+    } else if (trimmedUri.startsWith('/')) {
+      targetPath = trimmedUri;
+    } else if (trimmedUri) {
+      // 其他外部完整 URL 兜底透传
+      setLocalUri(trimmedUri);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+
+    if (!targetPath) {
+      setLocalUri(null);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+
+    void mediaCache
+      .getCachedPathUri(targetPath, {
+        serverIdentityKey,
+        forceRefresh: reloadTick.force,
+        signal: controller.signal,
+      })
+      .then((resolvedUri) => {
+        if (!cancelled) {
+          setLocalUri(resolvedUri);
+          setLoading(false);
+          setError(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setLocalUri(null);
+          setLoading(false);
+          setError(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [uri, path, mediaId, serverIdentityKey, reloadTick]);
+
+  return { localUri, loading, error, reload };
+}

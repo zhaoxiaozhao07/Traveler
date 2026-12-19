@@ -1,0 +1,2448 @@
+/**
+ * 单卡设置全屏页（src/app/(drawer)/card-settings/[cardId].tsx）。
+ * 顶部横滑 5 个胶囊页签，100% 对齐 Traveler-web/src/components/settings/CardSettingsDrawer.tsx：
+ * 1. 模型覆写（6 个单卡槽位继承与覆写）
+ * 2. 状态追踪（state_config.enabled 开关 + getCardState Schema 字段与分组概览）
+ * 3. 导演触发（fixed/random 切换、min_turns/max_turns、关键词胶囊、安全正则校验、retain_director_notes）
+ * 4. 主动心跳（总开关、随机空闲分钟区间、勿扰 HH:MM 校验、max_unread、allow_image）
+ * 5. 做梦与压缩（单卡开关、时间覆写、压缩比例与 Token 上限覆写、立即做梦与立即压缩即时运维）
+ */
+
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useLocalSearchParams, useRouter, type Href } from 'expo-router';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import * as Haptics from 'expo-haptics';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
+  Cpu,
+  EyeOff,
+  Film,
+  HeartPulse,
+  Layers,
+  Minus,
+  MoonStar,
+  PanelRightOpen,
+  Pin,
+  Play,
+  Plus,
+  Save,
+  Sparkles,
+  Wand2,
+  X,
+} from 'lucide-react-native';
+import {
+  getCard,
+  getCardState,
+  getRuntimeSettings,
+  patchCardConfig,
+  queryKeys,
+  triggerCompact,
+  triggerDream,
+} from '@/api/endpoints';
+import type {
+  CardRecord,
+  CompactTriggerResponse,
+  DreamRunResponse,
+} from '@/api/types';
+import {
+  AuthImage,
+  ConfirmDialog,
+  LoadingSpinner,
+  toast,
+} from '@/components/common';
+import { ModelSlotSelector } from '@/components/settings';
+import {
+  EmptyState,
+  FormField,
+  PillBadge,
+  PrimaryButton,
+  SurfaceCard,
+  SwitchRow,
+} from '@/components/ui';
+import {
+  cronToTime,
+  formatTokenCount,
+  isValidHHMM,
+  timeToCron,
+} from '@/lib/utils';
+import { useUIStore, type CardSettingsTab } from '@/stores/useUIStore';
+import { useTheme } from '@/theme';
+
+// =============================================================================
+// 常量与校验工具
+// =============================================================================
+
+const CARD_TABS: ReadonlyArray<{
+  id: CardSettingsTab;
+  label: string;
+  testID: string;
+  icon: typeof Cpu;
+}> = [
+  { id: 'slots', label: '模型覆写', testID: 'card-settings-tab-slots', icon: Cpu },
+  {
+    id: 'state',
+    label: '状态追踪',
+    testID: 'card-settings-tab-state',
+    icon: Activity,
+  },
+  {
+    id: 'trigger',
+    label: '导演触发',
+    testID: 'card-settings-tab-trigger',
+    icon: Film,
+  },
+  {
+    id: 'heartbeat',
+    label: '主动心跳',
+    testID: 'card-settings-tab-heartbeat',
+    icon: HeartPulse,
+  },
+  {
+    id: 'dream',
+    label: '做梦与压缩',
+    testID: 'card-settings-tab-dream',
+    icon: MoonStar,
+  },
+];
+
+const DAILY_CRON_RE = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/;
+const CRON_FIELD_SPECS = [
+  { name: '分钟', min: 0, max: 59 },
+  { name: '小时', min: 0, max: 23 },
+  { name: '日期', min: 1, max: 31 },
+  { name: '月份', min: 1, max: 12 },
+  { name: '星期', min: 0, max: 7 },
+] as const;
+
+function isStandardDailyCron(expr: string): boolean {
+  const m = DAILY_CRON_RE.exec(expr.trim());
+  if (!m) {
+    return false;
+  }
+  const min = Number.parseInt(m[1], 10);
+  const hour = Number.parseInt(m[2], 10);
+  return min >= 0 && min <= 59 && hour >= 0 && hour <= 23;
+}
+
+function validateFivePartCron(expr: string): string | null {
+  const trimmed = expr.trim();
+  if (!trimmed) {
+    return '请输入 5 段标准 Cron 表达式';
+  }
+  const parts = trimmed.split(/\s+/);
+  if (parts.length !== 5) {
+    return 'Cron 表达式必须由空格分隔为 5 段（分 时 日 月 周）';
+  }
+  for (let i = 0; i < 5; i += 1) {
+    const field = parts[i];
+    const spec = CRON_FIELD_SPECS[i];
+    for (const item of field.split(',')) {
+      if (!item) {
+        return `${spec.name}字段存在空项`;
+      }
+      const stepParts = item.split('/');
+      if (stepParts.length > 2) {
+        return `${spec.name}字段「${item}」步长语法不合法`;
+      }
+      const [base, stepRaw] = stepParts;
+      if (!base) {
+        return `${spec.name}字段「${item}」缺少基准表达式`;
+      }
+      if (stepRaw !== undefined) {
+        if (!/^\d+$/.test(stepRaw)) {
+          return `${spec.name}字段步长必须为正整数`;
+        }
+        const step = Number.parseInt(stepRaw, 10);
+        if (step < 1 || step > spec.max - spec.min + 1) {
+          return `${spec.name}字段步长超出允许范围`;
+        }
+      }
+      if (base === '*') {
+        continue;
+      }
+      const rangeMatch = /^(\d+)-(\d+)$/.exec(base);
+      if (rangeMatch) {
+        const start = Number.parseInt(rangeMatch[1], 10);
+        const end = Number.parseInt(rangeMatch[2], 10);
+        if (
+          start < spec.min ||
+          start > spec.max ||
+          end < spec.min ||
+          end > spec.max ||
+          start > end
+        ) {
+          return `${spec.name}字段范围「${base}」不合法`;
+        }
+        continue;
+      }
+      if (/^\d+$/.test(base)) {
+        const val = Number.parseInt(base, 10);
+        if (val < spec.min || val > spec.max) {
+          return `${spec.name}字段值「${base}」超出允许范围（${spec.min} ~ ${spec.max}）`;
+        }
+        continue;
+      }
+      return `${spec.name}字段「${item}」语法不合法`;
+    }
+  }
+  return null;
+}
+
+function parseStrictInt(
+  raw: string,
+  label: string,
+  min: number,
+  max: number,
+): { ok: true; value: number } | { ok: false; message: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, message: `请输入${label}` };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return { ok: false, message: `${label}必须为有效整数` };
+  }
+  const num = Number.parseInt(trimmed, 10);
+  if (Number.isNaN(num) || num < min || num > max) {
+    return { ok: false, message: `${label}必须在 ${min} 到 ${max} 之间` };
+  }
+  return { ok: true, value: num };
+}
+
+function validateRegexPattern(pattern: string): string | null {
+  try {
+    new RegExp(pattern);
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : '正则表达式语法不合法';
+  }
+}
+
+function parseHHMM(hhmm: string): { hour: number; minute: number } {
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(hhmm.trim());
+  if (!match) {
+    return { hour: 2, minute: 0 };
+  }
+  return {
+    hour: Number.parseInt(match[1], 10),
+    minute: Number.parseInt(match[2], 10),
+  };
+}
+
+function formatHHMM(hour: number, minute: number): string {
+  const h = ((hour % 24) + 24) % 24;
+  const m = ((minute % 60) + 60) % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+// =============================================================================
+// 页签 2：状态追踪（StateAgent）
+// =============================================================================
+
+function StateTrackingSection({
+  card,
+  onJumpSlots,
+  onOpenWorkspace,
+  onDirtyChange,
+}: {
+  card: CardRecord;
+  onJumpSlots: () => void;
+  onOpenWorkspace: () => void;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
+  const { colors, radii } = useTheme();
+  const queryClient = useQueryClient();
+  const directorDebugMode = useUIStore((s) => s.directorDebugMode);
+
+  const serverEnabled = card.state_config?.enabled ?? true;
+  const [enabled, setEnabled] = useState(serverEnabled);
+
+  useEffect(() => {
+    setEnabled(serverEnabled);
+  }, [card.id, serverEnabled]);
+
+  useEffect(() => {
+    onDirtyChange(false);
+  }, [onDirtyChange]);
+
+  const { data: stateData, isLoading } = useQuery({
+    queryKey: queryKeys.cardState(card.id, directorDebugMode),
+    queryFn: () => getCardState(card.id, directorDebugMode),
+    staleTime: 10_000,
+  });
+
+  const toggleMutation = useMutation({
+    mutationFn: (nextEnabled: boolean) =>
+      patchCardConfig(card.id, { state_config: { enabled: nextEnabled } }),
+    onMutate: (nextEnabled) => {
+      setEnabled(nextEnabled);
+    },
+    onSuccess: (updated, nextEnabled) => {
+      queryClient.setQueryData(queryKeys.card(card.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.cardStatePrefix(card.id),
+      });
+      toast.success(
+        nextEnabled
+          ? '已开启状态追踪（StateAgent），下一轮对话后生效'
+          : '已关闭状态追踪（StateAgent）',
+      );
+    },
+    onError: (err) => {
+      setEnabled(serverEnabled);
+      toast.error(err instanceof Error ? err.message : '更新状态追踪开关失败');
+    },
+  });
+
+  const fields = stateData?.schema?.fields ?? [];
+  const groups = stateData?.schema?.groups ?? [];
+  const pinnedFields = fields.filter((f) => f.pinned);
+  const hiddenFields = fields.filter((f) => f.hidden);
+
+  return (
+    <ScrollView
+      style={styles.tabScroll}
+      contentContainerStyle={styles.tabContent}
+      showsVerticalScrollIndicator={false}
+    >
+      <SurfaceCard variant="card" padded={false} style={{ paddingHorizontal: 14 }}>
+        <SwitchRow
+          testID="card-state-enabled-switch"
+          title="启用结构化状态追踪（StateAgent）"
+          description="每轮主对话吐字完成后，自动结算好感、位置、物品等状态并随隐式 Git 提交归档"
+          badge={
+            <PillBadge
+              label={enabled ? '已开启' : '已关闭'}
+              tone={enabled ? 'online' : 'neutral'}
+            />
+          }
+          value={enabled}
+          disabled={toggleMutation.isPending}
+          onValueChange={(next) => toggleMutation.mutate(next)}
+        />
+      </SurfaceCard>
+
+      <SurfaceCard variant="card" style={{ gap: 12 }}>
+        <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+          当前状态 Schema 概览
+        </Text>
+
+        {isLoading ? (
+          <LoadingSpinner label="正在读取 State/schema.json..." />
+        ) : stateData?.has_schema && stateData.schema ? (
+          <>
+            <View style={styles.statGrid}>
+              <View
+                style={[
+                  styles.statBox,
+                  {
+                    backgroundColor: colors.background,
+                    borderColor: colors.border,
+                    borderRadius: radii.md,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
+                  状态字段
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 18,
+                    fontFamily: 'monospace',
+                    fontWeight: '700',
+                    color: colors.foreground,
+                    marginTop: 2,
+                  }}
+                >
+                  {fields.length}
+                </Text>
+              </View>
+
+              <View
+                style={[
+                  styles.statBox,
+                  {
+                    backgroundColor: colors.background,
+                    borderColor: colors.border,
+                    borderRadius: radii.md,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
+                  分组数
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 18,
+                    fontFamily: 'monospace',
+                    fontWeight: '700',
+                    color: colors.foreground,
+                    marginTop: 2,
+                  }}
+                >
+                  {groups.length}
+                </Text>
+              </View>
+
+              <View
+                style={[
+                  styles.statBox,
+                  {
+                    backgroundColor: colors.background,
+                    borderColor: colors.border,
+                    borderRadius: radii.md,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
+                  顶栏固定
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 18,
+                    fontFamily: 'monospace',
+                    fontWeight: '700',
+                    color: colors.accent,
+                    marginTop: 2,
+                  }}
+                >
+                  {pinnedFields.length}
+                </Text>
+              </View>
+
+              <View
+                style={[
+                  styles.statBox,
+                  {
+                    backgroundColor: colors.background,
+                    borderColor: colors.border,
+                    borderRadius: radii.md,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
+                  隐藏字段
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 18,
+                    fontFamily: 'monospace',
+                    fontWeight: '700',
+                    color:
+                      hiddenFields.length > 0
+                        ? colors.directorWarn
+                        : colors.foreground,
+                    marginTop: 2,
+                  }}
+                >
+                  {hiddenFields.length}
+                </Text>
+              </View>
+            </View>
+
+            {/* 字段清单标签 */}
+            {fields.length > 0 ? (
+              <View style={styles.tagsWrap}>
+                {fields.map((field) => (
+                  <PillBadge
+                    key={field.key}
+                    label={`${field.label} (${field.type})`}
+                    tone={
+                      field.hidden
+                        ? 'warn'
+                        : field.pinned
+                          ? 'accent'
+                          : 'neutral'
+                    }
+                    icon={
+                      field.hidden ? (
+                        <EyeOff size={10} color={colors.directorWarn} />
+                      ) : field.pinned ? (
+                        <Pin size={10} color={colors.accent} />
+                      ) : undefined
+                    }
+                  />
+                ))}
+              </View>
+            ) : null}
+
+            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+              最近结算：
+              {stateData.current && stateData.current.last_turn_index > 0
+                ? `第 ${stateData.current.last_turn_index} 轮`
+                : '初始基线'}
+              {' · '}State/current.json 全链路严格只读并随回退自动回档。
+            </Text>
+          </>
+        ) : (
+          <Text
+            style={{
+              fontSize: 12.5,
+              lineHeight: 19,
+              color: colors.foregroundMuted,
+            }}
+          >
+            当前角色卡尚未检测到有效的 State/schema.json。在添加状态模板前，即使开启状态追踪也不会触发额外模型调用。
+          </Text>
+        )}
+
+        <View style={styles.btnRow}>
+          <PrimaryButton
+            label="配置 state 模型槽位"
+            variant="secondary"
+            size="sm"
+            icon={<Cpu size={14} color={colors.accent} />}
+            onPress={onJumpSlots}
+            style={{ flex: 1 }}
+          />
+          {stateData?.has_schema ? (
+            <PrimaryButton
+              label="查看完整状态面板"
+              variant="secondary"
+              size="sm"
+              icon={<PanelRightOpen size={14} color={colors.accent} />}
+              onPress={onOpenWorkspace}
+              style={{ flex: 1 }}
+            />
+          ) : null}
+        </View>
+      </SurfaceCard>
+    </ScrollView>
+  );
+}
+
+// =============================================================================
+// 页签 3：导演触发策略
+// =============================================================================
+
+function DirectorTriggerSection({
+  card,
+  onDirtyChange,
+}: {
+  card: CardRecord;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
+  const { colors, radii } = useTheme();
+  const queryClient = useQueryClient();
+
+  const [mode, setMode] = useState<'fixed' | 'random'>(card.trigger_config.mode);
+  const [minTurnsText, setMinTurnsText] = useState(
+    String(card.trigger_config.min_turns),
+  );
+  const [maxTurnsText, setMaxTurnsText] = useState(
+    String(card.trigger_config.max_turns),
+  );
+  const [keywords, setKeywords] = useState<string[]>(
+    card.trigger_config.keywords ?? [],
+  );
+  const [regexes, setRegexes] = useState<string[]>(
+    card.trigger_config.regexes ?? [],
+  );
+  const [retainNotes, setRetainNotes] = useState(card.retain_director_notes);
+
+  const [keywordInput, setKeywordInput] = useState('');
+  const [regexInput, setRegexInput] = useState('');
+  const [regexInputError, setRegexInputError] = useState<string | null>(null);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setMode(card.trigger_config.mode);
+    setMinTurnsText(String(card.trigger_config.min_turns));
+    setMaxTurnsText(String(card.trigger_config.max_turns));
+    setKeywords(card.trigger_config.keywords ?? []);
+    setRegexes(card.trigger_config.regexes ?? []);
+    setRetainNotes(card.retain_director_notes);
+    setErrors({});
+  }, [card]);
+
+  const isDirty = useMemo(() => {
+    return (
+      mode !== card.trigger_config.mode ||
+      minTurnsText.trim() !== String(card.trigger_config.min_turns) ||
+      (mode === 'random' &&
+        maxTurnsText.trim() !== String(card.trigger_config.max_turns)) ||
+      JSON.stringify(keywords) !==
+        JSON.stringify(card.trigger_config.keywords ?? []) ||
+      JSON.stringify(regexes) !==
+        JSON.stringify(card.trigger_config.regexes ?? []) ||
+      retainNotes !== card.retain_director_notes
+    );
+  }, [mode, minTurnsText, maxTurnsText, keywords, regexes, retainNotes, card]);
+
+  useEffect(() => {
+    onDirtyChange(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  const handleAddKeyword = () => {
+    const tokens = keywordInput
+      .split(/[,，\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (tokens.length === 0) {
+      return;
+    }
+    setKeywords((prev) => Array.from(new Set([...prev, ...tokens])));
+    setKeywordInput('');
+  };
+
+  const handleAddRegex = () => {
+    const trimmed = regexInput.trim();
+    if (!trimmed) {
+      return;
+    }
+    const err = validateRegexPattern(trimmed);
+    if (err) {
+      setRegexInputError(`正则表达式语法错误：${err}`);
+      return;
+    }
+    setRegexInputError(null);
+    if (!regexes.includes(trimmed)) {
+      setRegexes((prev) => [...prev, trimmed]);
+    }
+    setRegexInput('');
+  };
+
+  const handleSave = async () => {
+    const nextErrors: Record<string, string> = {};
+    const minParsed = parseStrictInt(minTurnsText, '最小间隔轮次', 1, 100);
+    if (!minParsed.ok) {
+      nextErrors.minTurns = minParsed.message;
+    }
+    let finalMax = minParsed.ok ? minParsed.value : 1;
+    if (mode === 'random') {
+      const maxParsed = parseStrictInt(maxTurnsText, '最大间隔轮次', 1, 100);
+      if (!maxParsed.ok) {
+        nextErrors.maxTurns = maxParsed.message;
+      } else if (minParsed.ok && maxParsed.value < minParsed.value) {
+        nextErrors.maxTurns = '最大轮次必须大于或等于最小轮次';
+      } else {
+        finalMax = maxParsed.value;
+      }
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setErrors(nextErrors);
+      return;
+    }
+
+    setErrors({});
+    setSaving(true);
+    try {
+      const updated = await patchCardConfig(card.id, {
+        trigger_config: {
+          mode,
+          min_turns: minParsed.ok ? minParsed.value : 1,
+          max_turns: mode === 'fixed' ? (minParsed.ok ? minParsed.value : 1) : finalMax,
+          keywords,
+          regexes,
+        },
+        retain_director_notes: retainNotes,
+      });
+      queryClient.setQueryData(queryKeys.card(card.id), updated);
+      await queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success('导演触发策略已保存');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存导演触发策略失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <ScrollView
+      style={styles.tabScroll}
+      contentContainerStyle={styles.tabContent}
+      showsVerticalScrollIndicator={false}
+    >
+      {/* 触发模式卡片 */}
+      <SurfaceCard variant="card" style={{ gap: 12 }}>
+        <View>
+          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+            常规唤醒周期模式
+          </Text>
+          <Text style={[styles.cardDesc, { color: colors.foregroundMuted }]}>
+            已累计距上次导演运行 {card.turns_since_back} 轮（下次阈值：第{' '}
+            {card.next_back_threshold} 轮）。
+          </Text>
+        </View>
+
+        <View style={styles.twoColRow}>
+          {(
+            [
+              {
+                val: 'fixed',
+                title: '固定轮次触发',
+                desc: '每经过固定 N 轮唤醒一次',
+              },
+              {
+                val: 'random',
+                title: '随机区间触发',
+                desc: '在最小~最大轮次间随机抽样',
+              },
+            ] as const
+          ).map((opt) => {
+            const active = mode === opt.val;
+            return (
+              <Pressable
+                key={opt.val}
+                onPress={() => setMode(opt.val)}
+                style={[
+                  styles.optionCard,
+                  {
+                    backgroundColor: active
+                      ? colors.accentSoft
+                      : colors.background,
+                    borderColor: active ? colors.accent : colors.border,
+                    borderRadius: radii.md,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    fontSize: 13.5,
+                    fontWeight: '600',
+                    color: active ? colors.accent : colors.foreground,
+                  }}
+                >
+                  {opt.title}
+                </Text>
+                <Text
+                  style={{
+                    marginTop: 3,
+                    fontSize: 11.5,
+                    color: colors.foregroundMuted,
+                  }}
+                >
+                  {opt.desc}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <View style={styles.twoColRow}>
+          <View style={{ flex: 1 }}>
+            <FormField
+              label={mode === 'fixed' ? '固定间隔轮次' : '最小间隔轮次'}
+              monospace
+              keyboardType="number-pad"
+              value={minTurnsText}
+              onChangeText={setMinTurnsText}
+              placeholder="1 ~ 100"
+              error={errors.minTurns}
+            />
+          </View>
+          {mode === 'random' ? (
+            <View style={{ flex: 1 }}>
+              <FormField
+                label="最大间隔轮次"
+                monospace
+                keyboardType="number-pad"
+                value={maxTurnsText}
+                onChangeText={setMaxTurnsText}
+                placeholder="1 ~ 100"
+                error={errors.maxTurns}
+              />
+            </View>
+          ) : null}
+        </View>
+      </SurfaceCard>
+
+      {/* 关键词胶囊列表 */}
+      <SurfaceCard variant="card" style={{ gap: 10 }}>
+        <View>
+          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+            触发关键词（keywords）
+          </Text>
+          <Text style={[styles.cardDesc, { color: colors.foregroundMuted }]}>
+            用户发言命中任意关键词时立即唤醒幕后导演（支持逗号分隔批量添加）
+          </Text>
+        </View>
+
+        <View style={styles.inlineAddRow}>
+          <View style={{ flex: 1 }}>
+            <FormField
+              value={keywordInput}
+              onChangeText={setKeywordInput}
+              onSubmitEditing={handleAddKeyword}
+              placeholder="如：真相、秘密、离开"
+            />
+          </View>
+          <PrimaryButton
+            label="添加"
+            variant="secondary"
+            size="md"
+            icon={<Plus size={15} color={colors.foreground} />}
+            onPress={handleAddKeyword}
+          />
+        </View>
+
+        <View style={styles.tagsWrap}>
+          {keywords.length === 0 ? (
+            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+              尚未设置触发关键词
+            </Text>
+          ) : (
+            keywords.map((kw) => (
+              <View
+                key={kw}
+                style={[
+                  styles.removableChip,
+                  {
+                    backgroundColor: colors.background,
+                    borderColor: colors.border,
+                    borderRadius: radii.pill,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 12.5, color: colors.foreground }}>
+                  {kw}
+                </Text>
+                <Pressable
+                  onPress={() =>
+                    setKeywords((prev) => prev.filter((item) => item !== kw))
+                  }
+                  accessibilityLabel={`删除关键词 ${kw}`}
+                  style={{ padding: 2 }}
+                >
+                  <X size={13} color={colors.foregroundMuted} />
+                </Pressable>
+              </View>
+            ))
+          )}
+        </View>
+      </SurfaceCard>
+
+      {/* 安全正则标签列表 */}
+      <SurfaceCard variant="card" style={{ gap: 10 }}>
+        <View>
+          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+            安全正则表达式触发（regexes）
+          </Text>
+          <Text style={[styles.cardDesc, { color: colors.foregroundMuted }]}>
+            高级剧情转折检测，添加前自动校验正则表达式语法合法性
+          </Text>
+        </View>
+
+        <View style={styles.inlineAddRow}>
+          <View style={{ flex: 1 }}>
+            <FormField
+              monospace
+              autoCapitalize="none"
+              autoCorrect={false}
+              value={regexInput}
+              onChangeText={(val) => {
+                setRegexInput(val);
+                setRegexInputError(null);
+              }}
+              onSubmitEditing={handleAddRegex}
+              placeholder="(第[一二三]+天|突然.*出现)"
+              error={regexInputError}
+            />
+          </View>
+          <PrimaryButton
+            label="添加"
+            variant="secondary"
+            size="md"
+            icon={<Plus size={15} color={colors.foreground} />}
+            onPress={handleAddRegex}
+          />
+        </View>
+
+        <View style={styles.tagsWrap}>
+          {regexes.length === 0 ? (
+            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+              尚未设置正则规则
+            </Text>
+          ) : (
+            regexes.map((pat) => (
+              <View
+                key={pat}
+                style={[
+                  styles.removableChip,
+                  {
+                    backgroundColor: colors.background,
+                    borderColor: colors.border,
+                    borderRadius: radii.sm,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontFamily: 'monospace',
+                    color: colors.foreground,
+                  }}
+                >
+                  {pat}
+                </Text>
+                <Pressable
+                  onPress={() =>
+                    setRegexes((prev) => prev.filter((item) => item !== pat))
+                  }
+                  accessibilityLabel={`删除正则 ${pat}`}
+                  style={{ padding: 2 }}
+                >
+                  <X size={13} color={colors.foregroundMuted} />
+                </Pressable>
+              </View>
+            ))
+          )}
+        </View>
+      </SurfaceCard>
+
+      {/* 保留导演笔记缓存保活开关 */}
+      <SurfaceCard variant="card" padded={false} style={{ paddingHorizontal: 14 }}>
+        <SwitchRow
+          title="保留历史导演笔记（retain_director_notes）"
+          description="开启后历史导演指导笔记留在上下文中以保障缓存前缀稳定并持续参考；关闭则仅当轮生效"
+          value={retainNotes}
+          onValueChange={setRetainNotes}
+        />
+      </SurfaceCard>
+
+      <PrimaryButton
+        testID="card-settings-save-btn"
+        label="保存导演触发策略"
+        variant="primary"
+        size="lg"
+        fullWidth
+        loading={saving}
+        disabled={!isDirty}
+        icon={<Save size={16} color={colors.primaryFg} />}
+        onPress={() => void handleSave()}
+      />
+    </ScrollView>
+  );
+}
+
+// =============================================================================
+// 页签 4：主动心跳配置
+// =============================================================================
+
+function HeartbeatConfigSection({
+  card,
+  onDirtyChange,
+}: {
+  card: CardRecord;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
+  const { colors, radii } = useTheme();
+  const queryClient = useQueryClient();
+
+  const [enabled, setEnabled] = useState(card.heartbeat_config.enabled);
+  const [minIdleText, setMinIdleText] = useState(
+    String(card.heartbeat_config.min_idle_min),
+  );
+  const [maxIdleText, setMaxIdleText] = useState(
+    String(card.heartbeat_config.max_idle_min),
+  );
+  const [quietStart, setQuietStart] = useState(card.heartbeat_config.quiet_start);
+  const [quietEnd, setQuietEnd] = useState(card.heartbeat_config.quiet_end);
+  const [maxUnreadText, setMaxUnreadText] = useState(
+    String(card.heartbeat_config.max_unread),
+  );
+  const [allowImage, setAllowImage] = useState(card.heartbeat_config.allow_image);
+
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setEnabled(card.heartbeat_config.enabled);
+    setMinIdleText(String(card.heartbeat_config.min_idle_min));
+    setMaxIdleText(String(card.heartbeat_config.max_idle_min));
+    setQuietStart(card.heartbeat_config.quiet_start);
+    setQuietEnd(card.heartbeat_config.quiet_end);
+    setMaxUnreadText(String(card.heartbeat_config.max_unread));
+    setAllowImage(card.heartbeat_config.allow_image);
+    setErrors({});
+  }, [card]);
+
+  const isDirty = useMemo(() => {
+    return (
+      enabled !== card.heartbeat_config.enabled ||
+      minIdleText.trim() !== String(card.heartbeat_config.min_idle_min) ||
+      maxIdleText.trim() !== String(card.heartbeat_config.max_idle_min) ||
+      quietStart.trim() !== card.heartbeat_config.quiet_start ||
+      quietEnd.trim() !== card.heartbeat_config.quiet_end ||
+      maxUnreadText.trim() !== String(card.heartbeat_config.max_unread) ||
+      allowImage !== card.heartbeat_config.allow_image
+    );
+  }, [
+    enabled,
+    minIdleText,
+    maxIdleText,
+    quietStart,
+    quietEnd,
+    maxUnreadText,
+    allowImage,
+    card,
+  ]);
+
+  useEffect(() => {
+    onDirtyChange(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  const handleSave = async () => {
+    const nextErrors: Record<string, string> = {};
+    const minIdle = parseStrictInt(minIdleText, '最短空闲时间（分钟）', 1, 10080);
+    if (!minIdle.ok) {
+      nextErrors.minIdle = minIdle.message;
+    }
+    const maxIdle = parseStrictInt(maxIdleText, '最长空闲时间（分钟）', 1, 20160);
+    if (!maxIdle.ok) {
+      nextErrors.maxIdle = maxIdle.message;
+    } else if (minIdle.ok && maxIdle.value < minIdle.value) {
+      nextErrors.maxIdle = '最长空闲时间必须大于或等于最短空闲时间';
+    }
+    if (!isValidHHMM(quietStart)) {
+      nextErrors.quietStart = '请输入合法的 HH:MM 时间（如 23:00）';
+    }
+    if (!isValidHHMM(quietEnd)) {
+      nextErrors.quietEnd = '请输入合法的 HH:MM 时间（如 08:00）';
+    }
+    const maxUnread = parseStrictInt(maxUnreadText, '连续未读熔断上限', 1, 50);
+    if (!maxUnread.ok) {
+      nextErrors.maxUnread = maxUnread.message;
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setErrors(nextErrors);
+      return;
+    }
+
+    setErrors({});
+    setSaving(true);
+    try {
+      const updated = await patchCardConfig(card.id, {
+        heartbeat_config: {
+          enabled,
+          min_idle_min: minIdle.ok ? minIdle.value : 30,
+          max_idle_min: maxIdle.ok ? maxIdle.value : 180,
+          quiet_start: quietStart.trim(),
+          quiet_end: quietEnd.trim(),
+          max_unread: maxUnread.ok ? maxUnread.value : 3,
+          allow_image: allowImage,
+        },
+      });
+      queryClient.setQueryData(queryKeys.card(card.id), updated);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.cards }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.jobs() }),
+      ]);
+      toast.success('主动消息心跳配置已保存并同步排期');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存心跳配置失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <ScrollView
+      style={styles.tabScroll}
+      contentContainerStyle={styles.tabContent}
+      showsVerticalScrollIndicator={false}
+    >
+      <SurfaceCard variant="card" padded={false} style={{ paddingHorizontal: 14 }}>
+        <SwitchRow
+          title="开启主动消息心跳"
+          description="当你在设定空闲区间内未发言且不在勿扰时段时，角色将自动评估是否主动发来问候"
+          value={enabled}
+          onValueChange={setEnabled}
+        />
+      </SurfaceCard>
+
+      <SurfaceCard
+        variant="card"
+        style={[{ gap: 12 }, !enabled && { opacity: 0.65 }]}
+      >
+        <View>
+          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+            随机空闲触发区间（分钟）
+          </Text>
+          <Text style={[styles.cardDesc, { color: colors.foregroundMuted }]}>
+            距离你最后一次活动后，在此范围内随机排期下一次心跳评估
+          </Text>
+        </View>
+
+        <View style={styles.twoColRow}>
+          <View style={{ flex: 1 }}>
+            <FormField
+              label="最短空闲（min_idle_min）"
+              monospace
+              keyboardType="number-pad"
+              value={minIdleText}
+              onChangeText={setMinIdleText}
+              placeholder="1 ~ 10080"
+              error={errors.minIdle}
+            />
+          </View>
+          <View style={{ flex: 1 }}>
+            <FormField
+              label="最长空闲（max_idle_min）"
+              monospace
+              keyboardType="number-pad"
+              value={maxIdleText}
+              onChangeText={setMaxIdleText}
+              placeholder="1 ~ 20160"
+              error={errors.maxIdle}
+            />
+          </View>
+        </View>
+      </SurfaceCard>
+
+      <SurfaceCard
+        variant="card"
+        style={[{ gap: 12 }, !enabled && { opacity: 0.65 }]}
+      >
+        <View>
+          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+            夜间 / 勿扰时段（HH:MM）
+          </Text>
+          <Text style={[styles.cardDesc, { color: colors.foregroundMuted }]}>
+            勿扰时段内不会发送主动消息，支持跨午夜（例如 23:00 至 08:00）
+          </Text>
+        </View>
+
+        <View style={styles.twoColRow}>
+          <View style={{ flex: 1 }}>
+            <FormField
+              label="开始时间（quiet_start）"
+              monospace
+              value={quietStart}
+              onChangeText={setQuietStart}
+              placeholder="23:00"
+              error={errors.quietStart}
+            />
+          </View>
+          <View style={{ flex: 1 }}>
+            <FormField
+              label="结束时间（quiet_end）"
+              monospace
+              value={quietEnd}
+              onChangeText={setQuietEnd}
+              placeholder="08:00"
+              error={errors.quietEnd}
+            />
+          </View>
+        </View>
+
+        <View style={styles.presetRow}>
+          {[
+            { label: '23:00 - 08:00', s: '23:00', e: '08:00' },
+            { label: '00:00 - 07:30', s: '00:00', e: '07:30' },
+            { label: '22:30 - 07:00', s: '22:30', e: '07:00' },
+          ].map((preset) => (
+            <Pressable
+              key={preset.label}
+              onPress={() => {
+                setQuietStart(preset.s);
+                setQuietEnd(preset.e);
+              }}
+              style={[
+                styles.presetChip,
+                {
+                  backgroundColor: colors.background,
+                  borderColor: colors.border,
+                  borderRadius: radii.pill,
+                },
+              ]}
+            >
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  fontFamily: 'monospace',
+                  color: colors.foregroundMuted,
+                }}
+              >
+                {preset.label}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      </SurfaceCard>
+
+      <SurfaceCard
+        variant="card"
+        style={[{ gap: 12 }, !enabled && { opacity: 0.65 }]}
+      >
+        <View style={styles.sectionHeaderBetween}>
+          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+            连续未读熔断上限
+          </Text>
+          <PillBadge
+            label={`当前连续未读 ${card.unread_proactive_count} 条`}
+            tone={
+              card.unread_proactive_count >= card.heartbeat_config.max_unread
+                ? 'danger'
+                : 'neutral'
+            }
+          />
+        </View>
+
+        <FormField
+          label="最大连续未读条数（max_unread，1 ~ 50）"
+          monospace
+          keyboardType="number-pad"
+          value={maxUnreadText}
+          onChangeText={setMaxUnreadText}
+          placeholder="3"
+          hint="达到上限后暂停推送主动消息，直至你再次发言回复"
+          error={errors.maxUnread}
+        />
+
+        <SwitchRow
+          title="允许主动消息附带生图（allow_image）"
+          description="若已配置生图 MCP 工具，允许角色主动分享日常配图"
+          value={allowImage}
+          onValueChange={setAllowImage}
+        />
+      </SurfaceCard>
+
+      <PrimaryButton
+        testID="card-settings-save-btn"
+        label="保存主动心跳配置"
+        variant="primary"
+        size="lg"
+        fullWidth
+        loading={saving}
+        disabled={!isDirty}
+        icon={<Save size={16} color={colors.primaryFg} />}
+        onPress={() => void handleSave()}
+      />
+    </ScrollView>
+  );
+}
+
+// =============================================================================
+// 页签 5：做梦与压缩 + 立即运维操作
+// =============================================================================
+
+function DreamAndCompactSection({
+  card,
+  onDirtyChange,
+}: {
+  card: CardRecord;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
+  const { colors, radii } = useTheme();
+  const queryClient = useQueryClient();
+
+  const { data: runtimeSettings } = useQuery({
+    queryKey: queryKeys.runtimeSettings,
+    queryFn: getRuntimeSettings,
+    staleTime: 30_000,
+  });
+
+  const globalCron = runtimeSettings?.default_dream_cron ?? '0 2 * * *';
+  const globalTime = cronToTime(globalCron, '02:00');
+  const globalRatio =
+    runtimeSettings?.default_compact_ratio ??
+    card.effective_compact_ratio ??
+    0.9;
+  const globalCompactPercent = Math.round(
+    Math.min(1, Math.max(0.1, globalRatio)) * 100,
+  );
+
+  const [dreamEnabled, setDreamEnabled] = useState(card.dream_config.enabled);
+  const [overrideSchedule, setOverrideSchedule] = useState(
+    Boolean(card.dream_config.cron_expr?.trim()),
+  );
+  const [customCron, setCustomCron] = useState(
+    card.dream_config.cron_expr?.trim() || globalCron,
+  );
+  const [showRawCron, setShowRawCron] = useState(
+    Boolean(
+      card.dream_config.cron_expr &&
+        !isStandardDailyCron(card.dream_config.cron_expr),
+    ),
+  );
+
+  const [overrideCompactRatio, setOverrideCompactRatio] = useState(
+    card.compact_ratio !== null && card.compact_ratio !== undefined,
+  );
+  const [compactPercentText, setCompactPercentText] = useState(
+    card.compact_ratio !== null && card.compact_ratio !== undefined
+      ? String(Math.round(card.compact_ratio * 100))
+      : String(globalCompactPercent),
+  );
+  const [compactMaxTokensText, setCompactMaxTokensText] = useState(
+    card.compact_max_tokens !== null && card.compact_max_tokens !== undefined
+      ? String(card.compact_max_tokens)
+      : '',
+  );
+
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+  const [dreamResult, setDreamResult] = useState<DreamRunResponse | null>(null);
+  const [compactResult, setCompactResult] =
+    useState<CompactTriggerResponse | null>(null);
+
+  useEffect(() => {
+    const rawCron = card.dream_config.cron_expr?.trim() || '';
+    const hasRatio = card.compact_ratio !== null && card.compact_ratio !== undefined;
+    setDreamEnabled(card.dream_config.enabled);
+    setOverrideSchedule(Boolean(rawCron));
+    setCustomCron(rawCron || globalCron);
+    setOverrideCompactRatio(hasRatio);
+    setCompactPercentText(
+      hasRatio
+        ? String(Math.round((card.compact_ratio as number) * 100))
+        : String(globalCompactPercent),
+    );
+    setCompactMaxTokensText(
+      card.compact_max_tokens !== null && card.compact_max_tokens !== undefined
+        ? String(card.compact_max_tokens)
+        : '',
+    );
+    setErrors({});
+  }, [card, globalCron, globalCompactPercent]);
+
+  const isDirty = useMemo(() => {
+    const initialOverrideSchedule = Boolean(card.dream_config.cron_expr?.trim());
+    const initialCron = card.dream_config.cron_expr?.trim() || globalCron;
+    const initialOverrideRatio =
+      card.compact_ratio !== null && card.compact_ratio !== undefined;
+    const initialPercent = initialOverrideRatio
+      ? String(Math.round((card.compact_ratio as number) * 100))
+      : String(globalCompactPercent);
+    const initialMaxTokens =
+      card.compact_max_tokens !== null && card.compact_max_tokens !== undefined
+        ? String(card.compact_max_tokens)
+        : '';
+
+    return (
+      dreamEnabled !== card.dream_config.enabled ||
+      overrideSchedule !== initialOverrideSchedule ||
+      (overrideSchedule && customCron.trim() !== initialCron) ||
+      overrideCompactRatio !== initialOverrideRatio ||
+      (overrideCompactRatio && compactPercentText.trim() !== initialPercent) ||
+      compactMaxTokensText.trim() !== initialMaxTokens
+    );
+  }, [
+    dreamEnabled,
+    overrideSchedule,
+    customCron,
+    overrideCompactRatio,
+    compactPercentText,
+    compactMaxTokensText,
+    card,
+    globalCron,
+    globalCompactPercent,
+  ]);
+
+  useEffect(() => {
+    onDirtyChange(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  const derivedTime = useMemo(
+    () => cronToTime(customCron || globalCron, '02:00'),
+    [customCron, globalCron],
+  );
+
+  const stepCustomTime = (hourDelta: number, minDelta: number) => {
+    const { hour, minute } = parseHHMM(derivedTime);
+    const nextHHMM = formatHHMM(hour + hourDelta, minute + minDelta);
+    setCustomCron(timeToCron(nextHHMM, customCron));
+  };
+
+  const dreamMutation = useMutation({
+    mutationFn: () => triggerDream(card.id),
+    onSuccess: (res) => {
+      setDreamResult(res);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
+      if (res.status === 'completed') {
+        toast.success(
+          `做梦整理完成，写入 ${res.written_files?.length ?? 0} 个记忆文件`,
+        );
+      } else {
+        toast.info(
+          `做梦执行结果：${res.status}${res.reason ? `（${res.reason}）` : ''}`,
+        );
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '触发立即做梦失败');
+    },
+  });
+
+  const compactMutation = useMutation({
+    mutationFn: () => triggerCompact(card.id, true),
+    onSuccess: (res) => {
+      setCompactResult(res);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
+      if (res.compacted && res.compaction) {
+        toast.success(
+          `上下文压缩完成，覆盖第 ${res.compaction.from_turn_index} ~ ${res.compaction.to_turn_index} 轮`,
+        );
+      } else {
+        toast.info('当前对话轮次较少或暂无可压缩内容');
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '触发立即压缩失败');
+    },
+  });
+
+  const handleSave = async () => {
+    const nextErrors: Record<string, string> = {};
+    if (overrideSchedule) {
+      const cronErr = validateFivePartCron(customCron);
+      if (cronErr) {
+        nextErrors.customCron = cronErr;
+      }
+    }
+    if (overrideCompactRatio) {
+      const pctParsed = parseStrictInt(
+        compactPercentText,
+        '压缩比例百分比',
+        10,
+        100,
+      );
+      if (!pctParsed.ok) {
+        nextErrors.compactPercent = pctParsed.message;
+      }
+    }
+    const trimmedMaxTokens = compactMaxTokensText.trim();
+    if (trimmedMaxTokens) {
+      const maxParsed = parseStrictInt(
+        trimmedMaxTokens,
+        '绝对 Token 上限',
+        1000,
+        10_000_000,
+      );
+      if (!maxParsed.ok) {
+        nextErrors.maxTokens = '留空不限，或输入大于等于 1000 的整数';
+      }
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setErrors(nextErrors);
+      return;
+    }
+
+    setErrors({});
+    setSaving(true);
+    try {
+      const updated = await patchCardConfig(card.id, {
+        dream_config: {
+          enabled: dreamEnabled,
+          cron_expr: overrideSchedule ? customCron.trim() : null,
+        },
+        compact_ratio: overrideCompactRatio
+          ? Number(
+              (Number.parseInt(compactPercentText.trim(), 10) / 100).toFixed(2),
+            )
+          : null,
+        compact_max_tokens: trimmedMaxTokens
+          ? Number.parseInt(trimmedMaxTokens, 10)
+          : null,
+      });
+      queryClient.setQueryData(queryKeys.card(card.id), updated);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.cards }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.jobs() }),
+      ]);
+      toast.success('做梦与上下文压缩策略已保存');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存做梦与压缩设置失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <ScrollView
+      style={styles.tabScroll}
+      contentContainerStyle={styles.tabContent}
+      showsVerticalScrollIndicator={false}
+    >
+      {/* 1. 单卡做梦开关与时间覆写 */}
+      <SurfaceCard variant="card" style={{ gap: 12 }}>
+        <SwitchRow
+          title="启用单卡定时做梦"
+          description="关闭后跳过定时夜间做梦排期，仍可随时手动「立即做梦」"
+          value={dreamEnabled}
+          onValueChange={setDreamEnabled}
+          showDivider
+        />
+
+        <Text style={[styles.subLabel, { color: colors.foregroundMuted }]}>
+          做梦时间表来源
+        </Text>
+        <View style={styles.twoColRow}>
+          <Pressable
+            onPress={() => setOverrideSchedule(false)}
+            style={[
+              styles.optionCard,
+              {
+                backgroundColor: !overrideSchedule
+                  ? colors.accentSoft
+                  : colors.background,
+                borderColor: !overrideSchedule ? colors.accent : colors.border,
+                borderRadius: radii.md,
+              },
+            ]}
+          >
+            <Text
+              style={{
+                fontSize: 13,
+                fontWeight: '600',
+                color: !overrideSchedule ? colors.accent : colors.foreground,
+              }}
+            >
+              继承全局默认
+            </Text>
+            <Text
+              style={{
+                marginTop: 2,
+                fontSize: 11.5,
+                fontFamily: 'monospace',
+                color: colors.foregroundMuted,
+              }}
+            >
+              {isStandardDailyCron(globalCron) ? `每日 ${globalTime}` : globalCron}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => setOverrideSchedule(true)}
+            style={[
+              styles.optionCard,
+              {
+                backgroundColor: overrideSchedule
+                  ? colors.accentSoft
+                  : colors.background,
+                borderColor: overrideSchedule ? colors.accent : colors.border,
+                borderRadius: radii.md,
+              },
+            ]}
+          >
+            <Text
+              style={{
+                fontSize: 13,
+                fontWeight: '600',
+                color: overrideSchedule ? colors.accent : colors.foreground,
+              }}
+            >
+              单卡独立时间
+            </Text>
+            <Text
+              style={{
+                marginTop: 2,
+                fontSize: 11.5,
+                color: colors.foregroundMuted,
+              }}
+            >
+              单独指定时刻或 Cron
+            </Text>
+          </Pressable>
+        </View>
+
+        {overrideSchedule ? (
+          <View
+            style={[
+              styles.overrideBox,
+              {
+                backgroundColor: colors.background,
+                borderColor: colors.border,
+                borderRadius: radii.md,
+              },
+            ]}
+          >
+            <View style={styles.sectionHeaderBetween}>
+              <Text style={{ fontSize: 12.5, fontWeight: '600', color: colors.foreground }}>
+                每日执行时刻：{derivedTime}
+              </Text>
+              <View style={styles.miniStepGroup}>
+                <Pressable
+                  onPress={() => stepCustomTime(-1, 0)}
+                  style={[styles.miniStepBtn, { backgroundColor: colors.sidebar, borderRadius: radii.sm }]}
+                >
+                  <Text style={{ fontSize: 11.5, color: colors.foreground }}>-1h</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => stepCustomTime(1, 0)}
+                  style={[styles.miniStepBtn, { backgroundColor: colors.sidebar, borderRadius: radii.sm }]}
+                >
+                  <Text style={{ fontSize: 11.5, color: colors.foreground }}>+1h</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => stepCustomTime(0, 15)}
+                  style={[styles.miniStepBtn, { backgroundColor: colors.sidebar, borderRadius: radii.sm }]}
+                >
+                  <Text style={{ fontSize: 11.5, color: colors.foreground }}>+15m</Text>
+                </Pressable>
+              </View>
+            </View>
+
+            <View style={styles.sectionHeaderBetween}>
+              <PillBadge label={customCron} tone="neutral" />
+              <Pressable onPress={() => setShowRawCron((v) => !v)}>
+                <Text style={{ fontSize: 12, fontWeight: '600', color: colors.accent }}>
+                  {showRawCron ? '收起 Cron' : '编辑原始 Cron'}
+                </Text>
+              </Pressable>
+            </View>
+
+            {showRawCron ? (
+              <FormField
+                monospace
+                autoCapitalize="none"
+                autoCorrect={false}
+                value={customCron}
+                onChangeText={setCustomCron}
+                placeholder="0 2 * * *"
+                error={errors.customCron}
+              />
+            ) : errors.customCron ? (
+              <Text style={{ fontSize: 12, color: colors.danger }}>
+                {errors.customCron}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+      </SurfaceCard>
+
+      {/* 2. 单卡压缩比例与绝对 Token 上限 */}
+      <SurfaceCard variant="card" style={{ gap: 12 }}>
+        <View style={styles.sectionHeaderBetween}>
+          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+            上下文压缩水位（compact_ratio）
+          </Text>
+          {typeof card.effective_compact_ratio === 'number' ? (
+            <PillBadge
+              label={`当前生效 ${Math.round(card.effective_compact_ratio * 100)}%`}
+              tone="accent"
+            />
+          ) : null}
+        </View>
+
+        <View style={styles.twoColRow}>
+          <Pressable
+            onPress={() => setOverrideCompactRatio(false)}
+            style={[
+              styles.optionCard,
+              {
+                backgroundColor: !overrideCompactRatio
+                  ? colors.accentSoft
+                  : colors.background,
+                borderColor: !overrideCompactRatio
+                  ? colors.accent
+                  : colors.border,
+                borderRadius: radii.md,
+              },
+            ]}
+          >
+            <Text
+              style={{
+                fontSize: 13,
+                fontWeight: '600',
+                color: !overrideCompactRatio ? colors.accent : colors.foreground,
+              }}
+            >
+              跟随全局默认
+            </Text>
+            <Text
+              style={{
+                marginTop: 2,
+                fontSize: 11.5,
+                fontFamily: 'monospace',
+                color: colors.foregroundMuted,
+              }}
+            >
+              当前：{globalCompactPercent}%
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => setOverrideCompactRatio(true)}
+            style={[
+              styles.optionCard,
+              {
+                backgroundColor: overrideCompactRatio
+                  ? colors.accentSoft
+                  : colors.background,
+                borderColor: overrideCompactRatio
+                  ? colors.accent
+                  : colors.border,
+                borderRadius: radii.md,
+              },
+            ]}
+          >
+            <Text
+              style={{
+                fontSize: 13,
+                fontWeight: '600',
+                color: overrideCompactRatio ? colors.accent : colors.foreground,
+              }}
+            >
+              单卡独立覆写
+            </Text>
+            <Text
+              style={{
+                marginTop: 2,
+                fontSize: 11.5,
+                color: colors.foregroundMuted,
+              }}
+            >
+              独立设置百分比（10% ~ 100%）
+            </Text>
+          </Pressable>
+        </View>
+
+        {overrideCompactRatio ? (
+          <View style={styles.inlineAddRow}>
+            <Pressable
+              onPress={() => {
+                const cur = Number.parseInt(compactPercentText, 10) || 90;
+                setCompactPercentText(String(Math.max(10, cur - 5)));
+              }}
+              style={[
+                styles.stepBtn,
+                { backgroundColor: colors.background, borderColor: colors.border, borderWidth: 1, borderRadius: radii.sm },
+              ]}
+            >
+              <Minus size={14} color={colors.foreground} />
+            </Pressable>
+            <View style={{ flex: 1 }}>
+              <FormField
+                monospace
+                keyboardType="number-pad"
+                value={compactPercentText}
+                onChangeText={setCompactPercentText}
+                placeholder="50 ~ 100"
+                rightElement={
+                  <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>
+                    %
+                  </Text>
+                }
+                error={errors.compactPercent}
+              />
+            </View>
+            <Pressable
+              onPress={() => {
+                const cur = Number.parseInt(compactPercentText, 10) || 90;
+                setCompactPercentText(String(Math.min(100, cur + 5)));
+              }}
+              style={[
+                styles.stepBtn,
+                { backgroundColor: colors.background, borderColor: colors.border, borderWidth: 1, borderRadius: radii.sm },
+              ]}
+            >
+              <Plus size={14} color={colors.foreground} />
+            </Pressable>
+          </View>
+        ) : null}
+
+        <FormField
+          label="可选绝对 Token 上限（compact_max_tokens）"
+          monospace
+          keyboardType="number-pad"
+          value={compactMaxTokensText}
+          onChangeText={setCompactMaxTokensText}
+          placeholder="留空继承自动计算（如 64000）"
+          hint="留空表示按模型窗口 × 压缩比例自动计算；填写须 >= 1000"
+          error={errors.maxTokens}
+        />
+
+        <PrimaryButton
+          testID="card-settings-save-btn"
+          label="保存做梦与压缩设置"
+          variant="primary"
+          size="md"
+          fullWidth
+          loading={saving}
+          disabled={!isDirty}
+          icon={<Save size={15} color={colors.primaryFg} />}
+          onPress={() => void handleSave()}
+        />
+      </SurfaceCard>
+
+      {/* 3. 即时运维操作卡片 */}
+      <SurfaceCard variant="card" style={{ gap: 12 }}>
+        <View style={styles.inlineRow}>
+          <Sparkles size={16} color={colors.accent} />
+          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+            即时运维操作
+          </Text>
+        </View>
+        <Text style={[styles.cardDesc, { color: colors.foregroundMuted }]}>
+          手动触发该角色卡的即时记忆整理（做梦）或强制上下文摘要压缩，不受定时排期开关限制。
+        </Text>
+
+        <View style={styles.btnRow}>
+          <PrimaryButton
+            testID="card-trigger-dream-btn"
+            label="立即做梦"
+            variant="secondary"
+            size="md"
+            loading={dreamMutation.isPending}
+            disabled={compactMutation.isPending}
+            icon={<MoonStar size={15} color={colors.accent} />}
+            onPress={() => dreamMutation.mutate()}
+            style={{ flex: 1 }}
+          />
+          <PrimaryButton
+            testID="card-trigger-compact-btn"
+            label="立即压缩上下文"
+            variant="secondary"
+            size="md"
+            loading={compactMutation.isPending}
+            disabled={dreamMutation.isPending}
+            icon={<Layers size={15} color={colors.accent} />}
+            onPress={() => compactMutation.mutate()}
+            style={{ flex: 1 }}
+          />
+        </View>
+
+        {dreamResult ? (
+          <SurfaceCard variant="background" style={{ gap: 6 }}>
+            <View style={styles.sectionHeaderBetween}>
+              <View style={styles.inlineRow}>
+                <CheckCircle2 size={14} color={colors.statusDotOnline} />
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: '600',
+                    color: colors.foreground,
+                  }}
+                >
+                  做梦结果：{dreamResult.status}
+                </Text>
+              </View>
+              {dreamResult.commit_sha ? (
+                <PillBadge
+                  label={`Git ${dreamResult.commit_sha.slice(0, 7)}`}
+                  tone="neutral"
+                />
+              ) : null}
+            </View>
+            {dreamResult.reason ? (
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                说明：{dreamResult.reason}
+              </Text>
+            ) : null}
+            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+              写入文件：{dreamResult.written_files?.length ?? 0} 个
+              {typeof dreamResult.fts_indexed_docs === 'number'
+                ? ` · 重建索引 ${dreamResult.fts_indexed_docs} 篇`
+                : ''}
+            </Text>
+            {dreamResult.main_summary ? (
+              <Text
+                style={{
+                  fontSize: 12,
+                  lineHeight: 18,
+                  color: colors.foreground,
+                }}
+              >
+                {dreamResult.main_summary}
+              </Text>
+            ) : null}
+            {dreamResult.warnings && dreamResult.warnings.length > 0 ? (
+              <View style={{ gap: 4 }}>
+                {dreamResult.warnings.map((w, idx) => (
+                  <View key={idx} style={styles.inlineRow}>
+                    <AlertTriangle size={12} color={colors.directorWarn} />
+                    <Text
+                      style={{
+                        flex: 1,
+                        fontSize: 11.5,
+                        color: colors.directorWarn,
+                      }}
+                    >
+                      {w}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+          </SurfaceCard>
+        ) : null}
+
+        {compactResult ? (
+          <SurfaceCard variant="background" style={{ gap: 6 }}>
+            <View style={styles.inlineRow}>
+              <Play size={14} color={colors.accent} />
+              <Text
+                style={{
+                  fontSize: 13,
+                  fontWeight: '600',
+                  color: colors.foreground,
+                }}
+              >
+                {compactResult.compacted
+                  ? '上下文压缩已完成'
+                  : '本次未产生新的压缩摘要'}
+              </Text>
+            </View>
+            {compactResult.compaction ? (
+              <>
+                <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                  覆盖第 {compactResult.compaction.from_turn_index} ~{' '}
+                  {compactResult.compaction.to_turn_index} 轮 · 摘要估算{' '}
+                  {formatTokenCount(compactResult.compaction.token_estimate)}{' '}
+                  Tokens
+                </Text>
+                {compactResult.compaction.summary_text ? (
+                  <Text
+                    numberOfLines={4}
+                    style={{
+                      fontSize: 12,
+                      lineHeight: 18,
+                      color: colors.foreground,
+                    }}
+                  >
+                    {compactResult.compaction.summary_text}
+                  </Text>
+                ) : null}
+              </>
+            ) : (
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                当前对话轮次较少或均已压缩，无需重复生成摘要。
+              </Text>
+            )}
+          </SurfaceCard>
+        ) : null}
+      </SurfaceCard>
+    </ScrollView>
+  );
+}
+
+// =============================================================================
+// 单卡设置主页面
+// =============================================================================
+
+type PendingLeaveAction =
+  | { type: 'back' }
+  | { type: 'tab'; target: CardSettingsTab }
+  | { type: 'refactor' };
+
+export default function CardSettingsScreen() {
+  const { colors, radii, touchTarget } = useTheme();
+  const insets = useSafeAreaInsets();
+  const router = useRouter();
+  const queryClient = useQueryClient();
+  const params = useLocalSearchParams<{ cardId?: string; tab?: string }>();
+  const setArchitectEntryPreset = useUIStore((s) => s.setArchitectEntryPreset);
+
+  const cardId = typeof params.cardId === 'string' ? params.cardId : '';
+
+  const initialTab: CardSettingsTab =
+    params.tab === 'state' ||
+    params.tab === 'trigger' ||
+    params.tab === 'heartbeat' ||
+    params.tab === 'dream'
+      ? params.tab
+      : 'slots';
+
+  const [activeTab, setActiveTab] = useState<CardSettingsTab>(initialTab);
+  const [sectionDirty, setSectionDirty] = useState(false);
+  const [pendingAction, setPendingAction] =
+    useState<PendingLeaveAction | null>(null);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+    setSectionDirty(false);
+    setPendingAction(null);
+  }, [cardId, initialTab]);
+
+  // 优先从 cards 列表缓存获取首帧数据，同时请求 getCard 同步最新状态
+  const cachedCard = useMemo(() => {
+    const list = queryClient.getQueryData<CardRecord[]>(queryKeys.cards);
+    return list?.find((c) => c.id === cardId);
+  }, [queryClient, cardId]);
+
+  const {
+    data: card,
+    isLoading,
+    error,
+    refetch,
+  } = useQuery({
+    queryKey: queryKeys.card(cardId),
+    queryFn: () => getCard(cardId),
+    enabled: Boolean(cardId),
+    initialData: cachedCard,
+    staleTime: 10_000,
+  });
+
+  const handleDirtyChange = useCallback((dirty: boolean) => {
+    setSectionDirty(dirty);
+  }, []);
+
+  const executeLeaveAction = (action: PendingLeaveAction) => {
+    setPendingAction(null);
+    setSectionDirty(false);
+    if (action.type === 'tab') {
+      setActiveTab(action.target);
+    } else if (action.type === 'refactor') {
+      if (cardId) {
+        setArchitectEntryPreset({ mode: 'refactor', cardId });
+        router.push('/(drawer)/architect' as Href);
+      }
+    } else if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/(drawer)' as Href);
+    }
+  };
+
+  const requestAction = (action: PendingLeaveAction) => {
+    if (action.type === 'tab' && action.target === activeTab) {
+      return;
+    }
+    if (sectionDirty) {
+      setPendingAction(action);
+      return;
+    }
+    executeLeaveAction(action);
+  };
+
+  return (
+    <View
+      testID="card-settings-screen"
+      style={[styles.screen, { backgroundColor: colors.background }]}
+    >
+      {/* 顶部安全区栏：返回 + 角色信息 + 构建师改造快捷按钮 */}
+      <View
+        style={[
+          styles.topBar,
+          {
+            paddingTop: insets.top + 8,
+            borderBottomColor: colors.borderSubtle,
+            backgroundColor: colors.background,
+          },
+        ]}
+      >
+        <Pressable
+          testID="card-settings-back-btn"
+          accessibilityRole="button"
+          accessibilityLabel="返回上一页"
+          hitSlop={touchTarget.hitSlop}
+          onPress={() => requestAction({ type: 'back' })}
+          style={({ pressed }) => [
+            styles.backBtn,
+            {
+              backgroundColor: pressed ? colors.surfaceActive : 'transparent',
+              borderRadius: radii.pill,
+            },
+          ]}
+        >
+          <ArrowLeft size={20} color={colors.foreground} />
+        </Pressable>
+
+        <View style={styles.headerCardInfo}>
+          {card ? (
+            <AuthImage
+              mediaId={card.avatar_media_id}
+              fallbackText={card.name}
+              borderRadius={16}
+              style={{ width: 32, height: 32 }}
+            />
+          ) : null}
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: 15.5,
+                fontWeight: '600',
+                color: colors.foreground,
+              }}
+            >
+              {card ? card.name : '单卡设置'}
+            </Text>
+            {card ? (
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 11,
+                  fontFamily: 'monospace',
+                  color: colors.foregroundMuted,
+                }}
+              >
+                {card.id}
+              </Text>
+            ) : null}
+          </View>
+        </View>
+
+        {card ? (
+          <Pressable
+            testID="card-settings-refactor-btn"
+            accessibilityRole="button"
+            accessibilityLabel="进入角色卡构建师改造此卡"
+            onPress={() => requestAction({ type: 'refactor' })}
+            style={({ pressed }) => [
+              styles.refactorBtn,
+              {
+                backgroundColor: pressed
+                  ? colors.surfaceActive
+                  : colors.accentSoft,
+                borderColor: colors.accent,
+                borderRadius: radii.pill,
+              },
+            ]}
+          >
+            <Wand2 size={14} color={colors.accent} />
+            <Text
+              style={{
+                fontSize: 12,
+                fontWeight: '600',
+                color: colors.accent,
+              }}
+            >
+              构建师改造
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {/* 顶部横滑 5 个胶囊页签 */}
+      <View
+        style={[
+          styles.tabBarWrap,
+          {
+            backgroundColor: colors.card,
+            borderBottomColor: colors.borderSubtle,
+          },
+        ]}
+      >
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.tabBarScroll}
+        >
+          {CARD_TABS.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <Pressable
+                key={tab.id}
+                testID={tab.testID}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                accessibilityLabel={tab.label}
+                onPress={() => {
+                  void Haptics.selectionAsync().catch(() => {});
+                  requestAction({ type: 'tab', target: tab.id });
+                }}
+                style={[
+                  styles.capsuleTab,
+                  {
+                    backgroundColor: active
+                      ? colors.accentSoft
+                      : colors.background,
+                    borderColor: active ? colors.accent : colors.border,
+                    borderRadius: radii.pill,
+                  },
+                ]}
+              >
+                <Icon
+                  size={14}
+                  color={active ? colors.accent : colors.foregroundMuted}
+                />
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: active ? '600' : '500',
+                    color: active ? colors.accent : colors.foregroundMuted,
+                  }}
+                >
+                  {tab.label}
+                </Text>
+                {active && sectionDirty ? (
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 3,
+                      backgroundColor: colors.directorWarn,
+                    }}
+                  />
+                ) : null}
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </View>
+
+      {/* 主体内容区 */}
+      <View style={styles.body}>
+        {isLoading && !card ? (
+          <LoadingSpinner fullScreen label="正在加载角色卡配置..." />
+        ) : error && !card ? (
+          <EmptyState
+            title="加载角色卡配置失败"
+            description={
+              error instanceof Error ? error.message : '未找到该角色卡配置'
+            }
+            actionLabel="重新加载"
+            onAction={() => void refetch()}
+          />
+        ) : !card ? (
+          <EmptyState
+            title="未找到对应的角色卡"
+            description="该角色卡可能已被移除，请返回角色列表刷新。"
+          />
+        ) : (
+          <>
+            {activeTab === 'slots' ? (
+              <ScrollView
+                style={styles.tabScroll}
+                contentContainerStyle={styles.tabContent}
+                showsVerticalScrollIndicator={false}
+              >
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    lineHeight: 18,
+                    color: colors.foregroundMuted,
+                    marginBottom: 4,
+                  }}
+                >
+                  默认全部 6 个单卡槽位跟随全局配置；你可以仅覆写个别槽位，保存后下一轮对话热生效。
+                </Text>
+                <ModelSlotSelector
+                  mode="card"
+                  scopeId={card.id}
+                  onDirtyChange={handleDirtyChange}
+                  onGoProviders={() =>
+                    router.push('/(drawer)/settings?tab=providers' as Href)
+                  }
+                />
+              </ScrollView>
+            ) : null}
+
+            {activeTab === 'state' ? (
+              <StateTrackingSection
+                card={card}
+                onDirtyChange={handleDirtyChange}
+                onJumpSlots={() => setActiveTab('slots')}
+                onOpenWorkspace={() =>
+                  router.push(`/(drawer)/workspace/${card.id}` as Href)
+                }
+              />
+            ) : null}
+
+            {activeTab === 'trigger' ? (
+              <DirectorTriggerSection
+                card={card}
+                onDirtyChange={handleDirtyChange}
+              />
+            ) : null}
+
+            {activeTab === 'heartbeat' ? (
+              <HeartbeatConfigSection
+                card={card}
+                onDirtyChange={handleDirtyChange}
+              />
+            ) : null}
+
+            {activeTab === 'dream' ? (
+              <DreamAndCompactSection
+                card={card}
+                onDirtyChange={handleDirtyChange}
+              />
+            ) : null}
+          </>
+        )}
+      </View>
+
+      {/* 未保存改动拦截弹窗 */}
+      <ConfirmDialog
+        visible={pendingAction !== null}
+        destructive
+        title="存在未保存的修改"
+        description={
+          pendingAction?.type === 'refactor'
+            ? '当前分组有尚未保存的配置更改，进入角色卡构建师改造将丢失这些修改，确定放弃吗？'
+            : pendingAction?.type === 'back'
+              ? '当前分组有尚未保存的配置更改，离开页面将丢失这些修改，确定放弃吗？'
+              : '当前分组有尚未保存的配置更改，切换页签将丢失这些修改，确定放弃吗？'
+        }
+        confirmLabel="放弃更改"
+        cancelLabel="继续编辑"
+        onCancel={() => setPendingAction(null)}
+        onConfirm={() => {
+          if (pendingAction) {
+            executeLeaveAction(pendingAction);
+          }
+        }}
+      />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  screen: {
+    flex: 1,
+  },
+  topBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingBottom: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth * 2,
+    gap: 8,
+  },
+  backBtn: {
+    width: 38,
+    height: 38,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerCardInfo: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    minWidth: 0,
+  },
+  refactorBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+  },
+  tabBarWrap: {
+    borderBottomWidth: StyleSheet.hairlineWidth * 2,
+  },
+  tabBarScroll: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  capsuleTab: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    borderWidth: 1,
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+  },
+  body: {
+    flex: 1,
+  },
+  tabScroll: {
+    flex: 1,
+  },
+  tabContent: {
+    padding: 16,
+    paddingBottom: 36,
+    gap: 14,
+  },
+  sectionTitle: {
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  subLabel: {
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  cardDesc: {
+    marginTop: 3,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  sectionHeaderBetween: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  inlineRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  statGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  statBox: {
+    width: '48.2%',
+    borderWidth: 1,
+    padding: 10,
+  },
+  tagsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  btnRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  twoColRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  optionCard: {
+    flex: 1,
+    borderWidth: 1,
+    padding: 12,
+  },
+  inlineAddRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  removableChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    borderWidth: 1,
+    paddingLeft: 10,
+    paddingRight: 6,
+    paddingVertical: 5,
+  },
+  presetRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  presetChip: {
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  overrideBox: {
+    borderWidth: 1,
+    padding: 12,
+    gap: 10,
+  },
+  miniStepGroup: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  miniStepBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+  },
+  stepBtn: {
+    width: 40,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});

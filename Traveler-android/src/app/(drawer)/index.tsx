@@ -1,0 +1,577 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { StyleSheet, View } from 'react-native';
+import { useNavigation, useRouter } from 'expo-router';
+import { DrawerActions } from '@react-navigation/native';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Compass } from 'lucide-react-native';
+import {
+  abortTurn,
+  listCards,
+  queryKeys,
+  regenerateTurn,
+  rewindCard,
+  submitTurn,
+} from '@/api/endpoints';
+import type {
+  CardRecord,
+  TurnRecord,
+  UserContentBlock,
+} from '@/api/types';
+import {
+  Composer,
+  MessageList,
+  ModelQuickPickerSheet,
+  StateBar,
+  TopBar,
+  type OptimisticUserMessage,
+} from '@/components/chat';
+import { ConfirmDialog, LoadingSpinner, toast } from '@/components/common';
+import { EmptyState } from '@/components/ui';
+import {
+  useHostStore,
+  useStateHighlightStore,
+  useStreamStore,
+  useUIStore,
+} from '@/stores';
+import { useTheme } from '@/theme';
+
+function upsertTurnInCache(
+  existing: TurnRecord[] | undefined,
+  incoming: TurnRecord,
+): TurnRecord[] {
+  const list = existing ? [...existing] : [];
+  const idx = list.findIndex(
+    (item) =>
+      item.id === incoming.id || item.turn_index === incoming.turn_index,
+  );
+  if (idx >= 0) {
+    list[idx] = incoming;
+  } else {
+    list.push(incoming);
+  }
+  return list.sort((a, b) => a.turn_index - b.turn_index);
+}
+
+/**
+ * 主对话视图页（/(drawer)/index.tsx）：
+ * - 串联 TopBar、StateBar、MessageList 与 Composer；
+ * - 按 cardId 严格隔离多卡并发发送、重生成与时空回退运行态，防止切卡锁态串台；
+ * - 支持快捷模型选择面板、工作区跳转以及「回退至第 0 轮重新开局」。
+ */
+export default function ChatScreen() {
+  const router = useRouter();
+  const navigation = useNavigation();
+  const queryClient = useQueryClient();
+  const { colors } = useTheme();
+
+  const activeProfileId = useHostStore((s) => s.activeProfileId);
+  const activeCardId = useUIStore((s) => s.activeCardId);
+  const setActiveView = useUIStore((s) => s.setActiveView);
+  const setActiveCardId = useUIStore((s) => s.setActiveCardId);
+
+  const { data: cards = [], isLoading: isLoadingCards } = useQuery({
+    queryKey: queryKeys.cards,
+    queryFn: listCards,
+    enabled: Boolean(activeProfileId),
+    staleTime: 10_000,
+  });
+
+  // 确保进入主对话页时标记当前活跃视图为 chat
+  useEffect(() => {
+    const unsubscribe = navigation.addListener('focus', () => {
+      setActiveView('chat');
+    });
+    return unsubscribe;
+  }, [navigation, setActiveView]);
+
+  // 自动回退选中第一张可用角色卡
+  useEffect(() => {
+    if (cards.length > 0 && (!activeCardId || !cards.some((c) => c.id === activeCardId))) {
+      setActiveCardId(cards[0].id);
+    }
+  }, [activeCardId, cards, setActiveCardId]);
+
+  const activeCard = useMemo<CardRecord | null>(
+    () => (activeCardId ? cards.find((c) => c.id === activeCardId) ?? null : null),
+    [activeCardId, cards],
+  );
+
+  const cardId = activeCard?.id ?? null;
+  const stream = useStreamStore((s) =>
+    cardId ? s.streamsByCard[cardId] : undefined,
+  );
+
+  // 按 cardId 严格隔离的并发交互状态
+  const [optimisticByCard, setOptimisticByCard] = useState<
+    Record<string, OptimisticUserMessage>
+  >({});
+  const [submittingCardIds, setSubmittingCardIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [regeneratingByCard, setRegeneratingByCard] = useState<
+    Record<string, string | null>
+  >({});
+  const [rewindingCardIds, setRewindingCardIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [rewindVersionByCard, setRewindVersionByCard] = useState<
+    Record<string, number>
+  >({});
+  const [scrollTrigger, setScrollTrigger] = useState(0);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [rewindZeroConfirmOpen, setRewindZeroConfirmOpen] = useState(false);
+
+  const activeCardIdRef = useRef<string | null>(cardId);
+  activeCardIdRef.current = cardId;
+  const submittingRef = useRef(submittingCardIds);
+  submittingRef.current = submittingCardIds;
+  const regeneratingRef = useRef(regeneratingByCard);
+  regeneratingRef.current = regeneratingByCard;
+  const rewindingRef = useRef(rewindingCardIds);
+  rewindingRef.current = rewindingCardIds;
+
+  useEffect(() => {
+    setScrollTrigger(0);
+  }, [cardId]);
+
+  const optimisticMessage = cardId ? optimisticByCard[cardId] ?? null : null;
+  const isSubmitting = Boolean(cardId && submittingCardIds.has(cardId));
+  const isRegenerating = Boolean(cardId && cardId in regeneratingByCard);
+  const regeneratingTurnId =
+    cardId && cardId in regeneratingByCard ? regeneratingByCard[cardId] : null;
+  const isRewinding = Boolean(cardId && rewindingCardIds.has(cardId));
+  const rewindVersion = cardId ? rewindVersionByCard[cardId] ?? 0 : 0;
+  const isStreaming = Boolean(stream?.isStreaming);
+  const isBusy = isSubmitting || isRegenerating || isRewinding;
+
+  const handleOpenDrawer = useCallback(() => {
+    navigation.dispatch(DrawerActions.openDrawer());
+  }, [navigation]);
+
+  const handleOpenWorkspace = useCallback(
+    (tab?: 'state' | 'files') => {
+      if (!activeCard) {
+        return;
+      }
+      router.push({
+        pathname: '/(drawer)/workspace/[cardId]' as never,
+        params: (tab ? { cardId: activeCard.id, tab } : { cardId: activeCard.id }) as never,
+      });
+    },
+    [activeCard, router],
+  );
+
+  const handleOpenCardSettings = useCallback(() => {
+    if (!activeCard) {
+      return;
+    }
+    router.push({
+      pathname: '/(drawer)/card-settings/[cardId]' as never,
+      params: { cardId: activeCard.id } as never,
+    });
+  }, [activeCard, router]);
+
+  // 1. 提交用户消息
+  const handleSubmit = useCallback(
+    async ({
+      content,
+      forceDirector,
+    }: {
+      content: UserContentBlock[];
+      forceDirector: boolean;
+    }): Promise<boolean> => {
+      if (!activeCard) {
+        return false;
+      }
+      const targetCardId = activeCard.id;
+      if (
+        submittingRef.current.has(targetCardId) ||
+        targetCardId in regeneratingRef.current ||
+        rewindingRef.current.has(targetCardId)
+      ) {
+        return false;
+      }
+
+      const debugMode = useUIStore.getState().directorDebugMode;
+      const cachedTurns = queryClient.getQueryData<TurnRecord[]>(
+        queryKeys.turns(targetCardId, debugMode),
+      );
+      const prevMaxTurnIndex =
+        cachedTurns && cachedTurns.length > 0
+          ? cachedTurns[cachedTurns.length - 1].turn_index
+          : 0;
+
+      const optMsg: OptimisticUserMessage = {
+        id: `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        content,
+        createdAt: Math.floor(Date.now() / 1000),
+        prevMaxTurnIndex,
+      };
+
+      setSubmittingCardIds((prev) => {
+        const next = new Set(prev);
+        next.add(targetCardId);
+        return next;
+      });
+      setOptimisticByCard((prev) => ({ ...prev, [targetCardId]: optMsg }));
+      if (activeCardIdRef.current === targetCardId) {
+        setScrollTrigger((n) => n + 1);
+      }
+
+      try {
+        const finalTurn = await submitTurn(targetCardId, {
+          content,
+          force_director: forceDirector,
+        });
+
+        const activeDebugMode = useUIStore.getState().directorDebugMode;
+        queryClient.setQueryData<TurnRecord[]>(
+          queryKeys.turns(targetCardId, activeDebugMode),
+          (prev) => upsertTurnInCache(prev, finalTurn),
+        );
+        useStreamStore
+          .getState()
+          .completeCardStream(targetCardId, finalTurn.id);
+
+        setOptimisticByCard((prev) => {
+          if (prev[targetCardId]?.id !== optMsg.id) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[targetCardId];
+          return next;
+        });
+
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.turns(targetCardId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.card(targetCardId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.cardStatePrefix(targetCardId),
+        });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+        void queryClient.invalidateQueries({
+          queryKey: ['cards', targetCardId, 'files'],
+        });
+        return true;
+      } catch (err) {
+        useStreamStore.getState().resetCardStream(targetCardId);
+        setOptimisticByCard((prev) => {
+          if (prev[targetCardId]?.id !== optMsg.id) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[targetCardId];
+          return next;
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.turns(targetCardId),
+        });
+        toast.error(err instanceof Error ? err.message : '发送消息失败');
+        return false;
+      } finally {
+        setSubmittingCardIds((prev) => {
+          if (!prev.has(targetCardId)) {
+            return prev;
+          }
+          const next = new Set(prev);
+          next.delete(targetCardId);
+          return next;
+        });
+      }
+    },
+    [activeCard, queryClient],
+  );
+
+  // 2. 中断流式生成
+  const handleAbort = useCallback(async () => {
+    if (!activeCard) {
+      return;
+    }
+    const targetCardId = activeCard.id;
+    try {
+      const res = await abortTurn(targetCardId);
+      if (res.aborted) {
+        toast.info('已发送停止指令，正在收尾当前回复');
+      } else {
+        useStreamStore.getState().resetCardStream(targetCardId);
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.turns(targetCardId),
+        });
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '停止生成失败');
+    }
+  }, [activeCard, queryClient]);
+
+  // 3. 重生成最新一轮
+  const handleRegenerate = useCallback(
+    async (mode: 'main_only' | 'full_turn', hint?: string | null) => {
+      if (!activeCard) {
+        return;
+      }
+      const targetCardId = activeCard.id;
+      if (
+        submittingRef.current.has(targetCardId) ||
+        targetCardId in regeneratingRef.current ||
+        rewindingRef.current.has(targetCardId)
+      ) {
+        return;
+      }
+
+      const debugMode = useUIStore.getState().directorDebugMode;
+      const cachedTurns = queryClient.getQueryData<TurnRecord[]>(
+        queryKeys.turns(targetCardId, debugMode),
+      );
+      const latestTurnId =
+        cachedTurns && cachedTurns.length > 0
+          ? cachedTurns[cachedTurns.length - 1].id
+          : null;
+
+      useStreamStore.getState().resetCardStream(targetCardId);
+      setRegeneratingByCard((prev) => ({
+        ...prev,
+        [targetCardId]: latestTurnId,
+      }));
+      if (activeCardIdRef.current === targetCardId) {
+        setScrollTrigger((n) => n + 1);
+      }
+
+      try {
+        const regenerated = await regenerateTurn(targetCardId, {
+          mode,
+          hint: hint ?? null,
+        });
+
+        const activeDebugMode = useUIStore.getState().directorDebugMode;
+        queryClient.setQueryData<TurnRecord[]>(
+          queryKeys.turns(targetCardId, activeDebugMode),
+          (prev) => upsertTurnInCache(prev, regenerated),
+        );
+        useStreamStore
+          .getState()
+          .completeCardStream(targetCardId, regenerated.id);
+
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.turns(targetCardId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.card(targetCardId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.cardStatePrefix(targetCardId),
+        });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+        void queryClient.invalidateQueries({
+          queryKey: ['cards', targetCardId, 'files'],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ['cards', targetCardId, 'fileContent'],
+        });
+      } catch (err) {
+        useStreamStore.getState().resetCardStream(targetCardId);
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.turns(targetCardId),
+        });
+        toast.error(err instanceof Error ? err.message : '重生成失败');
+      } finally {
+        setRegeneratingByCard((prev) => {
+          if (!(targetCardId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[targetCardId];
+          return next;
+        });
+      }
+    },
+    [activeCard, queryClient],
+  );
+
+  // 4. 时空回退（含回退至第 0 轮重新开局）
+  const handleRewind = useCallback(
+    async (targetTurnIndex: number) => {
+      if (!activeCard) {
+        return;
+      }
+      const targetCardId = activeCard.id;
+      setRewindingCardIds((prev) => {
+        const next = new Set(prev);
+        next.add(targetCardId);
+        return next;
+      });
+
+      try {
+        const result = await rewindCard(targetCardId, targetTurnIndex);
+        useStreamStore.getState().resetCardStream(targetCardId);
+        useStateHighlightStore.getState().clearCardHighlights(targetCardId);
+
+        setOptimisticByCard((prev) => {
+          if (!(targetCardId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[targetCardId];
+          return next;
+        });
+        setRewindVersionByCard((prev) => ({
+          ...prev,
+          [targetCardId]: (prev[targetCardId] ?? 0) + 1,
+        }));
+
+        queryClient.setQueriesData<TurnRecord[]>(
+          { queryKey: queryKeys.turns(targetCardId) },
+          (prev) =>
+            prev
+              ? prev.filter((item) => item.turn_index <= targetTurnIndex)
+              : prev,
+        );
+
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.turns(targetCardId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.card(targetCardId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.cardStatePrefix(targetCardId),
+          }),
+          queryClient.invalidateQueries({ queryKey: queryKeys.cards }),
+          queryClient.invalidateQueries({
+            queryKey: ['cards', targetCardId, 'files'],
+          }),
+          queryClient.invalidateQueries({
+            queryKey: ['cards', targetCardId, 'fileContent'],
+          }),
+          queryClient.invalidateQueries({ queryKey: ['jobs'] }),
+        ]);
+
+        const shortSha = result.commit_sha
+          ? result.commit_sha.slice(0, 7)
+          : '';
+        if (targetTurnIndex === 0) {
+          toast.success('已回退至第 0 轮重新开局，初始开场白已自动保留');
+        } else {
+          toast.success(
+            shortSha
+              ? `已回退至第 ${targetTurnIndex} 轮（快照 ${shortSha}）`
+              : `已回退至第 ${targetTurnIndex} 轮，工作区已同步回档`,
+          );
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '时空回退失败');
+        throw err;
+      } finally {
+        setRewindingCardIds((prev) => {
+          if (!prev.has(targetCardId)) {
+            return prev;
+          }
+          const next = new Set(prev);
+          next.delete(targetCardId);
+          return next;
+        });
+      }
+    },
+    [activeCard, queryClient],
+  );
+
+  return (
+    <View
+      testID="chat-screen"
+      style={[styles.screen, { backgroundColor: colors.background }]}
+    >
+      <TopBar
+        activeCard={activeCard}
+        isBusy={isBusy || isStreaming}
+        onOpenDrawer={handleOpenDrawer}
+        onOpenWorkspace={() => handleOpenWorkspace()}
+        onOpenModelPicker={() => setModelPickerOpen(true)}
+        onOpenCardSettings={handleOpenCardSettings}
+        onRequestRewindToZero={() => setRewindZeroConfirmOpen(true)}
+      />
+
+      {isLoadingCards && !activeCard ? (
+        <LoadingSpinner fullScreen label="正在连接后端并载入角色卡..." />
+      ) : !activeCard ? (
+        <View style={styles.emptyWrap}>
+          <EmptyState
+            icon={<Compass size={26} color={colors.accent} />}
+            title="欢迎使用 Traveler"
+            description="请打开左侧抽屉选择角色卡开始对话，或使用构建师导入/创建你的第一张角色卡。"
+            actionLabel="打开角色列表"
+            onAction={handleOpenDrawer}
+          />
+        </View>
+      ) : (
+        <>
+          <StateBar
+            card={activeCard}
+            onOpenStateWorkspace={() => handleOpenWorkspace('state')}
+          />
+
+          <MessageList
+            card={activeCard}
+            optimisticMessage={optimisticMessage}
+            isSubmitting={isSubmitting}
+            isRegenerating={isRegenerating}
+            regeneratingTurnId={regeneratingTurnId}
+            isBusy={isBusy}
+            rewindVersion={rewindVersion}
+            scrollTrigger={scrollTrigger}
+            onRegenerate={handleRegenerate}
+            onRewind={handleRewind}
+          />
+
+          <Composer
+            cardId={activeCard.id}
+            cardName={activeCard.name}
+            isStreaming={isStreaming || isSubmitting || isRegenerating}
+            isBusy={isRewinding}
+            onSubmit={handleSubmit}
+            onAbort={handleAbort}
+            onOpenModelPicker={() => setModelPickerOpen(true)}
+          />
+
+          {/* 快捷主模型切换抽屉 */}
+          <ModelQuickPickerSheet
+            visible={modelPickerOpen}
+            onClose={() => setModelPickerOpen(false)}
+            cardId={activeCard.id}
+            cardName={activeCard.name}
+            onOpenGlobalSettings={() => router.navigate('/(drawer)/settings' as never)}
+          />
+
+          {/* 回退至第 0 轮重新开局二次确认 */}
+          <ConfirmDialog
+            testID="chat-rewind-zero-dialog"
+            visible={rewindZeroConfirmOpen}
+            title="确认回退至第 0 轮重新开局？"
+            description="将清除当前角色卡的全部历史对话、记忆更新与状态变动，通过 Git 同步回档至初始状态，并自动保留默认开场白（initial_greeting）。此操作不可撤销。"
+            confirmLabel="确认重新开局"
+            destructive
+            loading={isRewinding}
+            onCancel={() => setRewindZeroConfirmOpen(false)}
+            onConfirm={() => {
+              void handleRewind(0)
+                .then(() => setRewindZeroConfirmOpen(false))
+                .catch(() => {});
+            }}
+          />
+        </>
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  screen: {
+    flex: 1,
+  },
+  emptyWrap: {
+    flex: 1,
+    justifyContent: 'center',
+  },
+});

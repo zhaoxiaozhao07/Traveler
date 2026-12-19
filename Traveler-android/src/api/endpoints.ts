@@ -1,0 +1,1021 @@
+/**
+ * Traveler Android 移动端全量 REST API 客户端封装与 TanStack Query Keys。
+ * 100% 覆盖 Traveler-web/src/api/endpoints.ts 的全部接口，且 100% 仅通过 transportManager 通信，
+ * 业务层对 Direct 直连模式与 Relay Noise_NK 加密中转模式完全无感知。
+ */
+
+import { unzipSync } from 'fflate';
+import type {
+  AbortTurnResponse,
+  ArchitectAbortResponse,
+  ArchitectChatRequest,
+  ArchitectChatResponse,
+  ArchitectCommitRequest,
+  ArchitectCommitResponse,
+  ArchitectDeleteSessionResponse,
+  ArchitectDraftFileDetail,
+  ArchitectPatchSessionRequest,
+  ArchitectSessionResponse,
+  ArchitectStartSessionParams,
+  ArchitectUpdateFileRequest,
+  ArchitectUpdateFileResponse,
+  BatchCreateModelsResponse,
+  CardConfigPatchRequest,
+  CardFileEntry,
+  CardFileReadResponse,
+  CardFileWriteResponse,
+  CardRecord,
+  CardStateResponse,
+  CompactTriggerResponse,
+  DeleteResponse,
+  DreamRunResponse,
+  FetchProviderModelsResponse,
+  HeartbeatTriggerResponse,
+  ImportSkillsResponse,
+  JobsListQueryParams,
+  JobType,
+  MCPServerConfigPayload,
+  MCPServerDeleteResponse,
+  MCPServerMutationResponse,
+  MCPServerRecord,
+  MarkCardReadResponse,
+  MediaAssetWithUrl,
+  MediaListPageResponse,
+  MediaListQueryParams,
+  ModelCreateRequest,
+  ModelPatchRequest,
+  ModelRecord,
+  ModelSlotItemRequest,
+  ModelSlotRecord,
+  MultipartFilePart,
+  ProbeJsonResponse,
+  ProviderCreateRequest,
+  ProviderPatchRequest,
+  ProviderSafeRecord,
+  RegenerateRequest,
+  RelayConfigPatchRequest,
+  RelayPairingOfferParams,
+  RelayPairingOfferResponse,
+  RelayRotateIdentityRequest,
+  RelayStatusResponse,
+  RescanCardsResponse,
+  RetryFailedJobsResponse,
+  RewindResponse,
+  RuntimeSettings,
+  RuntimeSettingsPatchRequest,
+  ScheduledJobRecord,
+  SkillRecord,
+  SkillUploadItem,
+  SkillsRefreshResponse,
+  SubmitTurnRequest,
+  SyncEventsResponse,
+  TurnRecord,
+} from '@/api/types';
+import { encodePathSegments } from '@/lib/utils';
+import { transportManager } from '@/transport/TransportManager';
+import { readFileAllBytes } from '@/transport/fileAdapter';
+import { buildQueryString } from '@/transport/types';
+
+// =============================================================================
+// TanStack Query 统一缓存键（Query Keys）
+// =============================================================================
+
+export const queryKeys = {
+  cards: ['cards'] as const,
+  card: (cardId: string) => ['cards', cardId] as const,
+  cardStatePrefix: (cardId: string) => ['cards', cardId, 'state'] as const,
+  cardState: (cardId: string, debug = false) =>
+    ['cards', cardId, 'state', debug ? 'debug' : 'normal'] as const,
+  cardFiles: (cardId: string, path = '.', debug?: boolean) =>
+    debug === undefined
+      ? (['cards', cardId, 'files', path] as const)
+      : (['cards', cardId, 'files', path, debug ? 'debug' : 'normal'] as const),
+  cardFileContent: (cardId: string, filePath: string, debug?: boolean) =>
+    debug === undefined
+      ? (['cards', cardId, 'fileContent', filePath] as const)
+      : (['cards', cardId, 'fileContent', filePath, debug ? 'debug' : 'normal'] as const),
+  turns: (cardId: string, debug?: boolean) =>
+    debug === undefined
+      ? (['cards', cardId, 'turns'] as const)
+      : (['cards', cardId, 'turns', debug ? 'debug' : 'normal'] as const),
+  providers: ['providers'] as const,
+  models: (providerId?: string) =>
+    providerId ? (['models', providerId] as const) : (['models'] as const),
+  modelSlots: (scopeId: string) => ['model-slots', scopeId] as const,
+  runtimeSettings: ['settings', 'runtime'] as const,
+  relayStatus: ['relay', 'status'] as const,
+  relayPairingOfferPrefix: ['relay', 'pairing-offer'] as const,
+  relayPairingOffer: (params: RelayPairingOfferParams) =>
+    ['relay', 'pairing-offer', params] as const,
+  media: (params?: MediaListQueryParams) => ['media', params ?? {}] as const,
+  jobs: (params?: JobsListQueryParams) => ['jobs', params ?? {}] as const,
+  skills: (params?: { card_id?: string; agent?: 'main' | 'back' }) =>
+    ['skills', params ?? {}] as const,
+  mcpServers: ['mcp', 'servers'] as const,
+  architectSession: ['architect', 'session'] as const,
+  architectFilesPrefix: ['architect', 'files'] as const,
+  architectFile: (relPath: string) => ['architect', 'files', relPath] as const,
+};
+
+/**
+ * 为指定 QueryKey 附加当前后端 serverIdentityKey 前缀的辅助工具（可选按主机隔离缓存）。
+ */
+export function withServerKey<T extends readonly unknown[]>(
+  key: T,
+  serverIdentityKey: string = transportManager.getServerIdentityKey(),
+): readonly [string, ...T] {
+  return [serverIdentityKey, ...key] as const;
+}
+
+// =============================================================================
+// 0. 健康检查
+// =============================================================================
+
+export function getHealth(): Promise<{ status: string }> {
+  return transportManager.requestJson<{ status: string }>('/health', {
+    method: 'GET',
+  });
+}
+
+// =============================================================================
+// 1. 角色卡与工作区文件
+// =============================================================================
+
+export function listCards(): Promise<CardRecord[]> {
+  return transportManager.requestJson<CardRecord[]>('/api/v1/cards', {
+    method: 'GET',
+  });
+}
+
+export function rescanCards(): Promise<RescanCardsResponse> {
+  return transportManager.requestJson<RescanCardsResponse>(
+    '/api/v1/cards/rescan',
+    { method: 'POST' },
+  );
+}
+
+export function getCard(cardId: string): Promise<CardRecord> {
+  return transportManager.requestJson<CardRecord>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}`,
+    { method: 'GET' },
+  );
+}
+
+export function patchCardConfig(
+  cardId: string,
+  body: CardConfigPatchRequest,
+): Promise<CardRecord> {
+  return transportManager.requestJson<CardRecord>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/config`,
+    { method: 'PATCH', body },
+  );
+}
+
+/**
+ * 标记角色卡已读：清零前端 UI 未读红点计数并广播 card_updated(reason="read")，不影响后台心跳熔断计数。
+ */
+export function markCardRead(cardId: string): Promise<MarkCardReadResponse> {
+  return transportManager.requestJson<MarkCardReadResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/read`,
+    { method: 'POST' },
+  );
+}
+
+/**
+ * 获取角色卡当前结构化状态与 Schema 定义（普通模式自动过滤 hidden 字段，debug=true 返回全量字段）。
+ */
+export function getCardState(
+  cardId: string,
+  debug = false,
+): Promise<CardStateResponse> {
+  return transportManager.requestJson<CardStateResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/state`,
+    { method: 'GET', query: { debug: debug ? 1 : undefined } },
+  );
+}
+
+export function listCardFiles(
+  cardId: string,
+  path = '.',
+  debug = false,
+): Promise<CardFileEntry[]> {
+  return transportManager.requestJson<CardFileEntry[]>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/files`,
+    { method: 'GET', query: { path, debug: debug ? 1 : undefined } },
+  );
+}
+
+export function readCardFile(
+  cardId: string,
+  filePath: string,
+  debug = false,
+): Promise<CardFileReadResponse> {
+  return transportManager.requestJson<CardFileReadResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/files/${encodePathSegments(filePath)}`,
+    { method: 'GET', query: { debug: debug ? 1 : undefined } },
+  );
+}
+
+export function writeCardFile(
+  cardId: string,
+  filePath: string,
+  content: string,
+): Promise<CardFileWriteResponse> {
+  return transportManager.requestJson<CardFileWriteResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/files/${encodePathSegments(filePath)}`,
+    { method: 'PUT', body: { content } },
+  );
+}
+
+// =============================================================================
+// 2. 对话、重生成、中断与时空回溯
+// =============================================================================
+
+export function listTurns(
+  cardId: string,
+  params?: { before?: number; limit?: number; debug?: boolean },
+): Promise<TurnRecord[]> {
+  return transportManager.requestJson<TurnRecord[]>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/turns`,
+    {
+      method: 'GET',
+      query: {
+        before: params?.before,
+        limit: params?.limit ?? 50,
+        debug: params?.debug ? 1 : undefined,
+      },
+    },
+  );
+}
+
+export function submitTurn(
+  cardId: string,
+  body: SubmitTurnRequest,
+  signal?: AbortSignal,
+): Promise<TurnRecord> {
+  return transportManager.requestJson<TurnRecord>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/turns`,
+    { method: 'POST', body, signal },
+  );
+}
+
+export function abortTurn(cardId: string): Promise<AbortTurnResponse> {
+  return transportManager.requestJson<AbortTurnResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/turns/abort`,
+    { method: 'POST' },
+  );
+}
+
+export function regenerateTurn(
+  cardId: string,
+  body: RegenerateRequest,
+  signal?: AbortSignal,
+): Promise<TurnRecord> {
+  return transportManager.requestJson<TurnRecord>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/turns/regenerate`,
+    { method: 'POST', body, signal },
+  );
+}
+
+export function rewindCard(
+  cardId: string,
+  targetTurnIndex: number,
+): Promise<RewindResponse> {
+  return transportManager.requestJson<RewindResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/rewind`,
+    { method: 'POST', body: { target_turn_index: targetTurnIndex } },
+  );
+}
+
+// =============================================================================
+// 3. 供应商、模型与热更新槽位
+// =============================================================================
+
+export function listProviders(): Promise<ProviderSafeRecord[]> {
+  return transportManager.requestJson<ProviderSafeRecord[]>('/api/v1/providers', {
+    method: 'GET',
+  });
+}
+
+export function createProvider(
+  body: ProviderCreateRequest,
+): Promise<ProviderSafeRecord> {
+  return transportManager.requestJson<ProviderSafeRecord>('/api/v1/providers', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function patchProvider(
+  providerId: string,
+  body: ProviderPatchRequest,
+): Promise<ProviderSafeRecord> {
+  return transportManager.requestJson<ProviderSafeRecord>(
+    `/api/v1/providers/${encodeURIComponent(providerId)}`,
+    { method: 'PATCH', body },
+  );
+}
+
+export function deleteProvider(
+  providerId: string,
+  force = false,
+): Promise<DeleteResponse> {
+  return transportManager.requestJson<DeleteResponse>(
+    `/api/v1/providers/${encodeURIComponent(providerId)}`,
+    { method: 'DELETE', query: { force: force ? true : undefined } },
+  );
+}
+
+export function fetchProviderModels(
+  providerId: string,
+): Promise<FetchProviderModelsResponse> {
+  return transportManager.requestJson<FetchProviderModelsResponse>(
+    `/api/v1/providers/${encodeURIComponent(providerId)}/fetch-models`,
+    { method: 'POST' },
+  );
+}
+
+export function probeProviderModelJson(
+  providerId: string,
+  modelName: string,
+): Promise<ProbeJsonResponse> {
+  return transportManager.requestJson<ProbeJsonResponse>(
+    `/api/v1/providers/${encodeURIComponent(providerId)}/probe-json`,
+    { method: 'POST', body: { model_name: modelName } },
+  );
+}
+
+export function probeRegisteredModelJson(
+  modelId: string,
+  apply = true,
+): Promise<ProbeJsonResponse> {
+  return transportManager.requestJson<ProbeJsonResponse>(
+    `/api/v1/models/${encodePathSegments(modelId)}/probe-json`,
+    { method: 'POST', query: { apply } },
+  );
+}
+
+export function listModels(providerId?: string): Promise<ModelRecord[]> {
+  return transportManager.requestJson<ModelRecord[]>('/api/v1/models', {
+    method: 'GET',
+    query: { provider_id: providerId },
+  });
+}
+
+export function createModel(body: ModelCreateRequest): Promise<ModelRecord> {
+  return transportManager.requestJson<ModelRecord>('/api/v1/models', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function batchCreateModels(
+  models: ModelCreateRequest[],
+): Promise<BatchCreateModelsResponse> {
+  return transportManager.requestJson<BatchCreateModelsResponse>(
+    '/api/v1/models/batch',
+    { method: 'POST', body: { models } },
+  );
+}
+
+export function patchModel(
+  modelId: string,
+  body: ModelPatchRequest,
+): Promise<ModelRecord> {
+  return transportManager.requestJson<ModelRecord>(
+    `/api/v1/models/${encodePathSegments(modelId)}`,
+    { method: 'PATCH', body },
+  );
+}
+
+export function deleteModel(
+  modelId: string,
+  force = false,
+): Promise<DeleteResponse> {
+  return transportManager.requestJson<DeleteResponse>(
+    `/api/v1/models/${encodePathSegments(modelId)}`,
+    { method: 'DELETE', query: { force: force ? true : undefined } },
+  );
+}
+
+export function getModelSlots(scopeId: string): Promise<ModelSlotRecord[]> {
+  return transportManager.requestJson<ModelSlotRecord[]>(
+    `/api/v1/model-slots/${encodeURIComponent(scopeId)}`,
+    { method: 'GET' },
+  );
+}
+
+export function putModelSlots(
+  scopeId: string,
+  slots: ModelSlotItemRequest[],
+): Promise<ModelSlotRecord[]> {
+  return transportManager.requestJson<ModelSlotRecord[]>(
+    `/api/v1/model-slots/${encodeURIComponent(scopeId)}`,
+    { method: 'PUT', body: { slots } },
+  );
+}
+
+// =============================================================================
+// 4. 全局运行策略设置
+// =============================================================================
+
+export function getRuntimeSettings(): Promise<RuntimeSettings> {
+  return transportManager.requestJson<RuntimeSettings>(
+    '/api/v1/settings/runtime',
+    { method: 'GET' },
+  );
+}
+
+export function patchRuntimeSettings(
+  body: RuntimeSettingsPatchRequest,
+): Promise<RuntimeSettings> {
+  return transportManager.requestJson<RuntimeSettings>(
+    '/api/v1/settings/runtime',
+    { method: 'PATCH', body },
+  );
+}
+
+// =============================================================================
+// 4.5 远程中转（Relay）配置与移动设备配对
+// =============================================================================
+
+export function getRelayStatus(): Promise<RelayStatusResponse> {
+  return transportManager.requestJson<RelayStatusResponse>(
+    '/api/v1/relay/status',
+    { method: 'GET' },
+  );
+}
+
+export function patchRelayConfig(
+  body: RelayConfigPatchRequest,
+): Promise<RelayStatusResponse> {
+  return transportManager.requestJson<RelayStatusResponse>(
+    '/api/v1/relay/config',
+    { method: 'PATCH', body },
+  );
+}
+
+export function rotateRelayIdentity(
+  body: RelayRotateIdentityRequest = {
+    rotate_server_id: true,
+    rotate_keypair: true,
+  },
+): Promise<RelayStatusResponse> {
+  return transportManager.requestJson<RelayStatusResponse>(
+    '/api/v1/relay/rotate-identity',
+    { method: 'POST', body },
+  );
+}
+
+export function getRelayPairingOffer(
+  params: RelayPairingOfferParams,
+): Promise<RelayPairingOfferResponse> {
+  return transportManager.requestJson<RelayPairingOfferResponse>(
+    '/api/v1/relay/pairing-offer',
+    {
+      method: 'GET',
+      query: {
+        mode: params.mode,
+        include_token: params.include_token ? 1 : 0,
+        include_relay_secret:
+          params.include_relay_secret === undefined
+            ? undefined
+            : params.include_relay_secret
+              ? 1
+              : 0,
+        direct_url: params.direct_url?.trim() || undefined,
+        name: params.name?.trim() || undefined,
+      },
+    },
+  );
+}
+
+// =============================================================================
+// 5. 运维任务、心跳、做梦、压缩、技能、MCP、多媒体与离线增量同步
+// =============================================================================
+
+export function triggerDream(cardId: string): Promise<DreamRunResponse> {
+  return transportManager.requestJson<DreamRunResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/dream`,
+    { method: 'POST' },
+  );
+}
+
+export function triggerCompact(
+  cardId: string,
+  force = true,
+): Promise<CompactTriggerResponse> {
+  return transportManager.requestJson<CompactTriggerResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/compact`,
+    { method: 'POST', query: { force } },
+  );
+}
+
+export function triggerHeartbeat(
+  cardId: string,
+): Promise<HeartbeatTriggerResponse> {
+  return transportManager.requestJson<HeartbeatTriggerResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/heartbeat/trigger`,
+    { method: 'POST' },
+  );
+}
+
+export function listJobs(
+  params?: JobsListQueryParams,
+): Promise<ScheduledJobRecord[]> {
+  return transportManager.requestJson<ScheduledJobRecord[]>('/api/v1/jobs', {
+    method: 'GET',
+    query: {
+      card_id: params?.card_id,
+      job_type: params?.job_type,
+      status: params?.status,
+      limit: params?.limit,
+      offset: params?.offset,
+    },
+  });
+}
+
+export function retryJob(
+  jobId: string,
+  runNow = false,
+): Promise<ScheduledJobRecord> {
+  return transportManager.requestJson<ScheduledJobRecord>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/retry`,
+    { method: 'POST', query: { run_now: runNow } },
+  );
+}
+
+export function retryFailedJobs(params?: {
+  card_id?: string;
+  job_type?: JobType;
+}): Promise<RetryFailedJobsResponse> {
+  return transportManager.requestJson<RetryFailedJobsResponse>(
+    '/api/v1/jobs/retry-failed',
+    {
+      method: 'POST',
+      query: {
+        card_id: params?.card_id,
+        job_type: params?.job_type,
+      },
+    },
+  );
+}
+
+export function listSkills(params?: {
+  card_id?: string;
+  agent?: 'main' | 'back';
+}): Promise<SkillRecord[]> {
+  return transportManager.requestJson<SkillRecord[]>('/api/v1/skills', {
+    method: 'GET',
+    query: {
+      card_id: params?.card_id,
+      agent: params?.agent,
+    },
+  });
+}
+
+export function refreshSkills(params?: {
+  card_id?: string;
+  agent?: 'main' | 'back';
+}): Promise<SkillsRefreshResponse> {
+  return transportManager.requestJson<SkillsRefreshResponse>(
+    '/api/v1/skills/refresh',
+    {
+      method: 'POST',
+      query: {
+        card_id: params?.card_id,
+        agent: params?.agent,
+      },
+    },
+  );
+}
+
+function guessSkillFileMimeType(fileName: string): string {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
+    return 'text/markdown';
+  }
+  if (lower.endsWith('.json')) {
+    return 'application/json';
+  }
+  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) {
+    return 'text/yaml';
+  }
+  if (lower.endsWith('.py')) {
+    return 'text/x-python';
+  }
+  if (lower.endsWith('.sh')) {
+    return 'text/x-shellscript';
+  }
+  if (lower.endsWith('.txt')) {
+    return 'text/plain';
+  }
+  return 'application/octet-stream';
+}
+
+/**
+ * 将 .zip 技能压缩包字节在内存中通过 fflate 解压为 SkillUploadItem 列表。
+ * 自动忽略目录项、__MACOSX 与 .DS_Store 杂项文件。
+ */
+export function extractSkillItemsFromZipBytes(zipBytes: Uint8Array): SkillUploadItem[] {
+  const entries = unzipSync(zipBytes);
+  const items: SkillUploadItem[] = [];
+
+  for (const [rawPath, content] of Object.entries(entries)) {
+    const normalized = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (
+      !normalized ||
+      normalized.endsWith('/') ||
+      normalized.startsWith('__MACOSX/') ||
+      normalized.includes('/__MACOSX/') ||
+      normalized.endsWith('/.DS_Store') ||
+      normalized === '.DS_Store'
+    ) {
+      continue;
+    }
+    const segs = normalized.split('/').filter(Boolean);
+    const fileName = segs[segs.length - 1] ?? 'file';
+    items.push({
+      relativePath: normalized,
+      fileName,
+      mimeType: guessSkillFileMimeType(fileName),
+      bytes: content,
+    });
+  }
+
+  return items;
+}
+
+export interface ImportSkillsFolderParams {
+  target_scope: 'global' | 'card';
+  card_id?: string;
+  agent?: 'main' | 'back' | 'both';
+  overwrite?: boolean;
+  /** 直接传入多文件列表 */
+  items?: SkillUploadItem[];
+  /** 或传入 .zip 技能压缩包（自动通过 fflate 在内存解压提取全部相对路径与文件） */
+  zipFile?: { fileUri?: string; bytes?: Uint8Array };
+  onProgress?: (sentBytes: number, totalBytes: number) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * 导入 Skills 文件夹或 .zip 压缩包（全链路走 transportManager.uploadMultipart，同时兼容直连与 Relay 分块流）。
+ */
+export async function importSkillsFolder(
+  params: ImportSkillsFolderParams,
+): Promise<ImportSkillsResponse> {
+  let uploadItems: SkillUploadItem[] = params.items ? [...params.items] : [];
+
+  if (params.zipFile) {
+    const zipBytes = params.zipFile.bytes
+      ? params.zipFile.bytes
+      : params.zipFile.fileUri
+        ? await readFileAllBytes(params.zipFile.fileUri)
+        : null;
+    if (!zipBytes || zipBytes.byteLength === 0) {
+      throw new Error('技能压缩包为空或无法读取');
+    }
+    uploadItems = extractSkillItemsFromZipBytes(zipBytes);
+  }
+
+  if (uploadItems.length === 0) {
+    throw new Error('请至少选择一个有效的 Skill 文件或包含文件的压缩包');
+  }
+
+  const fields: Record<string, string> = {
+    target_scope: params.target_scope,
+    overwrite: String(Boolean(params.overwrite)),
+    relative_paths: JSON.stringify(uploadItems.map((item) => item.relativePath)),
+  };
+  if (params.target_scope === 'card' && params.card_id) {
+    fields.card_id = params.card_id;
+    fields.agent = params.agent ?? 'main';
+  }
+
+  const files: MultipartFilePart[] = uploadItems.map((item) => ({
+    fieldName: 'files',
+    fileUri: item.fileUri,
+    bytes: item.bytes,
+    fileName: item.fileName,
+    mimeType: item.mimeType || guessSkillFileMimeType(item.fileName),
+  }));
+
+  return transportManager.uploadMultipart<ImportSkillsResponse>(
+    '/api/v1/skills/import',
+    {
+      method: 'POST',
+      fields,
+      files,
+      onProgress: params.onProgress,
+      signal: params.signal,
+    },
+  );
+}
+
+export function listMcpServers(): Promise<MCPServerRecord[]> {
+  return transportManager.requestJson<MCPServerRecord[]>('/api/v1/mcp/servers', {
+    method: 'GET',
+  });
+}
+
+export function upsertMcpServer(
+  serverId: string,
+  config: MCPServerConfigPayload,
+): Promise<MCPServerMutationResponse> {
+  return transportManager.requestJson<MCPServerMutationResponse>(
+    `/api/v1/mcp/servers/${encodeURIComponent(serverId)}`,
+    { method: 'PUT', body: config },
+  );
+}
+
+export function deleteMcpServer(
+  serverId: string,
+): Promise<MCPServerDeleteResponse> {
+  return transportManager.requestJson<MCPServerDeleteResponse>(
+    `/api/v1/mcp/servers/${encodeURIComponent(serverId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function reconnectMcpServer(
+  serverId: string,
+): Promise<MCPServerMutationResponse> {
+  return transportManager.requestJson<MCPServerMutationResponse>(
+    `/api/v1/mcp/servers/${encodeURIComponent(serverId)}/reconnect`,
+    { method: 'POST' },
+  );
+}
+
+export function reloadMcpServers(): Promise<MCPServerRecord[]> {
+  return transportManager.requestJson<MCPServerRecord[]>('/api/v1/mcp/reload', {
+    method: 'POST',
+  });
+}
+
+export function getSyncEvents(params?: {
+  after_seq?: number;
+  limit?: number;
+}): Promise<SyncEventsResponse> {
+  return transportManager.requestJson<SyncEventsResponse>('/api/v1/sync', {
+    method: 'GET',
+    query: {
+      after_seq: params?.after_seq ?? 0,
+      limit: params?.limit ?? 200,
+    },
+  });
+}
+
+/**
+ * 分页查询媒体资产列表（兼容后端返回分页对象或纯数组，提供 total 与 has_more 元信息）。
+ */
+export async function listMediaPage(
+  params?: MediaListQueryParams,
+): Promise<MediaListPageResponse> {
+  const raw = await transportManager.requestJson<
+    MediaAssetWithUrl[] | MediaListPageResponse
+  >('/api/v1/media', {
+    method: 'GET',
+    query: {
+      card_id: params?.card_id,
+      status: params?.status,
+      source: params?.source,
+      limit: params?.limit,
+      offset: params?.offset,
+    },
+  });
+
+  if (Array.isArray(raw)) {
+    const inferredHasMore =
+      typeof params?.limit === 'number' && params.limit > 0
+        ? raw.length >= params.limit
+        : false;
+    return {
+      items: raw,
+      has_more: inferredHasMore,
+    };
+  }
+  return {
+    items: Array.isArray(raw?.items) ? raw.items : [],
+    total: raw?.total,
+    has_more: raw?.has_more,
+  };
+}
+
+export async function listMedia(
+  params?: MediaListQueryParams,
+): Promise<MediaAssetWithUrl[]> {
+  const page = await listMediaPage(params);
+  return page.items;
+}
+
+export function getMediaUrl(mediaId: string): string {
+  return `/api/v1/media/${encodeURIComponent(mediaId)}`;
+}
+
+/**
+ * 上传聊天图片或其他媒体文件（全链路走 transportManager.uploadMultipart）。
+ */
+export function uploadMedia(
+  cardId: string,
+  file: Omit<MultipartFilePart, 'fieldName'> & { fieldName?: string },
+  options?: {
+    turnId?: string;
+    onProgress?: (sentBytes: number, totalBytes: number) => void;
+    signal?: AbortSignal;
+  },
+): Promise<MediaAssetWithUrl> {
+  const fields: Record<string, string> = { card_id: cardId };
+  if (options?.turnId) {
+    fields.turn_id = options.turnId;
+  }
+
+  return transportManager.uploadMultipart<MediaAssetWithUrl>(
+    '/api/v1/media/upload',
+    {
+      method: 'POST',
+      fields,
+      files: [
+        {
+          fieldName: file.fieldName ?? 'file',
+          fileUri: file.fileUri,
+          bytes: file.bytes,
+          fileName: file.fileName || 'upload.png',
+          mimeType: file.mimeType || 'image/png',
+          sizeBytes: file.sizeBytes,
+        },
+      ],
+      onProgress: options?.onProgress,
+      signal: options?.signal,
+    },
+  );
+}
+
+// =============================================================================
+// 6. 角色卡构建师工作台（Architect）
+// =============================================================================
+
+export function getArchitectSession(): Promise<ArchitectSessionResponse> {
+  return transportManager.requestJson<ArchitectSessionResponse>(
+    '/api/v1/architect/session',
+    { method: 'GET' },
+  );
+}
+
+export function getArchitectAvatarUrl(version?: number | string): string {
+  const qs = buildQueryString({ v: version });
+  return `/api/v1/architect/avatar${qs}`;
+}
+
+/**
+ * 开启新的构建师草稿会话：
+ * - 含上传文件时走 transportManager.uploadMultipart（Relay 自动 256KiB 流式分块上传）；
+ * - 无文件时走标准 JSON 请求。
+ */
+export function startArchitectSession(
+  params: ArchitectStartSessionParams,
+): Promise<ArchitectSessionResponse> {
+  if (params.file) {
+    const fields: Record<string, string> = {
+      mode: params.mode,
+    };
+    if (params.card_id) {
+      fields.card_id = params.card_id;
+    }
+    if (params.force !== undefined) {
+      fields.force = String(Boolean(params.force));
+    }
+    if (params.model_id) {
+      fields.model_id = params.model_id;
+    }
+    if (params.initial_idea) {
+      fields.initial_idea = params.initial_idea;
+    }
+
+    return transportManager.uploadMultipart<ArchitectSessionResponse>(
+      '/api/v1/architect/session/start',
+      {
+        method: 'POST',
+        fields,
+        files: [
+          {
+            fieldName: params.file.fieldName ?? 'file',
+            fileUri: params.file.fileUri,
+            bytes: params.file.bytes,
+            fileName: params.file.fileName,
+            mimeType: params.file.mimeType || 'application/octet-stream',
+            sizeBytes: params.file.sizeBytes,
+          },
+        ],
+        onProgress: params.onProgress,
+        signal: params.signal,
+      },
+    );
+  }
+
+  return transportManager.requestJson<ArchitectSessionResponse>(
+    '/api/v1/architect/session/start',
+    {
+      method: 'POST',
+      body: {
+        mode: params.mode,
+        card_id: params.card_id ?? undefined,
+        force: params.force ?? false,
+        model_id: params.model_id ?? undefined,
+        initial_idea: params.initial_idea ?? undefined,
+      },
+      signal: params.signal,
+    },
+  );
+}
+
+export function patchArchitectSession(
+  body: ArchitectPatchSessionRequest,
+): Promise<ArchitectSessionResponse> {
+  return transportManager.requestJson<ArchitectSessionResponse>(
+    '/api/v1/architect/session',
+    { method: 'PATCH', body },
+  );
+}
+
+/**
+ * 手工上传替换当前构建师会话的候选头像图片（全链路走 transportManager.uploadMultipart）。
+ */
+export function uploadArchitectAvatar(
+  file: Omit<MultipartFilePart, 'fieldName'> & { fieldName?: string },
+  options?: {
+    onProgress?: (sentBytes: number, totalBytes: number) => void;
+    signal?: AbortSignal;
+  },
+): Promise<ArchitectSessionResponse> {
+  return transportManager.uploadMultipart<ArchitectSessionResponse>(
+    '/api/v1/architect/session',
+    {
+      method: 'PATCH',
+      files: [
+        {
+          fieldName: file.fieldName ?? 'avatar_file',
+          fileUri: file.fileUri,
+          bytes: file.bytes,
+          fileName: file.fileName || 'avatar.png',
+          mimeType: file.mimeType || 'image/png',
+          sizeBytes: file.sizeBytes,
+        },
+      ],
+      onProgress: options?.onProgress,
+      signal: options?.signal,
+    },
+  );
+}
+
+export function sendArchitectChat(
+  body: ArchitectChatRequest,
+  signal?: AbortSignal,
+): Promise<ArchitectChatResponse> {
+  return transportManager.requestJson<ArchitectChatResponse>(
+    '/api/v1/architect/session/chat',
+    { method: 'POST', body, signal },
+  );
+}
+
+export function abortArchitectChat(): Promise<ArchitectAbortResponse> {
+  return transportManager.requestJson<ArchitectAbortResponse>(
+    '/api/v1/architect/session/abort',
+    { method: 'POST' },
+  );
+}
+
+export function getArchitectFile(
+  relPath: string,
+): Promise<ArchitectDraftFileDetail> {
+  return transportManager.requestJson<ArchitectDraftFileDetail>(
+    `/api/v1/architect/files/${encodePathSegments(relPath)}`,
+    { method: 'GET' },
+  );
+}
+
+export function updateArchitectFile(
+  relPath: string,
+  body: ArchitectUpdateFileRequest,
+): Promise<ArchitectUpdateFileResponse> {
+  return transportManager.requestJson<ArchitectUpdateFileResponse>(
+    `/api/v1/architect/files/${encodePathSegments(relPath)}`,
+    { method: 'PUT', body },
+  );
+}
+
+export function commitArchitectSession(
+  body: ArchitectCommitRequest = {},
+): Promise<ArchitectCommitResponse> {
+  return transportManager.requestJson<ArchitectCommitResponse>(
+    '/api/v1/architect/commit',
+    { method: 'POST', body },
+  );
+}
+
+export function deleteArchitectSession(): Promise<ArchitectDeleteSessionResponse> {
+  return transportManager.requestJson<ArchitectDeleteSessionResponse>(
+    '/api/v1/architect/session',
+    { method: 'DELETE' },
+  );
+}

@@ -1,0 +1,1034 @@
+import React, { memo, useCallback, useMemo, useState } from 'react';
+import {
+  ActivityIndicator,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import * as Clipboard from 'expo-clipboard';
+import * as Haptics from 'expo-haptics';
+import {
+  AlertCircle,
+  Check,
+  Clock,
+  Copy,
+  MoreHorizontal,
+  OctagonX,
+  RotateCw,
+  SlidersHorizontal,
+  Sparkles,
+  Wrench,
+} from 'lucide-react-native';
+import type {
+  AgentToolTraceEntry,
+  MediaErrorTraceEntry,
+  MediaRefContentBlock,
+  MediaStatus,
+  ThinkingContentBlock,
+  ToolTraceEntry,
+  TurnRecord,
+} from '@/api/types';
+import { AuthImage, toast } from '@/components/common';
+import { formatStatePatch } from '@/lib/stateFormat';
+import { formatTimestamp } from '@/lib/utils';
+import { useUIStore, type CardStreamState } from '@/stores';
+import { useTheme } from '@/theme';
+import { MarkdownBlock } from './MarkdownBlock';
+import { StateChangesCard } from './StateChangesCard';
+import { ThinkingBlock, type ThinkingSegment } from './ThinkingBlock';
+import {
+  extractPromptFromArgs,
+  ToolCallCard,
+  type NormalizedToolCallItem,
+} from './ToolCallCard';
+import type { TurnActionSheetInitialPanel } from './TurnActionSheet';
+
+function isAgentToolTrace(entry: ToolTraceEntry): entry is AgentToolTraceEntry {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'tool_name' in entry &&
+    typeof entry.tool_name === 'string' &&
+    'agent' in entry &&
+    (entry.agent === 'main' || entry.agent === 'back')
+  );
+}
+
+function isMediaBackfillTrace(
+  entry: ToolTraceEntry,
+): entry is { type: 'media_backfill'; media_id: string } {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'type' in entry &&
+    entry.type === 'media_backfill' &&
+    'media_id' in entry &&
+    typeof entry.media_id === 'string'
+  );
+}
+
+function isMediaErrorTrace(
+  entry: ToolTraceEntry,
+): entry is MediaErrorTraceEntry {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'type' in entry &&
+    entry.type === 'media_error' &&
+    'media_id' in entry &&
+    typeof entry.media_id === 'string'
+  );
+}
+
+function isProactiveMediaTrace(
+  entry: ToolTraceEntry,
+): entry is { type: 'proactive_media'; media_id: string; status?: MediaStatus } {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'type' in entry &&
+    entry.type === 'proactive_media' &&
+    'media_id' in entry &&
+    typeof entry.media_id === 'string'
+  );
+}
+
+function isErrorTrace(
+  entry: ToolTraceEntry,
+): entry is { type: 'error'; message: string } {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'type' in entry &&
+    entry.type === 'error' &&
+    'message' in entry &&
+    typeof entry.message === 'string'
+  );
+}
+
+function normalizeRawMediaStatus(raw?: string | null): MediaStatus | undefined {
+  if (raw === 'ready' || raw === 'failed' || raw === 'pending') {
+    return raw;
+  }
+  if (raw === 'queued') {
+    return 'pending';
+  }
+  return undefined;
+}
+
+export interface AssistantTurnProps {
+  cardId: string;
+  cardName?: string;
+  cardAvatarMediaId?: string | null;
+  turn?: TurnRecord;
+  stream?: CardStreamState;
+  isLatestTurn?: boolean;
+  isBusy?: boolean;
+  onQuickRegenerate?: () => void;
+  onOpenActionSheet?: (
+    turn: TurnRecord,
+    isLatest: boolean,
+    initialPanel?: TurnActionSheetInitialPanel,
+  ) => void;
+}
+
+/**
+ * 角色完整回复轮次组件（严格按序渲染）：
+ * 1. 主动消息顶部居中胶囊；
+ * 2. 阶段指示器（director_thinking -> 剧情酝酿中... 等）；
+ * 3. 稳定挂载的可折叠 ThinkingBlock；
+ * 4. ToolCallCard（工具与异步生图卡）；
+ * 5. 高性能块级 Memo MarkdownBlock；
+ * 6. 中断 / 异常标签与本轮状态变动微标；
+ * 7. 最新一轮常驻轻量快捷操作栏，所有历史轮次支持长按或点「更多」呼出 TurnActionSheet。
+ */
+export const AssistantTurn = memo(function AssistantTurn({
+  cardId,
+  cardName,
+  cardAvatarMediaId = null,
+  turn,
+  stream,
+  isLatestTurn = false,
+  isBusy = false,
+  onQuickRegenerate,
+  onOpenActionSheet,
+}: AssistantTurnProps) {
+  const { colors, isDark, radii } = useTheme();
+  const directorDebugMode = useUIStore((s) => s.directorDebugMode);
+  const [copied, setCopied] = useState(false);
+
+  const isLiveStreaming = Boolean(stream?.isStreaming);
+
+  const parsedTurn = useMemo(() => {
+    const thinkingBlocks: ThinkingContentBlock[] = [];
+    const textParts: string[] = [];
+    const mediaRefs: MediaRefContentBlock[] = [];
+    const agentTools: AgentToolTraceEntry[] = [];
+    const backfilledMediaIds = new Set<string>();
+    const mediaErrorMap = new Map<string, string>();
+    const proactiveMedias: Array<{ media_id: string; status?: MediaStatus }> = [];
+    const errorMessages: string[] = [];
+
+    if (turn?.assistant_content) {
+      for (const block of turn.assistant_content) {
+        if (block.type === 'thinking') {
+          thinkingBlocks.push(block);
+        } else if (block.type === 'text' && block.text) {
+          textParts.push(block.text);
+        } else if (block.type === 'media_ref' && block.media_id) {
+          mediaRefs.push(block);
+        }
+      }
+    }
+
+    if (turn?.tool_trace) {
+      for (const entry of turn.tool_trace) {
+        if (isAgentToolTrace(entry)) {
+          agentTools.push(entry);
+        } else if (isMediaBackfillTrace(entry)) {
+          backfilledMediaIds.add(entry.media_id);
+        } else if (isMediaErrorTrace(entry)) {
+          mediaErrorMap.set(
+            entry.media_id,
+            entry.error?.trim() || '配图生成失败，请检查生图服务日志',
+          );
+        } else if (isProactiveMediaTrace(entry)) {
+          proactiveMedias.push(entry);
+        } else if (isErrorTrace(entry) && entry.message.trim()) {
+          errorMessages.push(entry.message.trim());
+        }
+      }
+    }
+
+    return {
+      thinkingBlocks,
+      responseText: textParts.join('\n\n'),
+      mediaRefs,
+      agentTools,
+      backfilledMediaIds,
+      mediaErrorMap,
+      proactiveMedias,
+      errorMessages,
+    };
+  }, [turn]);
+
+  const displayText = isLiveStreaming
+    ? stream?.responseText ?? ''
+    : parsedTurn.responseText || stream?.responseText || '';
+
+  const thinkingProps = useMemo(() => {
+    if (isLiveStreaming && stream) {
+      const liveSegments: ThinkingSegment[] =
+        stream.thinkingSegments.length > 0
+          ? stream.thinkingSegments.map((seg) => ({
+              content: seg.content,
+              redacted: false,
+            }))
+          : stream.thinkingText
+            ? [{ content: stream.thinkingText, redacted: false }]
+            : [];
+      if (liveSegments.length === 0) {
+        return null;
+      }
+      const isCurrentlyThinking = stream.isActivelyThinking;
+      return {
+        segments: liveSegments,
+        isThinking: isCurrentlyThinking,
+        hasResponseStarted:
+          !isCurrentlyThinking && stream.responseText.length > 0,
+        startedAt: stream.thinkingStartedAt,
+        baseElapsedMs: stream.thinkingAccumulatedMs,
+        durationMs: isCurrentlyThinking ? null : stream.thinkingDurationMs,
+        defaultExpanded: undefined as boolean | undefined,
+      };
+    }
+
+    if (parsedTurn.thinkingBlocks.length > 0) {
+      return {
+        segments: parsedTurn.thinkingBlocks.map((block) => ({
+          content: block.thinking,
+          redacted: Boolean(block.redacted),
+        })),
+        isThinking: false,
+        hasResponseStarted: true,
+        startedAt: null as number | null,
+        baseElapsedMs: 0,
+        durationMs: null as number | null,
+        defaultExpanded: false as boolean | undefined,
+      };
+    }
+
+    return null;
+  }, [isLiveStreaming, parsedTurn.thinkingBlocks, stream]);
+
+  const visibleToolItems = useMemo<NormalizedToolCallItem[]>(() => {
+    const items: NormalizedToolCallItem[] = [];
+    const seenMediaIds = new Set<string>();
+
+    if (isLiveStreaming && stream) {
+      for (const t of stream.tools) {
+        if (!directorDebugMode && t.agent === 'back' && !t.isImageTool) {
+          continue;
+        }
+        if (t.isImageTool && t.mediaId) {
+          if (seenMediaIds.has(t.mediaId)) {
+            continue;
+          }
+          seenMediaIds.add(t.mediaId);
+        }
+        items.push({
+          key: t.id,
+          cardId,
+          toolName: t.toolName,
+          agent: t.agent,
+          status: t.status,
+          arguments: t.arguments,
+          resultPreview: t.resultPreview,
+          isImageTool: Boolean(t.isImageTool),
+          mediaId: t.mediaId ?? null,
+          initialMediaStatus: normalizeRawMediaStatus(t.mediaStatus),
+          promptSummary: extractPromptFromArgs(t.arguments),
+        });
+      }
+      return items;
+    }
+
+    const mediaRefStatusMap = new Map<string, MediaStatus>();
+    for (const ref of parsedTurn.mediaRefs) {
+      if (ref.status) {
+        mediaRefStatusMap.set(ref.media_id, ref.status);
+      }
+    }
+    for (const pm of parsedTurn.proactiveMedias) {
+      if (pm.status && !mediaRefStatusMap.has(pm.media_id)) {
+        mediaRefStatusMap.set(pm.media_id, pm.status);
+      }
+    }
+
+    const resolveHistoricalMediaStatus = (
+      mediaId: string,
+      fallbackRaw?: string | null,
+    ): MediaStatus => {
+      if (parsedTurn.backfilledMediaIds.has(mediaId)) {
+        return 'ready';
+      }
+      if (parsedTurn.mediaErrorMap.has(mediaId)) {
+        return 'failed';
+      }
+      return (
+        mediaRefStatusMap.get(mediaId) ??
+        normalizeRawMediaStatus(fallbackRaw) ??
+        'pending'
+      );
+    };
+
+    for (let i = 0; i < parsedTurn.agentTools.length; i += 1) {
+      const entry = parsedTurn.agentTools[i];
+      const isImg = Boolean(entry.is_image_tool);
+      if (!directorDebugMode && entry.agent === 'back' && !isImg) {
+        continue;
+      }
+      const mediaId = entry.media_id ?? null;
+      if (isImg && mediaId) {
+        if (seenMediaIds.has(mediaId)) {
+          continue;
+        }
+        seenMediaIds.add(mediaId);
+      }
+      items.push({
+        key: entry.tool_call_id || `trace-${i}-${entry.tool_name}`,
+        cardId,
+        toolName: entry.tool_name,
+        agent: entry.agent,
+        status: entry.is_error ? 'error' : 'done',
+        arguments: entry.arguments,
+        resultPreview: entry.result_preview,
+        isImageTool: isImg,
+        mediaId,
+        initialMediaStatus: mediaId
+          ? resolveHistoricalMediaStatus(mediaId, entry.media_status)
+          : undefined,
+        mediaError: mediaId ? parsedTurn.mediaErrorMap.get(mediaId) : undefined,
+        promptSummary: extractPromptFromArgs(entry.arguments),
+      });
+    }
+
+    for (const ref of parsedTurn.mediaRefs) {
+      if (seenMediaIds.has(ref.media_id)) {
+        continue;
+      }
+      seenMediaIds.add(ref.media_id);
+      items.push({
+        key: `media-ref-${ref.media_id}`,
+        cardId,
+        toolName: '应景配图',
+        agent: 'main',
+        status: 'done',
+        isImageTool: true,
+        mediaId: ref.media_id,
+        initialMediaStatus: resolveHistoricalMediaStatus(
+          ref.media_id,
+          ref.status,
+        ),
+        mediaError: parsedTurn.mediaErrorMap.get(ref.media_id),
+      });
+    }
+
+    for (const pm of parsedTurn.proactiveMedias) {
+      if (seenMediaIds.has(pm.media_id)) {
+        continue;
+      }
+      seenMediaIds.add(pm.media_id);
+      items.push({
+        key: `proactive-media-${pm.media_id}`,
+        cardId,
+        toolName: '主动配图',
+        agent: 'main',
+        status: 'done',
+        isImageTool: true,
+        mediaId: pm.media_id,
+        initialMediaStatus: resolveHistoricalMediaStatus(
+          pm.media_id,
+          pm.status,
+        ),
+        mediaError: parsedTurn.mediaErrorMap.get(pm.media_id),
+      });
+    }
+
+    return items;
+  }, [cardId, directorDebugMode, isLiveStreaming, parsedTurn, stream]);
+
+  const phaseIndicator = useMemo(() => {
+    if (!isLiveStreaming || !stream) {
+      return null;
+    }
+    if (stream.phase === 'director_thinking') {
+      return { icon: 'sparkles' as const, text: '剧情酝酿中...' };
+    }
+    if (stream.phase === 'tool_running') {
+      const runningNames = stream.tools
+        .filter((t) => t.status === 'running')
+        .map((t) => t.toolName);
+      return {
+        icon: 'tool' as const,
+        text:
+          runningNames.length > 0
+            ? `正在调用工具：${runningNames.join('、')}`
+            : '正在调用工具...',
+      };
+    }
+    if (stream.phase === 'main_streaming') {
+      if (stream.responseText.length > 0 || stream.thinkingText.length > 0) {
+        return null;
+      }
+      return { icon: 'sparkles' as const, text: '正在组织回复...' };
+    }
+    if (
+      !stream.responseText &&
+      !stream.thinkingText &&
+      stream.tools.length === 0
+    ) {
+      return { icon: 'sparkles' as const, text: '正在准备回应...' };
+    }
+    return null;
+  }, [isLiveStreaming, stream]);
+
+  const visibleStatePatches = useMemo(() => {
+    if (
+      isLiveStreaming ||
+      !turn?.state_patches ||
+      turn.state_patches.length === 0
+    ) {
+      return [];
+    }
+    return turn.state_patches
+      .filter((p) => p && p.key && (directorDebugMode || !p.hidden))
+      .map((p) => formatStatePatch(p));
+  }, [directorDebugMode, isLiveStreaming, turn?.state_patches]);
+
+  const handleCopyText = useCallback(async () => {
+    const trimmed = displayText.trim();
+    if (!trimmed) {
+      toast.info('当前轮次没有可复制的正文内容');
+      return;
+    }
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    try {
+      await Clipboard.setStringAsync(trimmed);
+      setCopied(true);
+      toast.success('已复制正文');
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      toast.error('复制失败');
+    }
+  }, [displayText]);
+
+  const handleLongPress = useCallback(() => {
+    if (!turn || isLiveStreaming || turn.status === 'running') {
+      return;
+    }
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    onOpenActionSheet?.(turn, isLatestTurn, 'menu');
+  }, [isLatestTurn, isLiveStreaming, onOpenActionSheet, turn]);
+
+  const isProactive = turn?.origin === 'proactive';
+  const showActions = !isLiveStreaming && Boolean(turn) && turn?.status !== 'running';
+  const shortModelUsed = useMemo(() => {
+    const raw = turn?.model_used_main;
+    if (!raw) {
+      return null;
+    }
+    const slashIdx = raw.indexOf('/');
+    return slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
+  }, [turn?.model_used_main]);
+
+  const turnCardBg = isDark ? '#16161A' : '#FFFFFF';
+  const turnCardBorder = isDark ? '#26262D' : '#E7E9EF';
+  const actionBtnBg = isDark ? '#1F1F25' : '#F4F5F8';
+
+  return (
+    <Pressable
+      onLongPress={handleLongPress}
+      delayLongPress={320}
+      style={styles.container}
+    >
+      {/* 1. 主动消息居中时间线与胶囊 */}
+      {isProactive && turn ? (
+        <View style={styles.proactiveWrap}>
+          <View
+            style={[styles.proactiveLine, { backgroundColor: colors.border }]}
+          />
+          <View
+            style={[
+              styles.proactivePill,
+              {
+                backgroundColor: turnCardBg,
+                borderColor: turnCardBorder,
+                borderRadius: radii.pill,
+              },
+            ]}
+          >
+            <Clock size={11.5} color={colors.accent} />
+            <Text
+              style={{
+                fontSize: 11.5,
+                fontWeight: '500',
+                color: colors.foregroundMuted,
+              }}
+            >
+              {formatTimestamp(turn.created_at, 'time')} ·{' '}
+              {cardName ? `${cardName}主动发来消息` : '角色主动发来消息'}
+            </Text>
+          </View>
+          <View
+            style={[styles.proactiveLine, { backgroundColor: colors.border }]}
+          />
+        </View>
+      ) : null}
+
+      {/* 角色回复精致阅读卡片主体 */}
+      <View
+        style={[
+          styles.turnCard,
+          {
+            backgroundColor: turnCardBg,
+            borderColor: turnCardBorder,
+            borderRadius: 16,
+          },
+        ]}
+      >
+        {/* 角色身份锚点顶栏：圆形头像 + 角色名 + 时间 + 轮次/生成中徽标 */}
+        <View style={styles.roleHeader}>
+          <View style={styles.roleHeaderLeft}>
+            <AuthImage
+              mediaId={cardAvatarMediaId}
+              fallbackText={cardName || '角'}
+              borderRadius={14}
+              style={[
+                styles.roleAvatar,
+                { borderColor: colors.border },
+              ]}
+            />
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: 13.5,
+                fontWeight: '700',
+                color: colors.foreground,
+                flexShrink: 1,
+              }}
+            >
+              {cardName || '角色'}
+            </Text>
+            {turn?.created_at ? (
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  color: colors.foregroundExtraMuted,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                {formatTimestamp(turn.created_at, 'time')}
+              </Text>
+            ) : null}
+          </View>
+
+          {isLiveStreaming ? (
+            <View
+              style={[
+                styles.liveBadge,
+                {
+                  backgroundColor: colors.accentSoft,
+                  borderRadius: radii.pill,
+                },
+              ]}
+            >
+              <View
+                style={[styles.liveDot, { backgroundColor: colors.accent }]}
+              />
+              <Text
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: '600',
+                  color: colors.accent,
+                }}
+              >
+                回应中
+              </Text>
+            </View>
+          ) : turn ? (
+            <View
+              style={[
+                styles.turnIndexBadge,
+                {
+                  backgroundColor: colors.sidebar,
+                  borderRadius: radii.pill,
+                },
+              ]}
+            >
+              <Text
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: '600',
+                  color: colors.foregroundMuted,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                #{turn.turn_index}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+
+        {/* 2. 阶段指示器 */}
+        {phaseIndicator ? (
+          <View
+            style={[
+              styles.phasePill,
+              {
+                backgroundColor: colors.accentSoft,
+                borderRadius: radii.pill,
+              },
+            ]}
+          >
+            {phaseIndicator.icon === 'sparkles' ? (
+              <Sparkles size={13} color={colors.accent} />
+            ) : (
+              <ActivityIndicator size="small" color={colors.accent} />
+            )}
+            <Text
+              style={{
+                fontSize: 12.5,
+                color: colors.accent,
+                fontWeight: '600',
+              }}
+            >
+              {phaseIndicator.text}
+            </Text>
+            {phaseIndicator.icon === 'tool' ? (
+              <Wrench size={12} color={colors.accent} />
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* 后台运行中且尚未捕获本地流式帧的兜底 */}
+        {!isLiveStreaming && turn?.status === 'running' && !displayText ? (
+          <View
+            style={[
+              styles.phasePill,
+              {
+                backgroundColor: colors.sidebar,
+                borderRadius: radii.pill,
+              },
+            ]}
+          >
+            <Sparkles size={13} color={colors.accent} />
+            <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>
+              角色正在回应中...
+            </Text>
+          </View>
+        ) : null}
+
+        {/* 3. 稳定挂载的可折叠思考面板 */}
+        {thinkingProps ? (
+          <ThinkingBlock
+            segments={thinkingProps.segments}
+            isThinking={thinkingProps.isThinking}
+            hasResponseStarted={thinkingProps.hasResponseStarted}
+            startedAt={thinkingProps.startedAt}
+            baseElapsedMs={thinkingProps.baseElapsedMs}
+            durationMs={thinkingProps.durationMs}
+            defaultExpanded={thinkingProps.defaultExpanded}
+          />
+        ) : null}
+
+        {/* 4. 工具调用与异步生图卡 */}
+        {visibleToolItems.length > 0 ? (
+          <View style={{ gap: 8 }}>
+            {visibleToolItems.map((toolItem) => (
+              <ToolCallCard key={toolItem.key} item={toolItem} />
+            ))}
+          </View>
+        ) : null}
+
+        {/* 5. 块级 Memo 富文本正文 */}
+        {displayText ? (
+          <View style={styles.markdownWrap}>
+            <MarkdownBlock content={displayText} isStreaming={isLiveStreaming} />
+          </View>
+        ) : null}
+
+        {/* 中断 / 异常标签 */}
+        {!isLiveStreaming && turn?.status === 'aborted' ? (
+          <View
+            style={[
+              styles.statusPill,
+              {
+                backgroundColor: colors.sidebar,
+                borderColor: colors.border,
+                borderRadius: radii.pill,
+              },
+            ]}
+          >
+            <OctagonX size={13} color={colors.directorWarn} />
+            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+              生成已中断
+            </Text>
+          </View>
+        ) : null}
+
+        {!isLiveStreaming && turn?.status === 'error' ? (
+          <View
+            style={[
+              styles.errorBox,
+              {
+                backgroundColor: colors.dangerSoft,
+                borderColor: colors.danger,
+                borderRadius: radii.card,
+              },
+            ]}
+          >
+            <AlertCircle size={15} color={colors.danger} />
+            <View style={{ flex: 1 }}>
+              <Text
+                style={{
+                  fontSize: 13,
+                  fontWeight: '600',
+                  color: colors.danger,
+                }}
+              >
+                本轮生成出现异常
+              </Text>
+              {parsedTurn.errorMessages.length > 0 ? (
+                <Text
+                  style={{
+                    marginTop: 2,
+                    fontSize: 12,
+                    lineHeight: 17,
+                    color: colors.foregroundMuted,
+                  }}
+                >
+                  {parsedTurn.errorMessages.join('；')}
+                </Text>
+              ) : null}
+            </View>
+          </View>
+        ) : null}
+
+        {/* 6. 本轮状态变动结构化卡片（整齐左右对齐） */}
+        {visibleStatePatches.length > 0 ? (
+          <StateChangesCard
+            patches={visibleStatePatches}
+            turnIndex={turn?.turn_index}
+          />
+        ) : null}
+
+        {/* 7. 触控友好消息操作栏 + 右侧模型元信息 */}
+        {showActions && turn ? (
+          <View
+            style={[
+              styles.actionBar,
+              { borderTopColor: colors.borderSubtle },
+            ]}
+          >
+            <View style={styles.actionGroup}>
+              {isLatestTurn ? (
+                <>
+                  <Pressable
+                    testID={`turn-copy-btn-${turn.turn_index}`}
+                    onPress={() => void handleCopyText()}
+                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                    style={({ pressed }) => [
+                      styles.quickBtn,
+                      {
+                        borderRadius: radii.pill,
+                        backgroundColor: pressed
+                          ? colors.surfaceActive
+                          : actionBtnBg,
+                      },
+                    ]}
+                  >
+                    {copied ? (
+                      <Check size={13} color={colors.statusDotOnline} />
+                    ) : (
+                      <Copy size={13} color={colors.foregroundMuted} />
+                    )}
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: '500',
+                        color: copied
+                          ? colors.statusDotOnline
+                          : colors.foregroundMuted,
+                      }}
+                    >
+                      {copied ? '已复制' : '复制'}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    testID={`turn-regen-btn-${turn.turn_index}`}
+                    disabled={isBusy}
+                    onPress={onQuickRegenerate}
+                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                    style={({ pressed }) => [
+                      styles.quickBtn,
+                      {
+                        borderRadius: radii.pill,
+                        backgroundColor: pressed
+                          ? colors.surfaceActive
+                          : actionBtnBg,
+                        opacity: isBusy ? 0.45 : 1,
+                      },
+                    ]}
+                  >
+                    <RotateCw size={13} color={colors.foregroundMuted} />
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: '500',
+                        color: colors.foregroundMuted,
+                      }}
+                    >
+                      重生成
+                    </Text>
+                  </Pressable>
+                </>
+              ) : null}
+
+              {directorDebugMode ? (
+                <Pressable
+                  testID={`turn-director-btn-${turn.turn_index}`}
+                  onPress={() =>
+                    onOpenActionSheet?.(turn, isLatestTurn, 'director_details')
+                  }
+                  hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                  style={({ pressed }) => [
+                    styles.quickBtn,
+                    {
+                      borderRadius: radii.pill,
+                      backgroundColor: pressed
+                        ? colors.surfaceActive
+                        : colors.warnSoft,
+                    },
+                  ]}
+                >
+                  <SlidersHorizontal size={12.5} color={colors.directorWarn} />
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      fontWeight: '600',
+                      color: colors.directorWarn,
+                    }}
+                  >
+                    导演详情
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              <Pressable
+                testID={`turn-more-btn-${turn.turn_index}`}
+                accessibilityRole="button"
+                accessibilityLabel={`第 ${turn.turn_index} 轮更多操作`}
+                onPress={() => onOpenActionSheet?.(turn, isLatestTurn, 'menu')}
+                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                style={({ pressed }) => [
+                  styles.quickBtn,
+                  {
+                    borderRadius: radii.pill,
+                    backgroundColor: pressed
+                      ? colors.surfaceActive
+                      : actionBtnBg,
+                  },
+                ]}
+              >
+                <MoreHorizontal size={14} color={colors.foregroundMuted} />
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: '500',
+                    color: colors.foregroundMuted,
+                  }}
+                >
+                  更多
+                </Text>
+              </Pressable>
+            </View>
+
+            {shortModelUsed ? (
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 10.5,
+                  color: colors.foregroundExtraMuted,
+                  maxWidth: 118,
+                  flexShrink: 1,
+                }}
+              >
+                {shortModelUsed}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    </Pressable>
+  );
+});
+
+const styles = StyleSheet.create({
+  container: {
+    width: '100%',
+    gap: 10,
+  },
+  proactiveWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginVertical: 2,
+    paddingHorizontal: 4,
+  },
+  proactiveLine: {
+    flex: 1,
+    height: StyleSheet.hairlineWidth * 2,
+  },
+  proactivePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 4,
+    borderWidth: StyleSheet.hairlineWidth * 2,
+  },
+  turnCard: {
+    borderWidth: 1,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    gap: 11,
+    elevation: 1,
+  },
+  roleHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  roleHeaderLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  roleAvatar: {
+    width: 26,
+    height: 26,
+    borderWidth: StyleSheet.hairlineWidth * 2,
+  },
+  liveBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  liveDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  turnIndexBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  markdownWrap: {
+    paddingTop: 1,
+  },
+  phasePill: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  statusPill: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderWidth: StyleSheet.hairlineWidth * 2,
+  },
+  errorBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    padding: 11,
+    borderWidth: StyleSheet.hairlineWidth * 2,
+  },
+  actionBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingTop: 10,
+    marginTop: 2,
+    borderTopWidth: StyleSheet.hairlineWidth * 2,
+  },
+  actionGroup: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
+  },
+  quickBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4.5,
+    paddingHorizontal: 10,
+    paddingVertical: 5.5,
+    minHeight: 30,
+  },
+});
