@@ -21,7 +21,9 @@ from app.engine.orchestrator import TurnOrchestrator
 from app.llm.registry import LLMRegistry
 from app.sandbox.mcp_hub import MCPHub
 from app.sandbox.script_runner import ScriptRunner
-from app.transport.relay_adapter import RelayAdapter, RelayConfig
+from app.transport.asgi_tunnel import ASGITunnelExecutor
+from app.transport.relay_adapter import RelayAdapter
+from app.transport.relay_identity import RelayIdentityStore, load_effective_relay_config
 from app.transport.rest_api import build_api_router, register_ws_route
 from app.transport.ws_manager import ChannelSessionHandler, WSManager
 from app.workers.compactor import ContextCompactor
@@ -44,6 +46,8 @@ class AppRuntime:
     mcp_hub: MCPHub
     ws_manager: WSManager
     channel_session_handler: ChannelSessionHandler
+    relay_identity_store: RelayIdentityStore
+    asgi_tunnel: ASGITunnelExecutor
     relay_adapter: RelayAdapter
     script_runner: ScriptRunner
     media_worker: MediaWorker
@@ -97,16 +101,26 @@ def create_app(
         registry = llm_registry or LLMRegistry(fernet=cfg.get_fernet())
         await registry.reload_from_db(db)
 
-        # 3. 初始化传输层（WSManager / 统一会话分发器 / RelayAdapter）、安全执行器、MCPHub 与异步生图 Worker
+        # 3. 初始化传输层（Relay 静态身份 / WSManager / ASGI 隧道 / 统一会话分发器 / RelayAdapter）
+        relay_identity_store = RelayIdentityStore(cfg)
+        relay_identity_store.load_or_create()
+        effective_relay_cfg = await load_effective_relay_config(cfg, repo, relay_identity_store)
+
         ws_manager = WSManager()
-        channel_session_handler = ChannelSessionHandler(ws_manager)
+        asgi_tunnel = ASGITunnelExecutor(
+            app,
+            auth_token_provider=lambda: (cfg.auth_token or "").strip(),
+        )
+        channel_session_handler = ChannelSessionHandler(
+            ws_manager,
+            auth_token_provider=lambda: (cfg.auth_token or "").strip(),
+            asgi_tunnel=asgi_tunnel,
+            server_version=app.version,
+        )
         relay_adapter = RelayAdapter(
-            RelayConfig(
-                enabled=cfg.relay_enabled,
-                endpoint=cfg.relay_endpoint,
-                use_tls=cfg.relay_use_tls,
-                server_id=cfg.relay_server_id,
-            )
+            effective_relay_cfg,
+            identity_store=relay_identity_store,
+            ws_manager=ws_manager,
         )
 
         # 为启动恢复置为 failed 的遗留媒体补记同步事件，方便离线重连端更新占位状态
@@ -129,7 +143,7 @@ def create_app(
         def _collect_runtime_secrets() -> list[str]:
             """动态汇总所有供应商已解密密钥及全局鉴权/加密密钥供脚本沙箱流式脱敏。"""
             secrets = list(registry.iter_decrypted_api_keys())
-            for candidate in (cfg.auth_token, cfg.secret_key):
+            for candidate in (cfg.auth_token, cfg.secret_key, cfg.relay_auth_secret):
                 cleaned = (candidate or "").strip()
                 if cleaned and cleaned not in secrets:
                     secrets.append(cleaned)
@@ -220,8 +234,6 @@ def create_app(
         if cfg.enable_scheduler:
             await scheduler.start()
 
-        await relay_adapter.start(channel_session_handler.handle_channel)
-
         app.state.runtime = AppRuntime(
             settings=cfg,
             db=db,
@@ -230,6 +242,8 @@ def create_app(
             mcp_hub=mcp_hub,
             ws_manager=ws_manager,
             channel_session_handler=channel_session_handler,
+            relay_identity_store=relay_identity_store,
+            asgi_tunnel=asgi_tunnel,
             relay_adapter=relay_adapter,
             script_runner=script_runner,
             media_worker=media_worker,
@@ -240,6 +254,9 @@ def create_app(
             scheduler=scheduler,
             architect_service=architect_service,
         )
+
+        # 在 runtime 就绪后再启动后台 Relay 控制通道，避免首连隧道请求遇到 503 且绝不阻塞应用启动
+        await relay_adapter.start(channel_session_handler.handle_channel)
 
         try:
             yield

@@ -76,6 +76,7 @@ import {
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
 import { ModelSlotSelector } from '@/components/settings/ModelSlotSelector';
+import { RelayPairingCard } from '@/components/settings/RelayPairingCard';
 import {
   cn,
   cronToTime,
@@ -127,7 +128,7 @@ const NAV_TABS: ReadonlyArray<{
     id: 'appearance',
     label: '外观与连接',
     shortLabel: '外观连接',
-    description: '主题模式、服务连接状态与访问令牌',
+    description: '主题模式、远程中转与移动端扫码配对',
     icon: Palette,
   },
 ];
@@ -3782,6 +3783,9 @@ function AppearanceAndConnectionTab() {
           </div>
         </div>
       </div>
+
+      {/* 远程中转与移动设备配对 */}
+      <RelayPairingCard />
 
       {/* 本地访问令牌管理 */}
       <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 sm:p-5">

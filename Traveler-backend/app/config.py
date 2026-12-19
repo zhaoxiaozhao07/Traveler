@@ -51,11 +51,19 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", description="全局日志级别")
     enable_scheduler: bool = Field(default=True, description="是否在应用启动时启用空闲后台调度循环")
 
-    # 预留 paseo-relay 中转配置边界（当前版本默认关闭）
+    # Traveler-relay / paseo-relay 中转配置
     relay_enabled: bool = Field(default=False, description="是否启用 paseo-relay 公网 E2EE 中转")
     relay_endpoint: str = Field(default="", description="paseo-relay 服务端点地址")
     relay_use_tls: bool = Field(default=True, description="连接 paseo-relay 时是否启用 TLS")
     relay_server_id: str = Field(default="", description="在 paseo-relay 注册的唯一 serverId")
+    relay_require_protected_mode: bool = Field(
+        default=True,
+        description="是否强制要求 Noise_NK protected 模式",
+    )
+    relay_auth_secret: str = Field(
+        default="",
+        description="连接私有 Traveler-relay 时的可选接入密钥",
+    )
 
     # 脚本沙箱与工具护栏默认值
     script_timeout_seconds: int = Field(default=45, description="Skill 脚本默认执行超时时间（秒）")

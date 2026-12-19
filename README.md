@@ -6,15 +6,19 @@
 
 ```text
 Traveler/
-├── docs/                       # 后端工程规格书、Web 前端开发手册与 Monorepo 迁移手册
+├── docs/                       # 架构规格书与全栈各端开发手册
 ├── Traveler-backend/           # Python 3.12 + FastAPI + SQLite WAL/FTS5 + uv + MCP 后端守护进程
-└── Traveler-web/               # React 19 + TypeScript 5 + Vite 6 + Tailwind CSS v4 Web 前端
+├── Traveler-web/               # React 19 + TypeScript 5 + Vite 6 + Tailwind CSS v4 Web 前端
+└── Traveler-relay/             # Go 1.23+ 单二进制零信任 WebSocket 中转服务 (兼容 paseo-relay v2)
 ```
 
 ## 核心文档
 
 - 后端工程规格书：[docs/多工作区多agent-rp-智能体后端工程规格书.md](docs/多工作区多agent-rp-智能体后端工程规格书.md)
 - Web 前端开发手册：[docs/traveler-web-前端开发手册.md](docs/traveler-web-前端开发手册.md)
+- 状态引擎与角色卡构建师开发计划书：[docs/traveler-状态引擎与角色卡构建师全栈开发计划书.md](docs/traveler-状态引擎与角色卡构建师全栈开发计划书.md)
+- Relay 中转服务与传输层开发手册：[docs/traveler-relay-中转服务与传输层开发手册.md](docs/traveler-relay-中转服务与传输层开发手册.md)
+- Android 移动端开发手册：[docs/traveler-android-移动端开发手册.md](docs/traveler-android-移动端开发手册.md)
 - Monorepo 迁移执行手册：[docs/traveler-monorepo-迁移执行手册.md](docs/traveler-monorepo-迁移执行手册.md)
 
 ## 快速启动
@@ -44,6 +48,13 @@ npm run build
 
 构建完成后静态资源位于 `Traveler-web/dist/`，直接启动 `Traveler-backend` 即可单端口同源访问。
 
+### 4. 部署 Relay 远程中转服务（可选，供公网无 IP 移动端加密接入）
+
+```bash
+cd Traveler-relay
+docker compose up -d --build
+```
+
 ## 测试与质量检查
 
 ```powershell
@@ -56,4 +67,9 @@ uv run pytest
 Set-Location ..\Traveler-web
 npx tsc --noEmit
 npm run build
+
+# Relay 中转端静态检查与竞态测试
+Set-Location ..\Traveler-relay
+go vet ./...
+go test -race -count=1 ./...
 ```

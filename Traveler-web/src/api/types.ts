@@ -619,6 +619,66 @@ export interface RuntimeSettingsPatchRequest {
 }
 
 // =============================================================================
+// 远程中转（Relay）与移动端扫码配对契约
+// =============================================================================
+
+export type RelayConnectionStatus =
+  | 'disabled'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'error';
+
+export type RelayPairingMode = 'relay' | 'direct';
+
+export type RelaySecurityMode = 'protected' | 'legacy';
+
+export interface RelayStatusResponse {
+  enabled: boolean;
+  status: RelayConnectionStatus;
+  endpoint: string;
+  use_tls: boolean;
+  server_id: string;
+  public_key_b64: string;
+  require_protected_mode: boolean;
+  active_relay_clients: number;
+  last_error: string | null;
+}
+
+export interface RelayConfigPatchRequest {
+  enabled?: boolean;
+  endpoint?: string;
+  use_tls?: boolean;
+  server_id?: string;
+  require_protected_mode?: boolean;
+}
+
+export interface RelayRotateIdentityRequest {
+  rotate_server_id?: boolean;
+  rotate_keypair?: boolean;
+}
+
+export interface RelayPairingOfferParams {
+  mode: RelayPairingMode;
+  include_token?: boolean;
+  direct_url?: string;
+  name?: string;
+}
+
+export interface RelayPairingOfferResponse {
+  mode: RelayPairingMode;
+  uri: string;
+  name: string;
+  include_token: boolean;
+  has_auth_token: boolean;
+  relay_url: string | null;
+  direct_url: string | null;
+  server_id: string;
+  public_key_b64: string;
+  security_mode: RelaySecurityMode;
+}
+
+// =============================================================================
 // 运维任务、多媒体、Skills、MCP 与增量同步
 // =============================================================================
 

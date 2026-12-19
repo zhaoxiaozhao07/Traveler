@@ -46,6 +46,11 @@ import type {
   ProviderPatchRequest,
   ProviderSafeRecord,
   RegenerateRequest,
+  RelayConfigPatchRequest,
+  RelayPairingOfferParams,
+  RelayPairingOfferResponse,
+  RelayRotateIdentityRequest,
+  RelayStatusResponse,
   RescanCardsResponse,
   RetryFailedJobsResponse,
   RewindResponse,
@@ -87,6 +92,10 @@ export const queryKeys = {
     providerId ? (['models', providerId] as const) : (['models'] as const),
   modelSlots: (scopeId: string) => ['model-slots', scopeId] as const,
   runtimeSettings: ['settings', 'runtime'] as const,
+  relayStatus: ['relay', 'status'] as const,
+  relayPairingOfferPrefix: ['relay', 'pairing-offer'] as const,
+  relayPairingOffer: (params: RelayPairingOfferParams) =>
+    ['relay', 'pairing-offer', params] as const,
   media: (params?: MediaListQueryParams) => ['media', params ?? {}] as const,
   jobs: (params?: JobsListQueryParams) => ['jobs', params ?? {}] as const,
   skills: (params?: { card_id?: string; agent?: 'main' | 'back' }) =>
@@ -408,6 +417,64 @@ export function patchRuntimeSettings(
     method: 'PATCH',
     body,
   });
+}
+
+// =============================================================================
+// 4.5 远程中转（Relay）配置与移动设备配对
+// =============================================================================
+
+/**
+ * 查询当前 Relay 中转控制通道实时状态、静态身份标识与在线设备数。
+ */
+export function getRelayStatus(): Promise<RelayStatusResponse> {
+  return apiRequest<RelayStatusResponse>('/api/v1/relay/status', {
+    method: 'GET',
+  });
+}
+
+/**
+ * 热更新 Relay 中转运行配置并持久化至服务端配置表。
+ */
+export function patchRelayConfig(
+  body: RelayConfigPatchRequest,
+): Promise<RelayStatusResponse> {
+  return apiRequest<RelayStatusResponse>('/api/v1/relay/config', {
+    method: 'PATCH',
+    body,
+  });
+}
+
+/**
+ * 轮换静态 X25519 密钥对与 Server ID，主动吊销旧配对码并断开旧 Relay 会话。
+ */
+export function rotateRelayIdentity(
+  body: RelayRotateIdentityRequest = {
+    rotate_server_id: true,
+    rotate_keypair: true,
+  },
+): Promise<RelayStatusResponse> {
+  return apiRequest<RelayStatusResponse>('/api/v1/relay/rotate-identity', {
+    method: 'POST',
+    body,
+  });
+}
+
+/**
+ * 获取供移动端扫码或复制粘贴的一键配对 URI 与结构化配对参数。
+ */
+export function getRelayPairingOffer(
+  params: RelayPairingOfferParams,
+): Promise<RelayPairingOfferResponse> {
+  const qs = buildQueryString({
+    mode: params.mode,
+    include_token: params.include_token ? 1 : 0,
+    direct_url: params.direct_url?.trim() || undefined,
+    name: params.name?.trim() || undefined,
+  });
+  return apiRequest<RelayPairingOfferResponse>(
+    `/api/v1/relay/pairing-offer${qs}`,
+    { method: 'GET' },
+  );
 }
 
 // =============================================================================

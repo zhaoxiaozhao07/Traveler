@@ -1,0 +1,13 @@
+# 编译产物与本地二进制（锚定模块根目录，避免误忽略 cmd/traveler-relay/ 源码包）
+/traveler-relay
+/traveler-relay.exe
+*.exe
+*.out
+*.test
+/bin/
+/dist/
+
+# 覆盖率与临时测试产物
+coverage.out
+*.prof
+.DS_Store

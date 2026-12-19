@@ -28,7 +28,6 @@ from fastapi.testclient import TestClient
 from app.architect.st_parser import MAX_ST_UPLOAD_BYTES, STParseError, parse_st_upload
 from app.config import Settings
 from app.db.database import Database
-from app.db.models import CardRecord, StateConfig
 from app.db.repositories import Repository
 from app.llm.providers.base import BaseDriver
 from app.llm.registry import LLMRegistry
@@ -1445,4 +1444,163 @@ def test_architect_from_scratch_no_greeting_card_id_dedup_and_abort(tmp_path: Pa
         )
         assert c2.status_code == 200
         assert c2.json()["card_id"] == "StarMage_2"
+
+
+def test_st_parser_event_controller_disabled_endings_and_self_closing_tags(tmp_path: Path) -> None:
+    """验证 EJS 事件控制器、条件禁用结局词条、tavern_helper Zod Schema 与自闭合状态占位标签提取清洗。"""
+    from app.architect.service import ArchitectService
+    from app.architect.tools import DraftValidationError, validate_draft_content
+    from app.db.models import ArchitectSessionRecord
+
+    mvu_card = {
+        "spec": "chara_card_v3",
+        "spec_version": "3.0",
+        "data": {
+            "name": "荒须测试角色",
+            "description": "",
+            "first_mes": "清晨的教室阳光斜落。\r\n\r\n她握紧了水笔。\r\n\r\n<StatusPlaceHolderImpl/>",
+            "extensions": {
+                "regex_scripts": [
+                    {
+                        "scriptName": "状态栏",
+                        "findRegex": "<StatusPlaceHolderImpl/>",
+                        "replaceString": "<div>好感度 0/200 压力值 0/200</div>",
+                        "placement": [2],
+                        "disabled": False,
+                    }
+                ],
+                "tavern_helper": {
+                    "scripts": [
+                        {
+                            "name": "变量结构",
+                            "content": (
+                                "import { registerMvuSchema } from 'https://example.invalid/mvu.js';\n"
+                                "export const Schema = z.object({\n"
+                                "  好感度: z.coerce.number().transform(v => _.clamp(v, 0, 200)),\n"
+                                "  压力值: z.coerce.number().transform(v => _.clamp(v, 0, 200)),\n"
+                                "});"
+                            ),
+                        }
+                    ],
+                    "variables": {},
+                },
+            },
+            "character_book": {
+                "entries": [
+                    {
+                        "id": 14,
+                        "comment": "角色_事件控制器",
+                        "keys": [],
+                        "content": (
+                            "<%_ var gw = getvar('stat_data.好感度'); var pr = getvar('stat_data.压力值'); _%>\n"
+                            "<%_ if (pr >= 200) { _%><%- await getwi(null, '自我厌弃的深渊') %><%_ } "
+                            "else if (gw >= 180) { _%><%- await getwi(null, '重焕生机的信任') %><%_ } _%>"
+                        ),
+                        "enabled": True,
+                        "constant": True,
+                    },
+                    {
+                        "id": 15,
+                        "comment": "重焕生机的信任",
+                        "keys": [],
+                        "content": "当好感度达标时，角色彻底放下防备主动向用户告白。",
+                        "enabled": False,
+                        "constant": True,
+                    },
+                    {
+                        "id": 16,
+                        "comment": "自我厌弃的深渊",
+                        "keys": [],
+                        "content": "当压力值达标时，角色心理防线全面瓦解。",
+                        "enabled": False,
+                        "constant": True,
+                    },
+                    {
+                        "id": 17,
+                        "comment": "无引用的旧废稿",
+                        "keys": [],
+                        "content": "这是一条未被任何控制器引用的普通禁用条目。",
+                        "enabled": False,
+                        "constant": False,
+                    },
+                ]
+            },
+        },
+    }
+
+    parsed = parse_st_upload(
+        json.dumps(mvu_card, ensure_ascii=False).encode("utf-8"),
+        filename="mvu_card.json",
+        temp_dir=tmp_path / "mvu",
+    )
+
+    # 1. 自闭合占位符 <StatusPlaceHolderImpl/> 必须被干净剥离且标记 was_cleaned=True
+    assert len(parsed.greetings) == 1
+    assert parsed.greetings[0]["was_cleaned"] is True
+    assert "<StatusPlaceHolderImpl/>" not in parsed.greetings[0]["cleaned_text"]
+    assert "她握紧了水笔。" in parsed.greetings[0]["cleaned_text"]
+
+    # 2. EJS 事件控制器被完整提取并关联引用的禁用结局词条
+    ctrls = parsed.raw_source["event_controllers"]
+    assert len(ctrls) == 1
+    assert ctrls[0]["name"] == "角色_事件控制器"
+    assert set(ctrls[0]["referenced_entries"]) == {"自我厌弃的深渊", "重焕生机的信任"}
+    assert "gw >= 180" in ctrls[0]["logic_text"]
+
+    disabled_map = {d["title"]: d for d in parsed.raw_source["disabled_worldbook_entries"]}
+    assert disabled_map["重焕生机的信任"]["referenced_by_controller"] is True
+    assert "主动向用户告白" in disabled_map["重焕生机的信任"]["content"]
+    assert disabled_map["自我厌弃的深渊"]["referenced_by_controller"] is True
+    assert disabled_map["无引用的旧废稿"]["referenced_by_controller"] is False
+
+    # 3. tavern_helper 的 Zod Schema 片段被保留并注入构建师 raw_source 摘要文本
+    dummy_service = object.__new__(ArchitectService)
+    dummy_sess = ArchitectSessionRecord(mode="import_st", raw_source=parsed.raw_source, greetings=parsed.greetings)
+    summary_prompt = dummy_service._build_raw_source_summary(dummy_sess)
+    assert "_.clamp(v, 0, 200)" in summary_prompt
+    assert "角色_事件控制器" in summary_prompt
+    assert "条件解锁关键剧情/结局：被事件控制器引用" in summary_prompt
+    assert "主动向用户告白" in summary_prompt
+
+    # 4. card.yaml 严格拦截幻觉嵌套键，放行合法配置与 narrative_mode
+    with pytest.raises(DraftValidationError, match="不支持的字段"):
+        validate_draft_content(
+            "card.yaml",
+            yaml.safe_dump(
+                {
+                    "id": "test",
+                    "name": "测试",
+                    "trigger_config": {"mode": "fixed", "back_agent": {"trigger": "every_turn"}},
+                },
+                allow_unicode=True,
+            ),
+        )
+
+    with pytest.raises(DraftValidationError, match="narrative_mode"):
+        validate_draft_content(
+            "card.yaml",
+            yaml.safe_dump({"id": "test", "name": "测试", "narrative_mode": "invalid_pov"}, allow_unicode=True),
+        )
+
+    validate_draft_content(
+        "card.yaml",
+        yaml.safe_dump(
+            {
+                "id": "test",
+                "name": "测试",
+                "narrative_mode": "third_person_limited",
+                "trigger_config": {
+                    "mode": "fixed",
+                    "min_turns": 3,
+                    "max_turns": 5,
+                    "keywords": ["小野寺静", "藤原善司"],
+                },
+                "heartbeat_config": {"enabled": True, "min_idle_min": 60, "max_idle_min": 180},
+                "dream_config": {"enabled": True, "cron_expr": None},
+                "state_config": {"enabled": True},
+            },
+            allow_unicode=True,
+        ),
+    )
+
 

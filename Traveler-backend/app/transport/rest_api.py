@@ -8,7 +8,9 @@ import inspect
 import json
 import logging
 import re
+import socket
 from typing import Any, Literal
+from urllib.parse import urlencode
 
 from croniter import croniter
 from cryptography.fernet import InvalidToken
@@ -94,6 +96,11 @@ from app.state.schema import (
     filter_state_for_view,
     load_card_state_current,
     load_card_state_schema,
+)
+from app.transport.relay_identity import (
+    build_relay_ws_url,
+    normalize_relay_endpoint,
+    save_relay_runtime_config,
 )
 from app.transport.ws_manager import ChannelSessionHandler, FastAPIWebSocketChannel
 
@@ -305,6 +312,23 @@ class ArchitectCommitRequest(BaseModel):
     reset_state_values: bool = False
     card_id: str | None = None
     state_enabled: bool | None = None
+
+
+class RelayConfigPatchRequest(BaseModel):
+    """局部更新 Relay 中转运行配置的请求体。"""
+
+    enabled: bool | None = None
+    endpoint: str | None = None
+    use_tls: bool | None = None
+    server_id: str | None = None
+    require_protected_mode: bool | None = None
+
+
+class RelayRotateIdentityRequest(BaseModel):
+    """轮换 Relay 静态身份与 X25519 密钥对的请求体。"""
+
+    rotate_server_id: bool = True
+    rotate_keypair: bool = True
 
 
 # =============================================================================
@@ -598,6 +622,32 @@ async def _read_upload_bounded(upload: Any, *, max_bytes: int, label: str) -> by
                 detail=f"{label}超过 {max_bytes // (1024 * 1024)}MB 体积上限",
             )
     return bytes(buf)
+
+
+def _serialize_relay_status(rt: Any) -> dict[str, Any]:
+    """序列化当前 Relay 适配器的实时连接状态与静态公钥身份信息。"""
+    cfg = rt.relay_adapter.config
+    identity = rt.relay_identity_store.get_identity()
+    effective_server_id = (cfg.server_id or "").strip() or identity.server_id
+    return {
+        "enabled": bool(cfg.enabled),
+        "status": rt.relay_adapter.status,
+        "endpoint": cfg.endpoint,
+        "use_tls": bool(cfg.use_tls),
+        "server_id": effective_server_id,
+        "public_key_b64": identity.public_key_b64,
+        "require_protected_mode": bool(cfg.require_protected_mode),
+        "active_relay_clients": rt.ws_manager.active_relay_connection_count(),
+        "last_error": rt.relay_adapter.last_error,
+    }
+
+
+def _build_pairing_relay_url(endpoint: str, use_tls: bool) -> str:
+    """将规范化的 Relay endpoint 拼装为配对链接所需的标准 ws:// 或 wss:// 根地址。"""
+    ws_url = build_relay_ws_url(endpoint, use_tls).rstrip("/")
+    if ws_url.endswith("/ws"):
+        ws_url = ws_url[:-3].rstrip("/")
+    return ws_url
 
 
 # =============================================================================
@@ -2128,6 +2178,184 @@ def build_api_router() -> APIRouter:
             return await rt.architect_service.delete_session()
         except Exception as exc:
             raise _map_domain_error(exc) from exc
+
+    # --- 6. Relay 远程中转管理与移动端一键配对（/api/v1/relay） ---
+
+    @router.get("/relay/status")
+    async def get_relay_status(request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        return _serialize_relay_status(rt)
+
+    @router.patch("/relay/config")
+    async def patch_relay_config(
+        body: RelayConfigPatchRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        fields_set = body.model_fields_set
+        current_cfg = rt.relay_adapter.config
+        patch: dict[str, Any] = {}
+
+        if "endpoint" in fields_set:
+            raw_endpoint = (body.endpoint or "").strip()
+            if not raw_endpoint:
+                patch["endpoint"] = ""
+                if "use_tls" in fields_set and body.use_tls is not None:
+                    patch["use_tls"] = bool(body.use_tls)
+            else:
+                explicit_tls: bool | None
+                if "use_tls" in fields_set and body.use_tls is not None:
+                    explicit_tls = bool(body.use_tls)
+                elif raw_endpoint.lower().startswith(("ws://", "wss://", "http://", "https://")):
+                    explicit_tls = None
+                else:
+                    explicit_tls = bool(current_cfg.use_tls)
+                try:
+                    clean_endpoint, resolved_use_tls = normalize_relay_endpoint(
+                        raw_endpoint,
+                        use_tls=explicit_tls,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=f"Relay 服务地址无效: {exc}") from exc
+                patch["endpoint"] = clean_endpoint
+                patch["use_tls"] = resolved_use_tls
+        elif "use_tls" in fields_set and body.use_tls is not None:
+            patch["use_tls"] = bool(body.use_tls)
+
+        if "server_id" in fields_set:
+            cleaned_sid = (body.server_id or "").strip()
+            if not cleaned_sid:
+                raise HTTPException(status_code=400, detail="server_id 不能为空")
+            if "\r" in cleaned_sid or "\n" in cleaned_sid or "\x00" in cleaned_sid:
+                raise HTTPException(status_code=400, detail="server_id 包含非法控制字符")
+            if len(cleaned_sid.encode("utf-8")) > 256:
+                raise HTTPException(status_code=400, detail="server_id UTF-8 字节长度不能超过 256")
+            rt.relay_identity_store.set_server_id(cleaned_sid)
+            patch["server_id"] = cleaned_sid
+
+        if "enabled" in fields_set:
+            if body.enabled is None:
+                raise HTTPException(status_code=422, detail="enabled 必须为布尔值")
+            patch["enabled"] = bool(body.enabled)
+
+        if "require_protected_mode" in fields_set:
+            if body.require_protected_mode is None:
+                raise HTTPException(status_code=422, detail="require_protected_mode 必须为布尔值")
+            patch["require_protected_mode"] = bool(body.require_protected_mode)
+
+        updated_cfg = await save_relay_runtime_config(rt.repo, patch, current_cfg)
+        await rt.relay_adapter.reconfigure(updated_cfg)
+        return _serialize_relay_status(rt)
+
+    @router.post("/relay/rotate-identity")
+    async def rotate_relay_identity(
+        request: Request,
+        body: RelayRotateIdentityRequest | None = None,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        req = body or RelayRotateIdentityRequest()
+        new_identity = rt.relay_identity_store.rotate(
+            rotate_server_id=req.rotate_server_id,
+            rotate_keypair=req.rotate_keypair,
+        )
+        updated_cfg = await save_relay_runtime_config(
+            rt.repo,
+            {"server_id": new_identity.server_id},
+            rt.relay_adapter.config,
+        )
+        await rt.relay_adapter.rotate_and_reconnect(updated_cfg, reason="Identity rotated")
+        return _serialize_relay_status(rt)
+
+    @router.get("/relay/pairing-offer")
+    async def get_relay_pairing_offer(
+        request: Request,
+        mode: Literal["relay", "direct"] = Query(default="relay"),
+        include_token: str | None = Query(default="0"),
+        direct_url: str | None = Query(default=None),
+        name: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        cfg = rt.relay_adapter.config
+        identity = rt.relay_identity_store.get_identity()
+        server_id = (cfg.server_id or "").strip() or identity.server_id
+        public_key_b64 = identity.public_key_b64
+        security_mode: Literal["protected", "legacy"] = (
+            "protected" if cfg.require_protected_mode else "legacy"
+        )
+
+        display_name = (name or "").strip() or socket.gethostname() or "Traveler"
+        auth_token = (rt.settings.auth_token or "").strip()
+        has_auth_token = bool(auth_token)
+        want_token = _parse_form_bool(include_token, default=False)
+        should_include_token = want_token and has_auth_token
+
+        if mode == "relay":
+            endpoint = (cfg.endpoint or "").strip()
+            if not endpoint:
+                raise HTTPException(
+                    status_code=400,
+                    detail="尚未配置 Relay 服务地址，请先在设置中填写并保存 Relay 地址",
+                )
+            try:
+                relay_url = _build_pairing_relay_url(endpoint, bool(cfg.use_tls))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Relay 服务地址无效: {exc}") from exc
+
+            params: list[tuple[str, str]] = [
+                ("v", "1"),
+                ("mode", "relay"),
+                ("name", display_name),
+                ("relay", relay_url),
+                ("sid", server_id),
+                ("pk", public_key_b64),
+                ("sec", security_mode),
+            ]
+            if should_include_token:
+                params.append(("token", auth_token))
+
+            return {
+                "mode": "relay",
+                "uri": f"traveler://pair?{urlencode(params)}",
+                "name": display_name,
+                "include_token": should_include_token,
+                "has_auth_token": has_auth_token,
+                "relay_url": relay_url,
+                "direct_url": None,
+                "server_id": server_id,
+                "public_key_b64": public_key_b64,
+                "security_mode": security_mode,
+            }
+
+        resolved_direct_url = (direct_url or "").strip().rstrip("/")
+        if not resolved_direct_url:
+            resolved_direct_url = str(request.base_url).rstrip("/")
+        if not resolved_direct_url.lower().startswith(("http://", "https://")):
+            raise HTTPException(
+                status_code=400,
+                detail="直连地址 direct_url 必须以 http:// 或 https:// 开头",
+            )
+
+        direct_params: list[tuple[str, str]] = [
+            ("v", "1"),
+            ("mode", "direct"),
+            ("name", display_name),
+            ("url", resolved_direct_url),
+        ]
+        if should_include_token:
+            direct_params.append(("token", auth_token))
+
+        return {
+            "mode": "direct",
+            "uri": f"traveler://pair?{urlencode(direct_params)}",
+            "name": display_name,
+            "include_token": should_include_token,
+            "has_auth_token": has_auth_token,
+            "relay_url": None,
+            "direct_url": resolved_direct_url,
+            "server_id": server_id,
+            "public_key_b64": public_key_b64,
+            "security_mode": security_mode,
+        }
 
     return router
 

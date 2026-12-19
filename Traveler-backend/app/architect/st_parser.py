@@ -229,6 +229,33 @@ _MVU_CODE_HINT_RE = re.compile(
     r"(_\.set\s*\(|updateVariables|stat_data|setvar::|getvar::|<UpdateVariable>|\[InitVar\]|z\.object\s*\(|registerMacroLike)",
     re.IGNORECASE,
 )
+_SELF_CLOSING_STATUS_TAGS: frozenset[str] = frozenset(
+    {
+        "status",
+        "stats",
+        "stat",
+        "hud",
+        "statusblock",
+        "statusbar",
+        "statusplaceholder",
+        "statusplaceholderimpl",
+        "updatevariable",
+        "analysis",
+    }
+)
+_EJS_TAG_RE = re.compile(r"<%[_=-]?[\s\S]*?[-_]?%>")
+_GETWI_CALL_RE = re.compile(
+    r"""(?:getwi|getWorldInfo|activateWorldInfo|triggerWorldInfo)\s*\(\s*(?:[^,)]+,\s*)?['"]([^'"]+)['"]""",
+    re.IGNORECASE,
+)
+_EVENT_CONTROLLER_TITLE_RE = re.compile(
+    r"(事件控制|剧情控制|结局控制|分支控制|条件触发|触发控制|event[_ -]?controller)",
+    re.IGNORECASE,
+)
+_TH_SCHEMA_CODE_HINT_RE = re.compile(
+    r"(z\.object\s*\(|registerMvuSchema|Schema\s*=|initVar|stat_data|variables)",
+    re.IGNORECASE,
+)
 
 
 class STParseError(ValueError):
@@ -886,17 +913,40 @@ def clean_greeting_text(
         notes.append(f"剥离 {script_cnt} 处 <script> 脚本块")
         text = new_text
 
-    # 2. 对 regex_scripts 匹配的自定义装饰包装标签（如 <custom>...</custom>）执行“去壳留正文”
+    # 2. 对 regex_scripts 匹配的自定义装饰包装标签（如 <custom>...</custom>）执行“去壳留正文”，并清理自闭合状态占位标签
     candidate_tags: list[str] = []
     seen_tags: set[str] = set()
-    for tag in (*(wrapper_tags or ()), "custom", "content", "story", "narrative", "main"):
+    for tag in (
+        *(wrapper_tags or ()),
+        "custom",
+        "content",
+        "story",
+        "narrative",
+        "main",
+        *_SELF_CLOSING_STATUS_TAGS,
+    ):
         cleaned_tag = re.sub(r"[^A-Za-z0-9_-]", "", str(tag or ""))
         lowered = cleaned_tag.lower()
         if cleaned_tag and lowered not in _STANDARD_HTML_TAGS and lowered not in seen_tags:
             seen_tags.add(lowered)
             candidate_tags.append(cleaned_tag)
 
+    wrapper_lower_set = {str(t).strip().lower() for t in (wrapper_tags or ()) if str(t).strip()}
+
     for tag in candidate_tags:
+        tag_lower = tag.lower()
+        # 2a. 先剥离自闭合占位符标签（如 <StatusPlaceHolderImpl/>）
+        if tag_lower in wrapper_lower_set or tag_lower in _SELF_CLOSING_STATUS_TAGS:
+            self_closing_re = re.compile(
+                rf"<{re.escape(tag)}\b[^>]*/\s*>",
+                re.IGNORECASE,
+            )
+            sc_cleaned, sc_count = self_closing_re.subn("", text)
+            if sc_count:
+                notes.append(f"剥离 {sc_count} 处 <{tag}/> 状态占位标签")
+                text = sc_cleaned
+
+        # 2b. 处理成对包装标签 <Tag>...</Tag>
         pair_re = re.compile(
             rf"<{re.escape(tag)}\b[^>]*>([\s\S]*?)</{re.escape(tag)}\s*>",
             re.IGNORECASE,
@@ -908,7 +958,7 @@ def clean_greeting_text(
             inner = match.group(1)
             inner_plain = _HTML_TAG_STRIP_RE.sub("", inner).strip()
             # 仅当标签名本身是状态栏类且内部短小状态键值时整块剔除；否则保留内部正文
-            if tag_name.lower() in ("status", "stats", "stat", "hud", "statusblock", "statusbar", "updatevariable"):
+            if tag_name.lower() in _SELF_CLOSING_STATUS_TAGS:
                 return ""
             if not inner_plain:
                 return ""
@@ -916,7 +966,7 @@ def clean_greeting_text(
 
         unwrapped, count = pair_re.subn(_unwrap_match, text)
         if count:
-            if tag.lower() in ("status", "stats", "stat", "hud", "statusblock", "statusbar", "updatevariable"):
+            if tag_lower in _SELF_CLOSING_STATUS_TAGS:
                 notes.append(f"剥离 {count} 处 <{tag}> 状态栏块")
             else:
                 notes.append(f"去除 {count} 处 <{tag}> 装饰外层标签并保留正文")
@@ -1027,6 +1077,32 @@ def _slugify_entry_name(title: str, fallback_index: int, used_lower: set[str]) -
         suffix += 1
     used_lower.add(candidate.lower())
     return candidate
+
+
+def _extract_event_controller_info(title: str, content: str) -> dict[str, Any] | None:
+    """识别含动态剧情/世界书条件触发逻辑的脚本条目（如 EJS getwi 事件控制器），避免关键结局条件被静默丢弃。"""
+    raw = (content or "").strip()
+    if not raw:
+        return None
+
+    referenced: list[str] = []
+    seen_ref: set[str] = set()
+    for m in _GETWI_CALL_RE.findall(raw):
+        cleaned = m.strip()
+        if cleaned and cleaned not in seen_ref:
+            seen_ref.add(cleaned)
+            referenced.append(cleaned)
+
+    has_ejs = bool(_EJS_TAG_RE.search(raw))
+    has_if_branch = bool(re.search(r"\bif\s*\(", raw))
+    title_is_controller = bool(_EVENT_CONTROLLER_TITLE_RE.search(title or ""))
+
+    if referenced or (title_is_controller and (has_ejs or has_if_branch)):
+        return {
+            "referenced_entries": referenced,
+            "logic_text": raw[:3000],
+        }
+    return None
 
 
 def _is_frontend_or_mvu_garbage_entry(title: str, content: str) -> tuple[bool, str]:
@@ -1308,16 +1384,29 @@ def _parse_normalized_card_dict(
                 }
             )
 
-    # 2.2 剥离并提取 extensions.tavern_helper 线索
+    # 2.2 剥离并提取 extensions.tavern_helper 线索（同步提取脚本内的 Zod/MVU 变量结构定义片段）
     raw_th = raw_extensions.get("tavern_helper") or raw_extensions.get("TavernHelper")
     if isinstance(raw_th, dict):
         th_scripts_raw = raw_th.get("scripts")
         th_script_names: list[str] = []
+        th_schema_snippets: list[dict[str, str]] = []
         if isinstance(th_scripts_raw, list):
             for item in th_scripts_raw:
                 if isinstance(item, dict):
                     sname = str(item.get("name") or item.get("id") or "未命名脚本").strip()
                     th_script_names.append(sname)
+                    scontent = str(item.get("content") or "").strip()
+                    if scontent:
+                        _merge_clues(_extract_clues_from_text(scontent))
+                        non_import_lines = [
+                            ln
+                            for ln in scontent.splitlines()
+                            if ln.strip() and not ln.strip().startswith("import ")
+                        ]
+                        if non_import_lines and _TH_SCHEMA_CODE_HINT_RE.search(scontent):
+                            compact_snippet = "\n".join(non_import_lines).strip()[:1500]
+                            if compact_snippet:
+                                th_schema_snippets.append({"name": sname, "snippet": compact_snippet})
                 elif isinstance(item, list) and item:
                     th_script_names.append(str(item[0]))
                 elif isinstance(item, str):
@@ -1348,8 +1437,9 @@ def _parse_normalized_card_dict(
                 "name": "tavern_helper",
                 "scripts": th_script_names,
                 "variables": th_var_summary,
+                "schema_snippets": th_schema_snippets,
                 "char_count": len(json.dumps(raw_th, ensure_ascii=False)),
-                "reason": "酒馆助手扩展脚本已剥离，已保留脚本名称与初始变量线索",
+                "reason": "酒馆助手扩展脚本已剥离，已保留脚本名称、变量结构定义与初始变量线索",
             }
         )
 
@@ -1407,11 +1497,12 @@ def _parse_normalized_card_dict(
 
     selected_greeting: str | None = greetings[0]["cleaned_text"] if greetings else None
 
-    # 4. 世界书 1:1 零损耗预转写
+    # 4. 世界书 1:1 零损耗预转写（同步捕获 EJS 剧情事件控制器并关联条件解锁的禁用词条）
     raw_entries = _extract_worldbook_entries(character_book)
     worldbook_drafts: list[ParsedWorldbookDraft] = []
     disabled_worldbook_entries: list[dict[str, Any]] = []
     constant_entries_summary: list[dict[str, Any]] = []
+    event_controllers: list[dict[str, Any]] = []
     used_slugs_lower: set[str] = set()
 
     for idx, entry in enumerate(raw_entries, start=1):
@@ -1467,7 +1558,7 @@ def _parse_normalized_card_dict(
 
         role_val = entry_ext.get("role") if "role" in entry_ext else entry.get("role")
 
-        # 禁用条目：不写入活跃草稿，完整汇报清单供阶段 1 诊断
+        # 禁用条目：不写入活跃草稿，完整保留正文摘要（供阶段 1/2 判断其为废稿还是事件控制器动态解锁结局）
         if not is_enabled:
             disabled_worldbook_entries.append(
                 {
@@ -1476,13 +1567,44 @@ def _parse_normalized_card_dict(
                     "constant": is_constant,
                     "char_count": len(raw_content),
                     "preview": raw_content.strip()[:160],
+                    "content": raw_content.strip()[:2000],
+                    "referenced_by_controller": False,
                     "source_id": source_id,
                 }
             )
             continue
 
-        # 纯前端美化脚本或 MVU 变量脚本世界书条目：剥离并提取状态线索
+        # 识别动态剧情/结局事件控制器（如 EJS 条件 getwi 脚本）：剥离裸脚本防污染演员，但完整保留触发逻辑供转写进导演规则
+        controller_info = _extract_event_controller_info(title, raw_content)
         is_garbage, garbage_reason = _is_frontend_or_mvu_garbage_entry(title, raw_content)
+        if controller_info is not None and (is_garbage or bool(_EJS_TAG_RE.search(raw_content))):
+            clues = _extract_clues_from_text(raw_content)
+            _merge_clues(clues)
+            ctrl_record = {
+                "name": title,
+                "source_id": source_id,
+                "char_count": len(raw_content),
+                "referenced_entries": controller_info["referenced_entries"],
+                "state_field_clues": clues,
+                "logic_text": controller_info["logic_text"],
+            }
+            event_controllers.append(ctrl_record)
+            stripped_artifacts.append(
+                {
+                    "kind": "worldbook_script",
+                    "name": title,
+                    "source_id": source_id,
+                    "char_count": len(raw_content),
+                    "state_field_clues": clues,
+                    "is_event_controller": True,
+                    "referenced_entries": controller_info["referenced_entries"],
+                    "logic_text": controller_info["logic_text"],
+                    "reason": "EJS/MVU 剧情事件控制器脚本（已剥离裸代码并完整保留条件触发逻辑供转写为导演规则）",
+                }
+            )
+            continue
+
+        # 纯前端美化脚本或 MVU 变量脚本世界书条目：剥离并提取状态线索
         if is_garbage:
             clues = _extract_clues_from_text(raw_content)
             _merge_clues(clues)
@@ -1541,6 +1663,19 @@ def _parse_normalized_card_dict(
                     "preview": raw_content.strip()[:160],
                 }
             )
+
+    # 关联事件控制器引用的禁用世界书条目（识别动态条件解锁的隐藏剧情/结局词条）
+    referenced_wi_lower = {
+        ref.strip().lower()
+        for ctrl in event_controllers
+        for ref in (ctrl.get("referenced_entries") or [])
+        if isinstance(ref, str) and ref.strip()
+    }
+    if referenced_wi_lower:
+        for d_item in disabled_worldbook_entries:
+            d_title = str(d_item.get("title") or "").strip().lower()
+            if d_title and d_title in referenced_wi_lower:
+                d_item["referenced_by_controller"] = True
 
     # 5. 组装完整 raw_source 与初始诊断 blueprint
     standard_fields: dict[str, Any] = {
@@ -1601,6 +1736,7 @@ def _parse_normalized_card_dict(
         "detected_wrapper_tags": detected_wrapper_tags,
         "state_field_clues": state_clues_all,
         "constant_entries": constant_entries_summary,
+        "event_controllers": event_controllers,
         "disabled_worldbook_entries": disabled_worldbook_entries,
         "worldbook_stats": {
             "total_raw": len(raw_entries),

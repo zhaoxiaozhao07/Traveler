@@ -51,6 +51,19 @@ VALID_WORLDBOOK_ACTIONS: frozenset[str] = frozenset(
 _BACK_WORLDBOOK_PREFIX = "BackAgentWorkSpace/Worldbook/"
 _MAIN_WORLDBOOK_PREFIX = "MainAgentWorkSpace/Worldbook/"
 
+# card.yaml 各受控配置子块允许的严格标准键集合（拦截构建师幻觉键防落盘静默丢弃）
+_ALLOWED_TRIGGER_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"mode", "min_turns", "max_turns", "keywords", "regexes"}
+)
+_ALLOWED_HEARTBEAT_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"enabled", "min_idle_min", "max_idle_min", "quiet_start", "quiet_end", "max_unread", "allow_image"}
+)
+_ALLOWED_DREAM_CONFIG_KEYS: frozenset[str] = frozenset({"enabled", "cron_expr"})
+_ALLOWED_STATE_CONFIG_KEYS: frozenset[str] = frozenset({"enabled"})
+_ALLOWED_NARRATIVE_MODES: frozenset[str] = frozenset(
+    {"first_person", "third_person_limited", "third_person_ensemble"}
+)
+
 
 class DraftValidationError(ValueError):
     """草稿路径不合法、Schema/YAML 校验失败或参数非法时抛出。"""
@@ -150,9 +163,24 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise DraftValidationError("card.yaml 顶层必须为 YAML 映射对象（键值对）")
 
+    if parsed.get("narrative_mode") is not None:
+        nm = str(parsed["narrative_mode"]).strip()
+        if nm not in _ALLOWED_NARRATIVE_MODES:
+            raise DraftValidationError(
+                f"card.yaml narrative_mode 取值非法: {parsed['narrative_mode']!r}；"
+                f"仅允许: {', '.join(sorted(_ALLOWED_NARRATIVE_MODES))}"
+            )
+
     if parsed.get("trigger_config") is not None:
         if not isinstance(parsed["trigger_config"], dict):
             raise DraftValidationError("card.yaml 中的 trigger_config 必须为对象")
+        unknown_trig = sorted(set(parsed["trigger_config"].keys()) - _ALLOWED_TRIGGER_CONFIG_KEYS)
+        if unknown_trig:
+            raise DraftValidationError(
+                f"card.yaml trigger_config 包含不支持的字段 {unknown_trig}（会被运行时丢弃）；"
+                "仅允许字段: mode ('fixed'|'random'), min_turns (int>=1), max_turns (int>=1), "
+                "keywords (字符串列表，触发导演的关键词), regexes (安全正则列表)"
+            )
         try:
             trig = TriggerConfig.model_validate(parsed["trigger_config"])
         except ValidationError as exc:
@@ -179,6 +207,14 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
     if parsed.get("heartbeat_config") is not None:
         if not isinstance(parsed["heartbeat_config"], dict):
             raise DraftValidationError("card.yaml 中的 heartbeat_config 必须为对象")
+        unknown_hb = sorted(set(parsed["heartbeat_config"].keys()) - _ALLOWED_HEARTBEAT_CONFIG_KEYS)
+        if unknown_hb:
+            raise DraftValidationError(
+                f"card.yaml heartbeat_config 包含不支持的字段 {unknown_hb}；"
+                "仅允许字段: enabled (bool), min_idle_min (int>=1, 最小空闲分钟), "
+                "max_idle_min (int>=1, 最大空闲分钟), quiet_start ('HH:MM'), quiet_end ('HH:MM'), "
+                "max_unread (int>=1), allow_image (bool)"
+            )
         try:
             HeartbeatConfig.model_validate(parsed["heartbeat_config"])
         except ValidationError as exc:
@@ -187,6 +223,12 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
     if parsed.get("dream_config") is not None:
         if not isinstance(parsed["dream_config"], dict):
             raise DraftValidationError("card.yaml 中的 dream_config 必须为对象")
+        unknown_dream = sorted(set(parsed["dream_config"].keys()) - _ALLOWED_DREAM_CONFIG_KEYS)
+        if unknown_dream:
+            raise DraftValidationError(
+                f"card.yaml dream_config 包含不支持的字段 {unknown_dream}；"
+                "仅允许字段: enabled (bool), cron_expr (标准5段Cron字符串或null)"
+            )
         try:
             DreamConfig.model_validate(parsed["dream_config"])
         except ValidationError as exc:
@@ -195,6 +237,12 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
     if parsed.get("state_config") is not None:
         if not isinstance(parsed["state_config"], dict):
             raise DraftValidationError("card.yaml 中的 state_config 必须为对象")
+        unknown_state = sorted(set(parsed["state_config"].keys()) - _ALLOWED_STATE_CONFIG_KEYS)
+        if unknown_state:
+            raise DraftValidationError(
+                f"card.yaml state_config 包含不支持的字段 {unknown_state}；"
+                "仅允许字段: enabled (bool)"
+            )
         try:
             StateConfig.model_validate(parsed["state_config"])
         except ValidationError as exc:
