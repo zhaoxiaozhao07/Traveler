@@ -5,6 +5,7 @@
 > 1. **先读现有契约与配套手册再编码：** 移动端工程位于 `Traveler/Traveler-android/`。在编写任何网络层、类型定义与业务界面前，**必须先完整阅读 `Traveler-backend/app/transport/rest_api.py`、`Traveler-web/src/api/types.ts`、`Traveler-web/src/api/endpoints.ts` 以及配套的 `docs/traveler-relay-中转服务与传输层开发手册.md`**，确保所有接口路径、请求载荷、WebSocket 事件帧及 `Noise_NK` 端到端加密隧道协议 100% 精确对齐。
 > 2. **双模式传输对业务层 100% 透明：** 移动端必须支持用户自由配置并随时切换 **「直接通信后端（Direct 模式）」** 与 **「使用 Relay 中转（Relay 模式）」**。两种模式的差异必须被严格封闭在 `src/transport/` 抽象层内；所有上层 TanStack Query Hooks、Zustand Store 与 UI 组件**严禁**硬编码 `fetch('/api/...')` 或编写 `if (mode === 'relay')` 业务分支。
 > 3. **功能与 Web 端 100% 对齐，视觉简洁明亮：** 完整覆盖 `Traveler-web` 现有的全部核心与进阶功能（流式双 Agent 对话、`StateAgent` 三视角状态引擎、防剧透工作区文件浏览与编辑、角色卡构建师四阶段工作台、媒体库、任务与心跳中心、Skills & MCP 能力中心、全局与单卡继承式设置），界面设计融合 `getpaseo/paseo` 与 `stablyai/orca` 的明亮极简现代工具美学。
+> 4. **本地局域网真机联调环境说明：** 本地局域网已部署开启了接入密钥（`x-relay-secret` / `relaySecret`）的 `Traveler-relay` 容器实例，且连接地址与密钥已写入本地受 `.gitignore` 保护的 `Traveler-backend/.env` 中。开发移动端联调时，直接启动本地 `Traveler-backend` 即可自动连入局域网中转服务并通过 `/api/v1/relay/pairing-offer` 获取完整配对链接，**严禁将 `.env` 内的真实密钥硬编码进受 Git 跟踪的移动端源码或测试文件**。
 
 ---
 
@@ -144,11 +145,12 @@ export interface HostProfile {
   // --- Direct 模式专用字段 ---
   directBaseUrl?: string;           // 如 "http://192.168.1.100:8000" 或 "https://rp.example.com"
   // --- Relay 模式专用字段 ---
-  relayEndpoint?: string;           // 如 "wss://relay.example.com" 或 "ws://1.2.3.4:4000"
+  relayEndpoint?: string;           // 如 "wss://relay.example.com" 或 "ws://192.168.10.57:4000"
   relayServerId?: string;           // 如 "srv_9d81f03a7c2b4e19a650c812"
   daemonPublicKeyB64?: string;      // 32 字节 X25519 静态公钥 (标准 Base64)
   minimumSecurity?: 'protected' | 'legacy'; // 默认固定为 'protected' (Noise_NK)
-  // --- 共享元信息 (敏感 authToken 单独按 profile.id 为键存入 expo-secure-store) ---
+  hasRelayAuthSecret?: boolean;     // 对应配对 URI 的 rsec 参数；敏感密钥本身存入 expo-secure-store
+  // --- 共享元信息 (敏感 authToken 与 relayAuthSecret 单独按 profile.id 为键存入 expo-secure-store) ---
   hasAuthToken: boolean;
   lastConnectedAt?: number;
 }
@@ -215,7 +217,7 @@ export interface TransportClient {
 
 | 能力维度 | `DirectTransportClient`（直连引擎） | `RelayTransportClient`（中转引擎） |
 | :--- | :--- | :--- |
-| **物理连接建立** | REST 直接请求 `${directBaseUrl}${path}`（带 `Authorization: Bearer <token>` 头）；实时通道连 `ws(s)://${host}/ws?token=...` | 建立**唯一一条** WebSocket 至 `${relayEndpoint}/ws?serverId=${sid}&role=client&v=2` |
+| **物理连接建立** | REST 直接请求 `${directBaseUrl}${path}`（带 `Authorization: Bearer <token>` 头）；实时通道连 `ws(s)://${host}/ws?token=...` | 建立**唯一一条** WebSocket 至 `${relayEndpoint}/ws?serverId=${sid}&role=client&v=2`（若档案配置了私有节点 `relayAuthSecret`，自动附加 `&relaySecret=${encodeURIComponent(secret)}` 查询参数以通过中转节点 `401` 准入校验） |
 | **加密与鉴权握手** | 依赖局域网受控环境或 HTTPS/WSS 传输层 TLS + Token 校验 | 1. 执行 `Noise_NK_25519_ChaChaPoly_SHA256` 双向密钥协商（校验服务端静态公钥防中间人）；<br>2. 派生 `CipherState` 开启 `ProtectedRecord` 认证分块收发；<br>3. 发送 `{"type": "auth", "token": "..."}` 等待 `auth_ok` 后正式进入 `connected` 态 |
 | **`requestJson`** | 原生 `fetch()` 解析 JSON 与 `ApiError` | 生成唯一 `req_id` 发送 `http_request` 文本帧，在 `pendingRequests` Map 中挂起 Promise 等待匹配的 `http_response` 帧（超时默认 `60s`，对话/构建师提交设 `180s`） |
 | **`downloadToFile`** | 调用 `FileSystem.createDownloadResumable` 携带 `Authorization` 头直接流式写入本地缓存文件 | 发送 `http_request`，接收 `http_response_start` 与连续 `"TR"` `0x02 RES_CHUNK` 二进制分块帧，增量追加写入临时文件后原子重命名至 `destFileUri` |
@@ -246,8 +248,8 @@ export interface TransportClient {
    * 顶部提供醒目的 **「扫码快速配对」**（调用 `expo-camera` 扫描 `Traveler-web` 全局设置中生成的二维码）与 **「从剪贴板粘贴配对链接」**（自动识别 `traveler://pair?...` 并一键填充所有参数）。
    * 下方提供双模式分段切换器（`SegmentedTabs`）：**`直连后端 (Direct)`** | **`Relay 中转 (Relay)`**：
      * **直连模式表单：** 连接名称、服务地址（`http://` 或 `https://`，自动校验 URL 格式并提示 Android 明文 HTTP 局域网支持）、访问令牌（密码掩码输入，支持显隐切换）。
-     * **Relay 中转模式表单：** 连接名称、Relay 服务地址（`wss://` 或 `ws://`）、Server ID（`srv_...`）、后端静态公钥（Base64 校验 32 字节规范 X25519 公钥）、安全策略（默认锁定 `Noise_NK Protected` 防重放加密）、访问令牌。
-   * 底部主按钮 **「测试连接并保存」**：点击后真实执行一次握手与 `/api/v1/cards` 鉴权探测，失败时以清晰中文提示具体环节（如 `Relay 服务器不可达`、`后端守护进程当前未在线 (1012)`、`静态公钥不匹配，握手失败` 或 `访问令牌错误 (401/1008)`），成功后直接进入主界面。
+     * **Relay 中转模式表单：** 连接名称、Relay 服务地址（`wss://` 或 `ws://`）、Server ID（`srv_...`）、后端静态公钥（Base64 校验 32 字节规范 X25519 公钥）、Relay 节点接入密钥（可选，对应配对链接 `rsec` 参数，密码掩码输入）、安全策略（默认锁定 `Noise_NK Protected` 防重放加密）、访问令牌。
+   * 底部主按钮 **「测试连接并保存」**：点击后真实执行一次握手与 `/api/v1/cards` 鉴权探测，失败时以清晰中文提示具体环节（如 `Relay 服务器不可达`、`Relay 节点接入密钥错误 (401)`、`后端守护进程当前未在线 (1012)`、`静态公钥不匹配，握手失败` 或 `访问令牌错误 (401/1008)`），成功后直接进入主界面。
 2. **应用内随时无缝切换：**
    * 左侧抽屉底部的 `ConnectionStatusPill` 实时显示当前模式与连接健康度（如 `直连已就绪` / `中转加密已就绪` / `重连同步中` / `连接已断开`）。
    * 点击该胶囊弹出底部面板：可一键手动重连、在不同已保存档案（如“局域网直连”与“外网 Relay 中转”）间毫秒级切换，或进入连接管理页新增/编辑档案。

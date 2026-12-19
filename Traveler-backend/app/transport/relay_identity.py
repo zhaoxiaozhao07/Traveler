@@ -319,7 +319,19 @@ async def load_effective_relay_config(
 
     stored_override = await repo.get_app_setting(RELAY_RUNTIME_CONFIG_KEY)
     if isinstance(stored_override, dict):
-        effective = _apply_config_patch(base_dict, stored_override)
+        override_copy = dict(stored_override)
+        raw_secret = override_copy.get("auth_secret")
+        if isinstance(raw_secret, str) and raw_secret.startswith("enc:"):
+            enc_payload = raw_secret[4:].strip()
+            if enc_payload:
+                try:
+                    override_copy["auth_secret"] = (
+                        settings.get_fernet().decrypt(enc_payload.encode("ascii")).decode("utf-8")
+                    )
+                except Exception:
+                    # 主密钥变更无法解密旧覆写时安全回退至环境变量基线
+                    override_copy.pop("auth_secret", None)
+        effective = _apply_config_patch(base_dict, override_copy)
     else:
         effective = RelayRuntimeConfig.model_validate(base_dict)
 
@@ -333,8 +345,15 @@ async def save_relay_runtime_config(
     repo: Repository,
     patch: dict[str, Any],
     current: RelayRuntimeConfig,
+    *,
+    fernet: Any | None = None,
 ) -> RelayRuntimeConfig:
-    """将局部配置变更合并至当前配置，并持久化至 SQLite app_settings['relay_runtime_config']。"""
+    """将局部配置变更合并至当前配置，并将敏感 auth_secret 加密后持久化至 SQLite app_settings。"""
     updated = _apply_config_patch(current.model_dump(), patch)
-    await repo.set_app_setting(RELAY_RUNTIME_CONFIG_KEY, updated.model_dump())
+    to_store = updated.model_dump()
+    plain_secret = str(to_store.get("auth_secret") or "")
+    if plain_secret and fernet is not None and not plain_secret.startswith("enc:"):
+        enc_token = fernet.encrypt(plain_secret.encode("utf-8")).decode("ascii")
+        to_store["auth_secret"] = f"enc:{enc_token}"
+    await repo.set_app_setting(RELAY_RUNTIME_CONFIG_KEY, to_store)
     return updated

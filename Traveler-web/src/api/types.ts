@@ -641,6 +641,7 @@ export interface RelayStatusResponse {
   server_id: string;
   public_key_b64: string;
   require_protected_mode: boolean;
+  has_auth_secret?: boolean;
   active_relay_clients: number;
   last_error: string | null;
 }
@@ -651,6 +652,7 @@ export interface RelayConfigPatchRequest {
   use_tls?: boolean;
   server_id?: string;
   require_protected_mode?: boolean;
+  auth_secret?: string | null;
 }
 
 export interface RelayRotateIdentityRequest {
@@ -661,6 +663,7 @@ export interface RelayRotateIdentityRequest {
 export interface RelayPairingOfferParams {
   mode: RelayPairingMode;
   include_token?: boolean;
+  include_relay_secret?: boolean;
   direct_url?: string;
   name?: string;
 }
@@ -671,6 +674,8 @@ export interface RelayPairingOfferResponse {
   name: string;
   include_token: boolean;
   has_auth_token: boolean;
+  include_relay_secret?: boolean;
+  has_relay_secret?: boolean;
   relay_url: string | null;
   direct_url: string | null;
   server_id: string;

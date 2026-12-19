@@ -239,6 +239,35 @@ def test_relay_pairing_offer_uri_encoding_and_modes(tmp_path: Path) -> None:
         qs_tok = parse_qs(urlsplit(tok_data["uri"]).query)
         assert qs_tok["token"] == [token]
 
+        # 2.5) 配置私有中转节点 auth_secret：status 仅返回 has_auth_secret=True 不回显明文，且 pairing-offer 默认携带 rsec
+        patch_sec = client.patch(
+            "/api/v1/relay/config",
+            headers=headers,
+            json={"auth_secret": "lan_relay_secret_123"},
+        )
+        assert patch_sec.status_code == 200
+        assert patch_sec.json()["has_auth_secret"] is True
+        assert "auth_secret" not in patch_sec.json()
+
+        offer_with_rsec = client.get(
+            "/api/v1/relay/pairing-offer",
+            headers=headers,
+            params={"mode": "relay"},
+        )
+        assert offer_with_rsec.status_code == 200
+        rsec_data = offer_with_rsec.json()
+        assert rsec_data["has_relay_secret"] is True
+        assert rsec_data["include_relay_secret"] is True
+        assert parse_qs(urlsplit(rsec_data["uri"]).query)["rsec"] == ["lan_relay_secret_123"]
+
+        offer_hide_rsec = client.get(
+            "/api/v1/relay/pairing-offer",
+            headers=headers,
+            params={"mode": "relay", "include_relay_secret": "0"},
+        )
+        assert offer_hide_rsec.status_code == 200
+        assert "rsec" not in parse_qs(urlsplit(offer_hide_rsec.json()["uri"]).query)
+
         # 3) 切换 require_protected_mode=False 后 sec 应为 legacy
         client.patch(
             "/api/v1/relay/config",

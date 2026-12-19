@@ -468,6 +468,12 @@ export function getRelayPairingOffer(
   const qs = buildQueryString({
     mode: params.mode,
     include_token: params.include_token ? 1 : 0,
+    include_relay_secret:
+      params.include_relay_secret === undefined
+        ? undefined
+        : params.include_relay_secret
+          ? 1
+          : 0,
     direct_url: params.direct_url?.trim() || undefined,
     name: params.name?.trim() || undefined,
   });

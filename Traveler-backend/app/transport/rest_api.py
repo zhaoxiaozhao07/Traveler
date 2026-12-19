@@ -322,6 +322,10 @@ class RelayConfigPatchRequest(BaseModel):
     use_tls: bool | None = None
     server_id: str | None = None
     require_protected_mode: bool | None = None
+    auth_secret: str | None = Field(
+        default=None,
+        description="连接私有 Traveler-relay 的可选接入密钥（传空串表示清除，不传或 null 保持不变）",
+    )
 
 
 class RelayRotateIdentityRequest(BaseModel):
@@ -637,6 +641,7 @@ def _serialize_relay_status(rt: Any) -> dict[str, Any]:
         "server_id": effective_server_id,
         "public_key_b64": identity.public_key_b64,
         "require_protected_mode": bool(cfg.require_protected_mode),
+        "has_auth_secret": bool((cfg.auth_secret or "").strip()),
         "active_relay_clients": rt.ws_manager.active_relay_connection_count(),
         "last_error": rt.relay_adapter.last_error,
     }
@@ -2243,7 +2248,18 @@ def build_api_router() -> APIRouter:
                 raise HTTPException(status_code=422, detail="require_protected_mode 必须为布尔值")
             patch["require_protected_mode"] = bool(body.require_protected_mode)
 
-        updated_cfg = await save_relay_runtime_config(rt.repo, patch, current_cfg)
+        if "auth_secret" in fields_set and body.auth_secret is not None:
+            cleaned_secret = body.auth_secret.strip()
+            if "\r" in cleaned_secret or "\n" in cleaned_secret or "\x00" in cleaned_secret:
+                raise HTTPException(status_code=400, detail="auth_secret 包含非法控制字符")
+            patch["auth_secret"] = cleaned_secret
+
+        updated_cfg = await save_relay_runtime_config(
+            rt.repo,
+            patch,
+            current_cfg,
+            fernet=rt.settings.get_fernet(),
+        )
         await rt.relay_adapter.reconfigure(updated_cfg)
         return _serialize_relay_status(rt)
 
@@ -2262,6 +2278,7 @@ def build_api_router() -> APIRouter:
             rt.repo,
             {"server_id": new_identity.server_id},
             rt.relay_adapter.config,
+            fernet=rt.settings.get_fernet(),
         )
         await rt.relay_adapter.rotate_and_reconnect(updated_cfg, reason="Identity rotated")
         return _serialize_relay_status(rt)
@@ -2271,6 +2288,7 @@ def build_api_router() -> APIRouter:
         request: Request,
         mode: Literal["relay", "direct"] = Query(default="relay"),
         include_token: str | None = Query(default="0"),
+        include_relay_secret: str | None = Query(default="1"),
         direct_url: str | None = Query(default=None),
         name: str | None = Query(default=None),
     ) -> dict[str, Any]:
@@ -2288,6 +2306,11 @@ def build_api_router() -> APIRouter:
         has_auth_token = bool(auth_token)
         want_token = _parse_form_bool(include_token, default=False)
         should_include_token = want_token and has_auth_token
+
+        relay_secret = (cfg.auth_secret or "").strip()
+        has_relay_secret = bool(relay_secret)
+        want_relay_secret = _parse_form_bool(include_relay_secret, default=True)
+        should_include_relay_secret = (mode == "relay") and want_relay_secret and has_relay_secret
 
         if mode == "relay":
             endpoint = (cfg.endpoint or "").strip()
@@ -2310,6 +2333,8 @@ def build_api_router() -> APIRouter:
                 ("pk", public_key_b64),
                 ("sec", security_mode),
             ]
+            if should_include_relay_secret:
+                params.append(("rsec", relay_secret))
             if should_include_token:
                 params.append(("token", auth_token))
 
@@ -2319,6 +2344,8 @@ def build_api_router() -> APIRouter:
                 "name": display_name,
                 "include_token": should_include_token,
                 "has_auth_token": has_auth_token,
+                "include_relay_secret": should_include_relay_secret,
+                "has_relay_secret": has_relay_secret,
                 "relay_url": relay_url,
                 "direct_url": None,
                 "server_id": server_id,
@@ -2350,6 +2377,8 @@ def build_api_router() -> APIRouter:
             "name": display_name,
             "include_token": should_include_token,
             "has_auth_token": has_auth_token,
+            "include_relay_secret": False,
+            "has_relay_secret": has_relay_secret,
             "relay_url": None,
             "direct_url": resolved_direct_url,
             "server_id": server_id,

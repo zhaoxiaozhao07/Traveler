@@ -395,24 +395,24 @@ Traveler-backend/app/
 
 | 方法与路径 | 请求 / 响应契约 | 功能说明 |
 | :--- | :--- | :--- |
-| `GET /api/v1/relay/status` | 返回 `{ enabled, status, endpoint, use_tls, server_id, public_key_b64, require_protected_mode, active_relay_clients, last_error }` | 查询当前 Relay 控制通道实时连接状态（`disabled` / `connecting` / `connected` / `reconnecting` / `error`）及当前通过 Relay 接入的设备数 |
-| `PATCH /api/v1/relay/config` | 请求 `{ enabled?: bool, endpoint?: string, use_tls?: bool, server_id?: string, require_protected_mode?: bool }` | 动态修改 Relay 配置并持久化至 `app_settings`，立即异步热启停或重连 `RelayAdapter` |
+| `GET /api/v1/relay/status` | 返回 `{ enabled, status, endpoint, use_tls, server_id, public_key_b64, require_protected_mode, has_auth_secret, active_relay_clients, last_error }` | 查询当前 Relay 控制通道实时连接状态（`disabled` / `connecting` / `connected` / `reconnecting` / `error`）、是否配置了节点接入密钥及当前在线设备数 |
+| `PATCH /api/v1/relay/config` | 请求 `{ enabled?: bool, endpoint?: string, use_tls?: bool, server_id?: string, require_protected_mode?: bool, auth_secret?: string \| null }` | 动态修改 Relay 配置并持久化至 `app_settings`（其中 `auth_secret` 自动经 Fernet 加密存储，传空串表示清除），立即异步热启停或重连 `RelayAdapter` |
 | `POST /api/v1/relay/rotate-identity` | 请求 `{ rotate_server_id?: bool, rotate_keypair?: bool }` | 轮换静态 X25519 密钥对与 `server_id`，主动踢下线旧 Relay 会话（用于配对二维码不慎泄露后的安全吊销） |
-| `GET /api/v1/relay/pairing-offer` | 查询参数 `?mode=relay\|direct&include_token=0\|1&direct_url=...` | 生成供移动端扫码或粘贴的一键配对 URI 及结构化参数 |
+| `GET /api/v1/relay/pairing-offer` | 查询参数 `?mode=relay\|direct&include_token=0\|1&include_relay_secret=0\|1&direct_url=...` | 生成供移动端扫码或粘贴的一键配对 URI 及结构化参数 |
 
 #### 标准一键配对 URI 规范（`traveler://pair`）
 
 支持移动端系统相机/应用内扫码或一键复制粘贴解析：
 
-* **Relay 中转配对链接示例：**
+* **Relay 中转配对链接示例（含可选私有节点接入密钥 `rsec` 与业务令牌 `token`）：**
   ```text
-  traveler://pair?v=1&mode=relay&name=MyDesktop&relay=wss%3A%2F%2Frelay.example.com&sid=srv_9d81f03a7c2b4e19a650c812&pk=base64Encoded32ByteX25519PubKey%3D&sec=protected&token=optionalAuthToken
+  traveler://pair?v=1&mode=relay&name=MyDesktop&relay=wss%3A%2F%2Frelay.example.com&sid=srv_9d81f03a7c2b4e19a650c812&pk=base64Encoded32ByteX25519PubKey%3D&sec=protected&rsec=optionalRelaySecret&token=optionalAuthToken
   ```
 * **Direct 局域网/公网直连配对链接示例：**
   ```text
   traveler://pair?v=1&mode=direct&name=HomeLAN&url=http%3A%2F%2F192.168.1.100%3A8000&token=optionalAuthToken
   ```
-* **安全默认原则：** `include_token` 默认由用户在生成二维码界面显式勾选控制；当未包含 `token` 且后端启用了 `RP_AUTH_TOKEN` 时，移动端扫码导入连接档案后自动弹出极简「请输入访问令牌」输入框完成最后一步认证。
+* **安全默认原则：** `include_token` 默认为 `0`（由用户在生成二维码界面显式勾选控制）；若后端连接的是开启了 `TRAVELER_RELAY_AUTH_SECRET` 的私有中转节点，`include_relay_secret` 默认为 `1`（生成 `rsec` 参数供移动端通过 `/ws` 升级准入校验，前端预览自动掩码脱敏）。当未包含 `token` 且后端启用了 `RP_AUTH_TOKEN` 时，移动端扫码导入连接档案后自动弹出极简「请输入访问令牌」输入框完成最后一步认证。
 
 ---
 

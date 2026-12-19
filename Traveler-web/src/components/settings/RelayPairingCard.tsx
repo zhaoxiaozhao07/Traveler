@@ -218,10 +218,10 @@ function validateDirectUrl(raw: string): {
 }
 
 /**
- * 在折叠预览中对配对 URI 内的敏感 token 参数进行脱敏显示，避免旁观泄露。
+ * 在折叠预览中对配对 URI 内的敏感 token 与 rsec（中转接入密钥）参数进行脱敏显示，避免旁观泄露。
  */
 function maskPairingUriToken(uri: string): string {
-  return uri.replace(/([?&]token=)([^&]+)/i, '$1••••••••');
+  return uri.replace(/([?&](?:token|rsec)=)([^&]+)/gi, '$1••••••••');
 }
 
 // =============================================================================
@@ -357,6 +357,8 @@ export function RelayPairingCard() {
   const [endpointDraft, setEndpointDraft] = useState('');
   const [useTlsDraft, setUseTlsDraft] = useState(true);
   const [requireProtectedDraft, setRequireProtectedDraft] = useState(true);
+  const [authSecretDraft, setAuthSecretDraft] = useState('');
+  const [clearAuthSecretDraft, setClearAuthSecretDraft] = useState(false);
   const [formDirty, setFormDirty] = useState(false);
 
   // 身份复制反馈与密钥轮换二次确认弹窗
@@ -421,6 +423,8 @@ export function RelayPairingCard() {
       setEndpointDraft(relayStatus.endpoint);
       setUseTlsDraft(relayStatus.use_tls);
       setRequireProtectedDraft(relayStatus.require_protected_mode);
+      setAuthSecretDraft('');
+      setClearAuthSecretDraft(false);
       setFormInitialized(true);
       setFormDirty(false);
     }
@@ -435,7 +439,9 @@ export function RelayPairingCard() {
       enabledDraft !== relayStatus.enabled ||
       endpointDraft.trim() !== relayStatus.endpoint.trim() ||
       useTlsDraft !== relayStatus.use_tls ||
-      requireProtectedDraft !== relayStatus.require_protected_mode
+      requireProtectedDraft !== relayStatus.require_protected_mode ||
+      authSecretDraft.trim().length > 0 ||
+      clearAuthSecretDraft
     );
   }, [
     relayStatus,
@@ -444,6 +450,8 @@ export function RelayPairingCard() {
     endpointDraft,
     useTlsDraft,
     requireProtectedDraft,
+    authSecretDraft,
+    clearAuthSecretDraft,
   ]);
 
   // 2. 保存 Relay 热配置
@@ -455,6 +463,8 @@ export function RelayPairingCard() {
       setEndpointDraft(updated.endpoint);
       setUseTlsDraft(updated.use_tls);
       setRequireProtectedDraft(updated.require_protected_mode);
+      setAuthSecretDraft('');
+      setClearAuthSecretDraft(false);
       setFormDirty(false);
       void queryClient.invalidateQueries({
         queryKey: queryKeys.relayPairingOfferPrefix,
@@ -577,6 +587,11 @@ export function RelayPairingCard() {
       endpoint: cleanedEndpoint,
       use_tls: finalUseTls,
       require_protected_mode: requireProtectedDraft,
+      ...(clearAuthSecretDraft
+        ? { auth_secret: '' }
+        : authSecretDraft.trim()
+          ? { auth_secret: authSecretDraft.trim() }
+          : {}),
     });
   };
 
@@ -588,6 +603,8 @@ export function RelayPairingCard() {
     setEndpointDraft(relayStatus.endpoint);
     setUseTlsDraft(relayStatus.use_tls);
     setRequireProtectedDraft(relayStatus.require_protected_mode);
+    setAuthSecretDraft('');
+    setClearAuthSecretDraft(false);
     setFormDirty(false);
   };
 
@@ -864,6 +881,63 @@ export function RelayPairingCard() {
                   </span>
                 </div>
               )}
+
+              {/* 私有 Relay 节点接入密钥（x-relay-secret / relaySecret，可选） */}
+              <div className="space-y-1.5 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor="relay-auth-secret-input"
+                      className="text-xs font-medium text-[var(--text-primary)]"
+                    >
+                      中转节点接入密钥（可选）
+                    </label>
+                    {relayStatus?.has_auth_secret && !clearAuthSecretDraft && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[var(--success-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--success)]">
+                        <Lock className="h-2.5 w-2.5" />
+                        已配置
+                      </span>
+                    )}
+                    {clearAuthSecretDraft && (
+                      <span className="inline-flex items-center rounded-full bg-[var(--warning-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--warning)]">
+                        保存后将清除
+                      </span>
+                    )}
+                  </div>
+                  {relayStatus?.has_auth_secret && !clearAuthSecretDraft && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthSecretDraft('');
+                        setClearAuthSecretDraft(true);
+                        setFormDirty(true);
+                      }}
+                      className="text-[11px] font-medium text-[var(--danger)] hover:underline"
+                    >
+                      清除已有密钥
+                    </button>
+                  )}
+                </div>
+                <input
+                  id="relay-auth-secret-input"
+                  type="password"
+                  autoComplete="new-password"
+                  value={authSecretDraft}
+                  onChange={(e) => {
+                    setAuthSecretDraft(e.target.value);
+                    if (e.target.value.trim()) {
+                      setClearAuthSecretDraft(false);
+                    }
+                    setFormDirty(true);
+                  }}
+                  placeholder={
+                    relayStatus?.has_auth_secret && !clearAuthSecretDraft
+                      ? '已配置 x-relay-secret（留空保持不变，输入新值可覆盖）'
+                      : '若自建 Traveler-relay 开启了 AUTH_SECRET，在此填写密钥'
+                  }
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-secondary)]/70 focus:border-[var(--accent)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/20"
+                />
+              </div>
 
               {/* 强制端到端加密保护模式选项 */}
               <div className="flex items-center justify-between gap-3 pt-1">
@@ -1356,13 +1430,13 @@ export function RelayPairingCard() {
                         ) : (
                           <div
                             title={
-                              includeToken
-                                ? '包含敏感令牌，展开后可查看完整内容'
+                              includeToken || pairingOffer.include_relay_secret
+                                ? '包含敏感凭证，展开后可查看完整内容'
                                 : pairingOffer.uri
                             }
                             className="mt-1.5 truncate font-mono text-[11px] text-[var(--text-secondary)]"
                           >
-                            {includeToken
+                            {includeToken || pairingOffer.include_relay_secret
                               ? maskPairingUriToken(pairingOffer.uri)
                               : pairingOffer.uri}
                           </div>

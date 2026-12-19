@@ -143,7 +143,8 @@ def create_app(
         def _collect_runtime_secrets() -> list[str]:
             """动态汇总所有供应商已解密密钥及全局鉴权/加密密钥供脚本沙箱流式脱敏。"""
             secrets = list(registry.iter_decrypted_api_keys())
-            for candidate in (cfg.auth_token, cfg.secret_key, cfg.relay_auth_secret):
+            live_relay_secret = getattr(relay_adapter.config, "auth_secret", "")
+            for candidate in (cfg.auth_token, cfg.secret_key, cfg.relay_auth_secret, live_relay_secret):
                 cleaned = (candidate or "").strip()
                 if cleaned and cleaned not in secrets:
                     secrets.append(cleaned)
