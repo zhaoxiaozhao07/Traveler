@@ -126,6 +126,8 @@ function withTravelerAndroid(config) {
     upsertProperty('org.gradle.jvmargs', '-Xmx4096m -XX:MaxMetaspaceSize=1024m');
     // 启用新架构（Fabric / TurboModules）
     upsertProperty('newArchEnabled', 'true');
+    // 启用传统 jniLibs 打包（extractNativeLibs=true）：一方面压缩 .so 显著减小直装 APK 体积，另一方面确保纯 arm64-v8a 安装包在 x86_64 模拟器的 ARM 转译环境下能正确解压并加载 libreactnative.so
+    upsertProperty('expo.useLegacyPackaging', 'true');
     // 若通过环境变量指定本机已装 NDK 版本，则锁定以跳过重复下载
     if (DEFAULT_NDK_VERSION) {
       upsertProperty('android.ndkVersion', DEFAULT_NDK_VERSION);
