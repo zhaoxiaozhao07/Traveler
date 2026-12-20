@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.db.models import CardRecord, CompactionRecord, MediaAssetRecord, TurnRecord
+from app.db.models import CardRecord, CompactionRecord, MediaAssetRecord, NarrativeMode, TurnRecord
 from app.db.repositories import Repository
 from app.llm.types import (
     ApiType,
@@ -138,6 +138,13 @@ MAIN_PROTOCOL_RULES = (
     "叙事时间线一律以剧情内时间为准。严禁打破第四面墙。"
 )
 
+MAIN_IMAGE_TOOL_PROTOCOL = (
+    "【沉浸式插画工具协同协议】\n"
+    "你已获得系统授权的异步生图 MCP 工具。当用户明确请求生成当前场景插画/配图，"
+    "或剧情行至极具画面感的关键节点时，可按需调用生图工具（结合主角外貌特征、当前穿着、场景地点与光线氛围组织画面描述）；"
+    "工具调用后只需自然完成本轮沉浸叙事正文，严禁在正文中提及工具名称、提示词参数、排队状态或“图片正在生成中”等打破第四面墙的系统话术。"
+)
+
 BACK_DIRECTOR_PROTOCOL_RULES = (
     "【幕后导演四档分级微干预协议】\n"
     "你是本角色卡的幕后全局导演（BackAgent），掌握完整世界书、人物底牌与长期剧情走向。\n"
@@ -146,7 +153,9 @@ BACK_DIRECTOR_PROTOCOL_RULES = (
     "- VIBE：日常闲聊或情感升温期，严禁塞新事件；仅给感官/氛围/微动作/留白建议（不超过 120 字），不改磁盘。\n"
     "- NUDGE：节奏趋平或配角暗线微动，抛一个小契机/环境变化/在场配角外在微反应，把选择权留给演员与玩家（不超过 150 字），不改磁盘。\n"
     "- STATE_SHIFT：仅当真正抵达关键剧情节点、满足隐藏设定/结局解封条件或用户手动推进时使用；"
-    "可先用文件工具向 MainAgentWorkSpace/Worldbook/ 解封新设定，再给出自然过渡引导（不超过 200 字），state_changed 置为 true。\n"
+    "可先用文件工具从 BackAgentWorkSpace/Worldbook/ 读取并向 MainAgentWorkSpace/Worldbook/ 写入解封词条"
+    "（务必确保 YAML Frontmatter 含主角姓名与核心触发词 `keywords`，无裸占位符，以保障后续 FTS5 稳定召回），"
+    "再给出当轮即时自然过渡引导（不超过 200 字），state_changed 置为 true。\n"
     "职责红线：状态数值（`<current_state>`）由后置 StateAgent 自动结算，每日记忆日志（`Memories/daily/`）由后台 MemoryExtractor 自动归档；"
     "严禁在导演回合手动改写 `Memories/daily/` 或手算状态数值，`<director_note>` 仅指导本轮当下的可感知演出，严禁预告未来回合事件。\n"
     "最终必须输出严格 JSON：{\"tier\": \"PASS|VIBE|NUDGE|STATE_SHIFT\", \"note\": \"...\", \"state_changed\": true|false}。"
@@ -244,17 +253,69 @@ async def _read_optional_file(
     return truncate_head_tail_chars(text, max_chars)
 
 
+def _render_main_narrative_anchor(
+    card_name: str | None,
+    narrative_mode: NarrativeMode | None,
+) -> str:
+    """生成前台演员（MainAgent）运行时角色定位与叙事视角契约锚点。"""
+    if not narrative_mode and not card_name:
+        return ""
+    name_label = (card_name or "主角").strip()
+    mode = narrative_mode or "first_person"
+    if mode == "third_person_limited":
+        return (
+            "## 运行时叙事视角与角色定位\n"
+            f"- 聚焦主角：{name_label}\n"
+            "- 叙事模式：第三人称限知（`third_person_limited`）\n"
+            f"- 定位铁律：你是前台叙述者，镜头与心理焦点严格锁定「{name_label}」一人。"
+            f"正文统一以“她/他/{name_label}”叙述主角，以“你”指代玩家，严禁让「{name_label}」使用第一人称“我”作叙述性自称；"
+            "同场配角仅呈现主角观察到的外在言行，严禁跨角色上帝读心。"
+        )
+    if mode == "third_person_ensemble":
+        return (
+            "## 运行时叙事视角与角色定位\n"
+            f"- 角色卡主题：{name_label}\n"
+            "- 叙事模式：第三人称多角色群像（`third_person_ensemble`）\n"
+            "- 定位铁律：你是群像前台叙述者，镜头聚焦当前在场角色群，严禁让不在场人物凭空瞬移插话。"
+        )
+    return (
+        "## 运行时叙事视角与角色定位\n"
+        f"- 扮演角色：{name_label}\n"
+        "- 叙事模式：第一人称单主角（`first_person`）\n"
+        f"- 定位铁律：你直接作为「{name_label}」本人以第一人称“我”自然沉浸互动；同场配角仅通过主角所见所闻描写外在言行，严禁读心。"
+    )
+
+
+def _render_back_narrative_anchor(
+    card_name: str | None,
+    narrative_mode: NarrativeMode | None,
+) -> str:
+    """生成幕后导演（BackAgent）运行时角色与叙事模式参考锚点。"""
+    if not narrative_mode and not card_name:
+        return ""
+    name_label = (card_name or "主角").strip()
+    mode = narrative_mode or "first_person"
+    return (
+        "## 当前剧目元信息\n"
+        f"- 核心主角：{name_label}\n"
+        f"- 叙事模式：`{mode}`（导演建议与解封词条须与该叙事边界保持一致，严禁要求演员越权读心或破坏人称契约）"
+    )
+
+
 async def build_main_system_prompt(
     *,
     vfs: CardVFS,
     card_dir: Path,
     global_skills_dir: Path,
     date_str: str | None = None,
+    card_name: str | None = None,
+    narrative_mode: NarrativeMode | None = None,
+    has_image_tools: bool = False,
 ) -> str:
     """按由稳到变四层规范构建 MainAgent 的 Frozen System Prompt。
 
     层级顺序（最大化 Prefix Cache 稳定性）：
-    1. Static 人设层（IDENTITY.md / SOUL.md / AGENTS.md / 内部协议约束）
+    1. Static 人设层（运行时视角定位 / IDENTITY.md / SOUL.md / AGENTS.md / 内部协议约束 / 可选生图协同协议）
     2. Capability 技能 L1 索引层（按字典序稳定排序，无技能时省略）
     3. Memory 快照层（USER.md / Memories/MEMORY.md）
     4. Date 日期锚点层（仅精确到天 YYYY-MM-DD，严禁含时分秒）
@@ -262,6 +323,9 @@ async def build_main_system_prompt(
     sections: list[str] = []
 
     # 1. Static 人设层
+    narrative_anchor = _render_main_narrative_anchor(card_name, narrative_mode)
+    if narrative_anchor:
+        sections.append(narrative_anchor)
     for heading, rel in (
         ("角色公开身份 (IDENTITY)", "IDENTITY.md"),
         ("角色灵魂与性格 (SOUL)", "SOUL.md"),
@@ -271,6 +335,8 @@ async def build_main_system_prompt(
         if text:
             sections.append(f"## {heading}\n{text}")
     sections.append(MAIN_PROTOCOL_RULES)
+    if has_image_tools:
+        sections.append(MAIN_IMAGE_TOOL_PROTOCOL)
 
     # 2. Capability L1 技能清单层
     main_skills = discover_skills(card_dir / "MainAgentWorkSpace" / "Skills", global_skills_dir)
@@ -307,6 +373,7 @@ async def ensure_frozen_system_prompt(
     global_skills_dir: Path,
     force_rebuild: bool = False,
     date_str: str | None = None,
+    has_image_tools: bool = False,
 ) -> tuple[str, CardRecord]:
     """获取或按自然重建边界刷新 Frozen System Prompt。
 
@@ -322,6 +389,9 @@ async def ensure_frozen_system_prompt(
         card_dir=card_dir,
         global_skills_dir=global_skills_dir,
         date_str=date_str,
+        card_name=card.name,
+        narrative_mode=card.narrative_mode,
+        has_image_tools=has_image_tools,
     )
     updated_card = await repo.save_frozen_system_prompt(card.id, rebuilt)
     return rebuilt, (updated_card or card)
@@ -334,9 +404,15 @@ async def build_back_system_prompt(
     global_skills_dir: Path,
     mode: str = "director",
     date_str: str | None = None,
+    card_name: str | None = None,
+    narrative_mode: NarrativeMode | None = None,
 ) -> str:
     """构建 BackAgent（幕后全局导演）的系统提示词，支持常规导演与 Heartbeat 双模式。"""
     sections: list[str] = []
+
+    back_anchor = _render_back_narrative_anchor(card_name, narrative_mode)
+    if back_anchor:
+        sections.append(back_anchor)
 
     for heading, rel in (
         ("导演身份与权限 (IDENTITY)", "BackAgentWorkSpace/IDENTITY.md"),
@@ -1004,6 +1080,7 @@ async def assemble_main_context(
     media_dir: Path | None = None,
     summary_token_budget: int | None = None,
     context_window: int | None = None,
+    has_image_tools: bool = False,
 ) -> AssembledMainContext:
     """装配 MainAgent 完整 LLMContext：Frozen Prefix + 衰减压缩摘要 + 活跃历史 + 尾部 XML。"""
     frozen_prompt, updated_card = await ensure_frozen_system_prompt(
@@ -1013,6 +1090,7 @@ async def assemble_main_context(
         card_dir=card_dir,
         global_skills_dir=global_skills_dir,
         force_rebuild=force_rebuild_prefix,
+        has_image_tools=has_image_tools,
     )
 
     compactions = await repo.list_compactions(card.id)

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime
@@ -31,6 +32,7 @@ from app.llm.types import (
     UserMessage,
 )
 from app.sandbox.vfs import AgentRole, CardVFS
+from app.state.schema import load_card_state_current, load_card_state_schema
 
 logger = logging.getLogger(__name__)
 
@@ -49,27 +51,33 @@ _INTERNAL_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<current_state\b[^>]*>.*?</current_state>", re.IGNORECASE | re.DOTALL),
 )
 _USER_INPUT_WRAPPER_RE = re.compile(r"<user_input>\s*(.*?)\s*</user_input>", re.IGNORECASE | re.DOTALL)
+_RAW_USER_MACRO_RE = re.compile(r"\{\{\s*user\s*\}\}", re.IGNORECASE)
+_RAW_CHAR_MACRO_RE = re.compile(r"\{\{\s*char\s*\}\}", re.IGNORECASE)
 
 DIRECTOR_EXTRACTION_SYSTEM_PROMPT = (
     "你是角色扮演系统的幕后导演记忆提取助手（BackAgent 视角）。\n"
-    "请阅读本轮完整交互（包含用户原话、幕后导演建议与角色回复），"
+    "请阅读本轮完整交互（包含角色锚点、用户原话、幕后导演建议与角色回复），"
     "仅提取具备跨轮次长期价值的事实与剧情信息：\n"
     "1. 剧情因果推进、新埋设或推进的伏笔、隐藏设定解封、多角色动向与世界状态变化；\n"
     "2. 用户展现出的长期偏好、雷区或重要承诺。\n"
     "写作规范：\n"
     "- 仅输出简洁的 Markdown 无序列表（每条以 `- ` 开头），使用客观声明式第三人称陈述句；\n"
-    "- 主语必须显式准确：卡内扮演角色与配角一律写具体角色姓名（严禁笼统写成“角色”），玩家一律称为“用户”（若已知玩家角色名可写“用户（姓名）”，严禁将用户称为“主角”）；\n"
+    "- 主语必须显式准确：文本中指代核心主角的“她/他/我”一律写为上方给定的具体主角姓名"
+    "（严禁降级写成“女生”“少女”“对坐的女孩”“角色”等无名泛称，严禁仅因单轮未直呼姓名就臆断“姓名尚未透露”）；"
+    "玩家一律称为“用户”（若已知玩家角色名/身份可写“用户（转学生）”等，严禁将用户称为“主角”，严禁输出 `{{user}}` 或 `{{char}}` 占位符）；\n"
     "- 严禁使用祈使句指令，严禁编造对话中未确认的事实；\n"
     "- 普通寒暄、琐碎过渡或无新信息时，必须严格只输出 `NONE`，不要附带任何解释。"
 )
 
 ACTOR_EXTRACTION_SYSTEM_PROMPT = (
     "你是前台演员视角的记忆记录助手（MainAgent 有限认知视角）。\n"
-    "请严格站在前台已发生互动的已知边界内（严禁猜测幕后黑幕），根据用户与在场角色的直接互动内容，"
+    "请严格站在前台已发生互动的已知边界内（严禁猜测幕后黑幕），根据角色锚点、用户与在场角色的直接互动内容，"
     "提炼对未来互动有长期价值的亲历事件、人物关系变化、明确约定以及对用户的印象。\n"
     "写作规范：\n"
-    "- 仅输出简洁的 Markdown 无序列表（每条以 `- ` 开头），统一使用具体角色姓名作主语的客观陈述句（兼容第一人称、第三人称限知与多角色群像）；\n"
-    "- 主语防混淆铁律：当涉及主角与配角多名人物时，每条必须明确写出行为主语的具体姓名（如“荒须朱音……”“小野寺静……”），玩家统一称为“用户”（或“用户（姓名）”），严禁混用无主语、第一人称“我”或将用户称为“主角”；\n"
+    "- 仅输出简洁的 Markdown 无序列表（每条以 `- ` 开头），统一使用具体角色姓名作主语的客观第三人称陈述句（兼容第一人称、第三人称限知与多角色群像）；\n"
+    "- 主语防混淆铁律：文本中指代核心主角的“她/他/我”必须明确写成上方给定的具体主角姓名（如“荒须朱音……”），"
+    "严禁退化为“女生”“少女”“角色”等无名泛称；涉及配角时同样写具体姓名；玩家统一称为“用户”，"
+    "严禁混用无主语、第一人称“我”、将用户称为“主角”或输出 `{{user}}`/`{{char}}` 占位符；\n"
     "- 严禁使用祈使句指令，严禁猜测或编造未在对话中出现的幕后信息；\n"
     "- 若本轮仅为日常寒暄或无值得长期记住的新事件，必须严格只输出 `NONE`，不要附带任何解释。"
 )
@@ -108,6 +116,34 @@ def extract_message_text(message: AssistantMessage) -> str:
     """从 AssistantMessage 中仅提取 TextBlock 正文，忽略 ThinkingBlock 与 ToolCallBlock。"""
     parts = [block.text for block in message.content if isinstance(block, TextBlock) and block.text]
     return "\n".join(parts).strip()
+
+
+def _sanitize_extracted_memory_entry(text: str, *, card_name: str | None = None) -> str:
+    """代码级兜底清理记忆提取结果中偶发残留的 {{user}}/{{char}} 占位符。"""
+    cleaned = _RAW_USER_MACRO_RE.sub("用户", text)
+    char_label = (card_name or "主角").strip()
+    cleaned = _RAW_CHAR_MACRO_RE.sub(char_label, cleaned)
+    return cleaned.strip()
+
+
+def _format_character_anchor_header(
+    *,
+    card_name: str | None = None,
+    narrative_mode: str | None = None,
+    present_characters: list[str] | None = None,
+) -> str:
+    """构造供记忆提取助手精准辨识主角与在场人物的元信息锚点头。"""
+    parts: list[str] = []
+    if card_name and card_name.strip():
+        mode_part = f"（叙事模式：{narrative_mode}）" if narrative_mode else ""
+        parts.append(f"本角色卡核心主角：{card_name.strip()}{mode_part}")
+    if present_characters:
+        cleaned_chars = [str(c).strip() for c in present_characters if str(c).strip()]
+        if cleaned_chars:
+            parts.append(f"本轮参考在场人物：{', '.join(cleaned_chars)}")
+    if not parts:
+        return ""
+    return "<character_context>\n" + "\n".join(parts) + "\n</character_context>\n\n"
 
 
 def _is_noop_memory_output(text: str) -> bool:
@@ -182,16 +218,26 @@ class MemoryExtractor:
         director_tier: str | None,
         director_note: str | None,
         assistant_text: str,
+        card_name: str | None = None,
+        narrative_mode: str | None = None,
+        present_characters: list[str] | None = None,
     ) -> str:
-        """构造导演视角记忆提取输入（含导演备注与完整对话）。"""
+        """构造导演视角记忆提取输入（含角色锚点、导演备注与完整对话）。"""
         note_section = director_note.strip() if director_note and director_note.strip() else "（无）"
         tier_label = director_tier or "NONE"
+        char_header = _format_character_anchor_header(
+            card_name=card_name,
+            narrative_mode=narrative_mode,
+            present_characters=present_characters,
+        )
+        reply_label = f"角色回复（主角：{card_name}）" if card_name else "角色回复"
         return (
+            f"{char_header}"
             "<transcript>\n"
             f"[轮次 #{turn_index} | 来源: {origin}]\n"
             f"[用户原话]\n{user_text or '（无用户输入）'}\n\n"
             f"[幕后导演建议 | 档位: {tier_label}]\n{note_section}\n\n"
-            f"[角色回复]\n{assistant_text or '（无回复）'}\n"
+            f"[{reply_label}]\n{assistant_text or '（无回复）'}\n"
             "</transcript>\n\n"
             f"{TRANSCRIPT_GUARD}"
         )
@@ -202,15 +248,25 @@ class MemoryExtractor:
         turn_index: int,
         user_text: str,
         assistant_text: str,
+        card_name: str | None = None,
+        narrative_mode: str | None = None,
+        present_characters: list[str] | None = None,
     ) -> str:
-        """构造演员视角记忆提取输入（严格防剧透：严禁包含 director_note 或任何导演侧资料）。"""
+        """构造演员视角记忆提取输入（严格防剧透：仅含公开角色锚点、用户原话与角色回复）。"""
         clean_user = sanitize_actor_text(user_text)
         clean_assistant = sanitize_actor_text(assistant_text)
+        char_header = _format_character_anchor_header(
+            card_name=card_name,
+            narrative_mode=narrative_mode,
+            present_characters=present_characters,
+        )
+        reply_label = f"角色回复（主角：{card_name}）" if card_name else "角色回复"
         return (
+            f"{char_header}"
             "<transcript>\n"
             f"[轮次 #{turn_index}]\n"
             f"[用户原话]\n{clean_user or '（主动互动开场）'}\n\n"
-            f"[角色回复]\n{clean_assistant or '（无回复）'}\n"
+            f"[{reply_label}]\n{clean_assistant or '（无回复）'}\n"
             "</transcript>\n\n"
             f"{TRANSCRIPT_GUARD}"
         )
@@ -283,6 +339,29 @@ class MemoryExtractor:
 
         slot_name = self._resolve_extraction_slot(card_id)
 
+        # 读取对演员可见的在场人物名单作为主语识别辅助（严禁读取隐藏字段）
+        present_characters: list[str] = []
+        try:
+            vfs_for_state = self.runtime.get_card_vfs(card_id)
+            if card.state_config.enabled:
+                schema = await asyncio.to_thread(load_card_state_schema, vfs_for_state.card_dir)
+                if schema is not None:
+                    cur_state = await asyncio.to_thread(
+                        load_card_state_current, vfs_for_state.card_dir, schema
+                    )
+                    for fld in schema.fields:
+                        if (
+                            fld.visible_to_main
+                            and fld.type == "tags"
+                            and ("present" in fld.key.lower() or "character" in fld.key.lower() or "在场" in fld.label)
+                        ):
+                            raw_list = cur_state.values.get(fld.key)
+                            if isinstance(raw_list, list):
+                                present_characters = [str(x).strip() for x in raw_list if str(x).strip()]
+                                break
+        except Exception:
+            present_characters = []
+
         # 1. 导演视角独立提取（可读取用户原话 + director_note + 角色回复）
         director_prompt = self._build_director_prompt(
             turn_index=turn.turn_index,
@@ -291,6 +370,9 @@ class MemoryExtractor:
             director_tier=turn.director_tier,
             director_note=turn.director_note,
             assistant_text=assistant_text,
+            card_name=card.name,
+            narrative_mode=card.narrative_mode,
+            present_characters=present_characters or None,
         )
         director_raw = await self._call_extraction_llm(
             card_id=card_id,
@@ -298,13 +380,20 @@ class MemoryExtractor:
             system_prompt=DIRECTOR_EXTRACTION_SYSTEM_PROMPT,
             user_prompt=director_prompt,
         )
-        director_entry = "" if _is_noop_memory_output(director_raw) else director_raw.strip()
+        director_entry = (
+            ""
+            if _is_noop_memory_output(director_raw)
+            else _sanitize_extracted_memory_entry(director_raw, card_name=card.name)
+        )
 
-        # 2. 演员视角独立提取（严格防剧透：仅喂入用户原话 + 角色回复）
+        # 2. 演员视角独立提取（严格防剧透：仅喂入公开角色锚点 + 用户原话 + 角色回复）
         actor_prompt = self._build_actor_prompt(
             turn_index=turn.turn_index,
             user_text=user_text,
             assistant_text=assistant_text,
+            card_name=card.name,
+            narrative_mode=card.narrative_mode,
+            present_characters=present_characters or None,
         )
         actor_raw = await self._call_extraction_llm(
             card_id=card_id,
@@ -312,7 +401,11 @@ class MemoryExtractor:
             system_prompt=ACTOR_EXTRACTION_SYSTEM_PROMPT,
             user_prompt=actor_prompt,
         )
-        actor_entry = "" if _is_noop_memory_output(actor_raw) else actor_raw.strip()
+        actor_entry = (
+            ""
+            if _is_noop_memory_output(actor_raw)
+            else _sanitize_extracted_memory_entry(actor_raw, card_name=card.name)
+        )
 
         if not director_entry and not actor_entry:
             return {

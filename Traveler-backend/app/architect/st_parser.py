@@ -222,13 +222,22 @@ _STATUS_CODE_LANGS: frozenset[str] = frozenset(
     {"status", "stats", "state", "hud", "html", "css", "json", "yaml", "yml", "xml", "ini", "toml"}
 )
 _GARBAGE_TITLE_HINT_RE = re.compile(
-    r"(状态栏|前端|美化|样式|css|html|脚本|变量更新|变量脚本|初始化变量|mvu|regex|渲染|界面|ui样式|panel|hud)",
+    r"(状态栏|前端|美化|样式|css|html|脚本|变量更新|变量脚本|初始化变量|变量列表|mvu|regex|渲染|界面|ui样式|panel|hud)",
     re.IGNORECASE,
 )
 _MVU_CODE_HINT_RE = re.compile(
-    r"(_\.set\s*\(|updateVariables|stat_data|setvar::|getvar::|<UpdateVariable>|\[InitVar\]|z\.object\s*\(|registerMacroLike)",
+    r"(_\.set\s*\(|updateVariables|stat_data|setvar::|getvar::|<UpdateVariable>|\[InitVar\]|z\.object\s*\(|registerMacroLike|format_message_variable::|<status_current_variables\b)",
     re.IGNORECASE,
 )
+_MVU_SPEC_TITLE_RE = re.compile(
+    r"(\[initvar\]|\[mvu_update\]|变量初始化|变量更新规则|变量规则|变量定义|initvar|mvu_update)",
+    re.IGNORECASE,
+)
+_MVU_FORMAT_MACRO_RE = re.compile(
+    r"(\{\{\s*format_message_variable::|<status_current_variables\b|</status_current_variables>)",
+    re.IGNORECASE,
+)
+_GREETING_PLACEHOLDER_RE = re.compile(r"\{\{\s*(?:user|char)\s*\}\}", re.IGNORECASE)
 _SELF_CLOSING_STATUS_TAGS: frozenset[str] = frozenset(
     {
         "status",
@@ -1026,6 +1035,9 @@ def clean_greeting_text(
             notes.append("触发正文保护回退，已保留纯文本叙事内容")
 
     was_cleaned = text != original.replace("\r\n", "\n").replace("\r", "\n").strip()
+    placeholder_hits = _GREETING_PLACEHOLDER_RE.findall(text)
+    if placeholder_hits:
+        notes.append(f"含 {len(placeholder_hits)} 处 {{user}}/{{char}} 占位符（须在阶段 2 统一净化）")
     return text, was_cleaned, notes
 
 
@@ -1105,6 +1117,29 @@ def _extract_event_controller_info(title: str, content: str) -> dict[str, Any] |
     return None
 
 
+def _extract_mvu_state_spec_info(title: str, content: str) -> dict[str, Any] | None:
+    """识别承载原卡变量初值或自然语言更新规则的 MVU 规格条目（如 [initvar] / [mvu_update]变量更新规则）。
+
+    此类条目不应留在活跃世界书目录中（避免被 FTS5 误召回或误解封污染 MainAgent），
+    但必须完整保留其文本供构建师精准转写为 State/schema.json 与 State/current.json。
+    """
+    raw = (content or "").strip()
+    if not raw:
+        return None
+    if not _MVU_SPEC_TITLE_RE.search(title or ""):
+        return None
+    # 若本身包含大量脚本/输出格式代码（如 <UpdateVariable> / _.set / z.object），仍归入脚本垃圾而非纯规格文本
+    if re.search(r"(_\.set\s*\(|<UpdateVariable>|z\.object\s*\(|registerMacroLike)", raw, re.IGNORECASE):
+        return None
+    if _MVU_FORMAT_MACRO_RE.search(raw):
+        return None
+    return {
+        "name": title,
+        "char_count": len(raw),
+        "content": raw[:4000],
+    }
+
+
 def _is_frontend_or_mvu_garbage_entry(title: str, content: str) -> tuple[bool, str]:
     """精准识别纯前端 HTML/CSS/JS 状态栏美化脚本或纯 MVU 变量脚本世界书条目。"""
     raw = (content or "").strip()
@@ -1116,6 +1151,14 @@ def _is_frontend_or_mvu_garbage_entry(title: str, content: str) -> tuple[bool, s
         _STYLE_BLOCK_RE.search(raw) or _SCRIPT_BLOCK_RE.search(raw)
     )
     has_mvu_code = bool(_MVU_CODE_HINT_RE.search(raw))
+
+    # 0. 纯 ST 变量渲染宏模板条目（如仅含 <status_current_variables>{{format_message_variable::stat_data}}</status_current_variables>）
+    if _MVU_FORMAT_MACRO_RE.search(raw):
+        plain_wo_macros = _MVU_FORMAT_MACRO_RE.sub("", raw)
+        plain_wo_macros = _HTML_TAG_STRIP_RE.sub("", plain_wo_macros)
+        plain_wo_macros = re.sub(r"[\s\-_:=`{}<>]+", "", plain_wo_macros)
+        if len(plain_wo_macros) < 40 or title_has_hint:
+            return True, "MVU/酒馆变量列表渲染宏模板条目"
 
     # 1. 包含 <style> / <script> 且去除标签与样式脚本后实质自然语言正文极少
     if has_style_or_script:
@@ -1503,6 +1546,7 @@ def _parse_normalized_card_dict(
     disabled_worldbook_entries: list[dict[str, Any]] = []
     constant_entries_summary: list[dict[str, Any]] = []
     event_controllers: list[dict[str, Any]] = []
+    mvu_state_specs: list[dict[str, Any]] = []
     used_slugs_lower: set[str] = set()
 
     for idx, entry in enumerate(raw_entries, start=1):
@@ -1616,6 +1660,27 @@ def _parse_normalized_card_dict(
                     "char_count": len(raw_content),
                     "state_field_clues": clues,
                     "reason": garbage_reason,
+                }
+            )
+            continue
+
+        # MVU 状态初始化与自然语言更新规则条目（如 [initvar] / [mvu_update]变量更新规则）：
+        # 剥离出活跃世界书防止被 FTS5 误召回或误解封，同时完整保留原文供构建师转写 State/
+        mvu_spec = _extract_mvu_state_spec_info(title, raw_content)
+        if mvu_spec is not None:
+            clues = _extract_clues_from_text(raw_content)
+            _merge_clues(clues)
+            mvu_spec["source_id"] = source_id
+            mvu_spec["state_field_clues"] = clues
+            mvu_state_specs.append(mvu_spec)
+            stripped_artifacts.append(
+                {
+                    "kind": "worldbook_mvu_spec",
+                    "name": title,
+                    "source_id": source_id,
+                    "char_count": len(raw_content),
+                    "state_field_clues": clues,
+                    "reason": "MVU 变量初值/更新规则条目（已从世界书隔离并无损转交 State 规格区）",
                 }
             )
             continue
@@ -1737,14 +1802,18 @@ def _parse_normalized_card_dict(
         "state_field_clues": state_clues_all,
         "constant_entries": constant_entries_summary,
         "event_controllers": event_controllers,
+        "mvu_state_specs": mvu_state_specs,
         "disabled_worldbook_entries": disabled_worldbook_entries,
         "worldbook_stats": {
             "total_raw": len(raw_entries),
             "active_converted": len(worldbook_drafts),
             "constant_count": len(constant_entries_summary),
             "disabled_count": len(disabled_worldbook_entries),
+            "mvu_spec_count": len(mvu_state_specs),
             "stripped_worldbook_count": sum(
-                1 for item in stripped_artifacts if item.get("kind") == "worldbook_script"
+                1
+                for item in stripped_artifacts
+                if item.get("kind") in ("worldbook_script", "worldbook_mvu_spec")
             ),
         },
         "greetings_count": len(greetings),

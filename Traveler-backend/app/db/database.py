@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS model_slots (
 CREATE TABLE IF NOT EXISTS cards (
     id                          TEXT PRIMARY KEY,
     name                        TEXT NOT NULL,
+    narrative_mode              TEXT NOT NULL DEFAULT 'first_person',
     avatar_media_id             TEXT,
     trigger_config_json         TEXT NOT NULL,
     heartbeat_config_json       TEXT NOT NULL,
@@ -271,6 +272,14 @@ class Database:
                 ALTER TABLE cards
                 ADD COLUMN state_config_json TEXT NOT NULL
                 DEFAULT '{"enabled": true}'
+                """
+            )
+        if "narrative_mode" not in existing_cols:
+            await conn.execute(
+                """
+                ALTER TABLE cards
+                ADD COLUMN narrative_mode TEXT NOT NULL
+                DEFAULT 'first_person'
                 """
             )
 

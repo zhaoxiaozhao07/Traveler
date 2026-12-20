@@ -781,3 +781,35 @@ async def test_compactor_expansion_guard_retries_once_then_rejects(tmp_path: Pat
     finally:
         await db.close()
 
+
+def test_memory_extractor_character_anchor_and_dream_macro_guard() -> None:
+    """验证记忆提取器注入主角与在场人物锚点，且 Dreamer 护栏自动净化残留 {{user}}/{{char}} 占位符。"""
+    from app.workers.dreamer import validate_dream_file_update
+
+    actor_prompt = MemoryExtractor._build_actor_prompt(
+        turn_index=4,
+        user_text="Yes I used to live nearby.",
+        assistant_text="她把杯子放下，问起小学门口那棵樱花树是否还在。",
+        card_name="荒须朱音",
+        narrative_mode="third_person_limited",
+        present_characters=["荒须朱音", "转学生"],
+    )
+    assert "本角色卡核心主角：荒须朱音（叙事模式：third_person_limited）" in actor_prompt
+    assert "本轮参考在场人物：荒须朱音, 转学生" in actor_prompt
+    assert "[角色回复（主角：荒须朱音）]" in actor_prompt
+
+    ok, cleaned, warns = validate_dream_file_update(
+        filename="MainAgentWorkSpace/Memories/MEMORY.md",
+        old_content="",
+        new_content="# 记忆\n- {{char}} 向 {{user}} 问起了樱花树。",
+        summary="新增记忆",
+        max_chars=4000,
+        card_name="荒须朱音",
+    )
+    assert ok is True
+    assert "{{user}}" not in cleaned
+    assert "{{char}}" not in cleaned
+    assert "荒须朱音 向 用户 问起了樱花树。" in cleaned
+    assert any("模板占位符" in w for w in warns)
+
+

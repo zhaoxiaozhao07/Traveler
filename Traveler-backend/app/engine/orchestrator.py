@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
+import shutil
+import stat
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -18,6 +21,7 @@ from app.db.models import (
     DreamConfig,
     HeartbeatConfig,
     JobType,
+    NarrativeMode,
     StateConfig,
     TriggerConfig,
     TurnRecord,
@@ -166,6 +170,47 @@ def _combine_usage(
     if s:
         combined["state"] = s
     return combined
+
+
+def _remove_tree_safe_sync(target_dir: Path, *, global_skills_dir: Path | None = None) -> bool:
+    """安全删除目录树：先剥离指向全局共享技能的软链接/联接，并兼容 Windows .git 只读文件删除。"""
+    if not target_dir.exists():
+        return False
+    resolved_global = global_skills_dir.resolve() if global_skills_dir is not None else None
+
+    # 优先移除双工作区 Skills 下的软链接/目录联接，绝对保护全局共享技能目录
+    if resolved_global is not None:
+        for ws_name in ("BackAgentWorkSpace", "MainAgentWorkSpace"):
+            skills_dir = target_dir / ws_name / "Skills"
+            if skills_dir.is_dir():
+                for child in list(skills_dir.iterdir()):
+                    is_junc = callable(getattr(child, "is_junction", None)) and child.is_junction()
+                    if child.is_symlink() or is_junc:
+                        try:
+                            if is_junc and not child.is_symlink():
+                                child.rmdir()
+                            else:
+                                child.unlink()
+                        except OSError:
+                            pass
+
+    def _handle_remove_readonly(func: Any, path: str, _exc: Any) -> None:
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+        except OSError:
+            pass
+
+    shutil.rmtree(target_dir, onexc=_handle_remove_readonly)
+    return True
+
+
+def _parse_narrative_mode(raw: Any, default: NarrativeMode = "first_person") -> NarrativeMode:
+    """规范化解析 card.yaml 中的 narrative_mode，不合法时回退默认值。"""
+    val = str(raw or "").strip()
+    if val in ("first_person", "third_person_limited", "third_person_ensemble"):
+        return val  # type: ignore[return-value]
+    return default
 
 
 def _read_card_yaml(card_dir: Path) -> dict[str, Any]:
@@ -429,6 +474,88 @@ class TurnOrchestrator:
                 await asyncio.gather(*still_pending, return_exceptions=True)
         return len(active_items)
 
+    def has_main_image_tools(self) -> bool:
+        """判断当前 MCPHub 是否已向 MainAgent 暴露至少一个异步生图工具。"""
+        if self.mcp_hub is None:
+            return False
+        try:
+            return any(
+                bool(getattr(tool, "is_image_tool", False))
+                for tool in self.mcp_hub.list_tools_for_agent("main")
+            )
+        except Exception:
+            return False
+
+    async def delete_card(self, card_id: str) -> dict[str, Any]:
+        """彻底删除指定角色卡：中断活跃任务、清理 DB 级联数据/FTS5/槽位/事件，并安全移除磁盘工作区与媒体目录。"""
+        cid = _validate_card_id(card_id)
+        existing = await self.repo.get_card(cid)
+        card_dir = (self.settings.cards_dir / cid).resolve()
+        media_card_dir = (self.settings.media_dir / cid).resolve()
+        # 路径边界防御校验
+        card_dir.relative_to(self.settings.cards_dir.resolve())
+        media_card_dir.relative_to(self.settings.media_dir.resolve())
+
+        if existing is None and not card_dir.exists():
+            raise CardNotFoundError(f"角色卡不存在: {cid}")
+
+        # 1. 中断可能正在进行的对话与后台任务
+        self.abort_turn(cid)
+        self.bump_card_generation(cid)
+
+        async with self.get_card_lock(cid):
+            # 2. 取消该卡全部待执行调度任务与在途异步生图任务
+            cancelled_jobs = await self.repo.cancel_pending_jobs(cid)
+            cancel_media_fn = getattr(self.media_worker, "cancel_card_tasks", None)
+            if callable(cancel_media_fn):
+                maybe_res = cancel_media_fn(cid)
+                if inspect.isawaitable(maybe_res):
+                    await maybe_res
+
+            # 3. 若活跃构建师会话关联了该卡，将其清空防止遗留悬挂引用
+            active_arch = await self.repo.get_active_architect_session()
+            if active_arch is not None and active_arch.target_card_id == cid:
+                await self.repo.delete_architect_session(active_arch.id)
+
+            # 4. 清理数据库记录（级联删 turns/compactions/scheduled_jobs/media_assets + fts_docs/model_slots/sync_events）
+            db_deleted = await self.repo.delete_card(cid)
+
+            # 5. 安全移除磁盘工作区与该卡媒体目录
+            disk_removed = await asyncio.to_thread(
+                _remove_tree_safe_sync,
+                card_dir,
+                global_skills_dir=self.settings.global_skills_dir,
+            )
+            media_removed = await asyncio.to_thread(
+                _remove_tree_safe_sync,
+                media_card_dir,
+            )
+
+            # 6. 清理编排器内存对象缓存
+            self._card_vfs_cache.pop(cid, None)
+            self._git_trackers.pop(cid, None)
+            self._abort_events.pop(cid, None)
+            self._active_stage_tasks.pop(cid, None)
+            self._active_turn_tasks.pop(cid, None)
+            self._card_generations.pop(cid, None)
+
+        self._card_locks.pop(cid, None)
+
+        await self.ws_manager.emit_sync_event(
+            self.repo,
+            "card_updated",
+            {"card_id": cid, "reason": "deleted"},
+            card_id=None,
+        )
+        return {
+            "deleted": True,
+            "card_id": cid,
+            "db_deleted": db_deleted,
+            "disk_removed": disk_removed,
+            "media_removed": media_removed,
+            "cancelled_jobs": cancelled_jobs,
+        }
+
     async def rebuild_card_frozen_prefix(
         self,
         card_id: str,
@@ -451,6 +578,7 @@ class TurnOrchestrator:
                 card_dir=vfs.card_dir,
                 global_skills_dir=self.settings.global_skills_dir,
                 force_rebuild=True,
+                has_image_tools=self.has_main_image_tools(),
             )
             await self.ws_manager.emit_sync_event(
                 self.repo,
@@ -526,10 +654,16 @@ class TurnOrchestrator:
                 await git_tracker.ensure_repo()
 
                 # 4. Upsert cards 表（已存在卡片保留其运行态指针与用户配置）
+                yaml_narrative_mode = _parse_narrative_mode(meta.get("narrative_mode"), "first_person")
                 existing = await self.repo.get_card(card_id)
                 if existing is not None:
+                    sync_fields: dict[str, Any] = {}
                     if raw_name and card_name != existing.name:
-                        updated = await self.repo.update_card_fields(card_id, name=card_name)
+                        sync_fields["name"] = card_name
+                    if meta.get("narrative_mode") is not None and yaml_narrative_mode != existing.narrative_mode:
+                        sync_fields["narrative_mode"] = yaml_narrative_mode
+                    if sync_fields:
+                        updated = await self.repo.update_card_fields(card_id, **sync_fields)
                         record = updated or existing
                     else:
                         record = existing
@@ -580,6 +714,7 @@ class TurnOrchestrator:
                         CardRecord(
                             id=card_id,
                             name=card_name,
+                            narrative_mode=yaml_narrative_mode,
                             trigger_config=trigger_cfg,
                             heartbeat_config=hb_cfg,
                             dream_config=dream_cfg,
@@ -1030,6 +1165,7 @@ class TurnOrchestrator:
                 exclude_turn_id=turn.id,
                 media_dir=self.settings.media_dir,
                 context_window=self._resolve_main_context_window(card_id),
+                has_image_tools=self.has_main_image_tools(),
             )
 
             base_trace: list[dict[str, Any]] = []
@@ -1341,6 +1477,7 @@ class TurnOrchestrator:
                 exclude_turn_id=turn.id,
                 media_dir=self.settings.media_dir,
                 context_window=self._resolve_main_context_window(card_id),
+                has_image_tools=self.has_main_image_tools(),
             )
 
             main_result = await self._run_tracked_stage(
@@ -1648,6 +1785,7 @@ class TurnOrchestrator:
                 exclude_turn_id=last_turn.id,
                 media_dir=self.settings.media_dir,
                 context_window=self._resolve_main_context_window(card_id),
+                has_image_tools=self.has_main_image_tools(),
             )
 
             main_result = await self._run_tracked_stage(
@@ -1884,6 +2022,7 @@ class TurnOrchestrator:
                 card_dir=vfs.card_dir,
                 global_skills_dir=self.settings.global_skills_dir,
                 force_rebuild=True,
+                has_image_tools=self.has_main_image_tools(),
             )
 
             # 7.5 若存在合法 State/schema.json 且开启状态引擎，同步推送回档后的公开状态快照

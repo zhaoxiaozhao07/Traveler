@@ -19,6 +19,7 @@ from pydantic import ValidationError
 
 from app.db.models import (
     ArchitectDraftFileRecord,
+    ArchitectSessionRecord,
     ArchitectSourceType,
     DreamConfig,
     HeartbeatConfig,
@@ -63,6 +64,132 @@ _ALLOWED_STATE_CONFIG_KEYS: frozenset[str] = frozenset({"enabled"})
 _ALLOWED_NARRATIVE_MODES: frozenset[str] = frozenset(
     {"first_person", "third_person_limited", "third_person_ensemble"}
 )
+# State/schema.json 与 State/current.json 严格标准键白名单（拦截被 Pydantic extra='ignore' 静默吞掉的幻觉键）
+_ALLOWED_STATE_SCHEMA_ROOT_KEYS: frozenset[str] = frozenset({"version", "groups", "fields"})
+_ALLOWED_STATE_GROUP_KEYS: frozenset[str] = frozenset({"id", "label"})
+_ALLOWED_STATE_FIELD_KEYS: frozenset[str] = frozenset(
+    {
+        "key",
+        "label",
+        "type",
+        "group",
+        "default",
+        "min",
+        "max",
+        "max_delta_per_turn",
+        "pinned",
+        "hidden",
+        "visible_to_main",
+        "update_rule",
+    }
+)
+_ALLOWED_STATE_CURRENT_ROOT_KEYS: frozenset[str] = frozenset(
+    {"values", "last_turn_index", "last_patches"}
+)
+
+# 双工作区根目录严格允许的标准核心文件白名单（小写键 -> 规范大小写名，拦截 DIRECTOR.md 等孤儿文件）
+_MAIN_ROOT_ALLOWED_FILES: dict[str, str] = {
+    "identity.md": "IDENTITY.md",
+    "soul.md": "SOUL.md",
+    "agents.md": "AGENTS.md",
+    "user.md": "USER.md",
+}
+_BACK_ROOT_ALLOWED_FILES: dict[str, str] = {
+    "identity.md": "IDENTITY.md",
+    "soul.md": "SOUL.md",
+    "agents.md": "AGENTS.md",
+    "heartbeat.md": "HEARTBEAT.md",
+    "user.md": "USER.md",
+}
+# 前台演员核心文件集合（用于防剧透隔离扫描）
+_MAIN_CORE_PATHS: frozenset[str] = frozenset(
+    {
+        "MainAgentWorkSpace/IDENTITY.md",
+        "MainAgentWorkSpace/SOUL.md",
+        "MainAgentWorkSpace/AGENTS.md",
+        "MainAgentWorkSpace/USER.md",
+    }
+)
+# 裸露的 {{user}} / {{char}} 模板占位符（豁免反引号包裹的代码说明）
+_BARE_PLACEHOLDER_RE = re.compile(r"(?<!`)\{\{\s*(?:user|char)\s*\}\}(?!`)", re.IGNORECASE)
+# SillyTavern 运行时宏、状态变量标签与 EJS 脚本（无论是否反引号均不允许出现在净化后核心文件/演员世界书/开场白）
+_ST_MACRO_OR_EJS_RE = re.compile(
+    r"(\{\{\s*(?:format_message_variable|getvar|setvar|addvar|incvar|decvar|getglobalvar|setglobalvar)::"
+    r"|<status_current_variables\b|</status_current_variables>"
+    r"|<StatusPlaceHolderImpl\b|<%[\s\S]*?%>)",
+    re.IGNORECASE,
+)
+# 核心常驻 Markdown 文件内禁止保留 HTML 注释（防止测试注释或隐藏标记进入 Frozen Prefix）
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+# 禁止作为活跃演员世界书的 MVU 变量规则/初始化/变量列表特征
+_MVU_FORBIDDEN_WORLDBOOK_NAME_RE = re.compile(
+    r"(\[initvar\]|\[mvu_update\]|变量初始化|变量更新规则|变量列表|变量输出格式)",
+    re.IGNORECASE,
+)
+# 单汉字关键词判定（用于过滤 FTS5 过泛误召回的单字词，如“静”）
+_SINGLE_CJK_CHAR_RE = re.compile(r"^[\u4e00-\u9fff]$")
+# 禁止写入 trigger_config.keywords 的系统元词
+_FORBIDDEN_TRIGGER_META_KEYWORDS: frozenset[str] = frozenset(
+    {"心声", "好感度", "压力值", "状态栏", "系统提示", "director_note", "current_state"}
+)
+
+
+def extract_protected_ending_titles(raw_source: dict[str, Any] | None) -> list[str]:
+    """从原卡 raw_source.event_controllers 中提取条件解锁的隐藏剧情/结局词条标题列表。"""
+    if not isinstance(raw_source, dict):
+        return []
+    controllers = raw_source.get("event_controllers")
+    if not isinstance(controllers, list):
+        return []
+    titles: list[str] = []
+    seen: set[str] = set()
+    for ctrl in controllers:
+        if not isinstance(ctrl, dict):
+            continue
+        refs = ctrl.get("referenced_entries")
+        if not isinstance(refs, list):
+            continue
+        for ref in refs:
+            cleaned = str(ref or "").strip()
+            if len(cleaned) >= 2 and cleaned not in seen:
+                seen.add(cleaned)
+                titles.append(cleaned)
+    return titles
+
+
+def sanitize_main_worldbook_markdown(markdown: str, fallback_slug: str) -> tuple[str, list[str]]:
+    """清洗拟解封/写入 MainAgentWorkSpace/Worldbook/ 的世界书 Markdown。
+
+    仅保留 Traveler FTS5 真实使用的 title 与 keywords（移除 ST 冗余的 constant/order/position/depth/role/source_id），
+    并自动剔除极易引起中文 FTS5 误召回的单汉字关键词。返回 (净化后 Markdown, 被过滤单字关键词列表)。
+    """
+    title, kw_csv, body = _extract_markdown_fts_meta(markdown or "", fallback_slug)
+    raw_keywords = [k.strip() for k in kw_csv.split(",") if k.strip()] if kw_csv else []
+
+    cleaned_keywords: list[str] = []
+    dropped_single_cjk: list[str] = []
+    seen: set[str] = set()
+    for kw in raw_keywords:
+        if _SINGLE_CJK_CHAR_RE.match(kw):
+            if kw not in dropped_single_cjk:
+                dropped_single_cjk.append(kw)
+            continue
+        if kw not in seen:
+            seen.add(kw)
+            cleaned_keywords.append(kw)
+
+    fm = {
+        "title": title or fallback_slug,
+        "keywords": cleaned_keywords,
+    }
+    fm_yaml = yaml.safe_dump(
+        fm,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    ).strip()
+    clean_body = (body or "").strip()
+    return f"---\n{fm_yaml}\n---\n\n{clean_body}\n", dropped_single_cjk
 
 
 class DraftValidationError(ValueError):
@@ -105,16 +232,51 @@ def validate_draft_rel_path(rel_path: str) -> str:
             f"State/ 目录下不支持文件 {parts[1]!r}，仅允许 State/schema.json 与 State/current.json"
         )
 
-    # 3. MainAgentWorkSpace/... 与 BackAgentWorkSpace/...
+    # 3. MainAgentWorkSpace/... 与 BackAgentWorkSpace/...（严格校验根目录标准文件与受控子目录白名单）
     if first_lower in ("mainagentworkspace", "backagentworkspace"):
         if len(parts) < 2:
             raise DraftValidationError(f"{parts[0]}/ 下必须指定具体文件路径")
-        canonical_root = (
-            "MainAgentWorkSpace"
-            if first_lower == "mainagentworkspace"
-            else "BackAgentWorkSpace"
+        is_main = first_lower == "mainagentworkspace"
+        canonical_root = "MainAgentWorkSpace" if is_main else "BackAgentWorkSpace"
+
+        # 3a. 工作区根目录单文件：只允许引擎实际加载的标准核心文件，彻底拦截 DIRECTOR.md 等孤儿文件
+        if len(parts) == 2:
+            allowed_map = _MAIN_ROOT_ALLOWED_FILES if is_main else _BACK_ROOT_ALLOWED_FILES
+            canonical_file = allowed_map.get(parts[1].lower())
+            if canonical_file is None:
+                allowed_list = ", ".join(allowed_map.values())
+                raise DraftValidationError(
+                    f"不允许在 {canonical_root}/ 根目录创建非标准文件 {parts[1]!r}（引擎不会自动加载该文件）；"
+                    f"{canonical_root}/ 根目录仅允许: {allowed_list}；"
+                    "若需扩展设定请放入 Worldbook/*.md。"
+                )
+            return f"{canonical_root}/{canonical_file}"
+
+        # 3b. 受控子目录：仅允许 Worldbook/*.md 与 Memories/MEMORY.md、Memories/daily/*.md
+        subdir_lower = parts[1].lower()
+        if subdir_lower == "worldbook":
+            if len(parts) != 3 or not parts[2].lower().endswith(".md"):
+                raise DraftValidationError(
+                    f"{canonical_root}/Worldbook/ 下仅允许一级 .md 词条文件，收到: {rel_path!r}"
+                )
+            return f"{canonical_root}/Worldbook/{parts[2]}"
+
+        if subdir_lower == "memories":
+            if len(parts) == 3 and parts[2].lower() == "memory.md":
+                return f"{canonical_root}/Memories/MEMORY.md"
+            if (
+                len(parts) == 4
+                and parts[2].lower() == "daily"
+                and parts[3].lower().endswith(".md")
+            ):
+                return f"{canonical_root}/Memories/daily/{parts[3]}"
+            raise DraftValidationError(
+                f"{canonical_root}/Memories/ 仅允许 MEMORY.md 与 daily/*.md，收到: {rel_path!r}"
+            )
+
+        raise DraftValidationError(
+            f"{canonical_root}/ 下仅允许标准根目录核心文件、Worldbook/*.md 或 Memories/，收到: {rel_path!r}"
         )
-        return "/".join((canonical_root, *parts[1:]))
 
     raise DraftValidationError(
         f"不允许的草稿路径 {rel_path!r}；仅允许 card.yaml、State/schema.json、State/current.json、"
@@ -126,12 +288,18 @@ def _validate_state_current_against_schema(
     current: StateCurrent,
     schema: StateSchema,
 ) -> None:
-    """校验 State/current.json 的键值与 State/schema.json 字段定义及类型一致。"""
+    """校验 State/current.json 的键值与 State/schema.json 字段定义、完整性、类型及区间一致。"""
     field_map = schema.field_map()
     unknown_keys = [k for k in current.values.keys() if k not in field_map]
     if unknown_keys:
         raise DraftValidationError(
             f"State/current.json 包含未在 State/schema.json 中定义的字段: {', '.join(unknown_keys)}"
+        )
+
+    missing_keys = [k for k in field_map.keys() if k not in current.values]
+    if missing_keys:
+        raise DraftValidationError(
+            f"State/current.json 的 values 缺少以下在 State/schema.json 中声明的字段初值: {', '.join(missing_keys)}"
         )
 
     for key, val in current.values.items():
@@ -140,6 +308,14 @@ def _validate_state_current_against_schema(
             if not is_finite_number(val):
                 raise DraftValidationError(
                     f"State/current.json 字段 {key!r} (type={field_def.type}) 的值必须为有限数值，收到: {val!r}"
+                )
+            if field_def.min is not None and float(val) < float(field_def.min):
+                raise DraftValidationError(
+                    f"State/current.json 字段 {key!r} 的初值 ({val}) 小于 schema.min ({field_def.min})"
+                )
+            if field_def.max is not None and float(val) > float(field_def.max):
+                raise DraftValidationError(
+                    f"State/current.json 字段 {key!r} 的初值 ({val}) 大于 schema.max ({field_def.max})"
                 )
         elif field_def.type == "text":
             if not isinstance(val, str):
@@ -171,6 +347,15 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
                 f"仅允许: {', '.join(sorted(_ALLOWED_NARRATIVE_MODES))}"
             )
 
+    if isinstance(parsed.get("initial_greeting"), str) and parsed["initial_greeting"].strip():
+        g_text = parsed["initial_greeting"]
+        if _BARE_PLACEHOLDER_RE.search(g_text) or _ST_MACRO_OR_EJS_RE.search(g_text):
+            raise DraftValidationError(
+                "card.yaml 的 initial_greeting 中残留未净化的 {{user}}/{{char}} 占位符或 ST 宏标签，请先净化后再写入。"
+            )
+
+    card_name_str = str(parsed.get("name") or "").strip()
+
     if parsed.get("trigger_config") is not None:
         if not isinstance(parsed["trigger_config"], dict):
             raise DraftValidationError("card.yaml 中的 trigger_config 必须为对象")
@@ -185,6 +370,26 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
             trig = TriggerConfig.model_validate(parsed["trigger_config"])
         except ValidationError as exc:
             raise DraftValidationError(f"card.yaml trigger_config 校验失败: {exc}") from exc
+
+        # 拦截将主角自身姓名或系统元词塞入导演触发词，防止每轮呼唤主角即无意义高频唤醒 BackAgent
+        bad_trig_kws: list[str] = []
+        name_candidates: set[str] = set()
+        if len(card_name_str) >= 2:
+            name_candidates.add(card_name_str)
+            # 4 字日系/复合姓名（如“荒须朱音”）同时防其后两字常称（“朱音”）触发每轮唤醒
+            if len(card_name_str) == 4 and all("\u4e00" <= ch <= "\u9fff" for ch in card_name_str):
+                name_candidates.add(card_name_str[2:])
+        for kw in trig.keywords:
+            cleaned_kw = kw.strip()
+            if not cleaned_kw:
+                continue
+            if cleaned_kw in name_candidates or cleaned_kw.lower() in _FORBIDDEN_TRIGGER_META_KEYWORDS:
+                bad_trig_kws.append(cleaned_kw)
+        if bad_trig_kws:
+            raise DraftValidationError(
+                f"card.yaml trigger_config.keywords 包含主角自身姓名或系统元词 {bad_trig_kws}，"
+                "会导致玩家每轮呼唤主角就强行触发幕后导演；请移除这些词，只保留配角姓名与关键暗线/伏笔词。"
+            )
         for idx, pat in enumerate(trig.regexes):
             if not pat:
                 continue
@@ -256,19 +461,26 @@ def validate_draft_content(
     content: str,
     *,
     existing_schema_content: str | None = None,
+    protected_secret_titles: list[str] | None = None,
 ) -> None:
     """前置内容自检红线（构建师工具写入与用户 PUT 编辑共用）。
 
-    1. 核心常驻文件（SOUL/IDENTITY/AGENTS/USER/MEMORY/HEARTBEAT.md）立即执行 VFS 威胁扫描；
-    2. State/schema.json 立即执行 StateSchema 校验；
-    3. State/current.json 立即执行 StateCurrent 校验并与现有 schema 对齐；
-    4. card.yaml 立即执行 YAML 语法与嵌套配置模型校验。
+    1. 核心常驻文件（SOUL/IDENTITY/AGENTS/USER/MEMORY/HEARTBEAT.md）立即执行 VFS 威胁扫描、
+       禁止裸露 {{user}}/{{char}} 占位符、ST 宏与 HTML 注释；
+    2. 前台核心文件禁止泄露事件控制器独占封存的隐藏结局词条标题（防剧透红线）；
+    3. MainAgentWorkSpace/Worldbook/*.md 禁止混入 MVU 垃圾词条、裸占位符或 ST 宏；
+    4. State/schema.json 立即执行 StateSchema 校验与数值上下界/分组自洽校验；
+    5. State/current.json 立即执行 StateCurrent 校验并与现有 schema 对齐；
+    6. card.yaml 立即执行 YAML 语法、嵌套配置模型与触发词安全校验。
     """
     if not isinstance(content, str):
         raise DraftValidationError("文件内容必须是字符串")
 
     filename = rel_path.rsplit("/", 1)[-1]
-    if filename.upper() in CORE_SCANNED_FILENAMES_UPPER:
+    is_core_file = filename.upper() in CORE_SCANNED_FILENAMES_UPPER
+    is_main_wb = rel_path.startswith(_MAIN_WORLDBOOK_PREFIX)
+
+    if is_core_file:
         try:
             _scan_sensitive_content(content, filename)
         except VFSThreatDetectedError as exc:
@@ -276,15 +488,113 @@ def validate_draft_content(
                 f"{exc}。请先净化改写或移除其中的注入话术、隐藏 HTML 注释、隐藏 DOM 或不可见控制符后再重新写入。"
             ) from exc
 
+        if _HTML_COMMENT_RE.search(content):
+            raise DraftValidationError(
+                f"{rel_path} 包含 HTML 注释（<!-- ... -->）；核心常驻提示词文件严禁残留测试或隐藏注释，请移除后重试。"
+            )
+
+        if _BARE_PLACEHOLDER_RE.search(content):
+            raise DraftValidationError(
+                f"{rel_path} 包含未净化的模板占位符（{{{{user}}}} 或 {{{{char}}}}）；"
+                "请改用自然称谓（如“玩家”“用户”“转学生”或具体角色姓名），若在规则中提及占位符概念请用中文表述“双花括号占位符”。"
+            )
+
+        if _ST_MACRO_OR_EJS_RE.search(content):
+            raise DraftValidationError(
+                f"{rel_path} 包含 SillyTavern 运行时宏或 EJS 脚本片段，请彻底剥离后重试。"
+            )
+
+        if rel_path in _MAIN_CORE_PATHS and protected_secret_titles:
+            leaked = [t for t in protected_secret_titles if len(t) >= 2 and t in content]
+            if leaked:
+                raise DraftValidationError(
+                    f"防剧透隔离拦截：{rel_path} 属于前台演员常驻文件，严禁提及由事件控制器独占封存的幕后隐藏结局/剧情词条标题 {leaked}；"
+                    "请彻底移除相关描述（包括“在条件达成前不得表演”之类的反面提示），将其独占保留在 BackAgentWorkSpace。"
+                )
+
+    if is_main_wb:
+        slug_stem = filename[:-3] if filename.lower().endswith(".md") else filename
+        if _MVU_FORBIDDEN_WORLDBOOK_NAME_RE.search(slug_stem):
+            raise DraftValidationError(
+                f"禁止将 MVU/变量初始化或更新规则词条写入演员世界书 {rel_path}；此类状态配置由 State/ 接管，请彻底删除。"
+            )
+        if _ST_MACRO_OR_EJS_RE.search(content):
+            raise DraftValidationError(
+                f"演员世界书 {rel_path} 包含 SillyTavern 变量宏或 EJS 脚本，请剥离或归类为垃圾词条。"
+            )
+        if _BARE_PLACEHOLDER_RE.search(content):
+            raise DraftValidationError(
+                f"演员世界书 {rel_path} 仍含未净化的 {{{{user}}}}/{{{{char}}}} 占位符，请替换为自然称谓（如“转学生”“玩家”）后再写入。"
+            )
+
     if rel_path == "State/schema.json":
         try:
             raw_obj = json.loads(content)
         except json.JSONDecodeError as exc:
             raise DraftValidationError(f"State/schema.json JSON 语法错误: {exc}") from exc
+        if not isinstance(raw_obj, dict):
+            raise DraftValidationError("State/schema.json 顶层必须为 JSON 对象")
+
+        unknown_root = sorted(set(raw_obj.keys()) - _ALLOWED_STATE_SCHEMA_ROOT_KEYS)
+        if unknown_root:
+            raise DraftValidationError(
+                f"State/schema.json 顶层包含非标准字段 {unknown_root}（会被状态引擎静默忽略）；"
+                "顶层仅允许: version (正整数，如 1), groups (分组数组), fields (字段数组)。"
+            )
+        if "version" in raw_obj and (
+            not isinstance(raw_obj["version"], int)
+            or isinstance(raw_obj["version"], bool)
+            or raw_obj["version"] < 1
+        ):
+            raise DraftValidationError(
+                f"State/schema.json 的 version 必须为正整数（如 1），收到: {raw_obj['version']!r}"
+            )
+        if "groups" in raw_obj:
+            if not isinstance(raw_obj["groups"], list):
+                raise DraftValidationError("State/schema.json 的 groups 必须为数组")
+            for idx, grp_raw in enumerate(raw_obj["groups"]):
+                if not isinstance(grp_raw, dict):
+                    raise DraftValidationError(f"State/schema.json groups[{idx}] 必须为对象")
+                unknown_grp = sorted(set(grp_raw.keys()) - _ALLOWED_STATE_GROUP_KEYS)
+                if unknown_grp:
+                    raise DraftValidationError(
+                        f"State/schema.json groups[{idx}] 包含非标准字段 {unknown_grp}；仅允许: id, label"
+                    )
+        if "fields" in raw_obj:
+            if not isinstance(raw_obj["fields"], list):
+                raise DraftValidationError("State/schema.json 的 fields 必须为数组")
+            for idx, fld_raw in enumerate(raw_obj["fields"]):
+                if not isinstance(fld_raw, dict):
+                    raise DraftValidationError(f"State/schema.json fields[{idx}] 必须为对象")
+                unknown_fld = sorted(set(fld_raw.keys()) - _ALLOWED_STATE_FIELD_KEYS)
+                if unknown_fld:
+                    fld_hint = str(fld_raw.get("key") or f"fields[{idx}]")
+                    raise DraftValidationError(
+                        f"State/schema.json 字段 {fld_hint!r} 包含非标准字段 {unknown_fld}（会被状态引擎忽略）；"
+                        "枚举可选值与字段说明请统一写入 update_rule；合法键仅限: "
+                        "key, label, type, group, default, min, max, max_delta_per_turn, pinned, hidden, visible_to_main, update_rule。"
+                    )
+
         try:
-            StateSchema.model_validate(raw_obj)
+            parsed_schema = StateSchema.model_validate(raw_obj)
         except ValidationError as exc:
             raise DraftValidationError(f"State/schema.json 结构校验失败: {exc}") from exc
+
+        group_ids = {g.id for g in parsed_schema.groups}
+        for fld in parsed_schema.fields:
+            if fld.group and fld.group not in group_ids:
+                raise DraftValidationError(
+                    f"State/schema.json 字段 {fld.key!r} 引用了未在 groups 中声明的分组 {fld.group!r}"
+                )
+            if fld.type in ("gauge", "number") and is_finite_number(fld.default):
+                if fld.min is not None and float(fld.default) < float(fld.min):
+                    raise DraftValidationError(
+                        f"State/schema.json 字段 {fld.key!r} 的 default ({fld.default}) 小于 min ({fld.min})"
+                    )
+                if fld.max is not None and float(fld.default) > float(fld.max):
+                    raise DraftValidationError(
+                        f"State/schema.json 字段 {fld.key!r} 的 default ({fld.default}) 大于 max ({fld.max})"
+                    )
         return
 
     if rel_path == "State/current.json":
@@ -292,6 +602,22 @@ def validate_draft_content(
             raw_obj = json.loads(content)
         except json.JSONDecodeError as exc:
             raise DraftValidationError(f"State/current.json JSON 语法错误: {exc}") from exc
+        if not isinstance(raw_obj, dict):
+            raise DraftValidationError("State/current.json 顶层必须为 JSON 对象")
+
+        if "values" not in raw_obj or not isinstance(raw_obj["values"], dict):
+            raise DraftValidationError(
+                'State/current.json 顶层必须包含 "values" 字典包裹全部状态键值'
+                '（标准格式: {"values": {...}, "last_turn_index": 0, "last_patches": []}），'
+                "严禁将状态字段直接扁平展开在顶层，否则会被状态引擎静默丢弃！"
+            )
+        unknown_cur_root = sorted(set(raw_obj.keys()) - _ALLOWED_STATE_CURRENT_ROOT_KEYS)
+        if unknown_cur_root:
+            raise DraftValidationError(
+                f"State/current.json 顶层包含非标准字段 {unknown_cur_root}；"
+                "顶层仅允许: values (字典), last_turn_index (非负整数), last_patches (数组)。"
+            )
+
         try:
             parsed_current = StateCurrent.model_validate(raw_obj)
         except ValidationError as exc:
@@ -308,6 +634,161 @@ def validate_draft_content(
 
     if rel_path == "card.yaml":
         _validate_card_yaml_content(content)
+
+
+def audit_draft_workspace(
+    session: ArchitectSessionRecord,
+    drafts: list[ArchitectDraftFileRecord],
+) -> dict[str, list[str]]:
+    """对当前草稿区执行全盘确定性合规审计，返回 {'errors': [...], 'warnings': [...]}。
+
+    - errors（硬阻断，拒绝 commit 落盘）：孤儿路径、核心文件/演员世界书/开场白残留裸占位符或 ST 宏、
+      演员侧泄露事件控制器隐藏结局名、演员世界书混入 MVU 垃圾、Schema/Current 冲突。
+    - warnings（阶段 4 强提醒构建师修复，并随 commit 返回）：未归并删除的 constant=true 常驻词条、
+      核心文件过长、隐藏词条缺少 FTS5 关键词、多角色卡缺 present_characters、推荐核心文件缺失等。
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    active = [f for f in drafts if not f.is_deleted]
+    by_path = {f.rel_path: f for f in active}
+    protected_titles = extract_protected_ending_titles(session.raw_source)
+
+    schema_rec = by_path.get("State/schema.json")
+    schema_text = schema_rec.draft_content if schema_rec is not None else None
+
+    for f in active:
+        try:
+            validate_draft_rel_path(f.rel_path)
+        except DraftValidationError as exc:
+            errors.append(f"路径不合规 {f.rel_path}: {exc}")
+            continue
+
+        try:
+            validate_draft_content(
+                f.rel_path,
+                f.draft_content,
+                existing_schema_content=(schema_text if f.rel_path == "State/current.json" else None),
+                protected_secret_titles=protected_titles,
+            )
+        except (DraftValidationError, VFSThreatDetectedError) as exc:
+            errors.append(f"内容不合规 {f.rel_path}: {exc}")
+
+    # 检查默认开场白是否残留裸占位符或 ST 宏
+    sel_g = (session.selected_greeting or "").strip()
+    if sel_g:
+        if _BARE_PLACEHOLDER_RE.search(sel_g) or _ST_MACRO_OR_EJS_RE.search(sel_g):
+            errors.append("当前选中的默认开场白仍残留未净化的 {{user}}/{{char}} 或 ST 宏，请先通过 update_greetings 净化。")
+
+    # 检查双侧世界书中的残留垃圾、未归并常驻词条与空关键词隐藏词条
+    back_wbs = [f for f in active if f.rel_path.startswith(_BACK_WORLDBOOK_PREFIX)]
+    main_wbs = [f for f in active if f.rel_path.startswith(_MAIN_WORLDBOOK_PREFIX)]
+    main_wb_slugs = {f.rel_path[len(_MAIN_WORLDBOOK_PREFIX) :].lower() for f in main_wbs}
+
+    for wb in back_wbs:
+        slug_file = wb.rel_path[len(_BACK_WORLDBOOK_PREFIX) :]
+        slug = slug_file[:-3] if slug_file.lower().endswith(".md") else slug_file
+        if _MVU_FORBIDDEN_WORLDBOOK_NAME_RE.search(slug) or _ST_MACRO_OR_EJS_RE.search(wb.draft_content):
+            warnings.append(
+                f"BackAgentWorkSpace/Worldbook/{slug_file} 疑似残留 ST MVU 变量/宏垃圾词条，建议执行 discard_garbage 彻底删除。"
+            )
+        meta = extract_worldbook_frontmatter_info(wb.draft_content, slug)
+        if meta["constant"]:
+            warnings.append(
+                f"BackAgentWorkSpace/Worldbook/{slug_file} 仍标记为 constant=true（Traveler 不支持常驻世界书）；"
+                "若已并入核心文件请用 merged_delete 删除，否则请移除 constant 字段并补齐精准 keywords。"
+            )
+        if _BARE_PLACEHOLDER_RE.search(wb.draft_content):
+            warnings.append(
+                f"BackAgentWorkSpace/Worldbook/{slug_file} 正文仍含 {{{{user}}}}/{{{{char}}}} 占位符，建议净化为自然称谓。"
+            )
+        if slug_file.lower() not in main_wb_slugs and not meta["keywords"]:
+            warnings.append(
+                f"导演独占词条 BackAgentWorkSpace/Worldbook/{slug_file} 的 keywords 为空；"
+                "若为后续需 STATE_SHIFT 解封至 Main 的隐藏剧情/结局，请预先补充主角名与核心场景关键词以确保解封后可被 FTS5 稳定召回。"
+            )
+
+    for wb in main_wbs:
+        slug_file = wb.rel_path[len(_MAIN_WORLDBOOK_PREFIX) :]
+        slug = slug_file[:-3] if slug_file.lower().endswith(".md") else slug_file
+        meta = extract_worldbook_frontmatter_info(wb.draft_content, slug)
+        if not meta["keywords"]:
+            warnings.append(
+                f"演员侧世界书 MainAgentWorkSpace/Worldbook/{slug_file} 的 keywords 为空，可能影响按需精确召回。"
+            )
+        single_cjk = [k for k in meta["keywords"] if _SINGLE_CJK_CHAR_RE.match(k)]
+        if single_cjk:
+            warnings.append(
+                f"演员侧世界书 MainAgentWorkSpace/Worldbook/{slug_file} 含过泛单字关键词 {single_cjk}，易引发无关误召回，建议移除。"
+            )
+
+    # 核心文件完整性与篇幅合理性建议
+    recommended_core = (
+        "MainAgentWorkSpace/IDENTITY.md",
+        "MainAgentWorkSpace/SOUL.md",
+        "MainAgentWorkSpace/AGENTS.md",
+        "MainAgentWorkSpace/USER.md",
+        "BackAgentWorkSpace/IDENTITY.md",
+        "BackAgentWorkSpace/SOUL.md",
+        "BackAgentWorkSpace/AGENTS.md",
+        "BackAgentWorkSpace/HEARTBEAT.md",
+        "BackAgentWorkSpace/USER.md",
+    )
+    missing_core = [p for p in recommended_core if p not in by_path]
+    if missing_core:
+        warnings.append(f"以下推荐标准核心文件尚未编写（落盘将使用空白骨架）：{', '.join(missing_core)}")
+
+    main_id = by_path.get("MainAgentWorkSpace/IDENTITY.md")
+    if main_id and len(main_id.draft_content) > 3500:
+        warnings.append(
+            f"MainAgentWorkSpace/IDENTITY.md 篇幅偏长（{len(main_id.draft_content)} 字），"
+            "建议保持主角档案精简，将配角档案、详细衣柜与细分地点拆分至 MainAgentWorkSpace/Worldbook/ 按需召回。"
+        )
+    main_soul = by_path.get("MainAgentWorkSpace/SOUL.md")
+    if main_soul and len(main_soul.draft_content) > 6000:
+        warnings.append(
+            f"MainAgentWorkSpace/SOUL.md 篇幅偏长（{len(main_soul.draft_content)} 字），建议压缩与 AGENTS.md 重复的写作口径。"
+        )
+
+    # 状态模板 UI 分组、顶栏常驻（pinned）、单轮变动护栏（max_delta_per_turn）与多角色在场人物审计
+    if schema_text:
+        try:
+            parsed_schema = StateSchema.model_validate(json.loads(schema_text))
+            if parsed_schema.fields:
+                if not parsed_schema.groups:
+                    warnings.append(
+                        "State/schema.json 未定义任何 groups UI 分组，建议按语义（如时空场景、核心关系、角色状态）"
+                        "定义 groups 并为各字段关联 group，以提升状态面板可读性。"
+                    )
+                visible_fields = [fld for fld in parsed_schema.fields if not fld.hidden]
+                if visible_fields and not any(fld.pinned for fld in visible_fields):
+                    warnings.append(
+                        "State/schema.json 存在公开状态字段但没有任何字段设置 pinned=true，聊天顶栏状态条将为空白；"
+                        "建议将 2~4 个最核心公开字段（如地点、时间、核心数值量表）设为 pinned=true。"
+                    )
+                missing_delta_keys = [
+                    fld.key
+                    for fld in parsed_schema.fields
+                    if fld.type in ("gauge", "number") and fld.max_delta_per_turn is None
+                ]
+                if missing_delta_keys:
+                    warnings.append(
+                        f"State/schema.json 以下数值/进度条字段未设置 max_delta_per_turn：{', '.join(missing_delta_keys)}；"
+                        "这将导致 StateAgent 失去单轮变动幅度的硬截断保护，请按 update_rule 补齐合理的正数 max_delta_per_turn。"
+                    )
+            if len(main_wbs) >= 1:
+                field_keys = {fld.key for fld in parsed_schema.fields}
+                if "present_characters" not in field_keys and not any(
+                    "present" in k.lower() or "character" in k.lower() for k in field_keys
+                ):
+                    warnings.append(
+                        "检测到多角色/扩展世界书卡，但 State/schema.json 缺少 present_characters（当前在场人物）字段，"
+                        "建议补充以激活在场人物世界书锚点补召回。"
+                    )
+        except Exception:
+            pass
+
+    return {"errors": errors, "warnings": warnings}
 
 
 def extract_worldbook_frontmatter_info(
@@ -701,6 +1182,13 @@ class ArchitectToolExecutor:
             return schema_rec.draft_content
         return None
 
+    async def _get_protected_secret_titles(self, session_id: str) -> list[str]:
+        """读取当前构建师会话事件控制器引用的隐藏词条标题，用于阻止前台核心文件剧透。"""
+        sess = await self.repo.get_active_architect_session()
+        if sess is None or sess.id != session_id:
+            return []
+        return extract_protected_ending_titles(sess.raw_source)
+
     async def _tool_list_draft_files(self, session_id: str) -> ArchitectToolExecutionOutcome:
         files = await self.repo.list_architect_draft_files(session_id)
         items = [
@@ -850,7 +1338,24 @@ class ArchitectToolExecutor:
             if rel_path == "State/current.json"
             else None
         )
-        validate_draft_content(rel_path, content, existing_schema_content=schema_content)
+        protected_titles = (
+            await self._get_protected_secret_titles(session_id)
+            if rel_path in _MAIN_CORE_PATHS
+            else None
+        )
+        validate_draft_content(
+            rel_path,
+            content,
+            existing_schema_content=schema_content,
+            protected_secret_titles=protected_titles,
+        )
+
+        # 写入 MainAgentWorkSpace/Worldbook/ 时自动清理 ST 冗余 Frontmatter 并剔除单汉字泛词
+        dropped_single_cjk: list[str] = []
+        if rel_path.startswith(_MAIN_WORLDBOOK_PREFIX):
+            slug_stem = rel_path[len(_MAIN_WORLDBOOK_PREFIX) :]
+            slug_stem = slug_stem[:-3] if slug_stem.lower().endswith(".md") else slug_stem
+            content, dropped_single_cjk = sanitize_main_worldbook_markdown(content, slug_stem)
 
         draft = ArchitectDraftFileRecord(
             session_id=session_id,
@@ -868,17 +1373,17 @@ class ArchitectToolExecutor:
         await self._broadcast_draft_update(session_id=session_id, changed_paths=[rel_path])
 
         short = rel_path.rsplit("/", 1)[-1]
+        result_payload: dict[str, Any] = {
+            "ok": True,
+            "rel_path": rel_path,
+            "source_type": source_type,
+            "char_count": len(content),
+            "summary": draft.summary,
+        }
+        if dropped_single_cjk:
+            result_payload["dropped_single_char_keywords"] = dropped_single_cjk
         return ArchitectToolExecutionOutcome(
-            result_text=json.dumps(
-                {
-                    "ok": True,
-                    "rel_path": rel_path,
-                    "source_type": source_type,
-                    "char_count": len(content),
-                    "summary": draft.summary,
-                },
-                ensure_ascii=False,
-            ),
+            result_text=json.dumps(result_payload, ensure_ascii=False),
             label=f"已更新 {short}",
             target_path=rel_path,
             summary=draft.summary or f"写入 {len(content)} 字",
@@ -923,7 +1428,21 @@ class ArchitectToolExecutor:
             if rel_path == "State/current.json"
             else None
         )
-        validate_draft_content(rel_path, updated_content, existing_schema_content=schema_content)
+        protected_titles = (
+            await self._get_protected_secret_titles(session_id)
+            if rel_path in _MAIN_CORE_PATHS
+            else None
+        )
+        validate_draft_content(
+            rel_path,
+            updated_content,
+            existing_schema_content=schema_content,
+            protected_secret_titles=protected_titles,
+        )
+        if rel_path.startswith(_MAIN_WORLDBOOK_PREFIX):
+            slug_stem = rel_path[len(_MAIN_WORLDBOOK_PREFIX) :]
+            slug_stem = slug_stem[:-3] if slug_stem.lower().endswith(".md") else slug_stem
+            updated_content, _ = sanitize_main_worldbook_markdown(updated_content, slug_stem)
 
         next_source_type: ArchitectSourceType = (
             "ai_supplemented"
@@ -1053,6 +1572,20 @@ class ArchitectToolExecutor:
             if action == "unlock_to_main":
                 source_rec = back_rec or main_rec
                 assert source_rec is not None
+                if _MVU_FORBIDDEN_WORLDBOOK_NAME_RE.search(slug) or _ST_MACRO_OR_EJS_RE.search(
+                    source_rec.draft_content
+                ):
+                    errors.append(
+                        f"词条 {slug!r} 属于 MVU 变量/宏垃圾条目，严禁 unlock_to_main，请改用 discard_garbage 删除。"
+                    )
+                    continue
+                if _BARE_PLACEHOLDER_RE.search(source_rec.draft_content):
+                    errors.append(
+                        f"词条 {slug!r} 正文仍残留未净化的 {{{{user}}}}/{{{{char}}}} 占位符，禁止直接解封至 Main；"
+                        "请先调用 patch_draft_file 或 upsert_draft_file 将占位符替换为自然称谓后再执行 unlock_to_main。"
+                    )
+                    continue
+
                 if back_rec is not None:
                     if back_rec.is_locked:
                         errors.append(f"词条 {actual_back_rel} 已锁定，跳过")
@@ -1072,10 +1605,16 @@ class ArchitectToolExecutor:
                     errors.append(f"词条 {actual_main_rel} 已锁定，跳过")
                     continue
 
-                # 推导与 Back 同名的规范 Main 路径
+                # 推导与 Back 同名的规范 Main 路径，并自动清洗 ST 冗余 Frontmatter 与过泛单字关键词
                 canonical_slug_file = actual_back_rel.rsplit("/", 1)[-1]
                 target_main_rel = f"{_MAIN_WORLDBOOK_PREFIX}{canonical_slug_file}"
                 existing_target_main = by_path.get(target_main_rel)
+                cleaned_main_md, dropped_kws = sanitize_main_worldbook_markdown(
+                    source_rec.draft_content, slug
+                )
+                extra_kw_note = (
+                    f"（已自动移除过泛单字词: {', '.join(dropped_kws)}）" if dropped_kws else ""
+                )
                 new_main = ArchitectDraftFileRecord(
                     session_id=session_id,
                     rel_path=target_main_rel,
@@ -1084,12 +1623,12 @@ class ArchitectToolExecutor:
                         if existing_target_main is not None
                         else source_rec.base_content
                     ),
-                    draft_content=source_rec.draft_content,
+                    draft_content=cleaned_main_md,
                     source_type="converted",
                     review_status="approved",
                     is_locked=False,
                     is_deleted=False,
-                    summary=reason or "公开设定，初始解封至演员侧世界书",
+                    summary=(reason or "公开设定，初始解封至演员侧世界书") + extra_kw_note,
                 )
                 await self.repo.upsert_architect_draft_file(new_main)
                 by_path[target_main_rel] = new_main
@@ -1210,6 +1749,10 @@ class ArchitectToolExecutor:
             if not isinstance(item, dict):
                 raise DraftValidationError(f"greetings[{pos}] 必须为对象")
             cleaned = str(item.get("cleaned_text") or "").strip()
+            if cleaned and (_BARE_PLACEHOLDER_RE.search(cleaned) or _ST_MACRO_OR_EJS_RE.search(cleaned)):
+                raise DraftValidationError(
+                    f"greetings[{pos}].cleaned_text 仍含未净化的 {{{{user}}}}/{{{{char}}}} 占位符或 ST 宏标签，请先替换为自然人称后再提交。"
+                )
             old_match = old_by_idx.get(item.get("index", pos), {}) if isinstance(item.get("index", pos), int) else {}
             raw_text = (
                 str(item["raw_text"])

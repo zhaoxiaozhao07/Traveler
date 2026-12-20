@@ -570,11 +570,17 @@ def _build_builtin_back_tools(skill_names: Sequence[str] | None = None) -> list[
     return tools
 
 
-def _format_recent_turns_for_director(active_turns: list[TurnRecord], *, limit: int = 12) -> str:
+def _format_recent_turns_for_director(
+    active_turns: list[TurnRecord],
+    *,
+    limit: int = 12,
+    card_name: str | None = None,
+) -> str:
     """将近期活跃对话轮次整理为防指令注入的只读剧本摘录，供幕后导演评估节奏。"""
     if not active_turns:
         return "（尚无历史对话轮次，当前为初始互动阶段。）"
 
+    asst_label = f"前台叙事（{card_name}）" if card_name and card_name.strip() else "角色"
     recent = active_turns[-limit:]
     lines: list[str] = []
     for turn in recent:
@@ -587,7 +593,7 @@ def _format_recent_turns_for_director(active_turns: list[TurnRecord], *, limit: 
             note_preview = turn.director_note or "(无)"
             lines.append(f"- 当轮导演介入：{turn.director_tier} | {note_preview}")
         if asst_txt:
-            lines.append(f"- 角色：{asst_txt}")
+            lines.append(f"- {asst_label}：{asst_txt}")
     return "\n".join(lines)
 
 
@@ -1101,9 +1107,11 @@ class BackAgentExecutor:
             card_dir=vfs.card_dir,
             global_skills_dir=self.settings.global_skills_dir,
             mode="director",
+            card_name=card.name,
+            narrative_mode=card.narrative_mode,
         )
 
-        transcript_text = _format_recent_turns_for_director(active_turns)
+        transcript_text = _format_recent_turns_for_director(active_turns, card_name=card.name)
         state_section = await asyncio.to_thread(_load_director_state_section, card, vfs.card_dir)
         hint_section = f"\n<director_hint>\n{hint.strip()}\n</director_hint>\n" if hint and hint.strip() else ""
         user_prompt = (
@@ -1213,10 +1221,14 @@ class BackAgentExecutor:
                 card_dir=vfs.card_dir,
                 global_skills_dir=self.settings.global_skills_dir,
                 mode="heartbeat",
+                card_name=card.name,
+                narrative_mode=card.narrative_mode,
             )
 
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-            transcript_text = _format_recent_turns_for_director(active_turns, limit=8)
+            transcript_text = _format_recent_turns_for_director(
+                active_turns, limit=8, card_name=card.name
+            )
             state_section = await asyncio.to_thread(_load_director_state_section, card, vfs.card_dir)
             user_prompt = (
                 f"当前本地时间：{now_str}\n"

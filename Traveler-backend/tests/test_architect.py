@@ -1604,3 +1604,290 @@ def test_st_parser_event_controller_disabled_endings_and_self_closing_tags(tmp_p
     )
 
 
+def test_st_parser_isolates_mvu_specs_and_variable_list(tmp_path: Path) -> None:
+    """验证 ST 解析器将 [initvar]/[mvu_update] 规则隔离至 mvu_state_specs，将变量列表宏模板剥离，并保留真实世界书。"""
+    card_payload = {
+        "spec": "chara_card_v3",
+        "spec_version": "3.0",
+        "data": {
+            "name": "荒须朱音",
+            "first_mes": "早晨八点，{{user}}走进教室。<StatusPlaceHolderImpl/>",
+            "character_book": {
+                "entries": [
+                    {
+                        "id": 1,
+                        "comment": "班导",
+                        "keys": ["静", "小野寺静", "班导"],
+                        "content": "小野寺静是{{user}}与朱音的班导。",
+                        "enabled": True,
+                        "constant": False,
+                    },
+                    {
+                        "id": 10,
+                        "comment": "[initvar]变量初始化勿开",
+                        "keys": [],
+                        "content": "世界:\n  年: 2025\n荒须朱音:\n  好感度: 5\n  压力值: 20",
+                        "enabled": True,
+                        "constant": False,
+                    },
+                    {
+                        "id": 11,
+                        "comment": "[mvu_update]变量更新规则",
+                        "keys": [],
+                        "content": "变量更新规则:\n  荒须朱音:\n    好感度:\n      range: 0~200",
+                        "enabled": True,
+                        "constant": True,
+                    },
+                    {
+                        "id": 12,
+                        "comment": "变量列表",
+                        "keys": [],
+                        "content": "<status_current_variables>\n{{format_message_variable::stat_data}}\n</status_current_variables>",
+                        "enabled": True,
+                        "constant": True,
+                    },
+                ]
+            },
+        },
+    }
+
+    parsed = parse_st_upload(
+        json.dumps(card_payload, ensure_ascii=False).encode("utf-8"),
+        filename="akane_spec.json",
+        temp_dir=tmp_path / "mvu_spec",
+    )
+
+    wb_titles = [w.title for w in parsed.worldbook_drafts]
+    assert wb_titles == ["班导"]
+
+    mvu_specs = parsed.raw_source["mvu_state_specs"]
+    assert {m["name"] for m in mvu_specs} == {"[initvar]变量初始化勿开", "[mvu_update]变量更新规则"}
+    assert parsed.raw_source["worldbook_stats"]["mvu_spec_count"] == 2
+    assert any(
+        item["name"] == "变量列表" and item["kind"] == "worldbook_script"
+        for item in parsed.raw_source["stripped_artifacts"]
+    )
+    assert any("占位符" in n for n in parsed.greetings[0]["strip_notes"])
+
+
+def test_architect_hard_guards_and_audit(tmp_path: Path) -> None:
+    """验证路径白名单拦截 DIRECTOR.md、防剧透拦截结局名、禁裸占位符/HTML 注释/主角触发词、及世界书 Frontmatter 净化。"""
+    from app.architect.tools import (
+        DraftValidationError,
+        audit_draft_workspace,
+        sanitize_main_worldbook_markdown,
+        validate_draft_content,
+        validate_draft_rel_path,
+    )
+    from app.db.models import ArchitectDraftFileRecord, ArchitectSessionRecord
+
+    # 1. 孤儿路径 DIRECTOR.md 必须被直接拦截
+    with pytest.raises(DraftValidationError, match="非标准文件"):
+        validate_draft_rel_path("BackAgentWorkSpace/DIRECTOR.md")
+    assert validate_draft_rel_path("BackAgentWorkSpace/agents.md") == "BackAgentWorkSpace/AGENTS.md"
+
+    # 2. 前台核心文件防剧透拦截事件控制器隐藏结局名
+    with pytest.raises(DraftValidationError, match="防剧透隔离拦截"):
+        validate_draft_content(
+            "MainAgentWorkSpace/SOUL.md",
+            "# 朱音\n《自我厌弃的深渊》在条件达成前不存在于你的脑海中。",
+            protected_secret_titles=["自我厌弃的深渊", "重焕生机的信任"],
+        )
+
+    # 3. 裸 {{user}} 与 HTML 注释拦截（反引号包裹说明可豁免）
+    with pytest.raises(DraftValidationError, match="模板占位符"):
+        validate_draft_content("MainAgentWorkSpace/USER.md", "关于 {{user}} 的档案")
+    with pytest.raises(DraftValidationError, match="HTML 注释"):
+        validate_draft_content("BackAgentWorkSpace/SOUL.md", "# 导演\n<!-- 测试残留 -->")
+    validate_draft_content("MainAgentWorkSpace/AGENTS.md", "严禁输出 `{{user}}` 字面量。")
+
+    # 4. card.yaml 禁止主角姓名与系统元词写入 trigger_config.keywords
+    with pytest.raises(DraftValidationError, match="主角自身姓名或系统元词"):
+        validate_draft_content(
+            "card.yaml",
+            yaml.safe_dump(
+                {
+                    "id": "Card_Akane",
+                    "name": "荒须朱音",
+                    "trigger_config": {"mode": "random", "min_turns": 3, "max_turns": 6, "keywords": ["朱音", "心声"]},
+                },
+                allow_unicode=True,
+            ),
+        )
+
+    # 5. MainAgentWorkSpace/Worldbook 禁止 MVU 垃圾词条，并自动清理 ST 冗余元数据与单汉字关键词
+    with pytest.raises(DraftValidationError, match="MVU"):
+        validate_draft_content("MainAgentWorkSpace/Worldbook/[initvar]变量初始化勿开.md", "世界:\n  年: 2025")
+
+    cleaned_md, dropped = sanitize_main_worldbook_markdown(
+        "---\ntitle: 班导\nkeywords:\n- 静\n- 小野寺静\n- 班导\nconstant: true\norder: 50\ndepth: 4\n---\n\n小野寺静是二年级A班班导。",
+        "班导",
+    )
+    assert dropped == ["静"]
+    assert "constant:" not in cleaned_md
+    assert "order:" not in cleaned_md
+    assert "小野寺静" in cleaned_md
+
+    # 6. audit_draft_workspace 同时检出硬错误与规范告警
+    sess = ArchitectSessionRecord(
+        mode="import_st",
+        raw_source={"event_controllers": [{"name": "ctrl", "referenced_entries": ["自我厌弃的深渊"]}]},
+        selected_greeting="早晨八点，{{user}}走进教室。",
+    )
+    drafts = [
+        ArchitectDraftFileRecord(
+            session_id=sess.id,
+            rel_path="MainAgentWorkSpace/SOUL.md",
+            draft_content="# 荒须朱音\n提到自我厌弃的深渊。",
+        ),
+        ArchitectDraftFileRecord(
+            session_id=sess.id,
+            rel_path="BackAgentWorkSpace/Worldbook/隐藏结局.md",
+            draft_content="---\ntitle: 自我厌弃的深渊\nkeywords: []\n---\n\n正文",
+        ),
+    ]
+    report = audit_draft_workspace(sess, drafts)
+    assert any("防剧透隔离拦截" in e for e in report["errors"])
+    assert any("默认开场白" in e for e in report["errors"])
+    assert any("keywords 为空" in w for w in report["warnings"])
+
+
+def test_architect_state_schema_and_current_strict_guards(tmp_path: Path) -> None:
+    """验证 State/schema.json 与 State/current.json 的严格结构白名单与审计告警（防 extra='ignore' 静默吞值）。"""
+    from app.architect.tools import DraftValidationError, audit_draft_workspace, validate_draft_content
+    from app.db.models import ArchitectDraftFileRecord, ArchitectSessionRecord
+    from app.state.schema import load_card_state_current, load_card_state_schema
+
+    # 1. 拦截扁平展开（无 "values" 键）的 State/current.json
+    with pytest.raises(DraftValidationError, match='"values"'):
+        validate_draft_content(
+            "State/current.json",
+            json.dumps({"favor": 5, "pressure": 20}, ensure_ascii=False),
+        )
+
+    # 2. 拦截 State/schema.json 顶层与字段级非标准幻觉键（schema_version/card_id/enum/description）
+    with pytest.raises(DraftValidationError, match="顶层包含非标准字段"):
+        validate_draft_content(
+            "State/schema.json",
+            json.dumps({"schema_version": "1.0", "card_id": "Card_Akane", "fields": []}, ensure_ascii=False),
+        )
+    with pytest.raises(DraftValidationError, match="包含非标准字段"):
+        validate_draft_content(
+            "State/schema.json",
+            json.dumps(
+                {
+                    "version": 1,
+                    "groups": [{"id": "core", "label": "核心"}],
+                    "fields": [
+                        {
+                            "key": "mask_face",
+                            "label": "面具",
+                            "type": "text",
+                            "group": "core",
+                            "default": "第一面",
+                            "enum": ["第一面", "第二面"],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+    # 3. 缺少 schema 声明字段初值或顶层多余字段的 State/current.json 必须被拦截
+    minimal_schema_text = json.dumps(
+        {
+            "version": 1,
+            "groups": [],
+            "fields": [
+                {
+                    "key": "favor",
+                    "label": "好感度",
+                    "type": "gauge",
+                    "default": 5,
+                    "min": 0,
+                    "max": 200,
+                    "hidden": False,
+                    "visible_to_main": False,
+                },
+                {
+                    "key": "location",
+                    "label": "地点",
+                    "type": "text",
+                    "default": "教室",
+                    "hidden": False,
+                    "visible_to_main": True,
+                },
+            ],
+        },
+        ensure_ascii=False,
+    )
+    validate_draft_content("State/schema.json", minimal_schema_text)
+    with pytest.raises(DraftValidationError, match="缺少以下在 State/schema.json 中声明的字段初值"):
+        validate_draft_content(
+            "State/current.json",
+            json.dumps({"values": {"favor": 5}, "last_turn_index": 0, "last_patches": []}, ensure_ascii=False),
+            existing_schema_content=minimal_schema_text,
+        )
+
+    # 4. 审计必须报出 groups 为空、无 pinned 字段、数值字段缺 max_delta_per_turn 三类告警
+    sess = ArchitectSessionRecord(mode="from_scratch")
+    drafts = [
+        ArchitectDraftFileRecord(session_id=sess.id, rel_path="State/schema.json", draft_content=minimal_schema_text),
+        ArchitectDraftFileRecord(
+            session_id=sess.id,
+            rel_path="State/current.json",
+            draft_content=json.dumps(
+                {"values": {"favor": 5, "location": "教室"}, "last_turn_index": 0, "last_patches": []},
+                ensure_ascii=False,
+            ),
+        ),
+    ]
+    audit_res = audit_draft_workspace(sess, drafts)
+    assert audit_res["errors"] == []
+    assert any("groups" in w for w in audit_res["warnings"])
+    assert any("pinned=true" in w for w in audit_res["warnings"])
+    assert any("max_delta_per_turn" in w and "favor" in w for w in audit_res["warnings"])
+
+    # 5. 标准完备写法应零报错且通过真实磁盘 loader 无损加载
+    full_schema_text = json.dumps(
+        {
+            "version": 1,
+            "groups": [{"id": "core", "label": "核心状态"}],
+            "fields": [
+                {
+                    "key": "favor",
+                    "label": "好感度",
+                    "type": "gauge",
+                    "group": "core",
+                    "default": 5,
+                    "min": 0,
+                    "max": 200,
+                    "max_delta_per_turn": 5,
+                    "pinned": True,
+                    "hidden": False,
+                    "visible_to_main": False,
+                    "update_rule": "仅击穿伪装时 +1~5",
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    full_current_text = json.dumps(
+        {"values": {"favor": 12}, "last_turn_index": 2, "last_patches": []},
+        ensure_ascii=False,
+    )
+    validate_draft_content("State/schema.json", full_schema_text)
+    validate_draft_content("State/current.json", full_current_text, existing_schema_content=full_schema_text)
+    card_dir = tmp_path / "Card_Check"
+    (card_dir / "State").mkdir(parents=True)
+    (card_dir / "State" / "schema.json").write_text(full_schema_text, encoding="utf-8")
+    (card_dir / "State" / "current.json").write_text(full_current_text, encoding="utf-8")
+    loaded_schema = load_card_state_schema(card_dir)
+    assert loaded_schema is not None
+    loaded_current = load_card_state_current(card_dir, loaded_schema)
+    assert loaded_current.values["favor"] == 12
+    assert loaded_current.last_turn_index == 2
+
+
+
+

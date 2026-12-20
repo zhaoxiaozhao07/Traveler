@@ -650,3 +650,54 @@ async def test_state_aware_differential_worldbook_recall_lifecycle(tmp_path: Pat
     finally:
         await db.close()
 
+
+async def test_narrative_mode_anchor_and_image_tool_protocol(tmp_path: Path) -> None:
+    """验证 narrative_mode 运行时叙事锚点与 MCP 生图协同协议能按配置精准注入 System Prompt。"""
+    from app.engine.context_assembler import build_back_system_prompt, build_main_system_prompt
+
+    card_dir = tmp_path / "Card_Akane_Test"
+    global_skills = tmp_path / "Skills"
+    global_skills.mkdir(parents=True)
+    vfs = CardVFS(card_dir=card_dir, global_skills_dir=global_skills, card_id="Card_Akane_Test")
+    await vfs.ensure_card_workspace_scaffold("荒须朱音")
+
+    main_prompt = await build_main_system_prompt(
+        vfs=vfs,
+        card_dir=card_dir,
+        global_skills_dir=global_skills,
+        date_str="2026-12-20",
+        card_name="荒须朱音",
+        narrative_mode="third_person_limited",
+        has_image_tools=True,
+    )
+    assert "聚焦主角：荒须朱音" in main_prompt
+    assert "third_person_limited" in main_prompt
+    assert "严禁让「荒须朱音」使用第一人称“我”作叙述性自称" in main_prompt
+    assert "沉浸式插画工具协同协议" in main_prompt
+
+    main_prompt_no_img = await build_main_system_prompt(
+        vfs=vfs,
+        card_dir=card_dir,
+        global_skills_dir=global_skills,
+        date_str="2026-12-20",
+        card_name="莱拉",
+        narrative_mode="first_person",
+        has_image_tools=False,
+    )
+    assert "扮演角色：莱拉" in main_prompt_no_img
+    assert "first_person" in main_prompt_no_img
+    assert "沉浸式插画工具协同协议" not in main_prompt_no_img
+
+    back_prompt = await build_back_system_prompt(
+        vfs=vfs,
+        card_dir=card_dir,
+        global_skills_dir=global_skills,
+        mode="director",
+        date_str="2026-12-20",
+        card_name="荒须朱音",
+        narrative_mode="third_person_limited",
+    )
+    assert "核心主角：荒须朱音" in back_prompt
+    assert "third_person_limited" in back_prompt
+
+

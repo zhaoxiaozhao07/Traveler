@@ -811,3 +811,21 @@ def test_rest_security_contracts_delete_conflict_read_and_pagination(tmp_path: P
         assert del_p_force.status_code == 200
         assert del_p_force.json()["deleted"] is True
         assert client.get("/api/v1/model-slots/__global__", headers=headers).json() == []
+
+        # 12. DELETE /api/v1/cards/{card_id} 彻底清理 DB、磁盘工作区、媒体目录与 FTS5，且保护全局共享 Skills
+        shared_skill_file = settings.global_skills_dir / "keep_me" / "SKILL.md"
+        shared_skill_file.parent.mkdir(parents=True, exist_ok=True)
+        shared_skill_file.write_text("---\nname: keep_me\ndescription: test\n---\n", encoding="utf-8")
+
+        del_card_resp = client.delete("/api/v1/cards/Card_Beta", headers=headers)
+        assert del_card_resp.status_code == 200, del_card_resp.text
+        del_card_data = del_card_resp.json()
+        assert del_card_data["deleted"] is True
+        assert del_card_data["db_deleted"] is True
+        assert del_card_data["disk_removed"] is True
+        assert not (settings.cards_dir / "Card_Beta").exists()
+        assert not (settings.media_dir / "Card_Beta").exists()
+        assert shared_skill_file.exists()
+        assert client.get("/api/v1/cards/Card_Beta", headers=headers).status_code == 404
+        assert client.delete("/api/v1/cards/Card_Beta", headers=headers).status_code == 404
+

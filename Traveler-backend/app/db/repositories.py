@@ -464,9 +464,16 @@ class Repository:
             if "last_dream_at" in keys and row["last_dream_at"] is not None
             else 0
         )
+        raw_nm = str(row["narrative_mode"]).strip() if "narrative_mode" in keys and row["narrative_mode"] else "first_person"
+        narrative_mode = (
+            raw_nm
+            if raw_nm in ("first_person", "third_person_limited", "third_person_ensemble")
+            else "first_person"
+        )
         return CardRecord(
             id=row["id"],
             name=row["name"],
+            narrative_mode=narrative_mode,  # type: ignore[arg-type]
             avatar_media_id=row["avatar_media_id"],
             trigger_config=TriggerConfig.model_validate(_json_loads(row["trigger_config_json"], {})),
             heartbeat_config=HeartbeatConfig.model_validate(_json_loads(row["heartbeat_config_json"], {})),
@@ -505,15 +512,16 @@ class Repository:
         await self.db.execute_write(
             """
             INSERT INTO cards (
-                id, name, avatar_media_id, trigger_config_json, heartbeat_config_json,
+                id, name, narrative_mode, avatar_media_id, trigger_config_json, heartbeat_config_json,
                 dream_config_json, state_config_json, compact_ratio, compact_max_tokens, retain_director_notes,
                 turns_since_back, next_back_threshold, unread_proactive_count,
                 ui_unread_proactive_count, last_user_activity_at, last_dream_at,
                 frozen_system_prompt, frozen_prompt_version,
                 prefix_dirty, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
+                narrative_mode = excluded.narrative_mode,
                 avatar_media_id = excluded.avatar_media_id,
                 trigger_config_json = excluded.trigger_config_json,
                 heartbeat_config_json = excluded.heartbeat_config_json,
@@ -536,6 +544,7 @@ class Repository:
             (
                 updated.id,
                 updated.name,
+                updated.narrative_mode,
                 updated.avatar_media_id,
                 _json_dumps(updated.trigger_config.model_dump()),
                 _json_dumps(updated.heartbeat_config.model_dump()),
@@ -566,6 +575,7 @@ class Repository:
 
         column_map: dict[str, str] = {
             "name": "name",
+            "narrative_mode": "narrative_mode",
             "avatar_media_id": "avatar_media_id",
             "trigger_config": "trigger_config_json",
             "heartbeat_config": "heartbeat_config_json",
@@ -687,9 +697,11 @@ class Repository:
         return await self.get_default_compact_ratio()
 
     async def delete_card(self, card_id: str) -> bool:
-        """删除角色卡及其级联数据。"""
+        """删除角色卡及其级联数据（含 FTS5 索引、单卡模型槽位覆写与关联同步事件）。"""
         cursor = await self.db.execute_write("DELETE FROM cards WHERE id = ?", (card_id,))
         await self.clear_card_fts_docs(card_id)
+        await self.db.execute_write("DELETE FROM model_slots WHERE scope_id = ?", (card_id,))
+        await self.db.execute_write("DELETE FROM sync_events WHERE card_id = ?", (card_id,))
         return cursor.rowcount > 0
 
     # =========================================================================

@@ -134,6 +134,7 @@ class CardConfigPatchRequest(BaseModel):
     """局部更新角色卡配置的请求体（支持嵌套配置局部合并与 compact_ratio=null 恢复继承）。"""
 
     name: str | None = None
+    narrative_mode: Literal["first_person", "third_person_limited", "third_person_ensemble"] | None = None
     avatar_media_id: str | None = None
     trigger_config: dict[str, Any] | None = None
     heartbeat_config: dict[str, Any] | None = None
@@ -692,6 +693,18 @@ def build_api_router() -> APIRouter:
         default_ratio = await rt.repo.get_default_compact_ratio()
         return _serialize_card(card, default_ratio)
 
+    @router.delete("/cards/{card_id}")
+    async def delete_card(card_id: str, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        try:
+            return await rt.orchestrator.delete_card(card_id)
+        except CardNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except CardLockTimeoutError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @router.post("/cards/{card_id}/read")
     async def mark_card_read(card_id: str, request: Request) -> dict[str, Any]:
         rt = _get_runtime(request)
@@ -734,6 +747,11 @@ def build_api_router() -> APIRouter:
             if body.name is None or not body.name.strip():
                 raise HTTPException(status_code=422, detail="角色卡名称不能为空")
             updates["name"] = body.name.strip()
+
+        if "narrative_mode" in fields_set:
+            if body.narrative_mode is None:
+                raise HTTPException(status_code=422, detail="narrative_mode 不能为空")
+            updates["narrative_mode"] = body.narrative_mode
 
         if "avatar_media_id" in fields_set:
             updates["avatar_media_id"] = body.avatar_media_id
@@ -792,6 +810,11 @@ def build_api_router() -> APIRouter:
             await rt.scheduler.ensure_heartbeat_job(updated, reset_existing=True)
         if "dream_config" in updates:
             await rt.scheduler.ensure_dream_job(card_id)
+        if "narrative_mode" in updates or "name" in updates:
+            await rt.orchestrator.rebuild_card_frozen_prefix(card_id, reason="config_updated")
+            refreshed_after = await rt.repo.get_card(card_id)
+            if refreshed_after is not None:
+                updated = refreshed_after
 
         await rt.ws_manager.emit_sync_event(
             rt.repo,

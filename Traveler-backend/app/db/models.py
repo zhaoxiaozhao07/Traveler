@@ -30,6 +30,7 @@ JobType = Literal["heartbeat", "dream", "memory_extract", "compact"]
 JobStatus = Literal["pending", "running", "done", "cancelled", "failed"]
 MediaStatus = Literal["pending", "ready", "failed"]
 FtsScope = Literal["back_worldbook", "main_worldbook", "back_memory", "main_memory"]
+NarrativeMode = Literal["first_person", "third_person_limited", "third_person_ensemble"]
 ArchitectMode = Literal["import_st", "from_scratch", "refactor"]
 ArchitectStage = Literal[1, 2, 3, 4]
 ArchitectStatus = Literal["drafting", "committed"]
@@ -193,6 +194,7 @@ class CardRecord(BaseModel):
 
     id: str
     name: str
+    narrative_mode: NarrativeMode = "first_person"
     avatar_media_id: str | None = None
     trigger_config: TriggerConfig = Field(default_factory=TriggerConfig)
     heartbeat_config: HeartbeatConfig = Field(default_factory=HeartbeatConfig)

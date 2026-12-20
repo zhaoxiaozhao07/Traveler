@@ -101,6 +101,8 @@ _PROTECTED_CORE_LINE_RE = re.compile(
 )
 _CORE_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{3,}")
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.IGNORECASE | re.DOTALL)
+_DREAM_USER_MACRO_RE = re.compile(r"\{\{\s*user\s*\}\}", re.IGNORECASE)
+_DREAM_CHAR_MACRO_RE = re.compile(r"\{\{\s*char\s*\}\}", re.IGNORECASE)
 
 # 单侧工作区对应的 FTS5 只读作用域（严格隔离防剧透）
 _WORKSPACE_FTS_SCOPES: dict[str, tuple[FtsScope, ...]] = {
@@ -133,9 +135,11 @@ DIRECTOR_DREAM_SYSTEM_PROMPT = (
     "你是角色扮演系统的幕后导演离线记忆整理器（BackAgentWorkSpace）。\n"
     "你可以按需使用只读工具 search_docs / read_file 核查本工作区历史设定与旧记忆（最多 3 步），"
     "然后通读现有导演侧 MEMORY.md、USER.md 与新增每日增量日志 daily/*.md，执行保守的离线沉淀整理：\n"
-    "1. 将每日增量日志中具备长期剧情价值的因果、伏笔、隐藏设定与世界状态合入 MEMORY.md；\n"
-    "2. 将关于用户的长期偏好、边界、习惯合入 USER.md；\n"
-    "3. 对重复或同源条目做去重合并，改写为简洁的现在时声明式陈述句（严禁祈使句指令）；\n"
+    "1. 将每日增量日志中具备长期剧情价值的因果、伏笔、隐藏设定与关系转折合入 MEMORY.md；"
+    "注意：动态时间、好感度、压力值等运行态数值由独立 State/ 实时维护，严禁把 Worldbook/ 中的静态初始设定或过期数值抄录为“当前世界状态”；\n"
+    "2. 将关于用户的长期偏好、交互风格、雷区与已确认的玩家人设合入 USER.md（不抄录世界观设定）；\n"
+    "3. 对重复或同源条目做去重合并，改写为简洁的客观第三人称声明式陈述句（严禁祈使句指令）；"
+    "主角与配角一律写具体角色姓名（严禁退化为“女生/少女/角色”），玩家统称“用户”，严禁输出 `{{user}}` 或 `{{char}}` 占位符；\n"
     "4. 发现新旧事实冲突或已失效的临时事项时，分别记录在 conflicts_resolved 与 expired_items 数组中；\n"
     "5. 严格禁止无中生有编造新事实，严格禁止静默清空或删除核心指令、禁忌约定与仍在生效的长期伏笔；\n"
     "6. 最终输出严格 JSON：{\"memory_md\": \"...\", \"user_md\": \"...\", \"summary\": \"...\", "
@@ -144,12 +148,13 @@ DIRECTOR_DREAM_SYSTEM_PROMPT = (
 )
 
 ACTOR_DREAM_SYSTEM_PROMPT = (
-    "你是角色主观长期记忆的离线整理器（MainAgentWorkSpace 演员视角）。\n"
+    "你是角色长期记忆的离线整理器（MainAgentWorkSpace 演员视角）。\n"
     "你可以按需使用只读工具 search_docs / read_file 核查角色自身工作区的公开设定与记忆（最多 3 步），"
-    "并仅依据角色自身现有的 MEMORY.md、USER.md 与新增角色主观每日增量日志 daily/*.md 进行保守整理：\n"
-    "1. 将角色亲历的重要事件、关系进展、承诺与情感记忆沉淀至 MEMORY.md；\n"
-    "2. 更新角色主观视角下对用户的稳定认知与偏好至 USER.md；\n"
-    "3. 对同源重复记忆去重合并，统一写成简洁的声明式陈述句（严禁祈使句）；\n"
+    "并仅依据角色自身现有的 MEMORY.md、USER.md 与新增角色每日增量日志 daily/*.md 进行保守整理：\n"
+    "1. 将主角亲历的重要事件、关系进展、承诺与情感记忆沉淀至 MEMORY.md；\n"
+    "2. 更新主角主观视角下对用户的稳定认知与印象至 USER.md（不写入演出规则或祈使句禁令）；\n"
+    "3. 人称与主语铁律：MEMORY.md 与 USER.md 统一使用以具体主角姓名作主语的客观第三人称声明式陈述句（如“荒须朱音向转学生问起……”），"
+    "**严禁使用第一人称“我”**（防止记忆文件与第三人称限知角色卡的叙事契约冲突），**严禁输出 `{{user}}` 或 `{{char}}` 占位符**，严禁将主角降级称为“女生/少女”；\n"
     "4. 识别出的事实冲突与过时临时事项请分别写入 conflicts_resolved 与 expired_items 数组；\n"
     "5. 严格禁止编造未发生事件，严禁静默清空或删除核心指令、禁忌约定与长期承诺；\n"
     "6. 最终输出严格 JSON：{\"memory_md\": \"...\", \"user_md\": \"...\", \"summary\": \"...\", "
@@ -281,6 +286,7 @@ def validate_dream_file_update(
     max_chars: int,
     conflicts_resolved: list[str] | tuple[str, ...] = (),
     expired_items: list[str] | tuple[str, ...] = (),
+    card_name: str | None = None,
 ) -> tuple[bool, str, list[str]]:
     """执行主机侧代码级安全护栏：防静默清空、收紧防腰斩、核心禁忌免疫保护与字符上限保护。
 
@@ -339,8 +345,17 @@ def validate_dream_file_update(
         warnings.append(msg)
         return False, old_content, warnings
 
-    # 护栏 4：字符上限检查与兜底截断保护
+    # 护栏 4：占位符残留清洗（杜绝 {{user}}/{{char}} 写回常驻 MEMORY.md / USER.md 污染 Frozen Prefix）
     final_body = new_stripped
+    if _DREAM_USER_MACRO_RE.search(final_body) or _DREAM_CHAR_MACRO_RE.search(final_body):
+        char_label = (card_name or "主角").strip()
+        final_body = _DREAM_USER_MACRO_RE.sub("用户", final_body)
+        final_body = _DREAM_CHAR_MACRO_RE.sub(char_label, final_body)
+        msg = f"{filename}: 检测到残留模板占位符（{{{{user}}}}/{{{{char}}}}），已自动规范化替换"
+        logger.warning(msg)
+        warnings.append(msg)
+
+    # 护栏 5：字符上限检查与兜底截断保护
     if len(final_body) > max_chars:
         final_body = _truncate_to_max_chars(final_body, max_chars)
         msg = f"{filename}: 超出字符上限 {max_chars}（原产出 {len(new_stripped)} 字符），已自动截断保护"
@@ -612,15 +627,23 @@ class MemoryDreamer:
         old_memory: str,
         old_user: str,
         daily_files: list[DailyLogFile],
+        card_name: str | None = None,
+        narrative_mode: str | None = None,
     ) -> str:
         """构造单侧工作区隔离整理提示词（绝不混入另一侧工作区的任何内容）。"""
         daily_chunks: list[str] = []
         for df in daily_files:
             daily_chunks.append(f"### {df.name}\n{df.content}")
         daily_section = "\n\n".join(daily_chunks) if daily_chunks else "（无新增每日增量日志）"
+        char_line = (
+            f"核心主角姓名：{card_name}（叙事模式：{narrative_mode or 'first_person'}；记忆条目主语一律写具体姓名「{card_name}」，严禁使用第一人称“我”或模板占位符）\n"
+            if card_name
+            else ""
+        )
 
         return (
             f"当前整理工作区：{workspace}\n"
+            f"{char_line}"
             f"长度预算：MEMORY.md 不超过 {self.memory_max_chars} 字符，USER.md 不超过 {self.user_max_chars} 字符。\n"
             "重要保护要求：严禁删除或稀释任何核心指令、底线约束或禁忌约定条目。\n\n"
             "<transcript>\n"
@@ -864,6 +887,8 @@ class MemoryDreamer:
         system_prompt: str,
         manual: bool,
         last_dream_at: int = 0,
+        card_name: str | None = None,
+        narrative_mode: str | None = None,
     ) -> WorkspaceDreamPlan:
         """对单个工作区（BackAgentWorkSpace 或 MainAgentWorkSpace）执行隔离整理与护栏校验。"""
         memory_path = f"{workspace}/Memories/MEMORY.md"
@@ -906,6 +931,8 @@ class MemoryDreamer:
             old_memory=old_memory,
             old_user=old_user,
             daily_files=daily_files,
+            card_name=card_name,
+            narrative_mode=narrative_mode,
         )
         parsed, tool_calls_used = await self._run_dream_llm_with_tools(
             card_id=card_id,
@@ -963,6 +990,7 @@ class MemoryDreamer:
             max_chars=self.memory_max_chars,
             conflicts_resolved=plan.conflicts_resolved,
             expired_items=plan.expired_items,
+            card_name=card_name,
         )
         plan.warnings.extend(mem_warnings)
         if mem_ok:
@@ -976,6 +1004,7 @@ class MemoryDreamer:
             max_chars=self.user_max_chars,
             conflicts_resolved=plan.conflicts_resolved,
             expired_items=plan.expired_items,
+            card_name=card_name,
         )
         plan.warnings.extend(user_warnings)
         if user_ok:
@@ -1070,6 +1099,8 @@ class MemoryDreamer:
             system_prompt=DIRECTOR_DREAM_SYSTEM_PROMPT,
             manual=manual,
             last_dream_at=card.last_dream_at,
+            card_name=card.name,
+            narrative_mode=card.narrative_mode,
         )
         main_plan = await self._consolidate_workspace(
             card_id=card_id,
@@ -1078,6 +1109,8 @@ class MemoryDreamer:
             system_prompt=ACTOR_DREAM_SYSTEM_PROMPT,
             manual=manual,
             last_dream_at=card.last_dream_at,
+            card_name=card.name,
+            narrative_mode=card.narrative_mode,
         )
 
         all_warnings = [*back_plan.warnings, *main_plan.warnings]
@@ -1160,6 +1193,8 @@ class MemoryDreamer:
             frozen_version = latest_card.frozen_prompt_version
             if should_refresh:
                 fts_indexed_docs = await vfs.rebuild_fts_index()
+                has_img_fn = getattr(self.runtime, "has_main_image_tools", None)
+                has_img_tools = bool(has_img_fn()) if callable(has_img_fn) else False
                 _, updated_card = await ensure_frozen_system_prompt(
                     repo=self.repo,
                     card=latest_card,
@@ -1167,6 +1202,7 @@ class MemoryDreamer:
                     card_dir=vfs.card_dir,
                     global_skills_dir=self.settings.global_skills_dir,
                     force_rebuild=True,
+                    has_image_tools=has_img_tools,
                 )
                 frozen_version = updated_card.frozen_prompt_version
                 await self.ws_manager.emit_sync_event(

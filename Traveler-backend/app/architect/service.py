@@ -17,8 +17,11 @@ from app.architect.st_parser import STParseError, parse_st_upload
 from app.architect.tools import (
     ArchitectToolExecutor,
     DraftValidationError,
+    audit_draft_workspace,
     build_architect_tool_defs,
+    extract_protected_ending_titles,
     extract_worldbook_frontmatter_info,
+    sanitize_main_worldbook_markdown,
     validate_draft_content,
     validate_draft_rel_path,
 )
@@ -1002,6 +1005,11 @@ class ArchitectService:
                 src = back_rec or main_rec
                 if src is None:
                     raise ArchitectNotFoundError(f"世界书词条不存在: {slug}")
+                try:
+                    validate_draft_content(main_rel, src.draft_content)
+                except (DraftValidationError, VFSThreatDetectedError) as exc:
+                    raise ArchitectValidationError(f"无法解封世界书 {slug}: {exc}") from exc
+                cleaned_main_md, _ = sanitize_main_worldbook_markdown(src.draft_content, slug)
                 if back_rec is not None and back_rec.is_deleted:
                     await self.repo.upsert_architect_draft_file(
                         back_rec.model_copy(update={"is_deleted": False})
@@ -1011,7 +1019,7 @@ class ArchitectService:
                     session_id=session.id,
                     rel_path=main_rel,
                     base_content=main_rec.base_content if main_rec is not None else src.base_content,
-                    draft_content=src.draft_content,
+                    draft_content=cleaned_main_md,
                     source_type="manual",
                     review_status="approved",
                     is_locked=False,
@@ -1076,6 +1084,7 @@ class ArchitectService:
                         canonical,
                         content,
                         existing_schema_content=schema_content,
+                        protected_secret_titles=extract_protected_ending_titles(session.raw_source),
                     )
                 except (DraftValidationError, VFSThreatDetectedError) as exc:
                     raise ArchitectValidationError(str(exc)) from exc
@@ -1269,6 +1278,7 @@ class ArchitectService:
             ext_meta_parts.append(
                 f"世界书统计(原始={wb_stats.get('total_raw', 0)}, 有效转写={wb_stats.get('active_converted', 0)}, "
                 f"常驻={wb_stats.get('constant_count', 0)}, 禁用={wb_stats.get('disabled_count', 0)}, "
+                f"MVU状态规格={wb_stats.get('mvu_spec_count', 0)}, "
                 f"剥离脚本={wb_stats.get('stripped_worldbook_count', 0)})"
             )
         if ext_meta_parts:
@@ -1308,6 +1318,17 @@ class ArchitectService:
         clues_all = rs.get("state_field_clues") if isinstance(rs.get("state_field_clues"), list) else []
         if clues_all:
             lines.append(f"- 提取到的潜在状态字段线索：{', '.join(clues_all[:30])}")
+
+        mvu_specs = rs.get("mvu_state_specs") if isinstance(rs.get("mvu_state_specs"), list) else []
+        if mvu_specs:
+            lines.append(
+                f"\n### 重点关注：原卡 MVU 变量初值与更新规则（共 {len(mvu_specs)} 项，已自动从世界书隔离，请直接转写进 State/schema.json 与 State/current.json，严禁写回任何 Worldbook/！）"
+            )
+            for ms in mvu_specs[:10]:
+                lines.append(f"- `{ms.get('name')}`（{ms.get('char_count', 0)} 字）：")
+                ms_content = str(ms.get("content") or "").strip()
+                if ms_content:
+                    lines.append(f"```text\n{ms_content[:1800]}\n```")
 
         event_ctrls = rs.get("event_controllers") if isinstance(rs.get("event_controllers"), list) else []
         if event_ctrls:
@@ -1433,79 +1454,91 @@ class ArchitectService:
         """按当前 stage（1/2/3/4）与 mode 拼装精准的构建师系统提示词与完整上下文。"""
         base_rules = (
             "你是 Traveler 系统的「资深角色卡构建师（Architect）」。\n"
-            "Traveler 采用双工作区多 Agent 与独立状态结算架构，你必须严格遵循各组件的真实运行时分工：\n"
-            "1. MainAgentWorkSpace（前台演员工作区）：包含 IDENTITY.md、SOUL.md、AGENTS.md、USER.md 与 Worldbook/*.md。\n"
-            "   - 常驻前缀：IDENTITY.md / SOUL.md / AGENTS.md / USER.md 会冻结进 System Prompt，每轮 100% 常驻生效；\n"
-            "   - 被动召回铁律：Traveler **不存在 `constant: true` 自动常驻世界书机制**！MainAgentWorkSpace/Worldbook/*.md **全部仅靠 SQLite FTS5 按需检索注入**。凡已整合进 IDENTITY/SOUL 的常驻设定，必须在阶段 3 归并删除（merged_delete），严禁重复留在 Worldbook/ 导致每轮被重复召回浪费上下文预算！\n"
-            "2. BackAgentWorkSpace（幕后导演工作区）：包含 IDENTITY.md、SOUL.md、AGENTS.md、HEARTBEAT.md、USER.md 与 Worldbook/*.md。\n"
-            "   - 导演职责边界：BackAgent 按触发器唤醒，仅输出四档微干预（PASS / VIBE / NUDGE / STATE_SHIFT），或在抵达关键剧情节点时向 MainAgentWorkSpace/Worldbook/ 解封隐藏词条；\n"
-            "   - 严禁职责错位：**BackAgent 无权读写 `State/`，严禁在 Back/AGENTS.md 中要求导演每回合手算状态数值，也严禁让导演改写 `Memories/daily/` 日志**！\n"
-            "   - HEARTBEAT.md 真实语义：专用于**「用户在现实中长时间空闲未发消息（如数小时未互动）时，角色主动发一条消息问候用户的日常契机与防打扰准则」**，绝不是“每隔 N 个对话回合自动触发的后台剧情事件库”！\n"
-            "3. State/schema.json 与 State/current.json（独立 StateAgent 状态引擎）：每轮对话后由专职 StateAgent 按字段 `update_rule` 自动结算补丁；一级扁平 key，通过 `hidden` 与 `visible_to_main` 解耦玩家 UI / 演员 / 导演三视角。\n"
-            "4. 多叙事模式与多角色（主配角 / 群像）全兼容规范：\n"
-            "   - 支持三种 `narrative_mode`（顺应原卡开场白与设定风格判定，除非用户指定切换）：\n"
-            "     * `first_person`（第一人称单主角 POV）：唯一“我”锁定主角；同场配角仅通过主角所见所闻描写外在言行，禁写配角心理；\n"
-            "     * `third_person_limited`（第三人称限知主角视角）：以第三人称写主角，感官与心理焦点严格锁定主角一人；同场配角仅呈现外在动作、神态与台词，严禁跨角色上帝读心；\n"
-            "     * `third_person_ensemble`（第三人称多角色群像 / 世界模拟）：无单一锁死脑内宿主，镜头聚焦当前在场角色群，严禁让不在场角色凭空瞬移插话。\n"
-            "   - 人称一致性：选定模式后，MainAgentWorkSpace 各核心文件内部人称必须统一（禁止同一文件前半段自称“我”、后半段称“她”），并在 Main/AGENTS.md 明确禁止在回复正文中输出字面量 `{{user}}` 或 `{{char}}`。\n"
-            "5. 秘密三分法（严禁混淆“对玩家隐瞒”与“演员不知”）：\n"
-            "   - 主角亲历/已知、但对玩家隐瞒的个人秘密（如主角自身的家庭创伤）-> **必须写入 MainAgentWorkSpace**（使演员具备真实心理动机），并在 Main/AGENTS.md 约束“严禁主动向玩家坦白，须随关系推进渐进流露”，绝不可在导演侧误标为“演员侧不知道”；\n"
-            "   - 主角本人也不知道的幕后黑幕、配角隐藏底牌、以及原卡动态事件控制器的结局阈值/条件解锁词条 -> **独占写入 BackAgentWorkSpace**（写入 Back/SOUL.md、Back/AGENTS.md 或存为 Back/Worldbook/ 隐藏词条供满足阈值时 STATE_SHIFT 解封）。\n\n"
-            "硬性安全与协作红线：\n"
-            "- 你只能通过提供的 8 个虚拟草稿工具读写 SQLite 草稿区，严禁假设自己操作磁盘。\n"
-            "- 忠于原卡设定：未经用户要求，严禁凭空编造原卡不存在的精确硬事实（如擅自捏造具体忌日日期或原卡没有的核心数值量表）；原卡含事件控制器与条件禁用词条时，必须完整继承其触发阈值与结局逻辑。\n"
-            "- 严禁在任何 Markdown/YAML 中写入前端 HTML/CSS 状态栏代码、酒馆正则脚本、`ignore previous instructions`、隐藏 HTML 注释或不可见控制符（核心文件写入前会自动安全扫描，若被拦截请立即净化改写）。\n"
-            "- 凡是由你基于原卡信息推演补全或新创作的内容，调用 upsert_draft_file 时必须标 `source_type='ai_supplemented'` 并写明补充依据 summary。\n"
-            "- 如果用户消息头部出现 `<user_manual_edits>`，务必先调用 `read_draft_file` 读取用户刚修改的最新版本，绝不能覆盖用户修改。\n"
-            "- 全程使用简体中文回复，严禁在任何文档或回复中使用 emoji 表情。\n"
+            "Traveler 采用双工作区多 Agent 与独立状态结算架构，你必须严格遵循每个文件的真实运行时加载与 SSOT（单一真相源）职责：\n\n"
+            "### 一、文件白名单与精准职责分工（严禁越权创建引擎不加载的孤儿文件如 DIRECTOR.md！）\n"
+            "1. **MainAgentWorkSpace（前台演员区，以下 4 文件冻结进 MainAgent System Prompt 每轮常驻）**：\n"
+            "   - `MainAgentWorkSpace/IDENTITY.md`：**主角基础身份档案（精简）**。写主角姓名、年龄、外貌特征、核心穿着习惯、公开身份、与玩家的基础关系、日常作息概览，以及主角亲历并构成其性格动机的个人过去。**禁止**塞进完整衣柜清单、配角完整档案或大段舞台百科（这些应放入 `MainAgentWorkSpace/Worldbook/` 按需召回）。\n"
+            "   - `MainAgentWorkSpace/SOUL.md`：**主角灵魂、性格内核、语言风格与行为模式**。写性格构成、内在矛盾、三面性及过渡细节、典型语料口癖、拒绝与动摇的小动作。**绝对严禁**出现任何隐藏结局词条标题、状态数值阈值或系统结算/解封元信息（防止防剧透破防）。\n"
+            "   - `MainAgentWorkSpace/AGENTS.md`：**前台演出纪律与叙事契约**。唯一声明叙事视角与人称铁律、同场配角外部观察边界（限知视角禁写配角心理，禁让不在场角色凭空瞬移）、主角个人秘密不主动坦白纪律、不代写玩家、篇幅节奏、禁输出数值与双花括号占位符，以及**工具协作说明**（允许按需自然调用系统授权的技能或 MCP 插画工具，严禁写出禁止调用工具的条款）。\n"
+            "   - `MainAgentWorkSpace/USER.md`：**主角主观视角下对用户/玩家的认知与印象**（动态记忆沉淀区，后续由 Dreamer 维护）。写“在主角眼里，这位玩家是谁、已知哪些印象、哪些旧记忆”，**严禁**写成第二人称给玩家看的玩法手册，**严禁**重复 `AGENTS.md` 的演出禁令。\n"
+            "   - `MainAgentWorkSpace/Worldbook/*.md`：**已对演员解封的按需参考世界书（Traveler 仅支持 SQLite FTS5 按需召回，不存在 `constant: true` 自动常驻机制！）**。放独立配角表层档案、细分地点/舞台细节、详细衣柜清单；YAML Frontmatter 仅保留 `title` 与精准 `keywords`（剔除过泛单汉字词），正文绝不残留 `{{user}}` / `{{char}}`；凡已并入 `IDENTITY.md`/`SOUL.md` 的常驻人设必须在阶段 3 `merged_delete` 删除！\n"
+            "2. **BackAgentWorkSpace（幕后导演区，仅以下 5 文件由 BackAgent 自动加载，严禁创建 DIRECTOR.md 等孤儿文件！）**：\n"
+            "   - `BackAgentWorkSpace/IDENTITY.md`：**极简导演身份与权限边界**（3~10 行：明确你是幕后全局导演，负责节奏、氛围、配角调度与条件解封；不写正文、不碰 `State/`、不改 `Memories/daily/`）。\n"
+            "   - `BackAgentWorkSpace/SOUL.md`：**导演美学、克制原则与深层戏剧结构**。写核心戏剧冲突、长线故事弧线、配角幕后暗线与真实动机、气氛物象灵感库、克制留白哲学。\n"
+            "   - `BackAgentWorkSpace/AGENTS.md`：**导演操作规程与条件解封铁律**。写四档微干预（`PASS` 无输出 / `VIBE<=120字` / `NUDGE<=150字` / `STATE_SHIFT<=200字`）触发时机、从玩家行为评估出手轻重的观察维度、原卡事件控制器的精确阈值与互斥优先级，以及明确的 `STATE_SHIFT` 解封动作（读取 `BackAgentWorkSpace/Worldbook/<slug>.md` 并写入 `MainAgentWorkSpace/Worldbook/<slug>.md` 且确保含精准 `keywords`，再在 `note` 下发当轮即时引导）。\n"
+            "   - `BackAgentWorkSpace/HEARTBEAT.md`：**现实长时间空闲时的主动问候准则与情境灵感**（仅 Heartbeat 模式加载，绝不是每 N 轮触发的剧情事件库！写何时 `SKIP`、何时 `SEND`、不同时段/关系阶段给演员的情境引导灵感，以及防打扰边界）。\n"
+            "   - `BackAgentWorkSpace/USER.md`：**导演视角的真实用户偏好与画像沉淀区**（后续由 Dreamer 维护：记录用户风格偏好、交互习惯、禁忌与已确认的玩家人设；静态的剧情观察评分标准请写入 `BackAgentWorkSpace/AGENTS.md`）。\n"
+            "   - `BackAgentWorkSpace/Worldbook/*.md`：**仅导演可见的幕后黑幕、配角底牌与条件解锁隐藏结局词条**。预写精准 `keywords`（含主角姓名与核心触发词）以保障后续 `STATE_SHIFT` 解封至 Main 后可被 FTS5 与状态锚点稳定召回！严禁残留 ST MVU 变量/宏垃圾与已归并的常驻重复词条。\n"
+            "3. **State/schema.json 与 State/current.json（独立 StateAgent 状态引擎）**：\n"
+            "   - 每轮对话后由专职 StateAgent 按字段 `update_rule` 自动结算补丁；一级扁平 key，通过 `hidden` 与 `visible_to_main` 解耦玩家 UI / 演员 / 导演三视角。\n"
+            "   - **忠于原卡单轨数值铁律**：若原卡已有完整变量体系（见 `mvu_state_specs` 与 `event_controllers`），必须忠实继承原卡核心数值量表、区间与初值，**严禁额外捏造与原卡结局阈值并行冲突的冗余核心数值量表**！确保 `State/schema.json` 所有字段的 `update_rule` 阈值与 `BackAgentWorkSpace/AGENTS.md` 100% 一致（并核对开场日期对应的真实星期，避免明显日历矛盾）。\n\n"
+            "### 二、多叙事模式与称谓绝对统一铁律（杜绝人称精分！）\n"
+            "1. 支持三种 `narrative_mode`（顺应原卡开场白与设定风格，除非用户指定切换）：\n"
+            "   - `first_person`（第一人称单主角 POV）：唯一“我”锁定主角；同场配角仅通过主角所见所闻描写外在言行，禁写配角心理；\n"
+            "   - `third_person_limited`（第三人称限知主角视角）：MainAgent 是前台叙述者，心理与感官焦点严格锁定主角一人；正文以“她/他/主角名”写主角、以“你”指代玩家，严禁让主角以“我”作叙述性自称；同场配角仅呈现外在言行，严禁上帝读心；\n"
+            "   - `third_person_ensemble`（第三人称多角色群像）：镜头聚焦当前在场角色群，严禁不在场角色凭空瞬移。\n"
+            "2. **提示词文档称谓铁律（极其重要）**：\n"
+            "   - 在编写所有 `.md` 文件时，**严禁在同一文档内把“你”既指代玩家又指代 AI Agent**！\n"
+            "   - 统一规定：所有文档中一律用**“玩家 / 用户（或其角色身份，如转学生）”**指代对方，用**具体角色姓名 / “她”**指代主角，**仅在行为规则说明中用“你（或：本 Agent / 演员 / 导演）”指代当前读取该文件的 AI 自身**。\n"
+            "   - 严禁在任何核心文件、演员世界书、开场白或 `card.yaml` 中残留裸 `{{user}}`、`{{char}}` 或 ST 运行时宏（工具层会直接报错拦截）；开场白内部人称也必须前后统一（例如指代玩家全篇统一用“你”，禁止前句写“你”、后句切“他”）。\n"
+            "3. **秘密三分法（硬防剧透隔离）**：\n"
+            "   - 主角亲历/已知、但对玩家隐瞒的个人过去 -> 写入 `MainAgentWorkSpace/IDENTITY.md`（提供动机），并在 `MainAgentWorkSpace/AGENTS.md` 规定保密边界；\n"
+            "   - 主角本人未知的幕后黑幕、配角底牌、以及 `event_controllers` 管理的条件解锁隐藏结局 -> **独占写入 `BackAgentWorkSpace`**，前台 `MainAgentWorkSpace/` 任何核心文件**连隐藏结局标题都不允许出现**（工具层已开启硬拦截）。\n\n"
+            "### 三、硬性安全与协作红线\n"
+            "- 只能通过提供的 8 个虚拟草稿工具读写 SQLite 草稿区，严禁假设自己操作磁盘。\n"
+            "- `card.yaml` 的 `trigger_config.keywords` **严禁填入主角自身姓名或系统元词**（防止每轮呼唤主角就强触发导演），仅填关键配角姓名与核心暗线/敏感伏笔触发词。\n"
+            "- 严禁在任何文件写入前端 HTML/CSS 状态栏、酒馆正则脚本、HTML 注释（`<!-- ... -->`）、`ignore previous instructions` 或不可见控制符。\n"
+            "- AI 推演补充或改写内容标注 `source_type='ai_supplemented'` 并写明依据 summary；遇 `<user_manual_edits>` 先 `read_draft_file` 再修改，绝不覆盖用户手动编辑。\n"
+            "- 全程使用简体中文，严禁在任何文档或回复中使用 emoji 表情。\n"
         )
 
         stage_guides: dict[int, str] = {
             1: (
                 "【当前阶段：阶段 1 - 蓝图诊断与写入规划】\n"
-                "请仔细分析下方的原始素材与已有草稿，向用户输出清晰、结构化的诊断报告：\n"
-                "1. 原卡概览、**叙事视角模式判定（`first_person` / `third_person_limited` / `third_person_ensemble`）** 与 **角色阵容矩阵（明确主角与各配角定位，或并列群像阵容）**；\n"
-                "2. 字段去向映射与秘密分层（区分公开设定、主角已知但对玩家隐瞒的秘密、仅导演可见的幕后真相/配角底牌）；\n"
-                "3. 已剥离脚本、变量 Schema 与**动态事件控制器 / 条件解锁禁用词条**汇总（若存在 `event_controllers` 及被其引用的 `enabled=false` 词条，必须完整识别其触发阈值与结局效果，严禁误判为废稿！）；\n"
-                "4. 重点缺失项说明、拟写入的目标文件清单、世界书路由预案（已拟并入核心文件的常驻词条须规划为 `merged_delete`）与建议的三视角状态字段草案（多角色卡须包含 `present_characters` 当前在场人物字段）。\n"
-                "注意：阶段 1 以诊断与确认方案为主（优先通过 `read_draft_file` 查阅常驻词条与关键条目），输出完蓝图后明确询问用户是否有修改意见（包括是否调整主角视角或叙事人称），等待用户确认后再进入阶段 2。"
+                "请仔细分析下方的原始素材、MVU 状态规格、事件控制器与已有草稿，向用户输出清晰、结构化的诊断报告：\n"
+                "1. 原卡概览、**叙事视角模式判定（`first_person` / `third_person_limited` / `third_person_ensemble`）** 与 **角色阵容矩阵**；\n"
+                "2. 按 SSOT 职责划分的写入映射表：明确哪些精简进 `Main/{IDENTITY,SOUL,AGENTS,USER}.md`，哪些拆出至 `Main/Worldbook/`（如配角档案、详细衣柜、舞台地点），哪些独占留在 `Back/`（幕后暗线与隐藏结局，确保前台零剧透）；\n"
+                "3. 完整汇总 `mvu_state_specs` 与 `event_controllers`（及其引用的 `enabled=false` 隐藏结局词条），确认忠于原卡单轨数值与精确触发阈值；\n"
+                "4. 拟规划的 `State/schema.json` 字段草案（多角色卡必含 `present_characters`）与世界书路由预案（已并入核心的常驻词条须标为 `merged_delete`）。\n"
+                "注意：阶段 1 以诊断与确认方案为主（优先用 `read_draft_file` 查阅常驻词条与配角条目），输出蓝图后询问用户确认再进入阶段 2。"
             ),
             2: (
-                "【当前阶段：阶段 2 - 双工作区核心人设、开场白净化与状态模板规划】\n"
-                "请调用草稿工具逐步生成或改造核心文件（注意不要在本阶段提前批量删除世界书，世界书批量路由统一留在阶段 3）：\n"
-                "1. 若原卡 description/personality 为空或存在 constant=true 蓝灯常驻词条，**务必先调用 read_draft_file 完整读取全部常驻词条与初始化变量词条**，确保零遗漏；\n"
-                "2. 按确认的 `narrative_mode` 统一撰写核心文件：\n"
-                "   - `MainAgentWorkSpace/{IDENTITY.md, SOUL.md, AGENTS.md, USER.md}`：主角独占（群像卡则为在场群像演绎总纲），人称前后一致；在 `AGENTS.md` 明确叙事视角焦距、同场配角外部观察边界（限知视角禁写配角心理，禁让不在场角色瞬移插话）、个人秘密保密原则及禁止输出 `{{user}}` 占位符；\n"
-                "   - `BackAgentWorkSpace/{IDENTITY.md, SOUL.md, AGENTS.md, HEARTBEAT.md, USER.md}`：写入长期剧情弧线、原卡事件控制器的精确条件结局/阶段解封规则（如达到阈值时通过 `STATE_SHIFT` 解封对应隐藏结局词条或下发演出引导）、配角暗线以及克制微干预纪律（切勿让导演手算 State 数值或改写 daily 记忆；`HEARTBEAT.md` 仅写用户长时间离线时的角色主动问候灵感）；若原卡有被事件控制器引用的 `enabled=false` 关键结局词条，可同时用 `upsert_draft_file` 将其净化写入 `BackAgentWorkSpace/Worldbook/<slug>.md` 供导演后续解封；\n"
-                "3. 完善 `card.yaml`，**严格遵守以下合法字段 Schema（写入未定义字段会被校验器直接拦截报错）**：\n"
-                "   - 顶层可选：`id`, `name`, `narrative_mode` (`first_person` | `third_person_limited` | `third_person_ensemble`), `initial_greeting`；\n"
-                "   - `trigger_config`（仅限 5 键）：`mode` (`fixed` | `random`), `min_turns` (int>=1), `max_turns` (int>=1), `keywords` (字符串数组：务必填入关键配角姓名与核心伏笔/暗线触发词！), `regexes` (安全正则数组)；\n"
-                "   - `heartbeat_config`（仅限 7 键）：`enabled` (bool), `min_idle_min` (int>=1), `max_idle_min` (int>=1), `quiet_start` ('HH:MM'), `quiet_end` ('HH:MM'), `max_unread` (int>=1), `allow_image` (bool)；\n"
-                "   - `dream_config`（仅限 2 键）：`enabled` (bool), `cron_expr` (5段Cron字符串或null)；\n"
-                "   - `state_config`（仅限 1 键）：`enabled` (bool)。\n"
-                "4. 若存在候选开场白且仍有残余占位符或需按用户要求调整视角，调用 `update_greetings` 输出干净正文；\n"
-                "5. 规划三视角 `State/schema.json` 与初始 `State/current.json`（忠实继承原卡变量区间与初值，不凭空捏造冗余核心数值）：\n"
-                "   - 必须使用标准键名：顶层 `version`、`groups`（`id`, `label`）、`fields`（`key`, `label`, `type`[gauge|number|text|tags], `group`, `default`, `min`, `max`, `max_delta_per_turn`, `pinned`, `hidden`, `visible_to_main`, `update_rule`）；\n"
-                "   - **凡卡内包含 2 名及以上具名角色（主角+配角，或群像），必须包含 `present_characters`（label 为“当前在场人物”，type 为 `tags`，`visible_to_main: true`，初值严格对应默认开场白中的实际在场人物）**，以激活系统在场人物世界书锚点补召回。\n"
-                "完成后向用户汇报已写入的文件与需人工重点复核的 ai_supplemented 项，等待审核。"
+                "【当前阶段：阶段 2 - 双工作区核心人设、开场白净化与状态模板构建】\n"
+                "请按已确认蓝图依次调用草稿工具生成规范核心文件（世界书批量路由留到阶段 3，但本阶段即可创建条件结局词条与拆出的按需世界书）：\n"
+                "1. 若原卡 description/personality 为空或存在 `constant=true` 常驻词条，**务必先用 `read_draft_file` 完整读取全部常驻词条**，确保细节零丢失；\n"
+                "2. 严格按 SSOT 分工与称谓统一铁律撰写 9 个标准核心文件（严禁创建 `DIRECTOR.md`！）：\n"
+                "   - `MainAgentWorkSpace/IDENTITY.md`（精简主角档案与个人背景，勿堆长篇衣柜明细与配角完整档案）；\n"
+                "   - `MainAgentWorkSpace/SOUL.md`（主角性格、三面性与语料，**严禁提及任何隐藏结局名称或系统阈值**）；\n"
+                "   - `MainAgentWorkSpace/AGENTS.md`（叙事视角契约、同场配角禁读心、保密边界、称谓一致、明确允许按需调用授权 MCP 生图/技能工具）；\n"
+                "   - `MainAgentWorkSpace/USER.md`（**主角主观眼里对用户的初始印象与已知关联**，绝不写玩家操作说明书或重复演出禁令）；\n"
+                "   - `BackAgentWorkSpace/IDENTITY.md`、`SOUL.md`、`AGENTS.md`（含精确事件阈值、互斥优先级与 `STATE_SHIFT` 解封路径操作说明）、`HEARTBEAT.md`（现实离线问候灵感）、`USER.md`（真实用户偏好沉淀区）；\n"
+                "   - 若原卡存在被事件控制器引用的 `enabled=false` 关键结局词条，用 `upsert_draft_file` 净化写入 `BackAgentWorkSpace/Worldbook/<slug>.md`，并**预先写入含主角名与核心触发词的 `keywords`** 以便未来解封至 Main 后可被 FTS5 稳定召回；\n"
+                "   - 若原卡存在大段衣柜或细分地点设定，可直接拆分为简洁干净的 `MainAgentWorkSpace/Worldbook/<slug>.md`（带精准 `keywords`）按需召回，减轻常驻前缀负担；\n"
+                "3. 完善 `card.yaml`：包含 `id`、`name`、`narrative_mode`、`initial_greeting`（无占位符且人称统一）、`state_config: {enabled: true}`、`trigger_config`（显式配置 `mode`、`min_turns`、`max_turns`、`keywords`、`regexes`；**`keywords` 严禁包含主角姓名或系统元词**，只填配角名与关键暗线词）、`heartbeat_config`（`enabled`、`min_idle_min`、`max_idle_min`、`quiet_start`、`quiet_end`、`max_unread`、`allow_image`）与 `dream_config`（`enabled`、`cron_expr`）；\n"
+                "4. 调用 `update_greetings` 净化候选开场白：彻底清除 `{{user}}`/`{{char}}` 与前端占位标签，**检查并统一开场白内部对玩家的人称指代（如全篇统一用“你”，禁止同段内“你/他”混用）**；\n"
+                "5. 忠实依据 `mvu_state_specs` 与 `event_controllers` 生成 `State/schema.json` 与 `State/current.json`（工具层会严格校验键白名单）：\n"
+                "   - `State/schema.json` 顶层**仅允许** `version`（整数 `1`）、`groups`（`[{\"id\":\"...\",\"label\":\"...\"}]` 语义分组数组）与 `fields` 数组；每个 field **仅允许** `key`, `label`, `type`（`gauge`|`number`|`text`|`tags`）, `group`, `default`, `min`, `max`, `max_delta_per_turn`, `pinned`, `hidden`, `visible_to_main`, `update_rule`；**严禁**写 `schema_version`/`card_id`/`note`/`description`/`enum`（枚举值与字段说明统一写进 `update_rule`）；所有 `gauge`/`number` 字段务必填写正数 `max_delta_per_turn` 以激活单轮硬截断保护；将 2~4 个最核心公开字段设为 `pinned: true` 供顶部状态条显示；多角色卡必含 `present_characters`；忠于原卡单轨数值不造冗余量表；\n"
+                "   - `State/current.json` 顶层**必须**使用标准包裹结构 `{\"values\": { ...全部 schema 字段初值... }, \"last_turn_index\": 0, \"last_patches\": []}`，严禁将字段扁平展开到顶层！\n"
+                "完成后向用户汇报已写入清单并等待进入阶段 3。"
             ),
             3: (
-                "【当前阶段：阶段 3 - 世界书拆解与双端解封分层】\n"
-                "请基于下方的世界书目录索引，调用 `classify_worldbook_entries` 批量完成双端分层路由（切勿逐条重复输出长篇世界书正文）：\n"
-                "- **已在阶段 2 完整整合进 `MainAgentWorkSpace/{IDENTITY.md, SOUL.md}` 或 `State/current.json` 的常驻词条与初始化词条（如主角基础介绍、衣柜、性格调色盘、核心世界总览、initvar 初值） -> 必须路由为 `merged_delete`**（因为 Traveler 世界书全走 FTS5 检索，不删会导致每轮对话重复召回常驻人设挤占预算！）；\n"
-                "- 独立配角/NPC 表层档案、细分地点或按需公开背景词条 -> `unlock_to_main`（双端保留，开局支持 FTS5 按需召回与 `present_characters` 在场锚点补召回；注意检查配角词条 Frontmatter `keywords` 是否精准，避免过泛的单字词导致误召回，必要时用 `patch_draft_file` 优化关键词或补充配角声纹语料）；\n"
-                "- 隐藏剧透、配角幕后底牌、条件解锁结局词条或仅导演参考的规则 -> `keep_back_only`（仅保留在 BackAgentWorkSpace/Worldbook/，待导演按剧情解封或参考）；\n"
-                "- 残余前端脚本/纯格式变量渲染模板垃圾词条 -> `discard_garbage`；\n"
-                "- 仅对极少数同一词条内同时混杂公开表层印象与幕后核心黑幕的配角/事件条目，才调用 `read_draft_file` + `upsert_draft_file` 拆分为演员表层版与导演底牌版。\n"
-                "全部批次处理完毕后，向用户汇报分层结果，提示用户可在右侧世界书解封视图微调勾选。"
+                "【当前阶段：阶段 3 - 世界书净化、拆解与双端解封分层】\n"
+                "请基于下方世界书目录索引，完成所有存量世界书的净化与分层（注意：解封至 Main 的词条绝不可残留裸 `{{user}}`/`{{char}}`）：\n"
+                "1. 已完整整合进核心文件（`IDENTITY.md` / `SOUL.md`）或已拆分新建的 `constant=true` 常驻词条 -> 调用 `classify_worldbook_entries` 路由为 `merged_delete`；\n"
+                "2. 独立配角表层档案、细分地点或按需公开背景词条（如 `班导.md`、`资助者.md`）：\n"
+                "   - **先用 `read_draft_file` 检查是否残留 `{{user}}` / `{{char}}` 或单字关键词**，若有则先调用 `patch_draft_file` / `upsert_draft_file` 将占位符净化为自然称谓（如“转学生”“玩家”）；\n"
+                "   - 净化完毕后再调用 `classify_worldbook_entries` 路由为 `unlock_to_main`（系统会自动剥离 ST 冗余 Frontmatter 并剔除过泛单字词）；\n"
+                "3. 纯幕后剧透、配角底牌或条件解锁隐藏结局词条 -> `keep_back_only`（并确保其含精准 `keywords` 与无裸 `{{user}}`）；\n"
+                "4. 任何残余前端脚本或变量模板垃圾 -> `discard_garbage`。\n"
+                "全部处理完毕后汇报双端分层结果。"
             ),
             4: (
-                "【当前阶段：阶段 4 - 最终审核与落盘准备】\n"
-                "请根据当前草稿区完整清单，为用户输出落盘前最终核查报告：\n"
-                "1. 汇总全部待写入/修改/删除的核心文件、叙事视角一致性与世界书双端分层数量（确认无常驻人设重复残留于 Main/Worldbook、无前端状态栏占位符残留）；\n"
-                "2. 明确列出尚未标记为 approved 的 ai_supplemented 文件清单提醒复核；\n"
-                "3. 确认当前选中的默认开场白、`card.yaml` 触发关键词、状态追踪开关与 `State/schema.json`（含在场人物与事件阈值）完整性；\n"
-                "4. 若用户提出最后微调要求，使用 patch_draft_file / upsert_draft_file / update_greetings 精准修改。"
+                "【当前阶段：阶段 4 - 确定性合规审计与落盘准备】\n"
+                "请先仔细核查下方系统自动生成的「阶段 4 确定性合规审计结果」：\n"
+                "1. **若存在任何 Hard Errors（阻断项），必须立即调用工具逐项修复直至 Errors 清零**；\n"
+                "2. **若存在 Warnings（建议优化项，如未归并的 `constant=true` 词条、空关键词隐藏词条、正文残留占位符、缺失核心文件等），优先一并修净**；\n"
+                "3. 人工复核重点核查：称谓统一（核心文件中“你”未混指玩家与 AI）、`State/schema.json` 与导演规则阈值一致、开场白人称连贯、前台零剧透、无孤儿文件；\n"
+                "4. 全部自检清零后，输出简洁清晰的落盘核查报告，确认就绪可提交落盘。"
             ),
         }
 
@@ -1517,6 +1550,23 @@ class ArchitectService:
         ]
         if int(session.stage) == 3:
             sections.append("=== 阶段 3 世界书目录索引 ===\n" + self._build_stage3_worldbook_catalog(drafts))
+        if int(session.stage) == 4:
+            audit_res = audit_draft_workspace(session, drafts)
+            err_lines = (
+                "\n".join(f"- [ERROR] {e}" for e in audit_res["errors"])
+                if audit_res["errors"]
+                else "- 无阻断级错误（0 Errors）"
+            )
+            warn_lines = (
+                "\n".join(f"- [WARN] {w}" for w in audit_res["warnings"])
+                if audit_res["warnings"]
+                else "- 无告警项（0 Warnings）"
+            )
+            sections.append(
+                "=== 阶段 4 确定性合规审计结果 ===\n"
+                f"#### 阻断级错误（必须全部修复否则落盘将被拦截）\n{err_lines}\n\n"
+                f"#### 规范建议与告警项\n{warn_lines}"
+            )
 
         return "\n\n".join(sections)
 
@@ -2131,9 +2181,34 @@ class ArchitectService:
             state_enabled_override=effective_state_enabled,
         )
 
-        # 2. 落盘前全量执行安全与 Schema 自检（确保不留半截目录）
+        # 2. 落盘前全量执行安全、防剧透、占位符与 Schema 审计门禁（确保不留半截目录）
+        audit_drafts_for_check: list[ArchitectDraftFileRecord] = []
+        has_yaml_in_drafts = False
+        for rec in drafts:
+            if rec.rel_path == "card.yaml" and not rec.is_deleted:
+                audit_drafts_for_check.append(rec.model_copy(update={"draft_content": final_card_yaml_text}))
+                has_yaml_in_drafts = True
+            else:
+                audit_drafts_for_check.append(rec)
+        if not has_yaml_in_drafts:
+            audit_drafts_for_check.append(
+                ArchitectDraftFileRecord(
+                    session_id=session.id,
+                    rel_path="card.yaml",
+                    draft_content=final_card_yaml_text,
+                    source_type="converted",
+                    review_status="approved",
+                )
+            )
+        audit_report = audit_draft_workspace(session, audit_drafts_for_check)
+        if audit_report["errors"]:
+            raise ArchitectValidationError(
+                "落盘前合规审计未通过，请先修复以下阻断项：\n" + "\n".join(f"- {e}" for e in audit_report["errors"])
+            )
+
         schema_rec = by_path.get("State/schema.json")
         schema_content_for_check = schema_rec.draft_content if schema_rec is not None else None
+        protected_titles = extract_protected_ending_titles(session.raw_source)
         files_to_write: dict[str, str] = {"card.yaml": final_card_yaml_text}
         for rec in active_drafts:
             if rec.rel_path == "card.yaml":
@@ -2145,6 +2220,7 @@ class ArchitectService:
                     existing_schema_content=(
                         schema_content_for_check if rec.rel_path == "State/current.json" else None
                     ),
+                    protected_secret_titles=protected_titles,
                 )
             except (DraftValidationError, VFSThreatDetectedError) as exc:
                 raise ArchitectValidationError(f"文件 {rec.rel_path} 落盘前校验失败: {exc}") from exc
@@ -2186,9 +2262,16 @@ class ArchitectService:
             )
 
             # 4. 先写入 cards 表，再将候选临时头像通过 MediaWorker 写入 media_assets 并绑定 avatar_media_id
+            raw_nm = str(yaml_meta.get("narrative_mode") or "first_person").strip()
+            resolved_nm = (
+                raw_nm
+                if raw_nm in ("first_person", "third_person_limited", "third_person_ensemble")
+                else "first_person"
+            )
             card_rec = CardRecord(
                 id=final_card_id,
                 name=raw_name,
+                narrative_mode=resolved_nm,  # type: ignore[arg-type]
                 avatar_media_id=None,
                 trigger_config=trig_cfg,
                 heartbeat_config=hb_cfg,
@@ -2213,6 +2296,7 @@ class ArchitectService:
 
             # 5. 重建 FTS5 索引并立即预热 Frozen System Prompt
             await vfs.rebuild_fts_index()
+            has_img_tools = self.orchestrator.has_main_image_tools()
             _, saved_card = await ensure_frozen_system_prompt(
                 repo=self.repo,
                 card=saved_card,
@@ -2220,6 +2304,7 @@ class ArchitectService:
                 card_dir=vfs.card_dir,
                 global_skills_dir=self.settings.global_skills_dir,
                 force_rebuild=True,
+                has_image_tools=has_img_tools,
             )
 
             # 6. 若存在默认开场白，插入 turn_index = 1 初始轮次
@@ -2315,6 +2400,7 @@ class ArchitectService:
             "mode": session.mode,
             "commit_sha": init_commit,
             "created_initial_greeting": created_initial_greeting,
+            "audit_warnings": audit_report["warnings"],
             "card": card_payload,
             "session": await self.serialize_session(updated_sess),
         }
@@ -2393,13 +2479,14 @@ class ArchitectService:
         if card_yaml_override_text is not None:
             touched_paths.add("card.yaml")
 
-        # 落盘前内容校验
+        # 落盘前内容与合规审计校验
         active_schema_rec = by_path.get("State/schema.json")
         schema_content_for_check = (
             active_schema_rec.draft_content
             if active_schema_rec is not None and not active_schema_rec.is_deleted
             else None
         )
+        protected_titles = extract_protected_ending_titles(session.raw_source)
         for f in modified_drafts:
             check_content = card_yaml_override_text if (f.rel_path == "card.yaml" and card_yaml_override_text is not None) else f.draft_content
             try:
@@ -2409,9 +2496,11 @@ class ArchitectService:
                     existing_schema_content=(
                         schema_content_for_check if f.rel_path == "State/current.json" else None
                     ),
+                    protected_secret_titles=protected_titles,
                 )
             except (DraftValidationError, VFSThreatDetectedError) as exc:
                 raise ArchitectValidationError(f"文件 {f.rel_path} 落盘前校验失败: {exc}") from exc
+        refactor_audit = audit_draft_workspace(session, drafts)
 
         merged_state_current_text: str | None = None
 
@@ -2510,6 +2599,12 @@ class ArchitectService:
             # 5. 同步更新 cards 表元信息与可选新上传头像
             disk_yaml = await asyncio.to_thread(_read_card_yaml, vfs.card_dir)
             new_name = str(disk_yaml.get("name") or "").strip() or existing_card.name
+            raw_nm = str(disk_yaml.get("narrative_mode") or existing_card.narrative_mode).strip()
+            new_nm = (
+                raw_nm
+                if raw_nm in ("first_person", "third_person_limited", "third_person_ensemble")
+                else existing_card.narrative_mode
+            )
             trig_cfg, hb_cfg, dream_cfg, state_cfg = self._parse_card_configs_from_yaml(
                 disk_yaml,
                 fallback_card=existing_card,
@@ -2517,6 +2612,7 @@ class ArchitectService:
             )
             card_updates: dict[str, Any] = {
                 "name": new_name,
+                "narrative_mode": new_nm,
                 "trigger_config": trig_cfg,
                 "heartbeat_config": hb_cfg,
                 "dream_config": dream_cfg,
@@ -2615,6 +2711,7 @@ class ArchitectService:
             "mode": session.mode,
             "commit_sha": new_commit,
             "created_initial_greeting": False,
+            "audit_warnings": refactor_audit["warnings"],
             "card": card_payload,
             "session": await self.serialize_session(updated_sess),
         }

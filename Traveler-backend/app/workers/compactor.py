@@ -97,7 +97,7 @@ COMPACT_SYSTEM_PROMPT = (
     "4. p3_milestone：极简里程碑摘要（1-3 句），用于远期记忆锚点；\n"
     "5. extracted_facts：提取其中尚未落盘的长期事实、关系承诺或重要偏好列表（简洁陈述句，无则为空数组 []）。\n"
     "压缩禁令：\n"
-    "- 主语显式化：摘要与事实中所有卡内人物均须写明具体角色姓名（区分主角与各配角言行），玩家统一称为“用户”（或“用户（姓名）”），严禁笼统写“角色”或把用户称为“主角”；\n"
+    "- 主语显式化：摘要与事实中所有卡内人物均须写明具体角色姓名（区分主角与各配角言行，严禁退化为“女生/少女/角色”），玩家统一称为“用户”（或“用户（姓名）”），严禁把用户称为“主角”，严禁输出 `{{user}}` 或 `{{char}}` 占位符；\n"
     "- 剥离日常寒暄、重复修辞与无长期价值的过渡细节；\n"
     "- 严禁编造对话中未曾发生的剧情或心理活动；\n"
     "- 严禁输出多余寒暄或元说明，严格输出符合 Schema 的 JSON 对象。"
@@ -312,8 +312,13 @@ class ContextCompactor:
         return settled[:fold_count]
 
     @staticmethod
-    def _build_compaction_transcript(turns: list[TurnRecord]) -> str:
+    def _build_compaction_transcript(
+        turns: list[TurnRecord],
+        *,
+        card_name: str | None = None,
+    ) -> str:
         """拼接待压缩对话纯文本：严格剥离 <director_note> 与 <world_recall> 内部标签。"""
+        asst_label = f"前台叙事（主角：{card_name}）" if card_name and card_name.strip() else "角色"
         segments: list[str] = []
         for turn in turns:
             user_raw = extract_plain_text_from_blocks(turn.user_content)
@@ -326,7 +331,7 @@ class ContextCompactor:
             segments.append(
                 f"[第 {turn.turn_index} 轮]\n"
                 f"用户：{user_line}\n"
-                f"角色：{assistant_line}"
+                f"{asst_label}：{assistant_line}"
             )
         return "\n\n".join(segments)
 
@@ -335,13 +340,14 @@ class ContextCompactor:
         turns_to_fold: list[TurnRecord],
         *,
         max_transcript_tokens: int,
+        card_name: str | None = None,
     ) -> tuple[list[TurnRecord], str]:
         """保护待压缩 transcript 不超过 compact 模型上下文窗口的 70%。"""
         selected = list(turns_to_fold)
-        transcript = self._build_compaction_transcript(selected)
+        transcript = self._build_compaction_transcript(selected, card_name=card_name)
         while len(selected) > 1 and estimate_tokens(transcript) > max_transcript_tokens:
             selected.pop()
-            transcript = self._build_compaction_transcript(selected)
+            transcript = self._build_compaction_transcript(selected, card_name=card_name)
 
         if estimate_tokens(transcript) > max_transcript_tokens:
             logger.warning(
@@ -471,6 +477,7 @@ class ContextCompactor:
         turns_to_fold, transcript = self._fit_turns_within_compact_budget(
             initial_turns,
             max_transcript_tokens=max_transcript_tokens,
+            card_name=card.name,
         )
         first_turn = turns_to_fold[0]
         last_turn = turns_to_fold[-1]
@@ -585,6 +592,8 @@ class ContextCompactor:
             if latest_card is None:
                 return saved
 
+            has_img_fn = getattr(self.runtime, "has_main_image_tools", None)
+            has_img_tools = bool(has_img_fn()) if callable(has_img_fn) else False
             _, updated_card = await ensure_frozen_system_prompt(
                 repo=self.repo,
                 card=latest_card,
@@ -592,6 +601,7 @@ class ContextCompactor:
                 card_dir=vfs.card_dir,
                 global_skills_dir=self.settings.global_skills_dir,
                 force_rebuild=True,
+                has_image_tools=has_img_tools,
             )
 
             await self.ws_manager.emit_sync_event(
