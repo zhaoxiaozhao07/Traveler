@@ -13,6 +13,7 @@ expo-env.d.ts
 *.apk
 *.aab
 *.orig.*
+*.keystore
 *.jks
 *.p8
 *.p12
@@ -23,6 +24,12 @@ npm-debug.*
 yarn-debug.*
 yarn-error.*
 metro-health-check*
+
+# 本地签名密钥与证书敏感资料（仅允许提交模板与说明文档）
+signing/signing.properties
+signing/keystore-generation-info.*
+!signing/signing.properties.example
+!signing/README.md
 
 # 本地环境变量与私密配置
 .env

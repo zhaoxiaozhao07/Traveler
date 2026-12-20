@@ -2,7 +2,7 @@
 # 说明：
 # 1. 自动从环境变量与常见安装路径探测 JDK (Java 17/21) 与 Android SDK，避免硬编码本机绝对路径；
 # 2. 通过 Windows subst 将项目根目录临时映射为短盘符，彻底规避 RN New Architecture CMake/Ninja 260 字符路径上限；
-# 3. 默认打包 Debug APK；传入 -Release 可一键打包 Release APK（配合 TRAVELER_RELEASE_* 环境变量启用正式签名）。
+# 3. 默认打包 Debug APK；传入 -Release 可一键打包 Release APK（优先读取环境变量 TRAVELER_RELEASE_*，其次自动加载 signing/signing.properties）。
 
 param(
   [switch]$Prebuild,
@@ -46,6 +46,41 @@ $env:ANDROID_HOME = $androidSdk
 $env:ANDROID_SDK_ROOT = $androidSdk
 $env:CI = "1"
 
+# 自动锁定本机已安装的 NDK 版本与 JDK17，防止 prebuild 后触发重复下载
+if (-not $env:TRAVELER_ANDROID_NDK_VERSION) {
+  $ndkRoot = Join-Path $androidSdk "ndk"
+  if (Test-Path $ndkRoot) {
+    $installedNdks = Get-ChildItem $ndkRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+    $preferredNdk = ($installedNdks | Where-Object { $_.Name -like "27.*" } | Select-Object -First 1)
+    if (-not $preferredNdk) {
+      $preferredNdk = $installedNdks | Select-Object -First 1
+    }
+    if ($preferredNdk) {
+      $env:TRAVELER_ANDROID_NDK_VERSION = $preferredNdk.Name
+      Write-Host "[Traveler] 已自动锁定本机 NDK：$($preferredNdk.Name)"
+    }
+  }
+}
+if ($jdk17Dir -and -not $env:TRAVELER_DISABLE_GRADLE_JDK_DOWNLOAD) {
+  $env:TRAVELER_DISABLE_GRADLE_JDK_DOWNLOAD = "1"
+}
+if ($Architectures) {
+  $env:TRAVELER_ANDROID_ARCHITECTURES = $Architectures
+} elseif ($Release -and -not $env:TRAVELER_ANDROID_ARCHITECTURES) {
+  $env:TRAVELER_ANDROID_ARCHITECTURES = "arm64-v8a"
+}
+
+if ($Release) {
+  $signingPropsPath = Join-Path $projectDir "signing\signing.properties"
+  if ($env:TRAVELER_RELEASE_STORE_FILE) {
+    Write-Host "[Traveler] Release 签名来源：环境变量 TRAVELER_RELEASE_*"
+  } elseif (Test-Path $signingPropsPath) {
+    Write-Host "[Traveler] Release 签名来源：本地配置 signing\signing.properties"
+  } else {
+    Write-Warning "[Traveler] 未检测到正式签名配置，将回退至 debug.keystore 签名"
+  }
+}
+
 if ($Prebuild) {
   Write-Host "[Traveler] 正在执行 expo prebuild --platform android --clean ..."
   Push-Location $projectDir
@@ -80,7 +115,7 @@ if ($LASTEXITCODE -ne 0) {
 $buildTask = if ($Release) { "assembleRelease" } else { "assembleDebug" }
 
 try {
-  # 清理长路径下可能残留的 .cxx 缓存，避免 CMake 指向旧路径
+  # 仅在全量 prebuild 或检测到旧长路径/异盘符 .cxx 缓存时清理，同一短盘符下的增量构建直接复用
   $cxxTargets = @(
     "$driveLetter\android\app\.cxx",
     "$driveLetter\node_modules\react-native-reanimated\android\.cxx",
@@ -93,7 +128,21 @@ try {
   )
   foreach ($dir in $cxxTargets) {
     if (Test-Path $dir) {
-      Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+      $shouldClean = $Prebuild.IsPresent
+      if (-not $shouldClean) {
+        $metaFile = Get-ChildItem -LiteralPath $dir -Recurse -Filter "metadata_generation_command.txt" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $metaFile) {
+          $shouldClean = $true
+        } else {
+          $metaText = Get-Content -LiteralPath $metaFile.FullName -Raw -ErrorAction SilentlyContinue
+          if (-not $metaText -or ($metaText -notmatch [regex]::Escape($driveLetter))) {
+            $shouldClean = $true
+          }
+        }
+      }
+      if ($shouldClean) {
+        Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+      }
     }
   }
 
@@ -137,3 +186,35 @@ if (-not (Test-Path $apkPath)) {
 
 $apkSizeMb = [math]::Round((Get-Item $apkPath).Length / 1MB, 2)
 Write-Host "[Traveler] APK 构建成功：$apkPath ($apkSizeMb MB)"
+
+if ($Release) {
+  $appJsonPath = Join-Path $projectDir "app.json"
+  $appVersion = "1.0.0"
+  if (Test-Path $appJsonPath) {
+    try {
+      $appJson = Get-Content -LiteralPath $appJsonPath -Raw | ConvertFrom-Json
+      if ($appJson.expo.version) {
+        $appVersion = $appJson.expo.version
+      }
+    } catch {
+      # 忽略版本读取异常，沿用默认版本号
+    }
+  }
+  $archTag = if ($Architectures) { ($Architectures -replace ",", "-") } else { "arm64-v8a" }
+  $namedApkPath = Join-Path (Split-Path $apkPath -Parent) "Traveler-v$appVersion-$archTag-release.apk"
+  Copy-Item -LiteralPath $apkPath -Destination $namedApkPath -Force
+  Write-Host "[Traveler] 已输出带标识安装包：$namedApkPath"
+
+  # 自动调用 apksigner 核验 Release 证书主体，防止误签为 Android Debug 证书
+  $apksigner = Get-ChildItem (Join-Path $androidSdk "build-tools") -Recurse -Filter "apksigner.bat" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+  if ($apksigner) {
+    $certOut = & cmd /c "`"$($apksigner.FullName)`" verify --print-certs `"$namedApkPath`"" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+      throw "Release APK 签名校验失败：$($certOut -join "`n")"
+    }
+    $dnLine = $certOut | Where-Object { $_ -match "Signer #1 certificate DN:" } | Select-Object -First 1
+    $shaLine = $certOut | Where-Object { $_ -match "Signer #1 certificate SHA-256 digest:" } | Select-Object -First 1
+    if ($dnLine) { Write-Host "[Traveler] $dnLine" }
+    if ($shaLine) { Write-Host "[Traveler] $shaLine" }
+  }
+}

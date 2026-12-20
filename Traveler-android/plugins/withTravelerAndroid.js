@@ -65,8 +65,24 @@ function withTravelerAndroid(config) {
             def releaseStorePassword = findProperty('TRAVELER_RELEASE_STORE_PASSWORD') ?: System.getenv('TRAVELER_RELEASE_STORE_PASSWORD')
             def releaseKeyAlias = findProperty('TRAVELER_RELEASE_KEY_ALIAS') ?: System.getenv('TRAVELER_RELEASE_KEY_ALIAS')
             def releaseKeyPassword = findProperty('TRAVELER_RELEASE_KEY_PASSWORD') ?: System.getenv('TRAVELER_RELEASE_KEY_PASSWORD')
-            if (releaseStoreFile && releaseStorePassword && releaseKeyAlias && releaseKeyPassword) {
-                storeFile file(releaseStoreFile)
+            def resolvedStoreFile = releaseStoreFile ? file(releaseStoreFile) : null
+
+            def signingPropsFile = new File(rootDir.parentFile, 'signing/signing.properties')
+            if ((!resolvedStoreFile || !releaseStorePassword || !releaseKeyAlias || !releaseKeyPassword) && signingPropsFile.exists()) {
+                def signingProps = new java.util.Properties()
+                signingPropsFile.withInputStream { stream -> signingProps.load(stream) }
+                def propStoreFile = signingProps.getProperty('storeFile')?.trim()
+                if (!resolvedStoreFile && propStoreFile) {
+                    def candidate = new File(propStoreFile)
+                    resolvedStoreFile = candidate.isAbsolute() ? candidate : new File(signingPropsFile.parentFile, propStoreFile)
+                }
+                releaseStorePassword = releaseStorePassword ?: signingProps.getProperty('storePassword')?.trim()
+                releaseKeyAlias = releaseKeyAlias ?: signingProps.getProperty('keyAlias')?.trim()
+                releaseKeyPassword = releaseKeyPassword ?: signingProps.getProperty('keyPassword')?.trim()
+            }
+
+            if (resolvedStoreFile && resolvedStoreFile.exists() && releaseStorePassword && releaseKeyAlias && releaseKeyPassword) {
+                storeFile resolvedStoreFile
                 storePassword releaseStorePassword
                 keyAlias releaseKeyAlias
                 keyPassword releaseKeyPassword
@@ -83,7 +99,7 @@ function withTravelerAndroid(config) {
           `$1${releaseSigningSnippet}\n    }`,
         )
         .replace(
-          /(release\s*\{[\s\S]*?signingConfig\s+)signingConfigs\.debug/,
+          /(buildTypes\s*\{\s*debug\s*\{[\s\S]*?\}\s*release\s*\{[^{}]*?signingConfig\s+)signingConfigs\.debug/,
           '$1signingConfigs.release',
         );
     }

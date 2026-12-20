@@ -1,9 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Image, StyleSheet, View } from 'react-native';
 import { useNavigation, useRouter } from 'expo-router';
 import { DrawerActions } from '@react-navigation/native';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Compass } from 'lucide-react-native';
 import {
   abortTurn,
   listCards,
@@ -34,6 +33,8 @@ import {
   useUIStore,
 } from '@/stores';
 import { useTheme } from '@/theme';
+
+const APP_ICON = require('../../../assets/icon.png');
 
 function upsertTurnInCache(
   existing: TurnRecord[] | undefined,
@@ -517,7 +518,13 @@ export default function ChatScreen() {
       ) : !activeCard ? (
         <View style={styles.emptyWrap}>
           <EmptyState
-            icon={<Compass size={26} color={colors.accent} />}
+            icon={
+              <Image
+                source={APP_ICON}
+                style={styles.emptyBrandIcon}
+                resizeMode="cover"
+              />
+            }
             title="欢迎使用 Traveler"
             description="请打开左侧抽屉选择角色卡开始对话，或使用构建师导入/创建你的第一张角色卡。"
             actionLabel="打开角色列表"
@@ -592,5 +599,10 @@ const styles = StyleSheet.create({
   emptyWrap: {
     flex: 1,
     justifyContent: 'center',
+  },
+  emptyBrandIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: 12,
   },
 });

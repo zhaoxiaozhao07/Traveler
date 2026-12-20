@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { Compass } from 'lucide-react';
 import {
   abortTurn,
   queryKeys,
@@ -418,9 +417,11 @@ export function ChatView({ card }: ChatViewProps) {
   if (!card) {
     return (
       <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-        <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)]">
-          <Compass className="h-6 w-6" />
-        </div>
+        <img
+          src="/icon.png"
+          alt="Traveler"
+          className="mb-4 h-14 w-14 rounded-2xl object-cover shadow-sm ring-1 ring-[var(--border-subtle)]"
+        />
         <h2 className="text-lg font-semibold text-[var(--text-primary)]">
           欢迎使用 Traveler
         </h2>

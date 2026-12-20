@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Image,
   Pressable,
   StyleSheet,
   Text,
@@ -14,7 +15,6 @@ import {
   ArrowLeft,
   Check,
   ClipboardPaste,
-  Compass,
   KeyRound,
   Pencil,
   QrCode,
@@ -40,6 +40,8 @@ import { useHostStore, useUIStore } from '@/stores';
 import { useTheme } from '@/theme';
 import { parsePairingUri } from '@/transport/pairing';
 import type { HostProfile } from '@/transport/types';
+
+const APP_ICON = require('../../assets/icon.png');
 
 function createEmptyDraft(): HostProfileEditorDraft {
   return {
@@ -297,12 +299,16 @@ export default function ConnectScreen() {
                 style={[
                   styles.brandBadge,
                   {
-                    backgroundColor: colors.accentSoft,
+                    borderColor: colors.border,
                     borderRadius: radii.card,
                   },
                 ]}
               >
-                <Compass size={22} color={colors.accent} />
+                <Image
+                  source={APP_ICON}
+                  style={styles.brandBadgeImage}
+                  resizeMode="cover"
+                />
               </View>
             )}
 
@@ -625,8 +631,12 @@ const styles = StyleSheet.create({
   brandBadge: {
     width: 44,
     height: 44,
-    alignItems: 'center',
-    justifyContent: 'center',
+    overflow: 'hidden',
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  brandBadgeImage: {
+    width: '100%',
+    height: '100%',
   },
   headerTextBox: {
     flex: 1,

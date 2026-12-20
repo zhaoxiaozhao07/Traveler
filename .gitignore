@@ -30,6 +30,14 @@ references/
 *.db-wal
 *.db-shm
 
+# Mobile Signing & Build Artifacts (严禁提交私钥、含密码图片与安装包)
+*.keystore
+*.jks
+*.apk
+*.aab
+Traveler-android/signing/signing.properties
+Traveler-android/signing/keystore-generation-info.*
+
 # OS / IDE
 .DS_Store
 Thumbs.db

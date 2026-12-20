@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   Pressable,
   StyleSheet,
   Text,
@@ -18,7 +19,6 @@ import * as Haptics from 'expo-haptics';
 import {
   Activity,
   Blocks,
-  Compass,
   Image as ImageIcon,
   Moon,
   Plus,
@@ -48,6 +48,8 @@ import {
   type ActiveView,
 } from '@/stores';
 import { useTheme, useThemeMode } from '@/theme';
+
+const APP_ICON = require('../../../assets/icon.png');
 
 const SHORTCUT_ITEMS: Array<{
   route: 'media' | 'scheduler' | 'capabilities';
@@ -387,12 +389,16 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
             style={[
               styles.brandIcon,
               {
-                backgroundColor: colors.accentSoft,
+                borderColor: colors.border,
                 borderRadius: radii.md,
               },
             ]}
           >
-            <Compass size={18} color={colors.accent} />
+            <Image
+              source={APP_ICON}
+              style={styles.brandIconImage}
+              resizeMode="cover"
+            />
           </View>
           <Text
             style={{
@@ -813,8 +819,12 @@ const styles = StyleSheet.create({
   brandIcon: {
     width: 32,
     height: 32,
-    alignItems: 'center',
-    justifyContent: 'center',
+    overflow: 'hidden',
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  brandIconImage: {
+    width: '100%',
+    height: '100%',
   },
   rescanBtn: {
     flexDirection: 'row',

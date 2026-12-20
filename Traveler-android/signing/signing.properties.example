@@ -1,0 +1,6 @@
+# Traveler Android 正式签名配置模板
+# 复制本文件为同目录下的 signing.properties，并填入真实密钥信息（signing.properties 已被 .gitignore 忽略）
+storeFile=traveler-release.keystore
+storePassword=REPLACE_WITH_STORE_PASSWORD
+keyAlias=REPLACE_WITH_KEY_ALIAS
+keyPassword=REPLACE_WITH_KEY_PASSWORD

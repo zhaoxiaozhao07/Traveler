@@ -4,7 +4,6 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   Activity,
   Blocks,
-  Compass,
   Image as ImageIcon,
   KeyRound,
   Loader2,
@@ -277,9 +276,11 @@ export function Sidebar({
           }}
           className="flex min-w-0 items-center gap-2 rounded-xl px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
         >
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
-            <Compass className="h-4 w-4" />
-          </span>
+          <img
+            src="/icon.png"
+            alt="Traveler"
+            className="h-7 w-7 shrink-0 rounded-lg object-cover ring-1 ring-[var(--border-subtle)]"
+          />
           <span className="truncate text-[15px] font-semibold tracking-tight">
             Traveler
           </span>
