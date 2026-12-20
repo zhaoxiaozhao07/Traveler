@@ -149,9 +149,9 @@ export const UserBubble = memo(function UserBubble({
         </div>
       )}
 
-      {/* 文本胶囊气泡 */}
+      {/* 文本对话气泡（参考移动端：精致细边框 + 右下角微收圆角强化对话指向感） */}
       {text && (
-        <div className="max-w-[85%] rounded-3xl bg-[var(--bg-user-bubble)] px-4 py-3 text-[0.95rem] leading-[1.65] text-[var(--text-primary)] sm:max-w-[76%]">
+        <div className="max-w-[85%] rounded-2xl rounded-br-sm border border-[var(--border-subtle)] bg-[var(--bg-user-bubble)] px-4 py-2.5 text-[0.95rem] leading-[1.65] text-[var(--text-primary)] sm:max-w-[76%]">
           <div className="relative">
             <div
               className={cn(
@@ -195,7 +195,7 @@ export const UserBubble = memo(function UserBubble({
       )}
 
       {createdAt && createdAt > 0 && (
-        <span className="px-2 text-[11px] text-[var(--text-secondary)]/75">
+        <span className="px-1.5 text-[11px] text-[var(--text-secondary)]/70 tabular-nums">
           {formatTimestamp(createdAt, 'datetime')}
         </span>
       )}

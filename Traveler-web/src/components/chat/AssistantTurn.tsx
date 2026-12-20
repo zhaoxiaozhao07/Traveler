@@ -3,18 +3,15 @@ import {
   useCallback,
   useMemo,
   useState,
-  type MouseEvent,
 } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
-  Activity,
   AlertCircle,
   Check,
   ChevronDown,
   ChevronRight,
   Clock,
   Copy,
-  EyeOff,
   History,
   Loader2,
   OctagonX,
@@ -35,6 +32,7 @@ import type {
   TurnUsage,
   UsageDetail,
 } from '@/api/types';
+import { AuthImage } from '@/components/common/AuthImage';
 import { toast } from '@/components/common/Toast';
 import { copyToClipboard } from '@/lib/clipboard';
 import { formatStatePatch } from '@/lib/stateFormat';
@@ -43,10 +41,12 @@ import {
   formatCostUsd,
   formatTimestamp,
   formatTokenCount,
+  getInitials,
 } from '@/lib/utils';
 import type { CardStreamState } from '@/stores/useStreamStore';
 import { useUIStore } from '@/stores/useUIStore';
 import { MarkdownBlock } from './MarkdownBlock';
+import { StateChangesCard } from './StateChangesCard';
 import { ThinkingBlock, type ThinkingSegment } from './ThinkingBlock';
 import {
   extractPromptFromArgs,
@@ -363,6 +363,8 @@ export interface AssistantTurnProps {
   cardId: string;
   /** 角色卡显示名称 */
   cardName?: string;
+  /** 角色卡头像媒体 ID */
+  cardAvatarMediaId?: string | null;
   /** 已持久化的轮次记录（纯实时态尚未落库时可为空） */
   turn?: TurnRecord;
   /** 关联的实时流式状态（流式进行中传入） */
@@ -397,6 +399,7 @@ export interface AssistantTurnProps {
 export const AssistantTurn = memo(function AssistantTurn({
   cardId,
   cardName,
+  cardAvatarMediaId = null,
   turn,
   stream,
   isLatestTurn = false,
@@ -410,7 +413,6 @@ export const AssistantTurn = memo(function AssistantTurn({
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
 
   const [copied, setCopied] = useState(false);
-  const [actionBarPinned, setActionBarPinned] = useState(false);
   const [regenMenuOpen, setRegenMenuOpen] = useState(false);
   const [directorDetailsOpen, setDirectorDetailsOpen] = useState(false);
 
@@ -782,25 +784,14 @@ export const AssistantTurn = memo(function AssistantTurn({
     void onRewind?.(turn.turn_index);
   }, [onRequestRewind, onRewind, turn]);
 
-  const handleBodyClick = useCallback((e: MouseEvent<HTMLDivElement>) => {
-    // 仅在无 hover 能力的触控设备上点击正文展开操作栏，桌面端点击正文空白不误固定
-    const isTouchDevice =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(hover: none)').matches;
-    if (!isTouchDevice) {
-      return;
+  const shortModelUsed = useMemo(() => {
+    const raw = turn?.model_used_main;
+    if (!raw) {
+      return null;
     }
-    const selection = window.getSelection()?.toString();
-    if (selection) {
-      return;
-    }
-    const target = e.target as HTMLElement | null;
-    if (target?.closest('button, a, pre, input, textarea')) {
-      return;
-    }
-    setActionBarPinned((prev) => !prev);
-  }, []);
+    const slashIdx = raw.indexOf('/');
+    return slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
+  }, [turn?.model_used_main]);
 
   const isProactive = turn?.origin === 'proactive';
   const showActionBar = !isLiveStreaming && Boolean(turn) && turn?.status !== 'running';
@@ -810,306 +801,289 @@ export const AssistantTurn = memo(function AssistantTurn({
   const canRewind = Boolean(onRequestRewind || onRewind);
 
   return (
-    <article
-      onClick={handleBodyClick}
-      className={cn('group relative w-full min-w-0', className)}
-    >
-      {/* 1) 主动消息标识 */}
+    <article className={cn('group relative w-full min-w-0', className)}>
+      {/* 1) 主动消息居中时间线与胶囊（与移动端对齐） */}
       {isProactive && turn && (
-        <div className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]">
-          <Clock className="h-3 w-3 text-[var(--accent)]" />
-          <span>
-            {formatTimestamp(turn.created_at, 'time')} ·{' '}
-            {cardName ? `${cardName}主动发来消息` : '角色主动发来消息'}
-          </span>
+        <div className="mb-3 flex items-center gap-3 px-1">
+          <div className="h-px flex-1 bg-[var(--border-subtle)]" />
+          <div className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
+            <Clock className="h-3 w-3 text-[var(--accent)]" />
+            <span className="tabular-nums">
+              {formatTimestamp(turn.created_at, 'time')} ·{' '}
+              {cardName ? `${cardName}主动发来消息` : '角色主动发来消息'}
+            </span>
+          </div>
+          <div className="h-px flex-1 bg-[var(--border-subtle)]" />
         </div>
       )}
 
-      {/* 2) 阶段指示器（phase） */}
-      {phaseIndicator && (
-        <div className="mb-2 inline-flex items-center gap-2 rounded-full bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-xs text-[var(--text-secondary)]">
-          {phaseIndicator.icon === 'sparkles' ? (
-            <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)] animate-breathe" />
-          ) : (
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-          )}
-          <span className="animate-breathe">{phaseIndicator.text}</span>
-          {phaseIndicator.icon === 'tool' && (
-            <Wrench className="h-3 w-3 shrink-0 opacity-70" />
-          )}
+      {/* 角色回复精致阅读卡片主体（参考移动端卡片结构 + 头像 + 楼层） */}
+      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] sm:px-5 sm:py-4">
+        {/* 角色身份锚点顶栏：圆形头像 + 角色名 + 时间 + 楼层/回应中徽标 */}
+        <div className="mb-2.5 flex items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-xs font-semibold text-[var(--accent)]">
+              {cardAvatarMediaId ? (
+                <AuthImage
+                  mediaId={cardAvatarMediaId}
+                  alt={cardName || '角色'}
+                  compact
+                  className="h-full w-full"
+                  imgClassName="h-full w-full object-cover"
+                />
+              ) : (
+                getInitials(cardName || '角色')
+              )}
+            </div>
+            <span className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
+              {cardName || '角色'}
+            </span>
+            {turn?.created_at ? (
+              <span className="shrink-0 text-[11.5px] text-[var(--text-secondary)]/75 tabular-nums">
+                {formatTimestamp(turn.created_at, 'time')}
+              </span>
+            ) : null}
+          </div>
+
+          {isLiveStreaming ? (
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] animate-breathe" />
+              <span>回应中</span>
+            </span>
+          ) : turn ? (
+            <span
+              title={`第 ${turn.turn_index} 轮`}
+              className="inline-flex shrink-0 items-center rounded-full bg-[var(--bg-sidebar)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--text-secondary)] tabular-nums"
+            >
+              #{turn.turn_index}
+            </span>
+          ) : null}
         </div>
-      )}
 
-      {/* 后台运行中但本地尚未捕获流式帧的过渡兜底提示 */}
-      {!isLiveStreaming && turn?.status === 'running' && !displayText && (
-        <div className="mb-2 inline-flex items-center gap-2 rounded-full bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-xs text-[var(--text-secondary)]">
-          <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)] animate-breathe" />
-          <span className="animate-breathe">角色正在回应中…</span>
-        </div>
-      )}
-
-      {/* 3) 稳定挂载的可折叠思考块（流式到落库保持同一位置与实例，绝不强行重置展开态） */}
-      {thinkingProps && (
-        <ThinkingBlock
-          segments={thinkingProps.segments}
-          isThinking={thinkingProps.isThinking}
-          hasResponseStarted={thinkingProps.hasResponseStarted}
-          startedAt={thinkingProps.startedAt}
-          baseElapsedMs={thinkingProps.baseElapsedMs}
-          durationMs={thinkingProps.durationMs}
-          defaultExpanded={thinkingProps.defaultExpanded}
-        />
-      )}
-
-      {/* 4) 工具调用与异步生图卡片 */}
-      {visibleToolItems.length > 0 && (
-        <div className="my-1.5 space-y-1.5">
-          {visibleToolItems.map((toolItem) => (
-            <ToolCallCard key={toolItem.key} item={toolItem} />
-          ))}
-        </div>
-      )}
-
-      {/* 5) 高性能富文本正文 */}
-      {displayText ? (
-        <MarkdownBlock
-          content={displayText}
-          isStreaming={isLiveStreaming}
-          className="mt-1"
-        />
-      ) : null}
-
-      {/* 中断 / 异常状态柔和标签 */}
-      {!isLiveStreaming && turn?.status === 'aborted' && (
-        <div className="mt-2.5 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-xs text-[var(--text-secondary)]">
-          <OctagonX className="h-3.5 w-3.5 text-[var(--warning)]" />
-          <span>生成已中断</span>
-        </div>
-      )}
-
-      {!isLiveStreaming && turn?.status === 'error' && (
-        <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/45 px-3 py-2.5 text-xs text-[var(--danger)]">
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-          <div className="min-w-0 space-y-0.5">
-            <div className="font-medium">本轮生成出现异常</div>
-            {parsedTurn.errorMessages.length > 0 && (
-              <p className="break-words leading-relaxed text-[var(--text-secondary)]">
-                {parsedTurn.errorMessages.join('；')}
-              </p>
+        {/* 2) 阶段指示器（phase） */}
+        {phaseIndicator && (
+          <div className="mb-2.5 inline-flex items-center gap-2 rounded-full bg-[var(--accent-soft)]/70 px-3 py-1.5 text-xs font-medium text-[var(--accent)]">
+            {phaseIndicator.icon === 'sparkles' ? (
+              <Sparkles className="h-3.5 w-3.5 shrink-0 animate-breathe" />
+            ) : (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            )}
+            <span className="animate-breathe">{phaseIndicator.text}</span>
+            {phaseIndicator.icon === 'tool' && (
+              <Wrench className="h-3 w-3 shrink-0 opacity-75" />
             )}
           </div>
-        </div>
-      )}
+        )}
 
-      {/* 本轮状态变动微标摘要（极轻单行，位于正文下方、操作栏上方） */}
-      {visibleStatePatches.length > 0 && (
-        <div
-          aria-label="本轮状态变动摘要"
-          className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] leading-relaxed text-[var(--text-secondary)]"
-        >
-          <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]/85">
-            <Activity className="h-3 w-3 shrink-0 text-[var(--accent)]" />
-            <span>状态变动：</span>
-          </span>
-          {visibleStatePatches.map((item, idx) => (
-            <span
-              key={`${item.key}-${idx}`}
-              className="inline-flex flex-wrap items-center gap-1"
-            >
-              {idx > 0 && (
-                <span aria-hidden="true" className="text-[var(--text-secondary)]/45">
-                  ·
-                </span>
+        {/* 后台运行中但本地尚未捕获流式帧的过渡兜底提示 */}
+        {!isLiveStreaming && turn?.status === 'running' && !displayText && (
+          <div className="mb-2.5 inline-flex items-center gap-2 rounded-full bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-xs text-[var(--text-secondary)]">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)] animate-breathe" />
+            <span className="animate-breathe">角色正在回应中…</span>
+          </div>
+        )}
+
+        {/* 3) 稳定挂载的可折叠思考块（流式到落库保持同一位置与实例，绝不强行重置展开态） */}
+        {thinkingProps && (
+          <ThinkingBlock
+            segments={thinkingProps.segments}
+            isThinking={thinkingProps.isThinking}
+            hasResponseStarted={thinkingProps.hasResponseStarted}
+            startedAt={thinkingProps.startedAt}
+            baseElapsedMs={thinkingProps.baseElapsedMs}
+            durationMs={thinkingProps.durationMs}
+            defaultExpanded={thinkingProps.defaultExpanded}
+          />
+        )}
+
+        {/* 4) 工具调用与异步生图卡片 */}
+        {visibleToolItems.length > 0 && (
+          <div className="my-2 space-y-2">
+            {visibleToolItems.map((toolItem) => (
+              <ToolCallCard key={toolItem.key} item={toolItem} />
+            ))}
+          </div>
+        )}
+
+        {/* 5) 高性能富文本正文 */}
+        {displayText ? (
+          <MarkdownBlock
+            content={displayText}
+            isStreaming={isLiveStreaming}
+            className="mt-1.5"
+          />
+        ) : null}
+
+        {/* 中断 / 异常状态柔和标签 */}
+        {!isLiveStreaming && turn?.status === 'aborted' && (
+          <div className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-1 text-xs text-[var(--text-secondary)]">
+            <OctagonX className="h-3.5 w-3.5 text-[var(--warning)]" />
+            <span>生成已中断</span>
+          </div>
+        )}
+
+        {!isLiveStreaming && turn?.status === 'error' && (
+          <div className="mt-3 flex items-start gap-2 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/45 px-3 py-2.5 text-xs text-[var(--danger)]">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="min-w-0 space-y-0.5">
+              <div className="font-medium">本轮生成出现异常</div>
+              {parsedTurn.errorMessages.length > 0 && (
+                <p className="break-words leading-relaxed text-[var(--text-secondary)]">
+                  {parsedTurn.errorMessages.join('；')}
+                </p>
               )}
-              <span
-                className={cn(
-                  'inline-flex items-center gap-1',
-                  item.hidden &&
-                    'rounded-md border border-[color-mix(in_srgb,var(--director-warn)_38%,transparent)] bg-[var(--director-warn-bg)]/55 px-1.5 py-0.5 text-[var(--director-warn)]',
-                )}
-              >
-                {item.hidden && (
-                  <span className="inline-flex items-center gap-0.5 text-[10px] font-medium">
-                    <EyeOff className="h-2.5 w-2.5 shrink-0" />
-                    隐藏
-                  </span>
-                )}
-                <span
-                  className={cn(
-                    'font-medium',
-                    item.hidden
-                      ? 'text-[var(--director-warn)]'
-                      : 'text-[var(--text-primary)]/90',
-                  )}
-                >
-                  {item.label}
-                </span>
-                <span
-                  className={cn(
-                    'font-mono font-semibold',
-                    item.hidden
-                      ? 'text-[var(--director-warn)]'
-                      : item.tone === 'positive'
-                        ? 'text-[var(--success)]'
-                        : item.tone === 'negative'
-                          ? 'text-[var(--danger)]'
-                          : 'text-[var(--accent)]',
-                  )}
-                >
-                  {item.deltaText}
-                </span>
-                {item.reason && (
-                  <span
-                    className={cn(
-                      item.hidden
-                        ? 'text-[var(--director-warn)]/85'
-                        : 'text-[var(--text-secondary)]/85',
-                    )}
-                  >
-                    （{item.reason}）
-                  </span>
-                )}
-              </span>
-            </span>
-          ))}
-        </div>
-      )}
+            </div>
+          </div>
+        )}
 
-      {/* 6) 消息操作栏 */}
-      {showActionBar && turn && (
-        <div
-          data-visible={
-            actionBarPinned || regenMenuOpen || directorDetailsOpen
-              ? 'true'
-              : 'false'
-          }
-          className="message-action-bar mt-2 flex flex-wrap items-center gap-1"
-        >
-          {/* 复制正文 */}
-          <button
-            type="button"
-            onClick={() => void handleCopyText()}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            {copied ? (
-              <>
-                <Check className="h-3.5 w-3.5 text-[var(--success)]" />
-                <span className="text-[var(--success)]">已复制</span>
-              </>
-            ) : (
-              <>
-                <Copy className="h-3.5 w-3.5" />
-                <span>复制正文</span>
-              </>
-            )}
-          </button>
+        {/* 6) 本轮状态变动结构化可折叠卡片（参考移动端，默认折叠、展开严格对齐） */}
+        {visibleStatePatches.length > 0 && (
+          <StateChangesCard
+            patches={visibleStatePatches}
+            turnIndex={turn?.turn_index}
+          />
+        )}
 
-          {/* 重生成（仅最新一轮且非流式/非忙碌态显示） */}
-          {canRegenerate && (
-            <div className="inline-flex items-center overflow-hidden rounded-lg border border-transparent hover:border-[var(--border-subtle)]">
+        {/* 7) 卡片底部操作栏 + 右侧模型元信息 */}
+        {showActionBar && turn && (
+          <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)]/70 pt-2.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* 复制正文 */}
               <button
                 type="button"
-                onClick={() => void onRegenerate?.('main_only')}
-                title="保留当前导演判定，仅重新生成角色回复"
-                className="inline-flex items-center gap-1 px-2 py-1 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                onClick={() => void handleCopyText()}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-sidebar)]/80 px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <RotateCw className="h-3.5 w-3.5" />
-                <span>重生成</span>
+                {copied ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                    <span className="text-[var(--success)]">已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>复制正文</span>
+                  </>
+                )}
               </button>
 
-              <DropdownMenu.Root
-                open={regenMenuOpen}
-                onOpenChange={setRegenMenuOpen}
-              >
-                <DropdownMenu.Trigger asChild>
+              {/* 重生成（仅最新一轮且非流式/非忙碌态显示） */}
+              {canRegenerate && (
+                <div className="inline-flex items-center overflow-hidden rounded-full bg-[var(--bg-sidebar)]/80">
                   <button
                     type="button"
-                    aria-label="更多重生成选项"
-                    className="inline-flex items-center px-1.5 py-1 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus:outline-none"
+                    onClick={() => void onRegenerate?.('main_only')}
+                    title="保留当前导演判定，仅重新生成角色回复"
+                    className="inline-flex items-center gap-1.5 py-1 pl-2.5 pr-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
-                    <ChevronDown className="h-3.5 w-3.5" />
+                    <RotateCw className="h-3.5 w-3.5" />
+                    <span>重生成</span>
                   </button>
-                </DropdownMenu.Trigger>
 
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content
-                    align="start"
-                    sideOffset={6}
-                    className="z-50 min-w-[220px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-floating)]"
+                  <DropdownMenu.Root
+                    open={regenMenuOpen}
+                    onOpenChange={setRegenMenuOpen}
                   >
-                    <DropdownMenu.Item
-                      onSelect={() => void onRegenerate?.('main_only')}
-                      className="flex cursor-pointer flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
-                    >
-                      <span className="text-xs font-medium text-[var(--text-primary)]">
-                        仅重生成回复
-                      </span>
-                      <span className="text-[11px] text-[var(--text-secondary)]">
-                        保留本轮导演判定，快速重新演绎回复
-                      </span>
-                    </DropdownMenu.Item>
+                    <DropdownMenu.Trigger asChild>
+                      <button
+                        type="button"
+                        aria-label="更多重生成选项"
+                        className="inline-flex items-center border-l border-[var(--border-subtle)]/70 py-1 pl-1.5 pr-2 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus:outline-none"
+                      >
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      </button>
+                    </DropdownMenu.Trigger>
 
-                    <DropdownMenu.Item
-                      onSelect={handleTriggerFullRegenerate}
-                      className="mt-0.5 flex cursor-pointer flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
-                    >
-                      <span className="text-xs font-medium text-[var(--text-primary)]">
-                        连同导演重生成
-                      </span>
-                      <span className="text-[11px] text-[var(--text-secondary)]">
-                        回档本轮导演状态，可附带临时剧情引导
-                      </span>
-                    </DropdownMenu.Item>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
+                    <DropdownMenu.Portal>
+                      <DropdownMenu.Content
+                        align="start"
+                        sideOffset={6}
+                        className="z-50 min-w-[220px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-floating)]"
+                      >
+                        <DropdownMenu.Item
+                          onSelect={() => void onRegenerate?.('main_only')}
+                          className="flex cursor-pointer flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                        >
+                          <span className="text-xs font-medium text-[var(--text-primary)]">
+                            仅重生成回复
+                          </span>
+                          <span className="text-[11px] text-[var(--text-secondary)]">
+                            保留本轮导演判定，快速重新演绎回复
+                          </span>
+                        </DropdownMenu.Item>
+
+                        <DropdownMenu.Item
+                          onSelect={handleTriggerFullRegenerate}
+                          className="mt-0.5 flex cursor-pointer flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                        >
+                          <span className="text-xs font-medium text-[var(--text-primary)]">
+                            连同导演重生成
+                          </span>
+                          <span className="text-[11px] text-[var(--text-secondary)]">
+                            回档本轮导演状态，可附带临时剧情引导
+                          </span>
+                        </DropdownMenu.Item>
+                      </DropdownMenu.Content>
+                    </DropdownMenu.Portal>
+                  </DropdownMenu.Root>
+                </div>
+              )}
+
+              {/* 回退到此轮 */}
+              {canRewind && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={handleTriggerRewind}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-sidebar)]/80 px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--danger-bg)]/70 hover:text-[var(--danger)] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <History className="h-3.5 w-3.5" />
+                  <span>回退到此轮</span>
+                </button>
+              )}
+
+              {/* 导演详情（仅导演调试视角开启且本轮有数据时可见） */}
+              {hasDirectorDetails && (
+                <button
+                  type="button"
+                  onClick={() => setDirectorDetailsOpen((prev) => !prev)}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors',
+                    directorDetailsOpen
+                      ? 'bg-[var(--director-warn-bg)] text-[var(--director-warn)]'
+                      : 'bg-[var(--director-warn-bg)]/65 text-[var(--director-warn)] hover:bg-[var(--director-warn-bg)]',
+                  )}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <span>导演详情</span>
+                  {directorDetailsOpen ? (
+                    <ChevronDown className="h-3 w-3" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3" />
+                  )}
+                </button>
+              )}
             </div>
-          )}
 
-          {/* 回退到此轮 */}
-          {canRewind && (
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={handleTriggerRewind}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--danger)] disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <History className="h-3.5 w-3.5" />
-              <span>回退到此轮</span>
-            </button>
-          )}
+            {shortModelUsed && (
+              <span
+                title={turn.model_used_main || shortModelUsed}
+                className="max-w-[180px] truncate font-mono text-[11px] text-[var(--text-secondary)]/70"
+              >
+                {shortModelUsed}
+              </span>
+            )}
+          </div>
+        )}
 
-          {/* 导演详情（仅导演调试视角开启且本轮有数据时可见） */}
-          {hasDirectorDetails && (
-            <button
-              type="button"
-              onClick={() => setDirectorDetailsOpen((prev) => !prev)}
-              className={cn(
-                'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs transition-colors',
-                directorDetailsOpen
-                  ? 'bg-[var(--director-warn-bg)] text-[var(--director-warn)]'
-                  : 'text-[var(--director-warn)] hover:bg-[var(--director-warn-bg)]/60',
-              )}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span>导演详情</span>
-              {directorDetailsOpen ? (
-                <ChevronDown className="h-3 w-3" />
-              ) : (
-                <ChevronRight className="h-3 w-3" />
-              )}
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* 导演详情折叠区 */}
-      {showActionBar && turn && hasDirectorDetails && directorDetailsOpen && (
-        <DirectorDetailsPanel
-          turn={turn}
-          worldRecallSnapshots={parsedTurn.worldRecallSnapshots}
-        />
-      )}
+        {/* 导演详情折叠区 */}
+        {showActionBar && turn && hasDirectorDetails && directorDetailsOpen && (
+          <DirectorDetailsPanel
+            turn={turn}
+            worldRecallSnapshots={parsedTurn.worldRecallSnapshots}
+          />
+        )}
+      </div>
     </article>
   );
 });

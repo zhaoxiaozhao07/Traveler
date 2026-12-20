@@ -90,6 +90,7 @@ function createPendingStreamPlaceholder(cardId: string): CardStreamState {
 interface TurnRowProps {
   cardId: string;
   cardName: string;
+  cardAvatarMediaId?: string | null;
   turn: TurnRecord;
   stream?: CardStreamState;
   isLatestTurn: boolean;
@@ -109,6 +110,7 @@ interface TurnRowProps {
 const TurnRow = memo(function TurnRow({
   cardId,
   cardName,
+  cardAvatarMediaId = null,
   turn,
   stream,
   isLatestTurn,
@@ -118,7 +120,7 @@ const TurnRow = memo(function TurnRow({
   onRequestRewind,
 }: TurnRowProps) {
   return (
-    <div data-turn-index={turn.turn_index} className="flex flex-col gap-4">
+    <div data-turn-index={turn.turn_index} className="flex flex-col gap-3.5">
       {/* 主动消息（proactive）不展示用户气泡 */}
       {turn.origin !== 'proactive' && turn.user_content.length > 0 && (
         <UserBubble content={turn.user_content} createdAt={turn.created_at} />
@@ -127,6 +129,7 @@ const TurnRow = memo(function TurnRow({
       <AssistantTurn
         cardId={cardId}
         cardName={cardName}
+        cardAvatarMediaId={cardAvatarMediaId}
         turn={turn}
         stream={stream}
         isLatestTurn={isLatestTurn}
@@ -637,7 +640,7 @@ export function MessageList({
 
           {/* 历史与活跃对话流 */}
           {hasAnyContent && (
-            <div className="flex flex-col gap-7 pb-4">
+            <div className="flex flex-col gap-5 pb-4">
               {mergedTurns.map((turn) => {
                 const isBoundToLiveStream = matchedTurnIdInList === turn.id;
                 const boundStream = isBoundToLiveStream
@@ -653,6 +656,7 @@ export function MessageList({
                     key={turn.id}
                     cardId={card.id}
                     cardName={card.name}
+                    cardAvatarMediaId={card.avatar_media_id}
                     turn={turn}
                     stream={boundStream}
                     isLatestTurn={isLatest}
@@ -666,7 +670,7 @@ export function MessageList({
 
               {/* 尾部乐观用户消息 + 实时流式响应（尚未落库进入列表时） */}
               {(shouldRenderTailOptimistic || shouldRenderTailLiveAssistant) && (
-                <div className="flex flex-col gap-4">
+                <div className="flex flex-col gap-3.5">
                   {shouldRenderTailOptimistic && optimisticMessage && (
                     <UserBubble
                       content={optimisticMessage.content}
@@ -679,6 +683,7 @@ export function MessageList({
                     <AssistantTurn
                       cardId={card.id}
                       cardName={card.name}
+                      cardAvatarMediaId={card.avatar_media_id}
                       stream={tailStreamForRender}
                       isLatestTurn={false}
                       isBusy

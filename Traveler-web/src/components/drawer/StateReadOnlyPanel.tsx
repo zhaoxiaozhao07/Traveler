@@ -9,6 +9,8 @@ import {
   Pin,
   Settings2,
   ShieldAlert,
+  TrendingDown,
+  TrendingUp,
 } from 'lucide-react';
 import type {
   CardRecord,
@@ -43,26 +45,56 @@ interface FieldGroupBucket {
   fields: StateField[];
 }
 
-function getPatchBadgeClass(tone: FormattedPatchInfo['tone'], hidden: boolean): string {
+/** 超过该字符长度视为长文本类变动（如心声），切换为双行左竖线引用块呈现 */
+const LONG_DELTA_THRESHOLD = 14;
+
+function getPatchToneStyles(tone: FormattedPatchInfo['tone'], hidden: boolean) {
   if (hidden) {
-    return 'bg-[var(--director-warn-bg)] text-[var(--director-warn)] border-[color-mix(in_srgb,var(--director-warn)_38%,transparent)]';
+    return {
+      dot: 'bg-[var(--director-warn)]',
+      pill: 'bg-[var(--director-warn-bg)] text-[var(--director-warn)] border-[color-mix(in_srgb,var(--director-warn)_38%,transparent)]',
+      quoteBorder: 'border-l-[var(--director-warn)]',
+      quoteBg: 'bg-[color-mix(in_srgb,var(--director-warn-bg)_50%,transparent)]',
+      label: 'text-[var(--director-warn)]',
+      reason: 'text-[var(--director-warn)]/85',
+    };
   }
   if (tone === 'positive') {
-    return 'bg-[var(--success-bg)] text-[var(--success)] border-[color-mix(in_srgb,var(--success)_30%,transparent)]';
+    return {
+      dot: 'bg-[var(--success)]',
+      pill: 'bg-[var(--success-bg)] text-[var(--success)] border-[color-mix(in_srgb,var(--success)_30%,transparent)]',
+      quoteBorder: 'border-l-[var(--success)]',
+      quoteBg: 'bg-[color-mix(in_srgb,var(--success-bg)_45%,transparent)]',
+      label: 'text-[var(--text-primary)]',
+      reason: 'text-[var(--text-secondary)]',
+    };
   }
   if (tone === 'negative') {
-    return 'bg-[var(--danger-bg)] text-[var(--danger)] border-[color-mix(in_srgb,var(--danger)_30%,transparent)]';
+    return {
+      dot: 'bg-[var(--danger)]',
+      pill: 'bg-[var(--danger-bg)] text-[var(--danger)] border-[color-mix(in_srgb,var(--danger)_30%,transparent)]',
+      quoteBorder: 'border-l-[var(--danger)]',
+      quoteBg: 'bg-[color-mix(in_srgb,var(--danger-bg)_45%,transparent)]',
+      label: 'text-[var(--text-primary)]',
+      reason: 'text-[var(--text-secondary)]',
+    };
   }
-  return 'bg-[var(--accent-soft)] text-[var(--accent)] border-[color-mix(in_srgb,var(--accent)_30%,transparent)]';
+  return {
+    dot: 'bg-[var(--accent)]',
+    pill: 'bg-[var(--accent-soft)] text-[var(--accent)] border-[color-mix(in_srgb,var(--accent)_30%,transparent)]',
+    quoteBorder: 'border-l-[var(--accent)]',
+    quoteBg: 'bg-[color-mix(in_srgb,var(--accent-soft)_38%,transparent)]',
+    label: 'text-[var(--text-primary)]',
+    reason: 'text-[var(--text-secondary)]',
+  };
 }
 
 /**
- * 右侧工作区抽屉「状态」只读页签内容组件：
+ * 右侧工作区抽屉「状态」只读页签内容组件（全面对齐移动端 StateReadOnlyTab 设计）：
  * - 严格只读（绝不提供任何编辑框或保存按钮）；
- * - 按 schema.groups 分组渲染（无分组或未知分组字段统一归入「其他状态」默认组）；
- * - 原生支持 gauge / number / text / tags 四类字段；
- * - 联动 directorDebugMode，调试视角下以琥珀色边框与「隐藏」徽标区分隐藏字段，
- *   并对 visible_to_main === false 的幕后字段加注「仅导演可见」轻标。
+ * - 按 schema.groups 分组卡片渲染 gauge / number / text / tags 四类字段；
+ * - 隐藏指标以琥珀色虚线边框（border-dashed）与「隐藏指标」徽标清晰区分；
+ * - 底部最近变动记录采用结构化左对齐排版、语义色趋势胶囊与长文本引用块，杜绝文字挤压。
  */
 export function StateReadOnlyPanel({
   card,
@@ -130,7 +162,7 @@ export function StateReadOnlyPanel({
     return result;
   }, [schema?.groups, visibleFields]);
 
-  // 字段键名到中文标签的映射，便于渲染最近一轮变动记录
+  // 字段键名到中文标签的映射
   const fieldLabelMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const f of schema?.fields ?? []) {
@@ -158,18 +190,18 @@ export function StateReadOnlyPanel({
 
   if (errorMessage) {
     return (
-      <div className="m-3 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/50 p-3.5 text-xs text-[var(--danger)]">
-        <div className="flex items-center gap-1.5 font-medium">
+      <div className="m-3.5 rounded-2xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/50 p-3.5 text-xs text-[var(--danger)]">
+        <div className="flex items-center gap-1.5 font-semibold">
           <AlertCircle className="h-4 w-4 shrink-0" />
           <span>状态加载失败</span>
         </div>
-        <p className="mt-1 opacity-90">{errorMessage}</p>
+        <p className="mt-1.5 leading-relaxed opacity-90">{errorMessage}</p>
         <button
           type="button"
           onClick={onRetry}
-          className="mt-2.5 rounded-lg border border-current/30 bg-[var(--bg-surface)]/80 px-2.5 py-1 text-[11px] font-medium transition-colors hover:bg-[var(--bg-surface)]"
+          className="mt-2.5 rounded-lg border border-current/30 bg-[var(--bg-surface)]/85 px-3 py-1 text-[11px] font-semibold transition-colors hover:bg-[var(--bg-surface)]"
         >
-          重试
+          重新加载
         </button>
       </div>
     );
@@ -183,7 +215,7 @@ export function StateReadOnlyPanel({
           当前角色卡未配置结构化状态
         </p>
         <p className="mt-1 leading-relaxed opacity-85">
-          在工作区存在合法的 State/schema.json 后，这里将自动呈现只读状态面板。
+          当角色卡工作区存在合法的 State/schema.json 后，这里将自动呈现只读状态面板。
         </p>
       </div>
     );
@@ -193,20 +225,22 @@ export function StateReadOnlyPanel({
     card.state_config?.enabled !== false && stateData.enabled !== false;
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+    <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3.5 pb-[calc(1rem+env(safe-area-inset-bottom))]">
       {/* 状态追踪关闭提醒横幅 */}
       {!isTrackingEnabled && (
-        <div className="mb-3 flex items-start gap-2 rounded-xl border border-[color-mix(in_srgb,var(--warning)_35%,var(--border-subtle))] bg-[var(--warning-bg)]/55 px-3 py-2.5 text-[11.5px] leading-relaxed text-[var(--warning)]">
-          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+        <div className="mb-3.5 flex items-start gap-2.5 rounded-2xl border border-[color-mix(in_srgb,var(--director-warn)_40%,var(--border-subtle))] bg-[var(--director-warn-bg)]/55 px-3.5 py-3 text-xs leading-relaxed text-[var(--text-primary)]">
+          <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--director-warn)]" />
           <div className="min-w-0 flex-1">
             <div>
-              <span className="font-semibold">状态追踪已关闭：</span>
+              <span className="font-bold text-[var(--director-warn)]">
+                状态追踪已关闭：
+              </span>
               当前仅展示已有状态快照，对话期间将暂停自动结算。
             </div>
             <button
               type="button"
               onClick={() => openCardSettings(card.id, 'state')}
-              className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-current/30 bg-[var(--bg-surface)]/85 px-2 py-0.5 text-[11px] font-medium transition-colors hover:bg-[var(--bg-surface)]"
+              className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-[var(--director-warn)]/60 bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--director-warn)] transition-colors hover:bg-[var(--bg-hover)]"
             >
               <Settings2 className="h-3 w-3" />
               前往单卡设置开启
@@ -215,38 +249,42 @@ export function StateReadOnlyPanel({
         </div>
       )}
 
-      {/* 顶部元信息摘要 */}
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+      {/* 顶部摘要行 */}
+      <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2 px-0.5 text-xs text-[var(--text-secondary)]">
         <span>
           {current && current.last_turn_index > 0
             ? `最近结算：第 ${current.last_turn_index} 轮`
             : '当前为初始基线状态'}
         </span>
-        <span>
-          共 {visibleFields.length} 项可见字段 · 只读快照
-        </span>
+        <span>共 {visibleFields.length} 项可见 · 严格只读</span>
       </div>
 
       {/* 按分组渲染状态字段卡片 */}
       {groupedBuckets.length === 0 ? (
-        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] px-4 py-8 text-center text-xs text-[var(--text-secondary)]">
+        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] px-4 py-8 text-center text-xs text-[var(--text-secondary)]">
           <EyeOff className="mx-auto mb-2 h-5 w-5 opacity-55" />
-          <p>当前视角下暂无可公开展示的状态字段。</p>
+          <p className="font-medium text-[var(--text-primary)]">
+            当前视角下暂无可公开展示的状态字段
+          </p>
           {!directorDebugMode && (
-            <p className="mt-1 text-[11px] opacity-80">
-              如需排查隐藏指标，请开启顶部「导演视角」。
+            <p className="mt-1 text-[11.5px] opacity-80">
+              如需查看隐藏指标，请开启顶栏「导演视角」。
             </p>
           )}
         </div>
       ) : (
         <div className="space-y-4">
           {groupedBuckets.map((bucket) => (
-            <section key={bucket.id} aria-label={bucket.label} className="space-y-2">
+            <section
+              key={bucket.id}
+              aria-label={bucket.label}
+              className="space-y-2"
+            >
               <div className="flex items-center justify-between px-0.5">
-                <h3 className="text-[11px] font-semibold tracking-wide text-[var(--text-secondary)]">
+                <h3 className="text-[12.5px] font-semibold text-[var(--text-secondary)]">
                   {bucket.label}
                 </h3>
-                <span className="font-mono text-[10px] text-[var(--text-secondary)]/70">
+                <span className="font-mono text-[11px] text-[var(--text-secondary)]/70 tabular-nums">
                   {bucket.fields.length}
                 </span>
               </div>
@@ -256,34 +294,35 @@ export function StateReadOnlyPanel({
                   const isHidden = Boolean(field.hidden);
                   const isDirectorOnly = field.visible_to_main === false;
 
+                  // 隐藏指标使用琥珀色虚线框 + 琥珀柔底，视觉与移动端 StateReadOnlyTab 一致
                   const cardClass = cn(
-                    'rounded-xl border p-3 transition-colors',
+                    'rounded-2xl border p-3.5 transition-colors',
                     isHidden
-                      ? 'border-[color-mix(in_srgb,var(--director-warn)_45%,var(--border-subtle))] bg-[color-mix(in_srgb,var(--director-warn-bg)_28%,var(--bg-card))]'
+                      ? 'border-dashed border-[var(--director-warn)]/75 bg-[color-mix(in_srgb,var(--director-warn-bg)_32%,var(--bg-card))]'
                       : 'border-[var(--border-subtle)] bg-[var(--bg-card)]',
                   );
 
                   const headerBadges = (
-                    <div className="flex flex-wrap items-center gap-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {field.pinned && (
                         <span
                           title="已置顶到顶部状态条"
-                          className="inline-flex items-center gap-0.5 rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                          className="inline-flex items-center gap-0.5 rounded-full bg-[var(--bg-sidebar)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]"
                         >
                           <Pin className="h-2.5 w-2.5" />
                           置顶
                         </span>
                       )}
                       {isHidden && (
-                        <span className="inline-flex items-center gap-0.5 rounded bg-[var(--director-warn-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--director-warn)]">
+                        <span className="inline-flex items-center gap-0.5 rounded-full border border-[color-mix(in_srgb,var(--director-warn)_45%,transparent)] bg-[var(--director-warn-bg)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--director-warn)]">
                           <EyeOff className="h-2.5 w-2.5" />
-                          隐藏
+                          隐藏指标
                         </span>
                       )}
                       {directorDebugMode && isDirectorOnly && (
                         <span
                           title="该字段不注入 MainAgent，仅幕后导演可见"
-                          className="inline-flex items-center gap-0.5 rounded border border-[color-mix(in_srgb,var(--director-warn)_38%,transparent)] bg-[var(--bg-surface)]/80 px-1.5 py-0.5 text-[10px] font-medium text-[var(--director-warn)]"
+                          className="inline-flex items-center gap-0.5 rounded-full bg-[var(--director-warn-bg)]/80 px-2 py-0.5 text-[10.5px] font-semibold text-[var(--director-warn)]"
                         >
                           <ShieldAlert className="h-2.5 w-2.5" />
                           仅导演可见
@@ -294,8 +333,8 @@ export function StateReadOnlyPanel({
 
                   const debugRuleFooter =
                     directorDebugMode && field.update_rule ? (
-                      <div className="mt-2 border-t border-[var(--border-subtle)]/65 pt-1.5 text-[10.5px] leading-relaxed text-[var(--text-secondary)]">
-                        <span className="font-medium text-[var(--director-warn)]">
+                      <div className="mt-2.5 border-t border-[var(--border-subtle)]/75 pt-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                        <span className="font-semibold text-[var(--director-warn)]">
                           更新规则：
                         </span>
                         <span>{field.update_rule}</span>
@@ -310,14 +349,14 @@ export function StateReadOnlyPanel({
 
                     return (
                       <div key={field.key} className={cardClass}>
-                        <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start justify-between gap-2.5">
                           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                            <span className="text-xs font-semibold text-[var(--text-primary)]">
+                            <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
                               {field.label}
                             </span>
                             {headerBadges}
                           </div>
-                          <span className="shrink-0 font-mono text-xs font-semibold text-[var(--text-primary)]">
+                          <span className="shrink-0 font-mono text-[13.5px] font-bold text-[var(--text-primary)] tabular-nums">
                             {formatNumericValue(numVal)}
                             <span className="font-normal text-[var(--text-secondary)]">
                               {' '}
@@ -326,7 +365,7 @@ export function StateReadOnlyPanel({
                           </span>
                         </div>
 
-                        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface-subtle)]">
+                        <div className="mt-2.5 h-[7px] w-full overflow-hidden rounded-full bg-[var(--bg-sidebar)]">
                           <div
                             className={cn(
                               'h-full rounded-full transition-[width] duration-300 ease-out',
@@ -338,14 +377,15 @@ export function StateReadOnlyPanel({
                           />
                         </div>
 
-                        <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-[var(--text-secondary)]/85">
-                          <span className="font-mono">
-                            范围 {formatNumericValue(minVal)} ~ {formatNumericValue(maxVal)}
+                        <div className="mt-2 flex items-center justify-between gap-2 font-mono text-[11px] text-[var(--text-secondary)]">
+                          <span>
+                            范围 {formatNumericValue(minVal)} ~{' '}
+                            {formatNumericValue(maxVal)}
                           </span>
                           {field.max_delta_per_turn !== null &&
                             field.max_delta_per_turn !== undefined && (
-                              <span className="font-mono">
-                                单轮上限 ±{formatNumericValue(field.max_delta_per_turn)}
+                              <span>
+                                单轮限幅 ±{formatNumericValue(field.max_delta_per_turn)}
                               </span>
                             )}
                         </div>
@@ -362,29 +402,27 @@ export function StateReadOnlyPanel({
 
                     return (
                       <div key={field.key} className={cardClass}>
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center justify-between gap-2.5">
                           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                            <span className="text-xs font-semibold text-[var(--text-primary)]">
+                            <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
                               {field.label}
                             </span>
                             {headerBadges}
                           </div>
-                          <span className="shrink-0 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-sm font-semibold text-[var(--text-primary)]">
+                          <span className="shrink-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[15px] font-bold text-[var(--text-primary)] tabular-nums">
                             {formatNumericValue(numVal)}
                           </span>
                         </div>
                         {hasRange && (
-                          <div className="mt-1.5 text-[10.5px] text-[var(--text-secondary)]/85">
-                            <span className="font-mono">
-                              范围{' '}
-                              {field.min !== null && field.min !== undefined
-                                ? formatNumericValue(field.min)
-                                : '-∞'}{' '}
-                              ~{' '}
-                              {field.max !== null && field.max !== undefined
-                                ? formatNumericValue(field.max)
-                                : '+∞'}
-                            </span>
+                          <div className="mt-2 font-mono text-[11px] text-[var(--text-secondary)]">
+                            范围{' '}
+                            {field.min !== null && field.min !== undefined
+                              ? formatNumericValue(field.min)
+                              : '-∞'}{' '}
+                            ~{' '}
+                            {field.max !== null && field.max !== undefined
+                              ? formatNumericValue(field.max)
+                              : '+∞'}
                           </div>
                         )}
                         {debugRuleFooter}
@@ -396,28 +434,28 @@ export function StateReadOnlyPanel({
                     const tags = resolveTagsFieldValue(field, values);
                     return (
                       <div key={field.key} className={cardClass}>
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center justify-between gap-2.5">
                           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                            <span className="text-xs font-semibold text-[var(--text-primary)]">
+                            <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
                               {field.label}
                             </span>
                             {headerBadges}
                           </div>
-                          <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                          <span className="shrink-0 font-mono text-[11px] text-[var(--text-secondary)]">
                             {tags.length} 项
                           </span>
                         </div>
 
-                        <div className="mt-2 flex flex-wrap gap-1.5">
+                        <div className="mt-2.5 flex flex-wrap gap-1.5">
                           {tags.length === 0 ? (
-                            <span className="text-[11px] italic text-[var(--text-secondary)]/75">
+                            <span className="text-xs text-[var(--text-secondary)]/70">
                               暂无条目
                             </span>
                           ) : (
                             tags.map((tag) => (
                               <span
                                 key={tag}
-                                className="inline-flex max-w-full break-all rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)]"
+                                className="inline-flex max-w-full break-all rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-primary)]"
                               >
                                 {tag}
                               </span>
@@ -434,12 +472,12 @@ export function StateReadOnlyPanel({
                   return (
                     <div key={field.key} className={cardClass}>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
                           {field.label}
                         </span>
                         {headerBadges}
                       </div>
-                      <p className="mt-1.5 whitespace-pre-wrap break-words rounded-lg bg-[var(--bg-surface)]/80 px-2.5 py-2 text-xs leading-relaxed text-[var(--text-primary)]">
+                      <p className="mt-2 whitespace-pre-wrap break-words rounded-xl border border-[var(--border-subtle)]/80 bg-[var(--bg-surface)] px-3 py-2 text-[13px] leading-relaxed text-[var(--text-primary)]">
                         {textVal}
                       </p>
                       {debugRuleFooter}
@@ -452,14 +490,14 @@ export function StateReadOnlyPanel({
         </div>
       )}
 
-      {/* 最近一轮变动记录（只读展示） */}
+      {/* 最近一轮变动记录（对齐移动端结构化卡片排版） */}
       {recentPatches.length > 0 && (
         <section
           aria-label="最近一轮状态变动"
           className="mt-5 border-t border-[var(--border-subtle)] pt-4"
         >
-          <div className="mb-2 flex items-center justify-between gap-2 px-0.5">
-            <h3 className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">
+          <div className="mb-2.5 flex items-center justify-between gap-2 px-0.5">
+            <h3 className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-secondary)]">
               <History className="h-3.5 w-3.5 text-[var(--accent)]" />
               <span>
                 最近变动记录
@@ -468,57 +506,166 @@ export function StateReadOnlyPanel({
                   : ''}
               </span>
             </h3>
-            <span className="font-mono text-[10px] text-[var(--text-secondary)]/70">
+            <span className="font-mono text-[11px] text-[var(--text-secondary)]/70">
               {recentPatches.length} 条
             </span>
           </div>
 
-          <div className="space-y-1.5">
-            {recentPatches.map((item, idx) => (
-              <div
-                key={`${item.key}-${idx}`}
-                className={cn(
-                  'rounded-xl border px-3 py-2 text-xs',
-                  item.hidden
-                    ? 'border-[color-mix(in_srgb,var(--director-warn)_40%,var(--border-subtle))] bg-[color-mix(in_srgb,var(--director-warn-bg)_25%,var(--bg-card))]'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-card)]',
-                )}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="truncate font-medium text-[var(--text-primary)]">
-                      {item.label}
-                    </span>
-                    {item.hidden && (
-                      <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[var(--director-warn-bg)] px-1 py-0.5 text-[9.5px] font-medium text-[var(--director-warn)]">
-                        <EyeOff className="h-2.5 w-2.5" />
-                        隐藏
+          <div className="space-y-2.5">
+            {recentPatches.map((item, idx) => {
+              const isPositive = item.tone === 'positive';
+              const isNegative = item.tone === 'negative';
+              const styles = getPatchToneStyles(item.tone, item.hidden);
+
+              const cleanDelta = item.deltaText.replace(/^→\s*/, '').trim();
+              const isLongValue = cleanDelta.length > LONG_DELTA_THRESHOLD;
+              const isNumericDelta = /^[+-]\d+(?:\.\d+)?$/.test(cleanDelta);
+              const displayDeltaText = isNumericDelta
+                ? item.deltaText
+                : item.deltaText.replace(/^([+-])([^\s\d])/, '$1 $2');
+
+              const isLongTransition = Boolean(
+                item.transitionText && item.transitionText.length > 22,
+              );
+              const beforeText =
+                isLongValue && item.transitionText?.includes(' → ')
+                  ? item.transitionText.split(' → ')[0]?.trim() || null
+                  : null;
+
+              return (
+                <div
+                  key={`${item.key}-${idx}`}
+                  className={cn(
+                    'space-y-1.5 rounded-2xl border px-3 py-2.5',
+                    item.hidden
+                      ? 'border-dashed border-[var(--director-warn)]/75 bg-[color-mix(in_srgb,var(--director-warn-bg)_30%,var(--bg-card))]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-card)]',
+                  )}
+                >
+                  {/* 第一行：严格左右对齐（左侧语义圆点 + 字段名，右侧紧凑胶囊） */}
+                  <div className="flex items-center justify-between gap-2.5">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          'h-1.5 w-1.5 shrink-0 rounded-full',
+                          styles.dot,
+                        )}
+                      />
+                      <span
+                        className={cn(
+                          'truncate text-[13px] font-semibold',
+                          styles.label,
+                        )}
+                      >
+                        {item.label}
+                      </span>
+                      {item.hidden && (
+                        <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[var(--director-warn-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--director-warn)]">
+                          <EyeOff className="h-2.5 w-2.5" />
+                          隐藏
+                        </span>
+                      )}
+                    </div>
+
+                    {!isLongValue ? (
+                      <span
+                        className={cn(
+                          'inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11.5px] font-bold leading-snug',
+                          isNumericDelta && 'font-mono tabular-nums',
+                          styles.pill,
+                        )}
+                      >
+                        {isNumericDelta && isPositive && (
+                          <TrendingUp className="h-3 w-3 shrink-0" />
+                        )}
+                        {isNumericDelta && isNegative && (
+                          <TrendingDown className="h-3 w-3 shrink-0" />
+                        )}
+                        <span className="max-w-[160px] truncate">
+                          {displayDeltaText}
+                        </span>
+                      </span>
+                    ) : (
+                      <span
+                        className={cn(
+                          'inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[10.5px] font-semibold leading-snug',
+                          styles.pill,
+                        )}
+                      >
+                        已更新
                       </span>
                     )}
                   </div>
-                  <span
-                    className={cn(
-                      'inline-flex shrink-0 items-center rounded-full border px-1.5 py-0.5 font-mono text-[10.5px] font-semibold',
-                      getPatchBadgeClass(item.tone, item.hidden),
-                    )}
-                  >
-                    {item.deltaText}
-                  </span>
+
+                  {/* 长文本内容区（如心声）：左竖线柔底引用块 */}
+                  {isLongValue && (
+                    <div
+                      className={cn(
+                        'ml-3.5 rounded-r-lg border-l-[2.5px] py-1.5 pl-2.5 pr-2 text-[12.5px] leading-relaxed break-words',
+                        styles.quoteBorder,
+                        styles.quoteBg,
+                        item.hidden
+                          ? 'text-[var(--director-warn)]'
+                          : 'text-[var(--text-primary)]',
+                      )}
+                    >
+                      {cleanDelta}
+                    </div>
+                  )}
+
+                  {/* 长文本变更前快照 */}
+                  {isLongValue && beforeText && (
+                    <p className="ml-3.5 line-clamp-2 text-[11px] leading-relaxed text-[var(--text-secondary)]/75">
+                      此前：{beforeText}
+                    </p>
+                  )}
+
+                  {/* 变动原因与流转值：杜绝挤压 */}
+                  {(item.reason || (!isLongValue && item.transitionText)) &&
+                    (isLongValue || isLongTransition ? (
+                      <div className="ml-3.5 space-y-0.5">
+                        {item.reason && (
+                          <p
+                            className={cn(
+                              'text-[11.5px] leading-relaxed break-words',
+                              styles.reason,
+                            )}
+                          >
+                            {item.reason}
+                          </p>
+                        )}
+                        {!isLongValue && item.transitionText && (
+                          <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]/75 break-words">
+                            {item.transitionText}
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="ml-3.5 flex items-center justify-between gap-2.5">
+                        <p
+                          className={cn(
+                            'min-w-0 flex-1 text-[11.5px] leading-relaxed break-words',
+                            styles.reason,
+                          )}
+                        >
+                          {item.reason ?? '状态已更新'}
+                        </p>
+                        {item.transitionText && (
+                          <span
+                            className={cn(
+                              'shrink-0 text-[11px] text-[var(--text-secondary)]/75',
+                              isNumericDelta && 'font-mono tabular-nums',
+                            )}
+                          >
+                            {item.transitionText}
+                          </span>
+                        )}
+                      </div>
+                    ))}
                 </div>
-                {(item.reason || item.transitionText) && (
-                  <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-secondary)]">
-                    <span className="break-words">
-                      {item.reason ?? '数值已更新'}
-                    </span>
-                    {item.transitionText && (
-                      <span className="shrink-0 font-mono text-[10.5px] opacity-85">
-                        {item.transitionText}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}

@@ -52,16 +52,16 @@
     <td width="50%" align="center">
       <img src="docs/screenshots/web-chat.png" alt="Web 端主对话界面（浅色）" />
       <br />
-      <strong>沉浸式主对话与实时状态追踪（浅色主题）</strong>
+      <strong>沉浸式主对话与结构化状态变动（浅色主题）</strong>
       <br />
-      <sub>多角色侧栏、11 项实时状态胶囊、思考过程折叠、逐轮状态变动卡片与「推进剧情」开关</sub>
+      <sub>单行横滑状态条、角色头像与楼层卡片、思考过程折叠以及可折叠对齐的状态变动明细</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/web-workspace-dark.png" alt="Web 端导演视角与工作区（深色）" />
+      <img src="docs/screenshots/web-workspace-dark.png" alt="Web 端导演视角与状态面板（深色）" />
       <br />
-      <strong>导演视角与独立三区工作区（深色主题）</strong>
+      <strong>导演视角与结构化状态面板（深色主题）</strong>
       <br />
-      <sub>解锁隐藏心防值、幕后导演工具调用轨迹，以及右侧 Main / Back / State 三区文件树</sub>
+      <sub>解锁隐藏心防值、导演工具轨迹、含隐藏条目的变动卡片以及右侧完整分组状态与更新规则</sub>
     </td>
   </tr>
   <tr>
