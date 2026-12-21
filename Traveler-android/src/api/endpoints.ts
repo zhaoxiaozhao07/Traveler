@@ -19,6 +19,7 @@ import type {
   ArchitectStartSessionParams,
   ArchitectUpdateFileRequest,
   ArchitectUpdateFileResponse,
+  DraftRef,
   BatchCreateModelsResponse,
   CardConfigPatchRequest,
   CardFileEntry,
@@ -114,7 +115,8 @@ export const queryKeys = {
   mcpServers: ['mcp', 'servers'] as const,
   architectSession: ['architect', 'session'] as const,
   architectFilesPrefix: ['architect', 'files'] as const,
-  architectFile: (relPath: string) => ['architect', 'files', relPath] as const,
+  architectFile: (relPath: string, ref?: DraftRef) =>
+    ['architect', 'files', relPath, ...(ref ? [ref.id, ref.revision] : [])] as const,
 };
 
 /**
@@ -913,6 +915,11 @@ export function uploadMedia(
 // 6. 角色卡构建师工作台（Architect）
 // =============================================================================
 
+function draftQuery(ref: DraftRef): string {
+  if (!ref?.id || !Number.isInteger(ref.revision)) throw new Error('缺少草稿版本，请刷新构建师');
+  return buildQueryString({ session_id: ref.id, revision: ref.revision });
+}
+
 export function getArchitectSession(): Promise<ArchitectSessionResponse> {
   return transportManager.requestJson<ArchitectSessionResponse>(
     '/api/v1/architect/session',
@@ -932,7 +939,9 @@ export function getArchitectAvatarUrl(version?: number | string): string {
  */
 export function startArchitectSession(
   params: ArchitectStartSessionParams,
+  previous: DraftRef | null = null,
 ): Promise<ArchitectSessionResponse> {
+  const url = `/api/v1/architect/session/start${previous ? draftQuery(previous) : ''}`;
   if (params.file) {
     const fields: Record<string, string> = {
       mode: params.mode,
@@ -951,7 +960,7 @@ export function startArchitectSession(
     }
 
     return transportManager.uploadMultipart<ArchitectSessionResponse>(
-      '/api/v1/architect/session/start',
+      url,
       {
         method: 'POST',
         fields,
@@ -972,7 +981,7 @@ export function startArchitectSession(
   }
 
   return transportManager.requestJson<ArchitectSessionResponse>(
-    '/api/v1/architect/session/start',
+    url,
     {
       method: 'POST',
       body: {
@@ -989,9 +998,10 @@ export function startArchitectSession(
 
 export function patchArchitectSession(
   body: ArchitectPatchSessionRequest,
+  ref: DraftRef,
 ): Promise<ArchitectSessionResponse> {
   return transportManager.requestJson<ArchitectSessionResponse>(
-    '/api/v1/architect/session',
+    `/api/v1/architect/session${draftQuery(ref)}`,
     { method: 'PATCH', body },
   );
 }
@@ -1001,13 +1011,14 @@ export function patchArchitectSession(
  */
 export function uploadArchitectAvatar(
   file: Omit<MultipartFilePart, 'fieldName'> & { fieldName?: string },
+  ref: DraftRef,
   options?: {
     onProgress?: (sentBytes: number, totalBytes: number) => void;
     signal?: AbortSignal;
   },
 ): Promise<ArchitectSessionResponse> {
   return transportManager.uploadMultipart<ArchitectSessionResponse>(
-    '/api/v1/architect/session',
+    `/api/v1/architect/session${draftQuery(ref)}`,
     {
       method: 'PATCH',
       files: [
@@ -1028,26 +1039,28 @@ export function uploadArchitectAvatar(
 
 export function sendArchitectChat(
   body: ArchitectChatRequest,
+  ref: DraftRef,
   signal?: AbortSignal,
 ): Promise<ArchitectChatResponse> {
   return transportManager.requestJson<ArchitectChatResponse>(
-    '/api/v1/architect/session/chat',
+    `/api/v1/architect/session/chat${draftQuery(ref)}`,
     { method: 'POST', body, signal },
   );
 }
 
-export function abortArchitectChat(): Promise<ArchitectAbortResponse> {
+export function abortArchitectChat(ref: DraftRef): Promise<ArchitectAbortResponse> {
   return transportManager.requestJson<ArchitectAbortResponse>(
-    '/api/v1/architect/session/abort',
+    `/api/v1/architect/session/abort${draftQuery(ref)}`,
     { method: 'POST' },
   );
 }
 
 export function getArchitectFile(
   relPath: string,
+  ref: DraftRef,
 ): Promise<ArchitectDraftFileDetail> {
   return transportManager.requestJson<ArchitectDraftFileDetail>(
-    `/api/v1/architect/files/${encodePathSegments(relPath)}`,
+    `/api/v1/architect/files/${encodePathSegments(relPath)}${draftQuery(ref)}`,
     { method: 'GET' },
   );
 }
@@ -1055,25 +1068,27 @@ export function getArchitectFile(
 export function updateArchitectFile(
   relPath: string,
   body: ArchitectUpdateFileRequest,
+  ref: DraftRef,
 ): Promise<ArchitectUpdateFileResponse> {
   return transportManager.requestJson<ArchitectUpdateFileResponse>(
-    `/api/v1/architect/files/${encodePathSegments(relPath)}`,
+    `/api/v1/architect/files/${encodePathSegments(relPath)}${draftQuery(ref)}`,
     { method: 'PUT', body },
   );
 }
 
 export function commitArchitectSession(
-  body: ArchitectCommitRequest = {},
+  body: ArchitectCommitRequest,
+  ref: DraftRef,
 ): Promise<ArchitectCommitResponse> {
   return transportManager.requestJson<ArchitectCommitResponse>(
-    '/api/v1/architect/commit',
+    `/api/v1/architect/commit${draftQuery(ref)}`,
     { method: 'POST', body },
   );
 }
 
-export function deleteArchitectSession(): Promise<ArchitectDeleteSessionResponse> {
+export function deleteArchitectSession(ref: DraftRef): Promise<ArchitectDeleteSessionResponse> {
   return transportManager.requestJson<ArchitectDeleteSessionResponse>(
-    '/api/v1/architect/session',
+    `/api/v1/architect/session${draftQuery(ref)}`,
     { method: 'DELETE' },
   );
 }

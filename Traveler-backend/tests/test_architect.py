@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 import pytest
 import yaml
-from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient as FastAPITestClient
 
 from app.architect.st_parser import MAX_ST_UPLOAD_BYTES, STParseError, parse_st_upload
 from app.config import Settings
@@ -56,6 +56,25 @@ from app.llm.types import (
 )
 from app.main import create_app
 from app.sandbox.vfs import _extract_markdown_fts_meta
+
+
+class TestClient(FastAPITestClient):
+    """模拟单个编辑者，只传上一次实际响应中确认的草稿版本。"""
+
+    __test__ = False
+    draft: dict[str, Any] | None = None
+
+    def request(self, method: str, url: Any, **kwargs: Any) -> httpx.Response:
+        architect = "/architect/" in str(url)
+        if architect and self.draft and kwargs.get("params") is None:
+            kwargs["params"] = {"session_id": self.draft["id"], "revision": self.draft["revision"]}
+        response = super().request(method, url, **kwargs)
+        if architect and response.is_success and "json" in response.headers.get("content-type", ""):
+            body = response.json()
+            if "session" in body or body.get("deleted"):
+                self.draft = body.get("session")
+        return response
+
 
 # 合法最小 1x1 PNG 基础二进制（IHDR + IDAT + IEND）
 _MINIMAL_PNG_HEADER = b"\x89PNG\r\n\x1a\n"
@@ -528,6 +547,23 @@ class _ArchitectScriptedDriver(BaseDriver):
         yield StreamDoneEvent(stop_reason=stop, message=msg, usage=msg.usage)
 
 
+def _complete_identity(client: TestClient, headers: dict[str, str], name: str) -> None:
+    """补齐单人测试卡的新建契约，保留各用例生成的 SOUL、开场白与状态。"""
+    assert client.draft
+    paths = {f["rel_path"] for f in client.draft["files"]}
+    for ws in ("MainAgentWorkSpace", "BackAgentWorkSpace"):
+        for key in ("IDENTITY", "SOUL", "USER", "AGENTS", "HEARTBEAT"):
+            path = f"{ws}/{key}.md"
+            if path in paths or (key == "HEARTBEAT" and ws.startswith("Main")):
+                continue
+            client.put(f"/api/v1/architect/files/{path}", headers=headers, json={"content": f"{name}的{key}档案。"}).raise_for_status()
+    meta = {"name": name, "narrative_mode": "third_person_limited", "player": {"name": "用户"},
+            "cast": [{"id": "lead", "name": name, "role": "protagonist"}]}
+    if client.draft["selected_greeting"]:
+        meta["initial_greeting"] = client.draft["selected_greeting"]
+    client.put("/api/v1/architect/files/card.yaml", headers=headers, json={"content": yaml.safe_dump(meta, allow_unicode=True)}).raise_for_status()
+
+
 def _setup_provider_and_models(client: TestClient, headers: dict[str, str]) -> None:
     """在测试客户端中注册供应商、双模型与默认 main 槽位（故意不配 architect 以验证软回退与顶部自由切换）。"""
     resp = client.post(
@@ -949,6 +985,7 @@ def test_architect_import_tools_security_and_atomic_create_e2e(tmp_path: Path) -
         assert len(tmp_files_before) == 1
 
         # 4. 原子落盘创建角色卡（分支 A）
+        _complete_identity(client, headers, "林知秋")
         commit_resp = client.post("/api/v1/architect/commit", headers=headers, json={})
         assert commit_resp.status_code == 200, commit_resp.text
         commit_data = commit_resp.json()
@@ -1413,6 +1450,7 @@ def test_architect_from_scratch_no_greeting_card_id_dedup_and_abort(tmp_path: Pa
         assert chat_resp.status_code == 200
         assert chat_resp.json()["session"]["selected_greeting"] is None
 
+        _complete_identity(client, headers, "星海占星师")
         c1 = client.post(
             "/api/v1/architect/commit",
             headers=headers,
@@ -1437,6 +1475,7 @@ def test_architect_from_scratch_no_greeting_card_id_dedup_and_abort(tmp_path: Pa
             headers=headers,
             json={"content": "# 星海占星师二号\n独立角色。"},
         )
+        _complete_identity(client, headers, "星海占星师二号")
         c2 = client.post(
             "/api/v1/architect/commit",
             headers=headers,
@@ -1832,6 +1871,13 @@ def test_architect_state_schema_and_current_strict_guards(tmp_path: Path) -> Non
     # 4. 审计必须报出 groups 为空、无 pinned 字段、数值字段缺 max_delta_per_turn 三类告警
     sess = ArchitectSessionRecord(mode="from_scratch")
     drafts = [
+        ArchitectDraftFileRecord(
+            session_id=sess.id, rel_path="card.yaml",
+            draft_content="name: 林灯\nnarrative_mode: first_person\ncast: [{id: lin, name: 林灯, role: protagonist}]\nplayer: {}",
+        ),
+        *(ArchitectDraftFileRecord(session_id=sess.id, rel_path=f"{ws}AgentWorkSpace/{key}.md", draft_content="林灯")
+          for ws in ("Main", "Back") for key in ("IDENTITY", "AGENTS", "SOUL", "USER", "HEARTBEAT")
+          if ws == "Back" or key != "HEARTBEAT"),
         ArchitectDraftFileRecord(session_id=sess.id, rel_path="State/schema.json", draft_content=minimal_schema_text),
         ArchitectDraftFileRecord(
             session_id=sess.id,

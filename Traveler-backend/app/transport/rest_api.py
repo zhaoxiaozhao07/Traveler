@@ -9,9 +9,11 @@ import json
 import logging
 import re
 import socket
+from collections.abc import AsyncIterator
 from typing import Any, Literal
 from urllib.parse import urlencode
 
+import yaml
 from croniter import croniter
 from cryptography.fernet import InvalidToken
 from fastapi import (
@@ -37,7 +39,9 @@ from app.architect.service import (
     ArchitectValidationError,
 )
 from app.architect.st_parser import MAX_ST_UPLOAD_BYTES
+from app.architect.tools import validate_draft_content, validate_draft_rel_path
 from app.db.models import (
+    CARD_SETTINGS,
     ApiType,
     ArchitectMode,
     ArchitectReviewStatus,
@@ -55,6 +59,7 @@ from app.db.models import (
     StateConfig,
     ThinkingLevel,
     TriggerConfig,
+    card_settings_from_yaml,
     now_ts,
 )
 from app.engine.context_assembler import ensure_frozen_system_prompt
@@ -77,6 +82,7 @@ from app.llm.registry import (
     encrypt_api_key,
 )
 from app.llm.types import ProviderConfig
+from app.narrative import RoleContract
 from app.sandbox.mcp_hub import MCPServerConfig
 from app.sandbox.skill_loader import (
     SkillPathViolationError,
@@ -93,9 +99,12 @@ from app.sandbox.vfs import (
     VFSThreatDetectedError,
 )
 from app.state.schema import (
+    StateSchema,
     filter_state_for_view,
     load_card_state_current,
     load_card_state_schema,
+    validate_owner_migration,
+    validate_role_bindings,
 )
 from app.transport.relay_identity import (
     build_relay_ws_url,
@@ -135,6 +144,7 @@ class CardConfigPatchRequest(BaseModel):
 
     name: str | None = None
     narrative_mode: Literal["first_person", "third_person_limited", "third_person_ensemble"] | None = None
+    role_contract: RoleContract | None = None
     avatar_media_id: str | None = None
     trigger_config: dict[str, Any] | None = None
     heartbeat_config: dict[str, Any] | None = None
@@ -802,7 +812,51 @@ def build_api_router() -> APIRouter:
                 raise HTTPException(status_code=422, detail=f"state_config 配置非法: {exc}") from exc
             updates["state_config"] = merged_state
 
-        updated = await rt.repo.update_card_fields(card_id, **updates)
+        identity_change = {'role_contract', 'name', 'narrative_mode'} & fields_set
+        if identity_change or (existing.role_contract and CARD_SETTINGS.keys() & updates.keys()):
+            async with rt.orchestrator.get_card_lock(card_id):
+                vfs = rt.orchestrator.get_card_vfs(card_id)
+                try:
+                    meta = yaml.safe_load(await vfs.read_file(AgentRole.ADMIN, "card.yaml"))
+                    if not isinstance(meta, dict):
+                        raise ValueError("card.yaml 必须为对象")
+                    for key in CARD_SETTINGS.keys() & updates.keys():
+                        meta[key] = updates[key].model_dump()
+                    if "name" in updates:
+                        meta["name"] = updates["name"]
+                    if "role_contract" in fields_set:
+                        if not body.role_contract or not body.role_contract.cast:
+                            raise ValueError("角色契约和 cast 不能为空")
+                        meta.update(body.role_contract.model_dump(exclude_none=True))
+                        meta.pop("narrative_mode", None)
+                    if body.narrative_mode:
+                        if body.role_contract and body.narrative_mode != body.role_contract.narrative.mode:
+                            raise ValueError("narrative_mode 与 role_contract 冲突")
+                        if isinstance(meta.get("narrative"), dict):
+                            meta.pop("narrative_mode", None)
+                            meta["narrative"]["mode"] = body.narrative_mode
+                            if body.narrative_mode == "third_person_ensemble":
+                                meta["narrative"].pop("viewpoint_character_id", None)
+                            else:
+                                meta["narrative"]["allow_npc_inner_thoughts"] = False
+                        else:
+                            meta["narrative_mode"] = body.narrative_mode
+                    content = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
+                    validate_draft_content("card.yaml", content)
+                    parsed = await rt.orchestrator.read_role_fields(card_id, meta)
+                    updates.update({key: value for key, value in parsed.items() if getattr(existing, key) != value})
+                except (ValueError, yaml.YAMLError) as exc:
+                    raise HTTPException(422, detail=f"角色设置冲突，请在构建师中同时修订：{exc}") from exc
+                await vfs.write_file(AgentRole.ADMIN, "card.yaml", content)
+                await rt.orchestrator.get_git_tracker(card_id).commit_snapshot("chore(card): 更新角色契约")
+                if identity_change:
+                    rt.orchestrator.bump_card_generation(card_id)
+                    await rt.repo.update_card_fields(card_id, **updates, frozen_system_prompt=None)
+                    updated = await _refresh_card_frozen_prefix(rt, card_id, lock_held=True, reason='config_updated')
+                else:
+                    updated = await rt.repo.update_card_fields(card_id, **updates)
+        else:
+            updated = await rt.repo.update_card_fields(card_id, **updates)
         if updated is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
 
@@ -810,11 +864,6 @@ def build_api_router() -> APIRouter:
             await rt.scheduler.ensure_heartbeat_job(updated, reset_existing=True)
         if "dream_config" in updates:
             await rt.scheduler.ensure_dream_job(card_id)
-        if "narrative_mode" in updates or "name" in updates:
-            await rt.orchestrator.rebuild_card_frozen_prefix(card_id, reason="config_updated")
-            refreshed_after = await rt.repo.get_card(card_id)
-            if refreshed_after is not None:
-                updated = refreshed_after
 
         await rt.ws_manager.emit_sync_event(
             rt.repo,
@@ -940,16 +989,56 @@ def build_api_router() -> APIRouter:
                 )
             async with rt.orchestrator.get_card_lock(card_id):
                 vfs = rt.orchestrator.get_card_vfs(card_id)
+                normalized = "/".join(parts).casefold()
+                role_updates: dict[str, Any] = {}
+                if normalized == "card.yaml":
+                    validate_draft_content("card.yaml", body.content)
+                    meta = yaml.safe_load(body.content)
+                    role_updates = await rt.orchestrator.read_role_fields(card_id, meta)
+                    if not role_updates.get('role_contract'):
+                        role_updates.update(card_settings_from_yaml(meta, await rt.repo.get_card(card_id)))
+                    file_path = 'card.yaml'
+                elif normalized == "state/schema.json":
+                    validate_draft_content("State/schema.json", body.content)
+                    schema = StateSchema.model_validate_json(body.content)
+                    card = await rt.repo.get_card(card_id)
+                    if card and card.role_contract:
+                        validate_owner_migration(await asyncio.to_thread(load_card_state_schema, vfs.card_dir), schema)
+                        current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema)
+                        validate_role_bindings(schema, card.role_contract, current)
+                    file_path = "State/schema.json"
+                elif normalized == "mainagentworkspace/agents.md":
+                    validate_draft_content("MainAgentWorkSpace/AGENTS.md", body.content)
+                    role_updates = await rt.orchestrator.read_role_fields(card_id, rules=body.content)
+                elif normalized in {
+                    "mainagentworkspace/identity.md", "mainagentworkspace/soul.md", "mainagentworkspace/user.md",
+                    "backagentworkspace/user.md", "mainagentworkspace/memories/memory.md", "backagentworkspace/memories/memory.md",
+                }:
+                    file_path = validate_draft_rel_path(file_path)
+                    validate_draft_content(file_path, body.content)
+                    if normalized == 'mainagentworkspace/identity.md':
+                        card = await rt.repo.get_card(card_id)
+                        focus = card.role_contract.focus if card and card.role_contract else None
+                        if focus and focus.name not in body.content:
+                            raise ValueError(f'IDENTITY.md 必须明确包含当前视角人物 {focus.name}')
+                elif normalized.startswith("mainagentworkspace/worldbook/") and normalized.endswith(".md"):
+                    validate_draft_content("MainAgentWorkSpace/Worldbook/" + "/".join(parts[2:]), body.content)
                 written_rel = await vfs.write_file(AgentRole.ADMIN, file_path, body.content)
                 tracker = rt.orchestrator.get_git_tracker(card_id)
                 commit_sha = await tracker.commit_snapshot(f"chore(file): 更新 {written_rel}")
-                await rt.repo.mark_prefix_dirty(card_id)
+                rt.orchestrator.bump_card_generation(card_id)
+                await rt.repo.update_card_fields(card_id, **role_updates, prefix_dirty=True, frozen_system_prompt=None)
                 refreshed = await _refresh_card_frozen_prefix(
                     rt,
                     card_id,
                     lock_held=True,
                     reason="file_updated",
                 )
+            if refreshed and normalized == 'card.yaml':
+                if 'heartbeat_config' in role_updates:
+                    await rt.scheduler.ensure_heartbeat_job(refreshed, reset_existing=True)
+                if 'dream_config' in role_updates:
+                    await rt.scheduler.ensure_dream_job(card_id)
             event_payload: dict[str, Any] = {
                 "card_id": card_id,
                 "file_updated": written_rel,
@@ -1987,6 +2076,24 @@ def build_api_router() -> APIRouter:
 
     # --- 5. 角色卡构建师工作台（/api/v1/architect） ---
 
+    async def guard_draft(request: Request) -> AsyncIterator[None]:
+        # 版本取自打开编辑器时的快照；不能由服务端用“最新会话”补填。
+        service = _get_runtime(request).architect_service
+        if service.mutation_lock.locked():
+            raise HTTPException(409, detail={"code": "architect_busy", "message": "草稿正在更新，请稍后刷新"})
+        async with service.mutation_lock:
+            current = await service.repo.get_active_architect_session()
+            expected_id = request.query_params.get("session_id")
+            revision = request.query_params.get("revision")
+            if current is None:
+                if expected_id or revision:
+                    raise HTTPException(409, detail={"code": "stale_draft", "message": "原草稿已关闭，请刷新"})
+            elif expected_id != current.id or revision != str(current.revision):
+                raise HTTPException(409, detail={
+                    "code": "stale_draft", "message": "草稿会话或版本已变化，未保存；请刷新核对后再编辑",
+                })
+            yield
+
     @router.get("/architect/session")
     async def get_architect_session(request: Request) -> dict[str, Any]:
         rt = _get_runtime(request)
@@ -2008,7 +2115,7 @@ def build_api_router() -> APIRouter:
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
-    @router.post("/architect/session/start")
+    @router.post("/architect/session/start", dependencies=[Depends(guard_draft)])
     async def start_architect_session(request: Request) -> dict[str, Any]:
         rt = _get_runtime(request)
         content_type = (request.headers.get("content-type") or "").lower()
@@ -2069,7 +2176,7 @@ def build_api_router() -> APIRouter:
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
-    @router.patch("/architect/session")
+    @router.patch("/architect/session", dependencies=[Depends(guard_draft)])
     async def patch_architect_session(request: Request) -> dict[str, Any]:
         rt = _get_runtime(request)
         content_type = (request.headers.get("content-type") or "").lower()
@@ -2125,7 +2232,7 @@ def build_api_router() -> APIRouter:
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
-    @router.post("/architect/session/chat")
+    @router.post("/architect/session/chat", dependencies=[Depends(guard_draft)])
     async def chat_architect_session(
         body: ArchitectChatRequest,
         request: Request,
@@ -2144,6 +2251,10 @@ def build_api_router() -> APIRouter:
     @router.post("/architect/session/abort")
     async def abort_architect_session(request: Request) -> dict[str, Any]:
         rt = _get_runtime(request)
+        # 生成中工具会连续推进 revision，中止只核对正在生成的会话。
+        active = await rt.repo.get_active_architect_session()
+        if active and request.query_params.get("session_id") != active.id:
+            raise HTTPException(409, detail={"code": "stale_draft", "message": "不能中止其他构建会话"})
         try:
             aborted = rt.architect_service.abort_chat()
             return {"aborted": bool(aborted)}
@@ -2157,11 +2268,15 @@ def build_api_router() -> APIRouter:
     ) -> dict[str, Any]:
         rt = _get_runtime(request)
         try:
-            return await rt.architect_service.get_draft_file_detail(rel_path)
+            detail = await rt.architect_service.get_draft_file_detail(rel_path)
+            if (request.query_params.get('session_id', detail['session_id']) != detail['session_id']
+                    or request.query_params.get('revision', str(detail['revision'])) != str(detail['revision'])):
+                raise ArchitectConflictError({'code': 'stale_draft', 'message': '草稿会话或版本已变化，请刷新'})
+            return detail
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
-    @router.put("/architect/files/{rel_path:path}")
+    @router.put("/architect/files/{rel_path:path}", dependencies=[Depends(guard_draft)])
     async def put_architect_draft_file(
         rel_path: str,
         body: ArchitectDraftFilePutRequest,
@@ -2182,7 +2297,7 @@ def build_api_router() -> APIRouter:
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
-    @router.post("/architect/commit")
+    @router.post("/architect/commit", dependencies=[Depends(guard_draft)])
     async def commit_architect_session(
         request: Request,
         body: ArchitectCommitRequest | None = None,
@@ -2199,7 +2314,7 @@ def build_api_router() -> APIRouter:
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
-    @router.delete("/architect/session")
+    @router.delete("/architect/session", dependencies=[Depends(guard_draft)])
     async def delete_architect_session(request: Request) -> dict[str, Any]:
         rt = _get_runtime(request)
         try:

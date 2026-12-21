@@ -328,17 +328,17 @@ e2eDescribe('Traveler Android 全功能 Relay 端到端实测', () => {
           stage: 1,
           message:
             '请基于已导入的荒须朱音酒馆卡片，直接给出简明四阶段蓝图并确认状态追踪维度（例如信任度、心防值、当前情绪、关系阶段），无需追问直接准备进入阶段 2。',
-        });
+        }, started.session!);
         expect(s1Resp.session.messages.length).toBeGreaterThanOrEqual(2);
         expect(architectDeltas).toBeGreaterThan(0);
 
         // 阶段 2：推进至阶段 2 并生成核心人设文件与 State/schema.json
-        await patchArchitectSession({ stage: 2 });
+        const stage2 = await patchArchitectSession({ stage: 2 }, s1Resp.session);
         const s2Resp = await sendArchitectChat({
           stage: 2,
           message:
-            '确认蓝图，现在进入阶段 2。请立刻调用工具写入核心工作区文件（至少包含 MainAgentWorkSpace/SOUL.md、MainAgentWorkSpace/USER.md、BackAgentWorkSpace/DIRECTOR.md 以及 State/schema.json，其中 schema 包含至少 1 个 pinned 公开 gauge 字段如信任度 trust 和 1 个 hidden 隐藏 gauge 字段如心防值 guard），直接落盘工具无需等待额外确认。',
-        });
+            '确认蓝图，现在进入阶段 2。请立刻调用工具写入核心工作区文件（包含 card.yaml 的 narrative、cast、player、双区九个标准核心文件以及 State/schema.json，其中 schema 包含至少 1 个 pinned 公开 gauge 字段如信任度 trust 和 1 个 hidden 隐藏 gauge 字段如心防值 guard），直接落盘工具无需等待额外确认。',
+        }, stage2.session!);
         expect(s2Resp.session.files.length).toBeGreaterThan(0);
         expect(architectTools).toBeGreaterThan(0);
 
@@ -346,26 +346,26 @@ e2eDescribe('Traveler Android 全功能 Relay 端到端实测', () => {
         const targetFile =
           s2Resp.session.files.find((f) => f.rel_path.endsWith('SOUL.md')) ??
           s2Resp.session.files[0];
-        const fileDetail = await getArchitectFile(targetFile.rel_path);
+        const fileDetail = await getArchitectFile(targetFile.rel_path, s2Resp.session);
         expect(fileDetail.draft_content.length).toBeGreaterThan(0);
 
         const updatedFile = await updateArchitectFile(targetFile.rel_path, {
-          content: `${fileDetail.draft_content.trimEnd()}\n\n<!-- 移动端 E2E 人工审阅确认 -->\n`,
+          content: `${fileDetail.draft_content.trimEnd()}\n`,
           review_status: 'approved',
-        });
+        }, s2Resp.session);
         expect(
           updatedFile.review_status ?? updatedFile.file?.review_status,
         ).toBe('approved');
 
         // 阶段 3：世界书双端解封开关实测
-        await patchArchitectSession({ stage: 3 });
+        await patchArchitectSession({ stage: 3 }, updatedFile.session!);
         const s3Session = (await getArchitectSession()).session!;
         expect(s3Session.worldbook_entries.length).toBeGreaterThan(0);
         const wbEntry = s3Session.worldbook_entries[0];
         const toggledUnlock = !wbEntry.in_main;
         await updateArchitectFile(wbEntry.back_path, {
           worldbook_unlock_to_main: toggledUnlock,
-        });
+        }, s3Session);
         const afterToggle = (await getArchitectSession()).session!;
         const updatedWb = afterToggle.worldbook_entries.find(
           (w) => w.slug === wbEntry.slug,
@@ -374,12 +374,12 @@ e2eDescribe('Traveler Android 全功能 Relay 端到端实测', () => {
 
         // 阶段 4：审核开场白、开启状态追踪并原子落盘建卡
         const cleanedGreeting = s3Session.greetings[0]?.cleaned_text ?? null;
-        await patchArchitectSession({
+        const stage4 = await patchArchitectSession({
           stage: 4,
           selected_greeting_index: 0,
           selected_greeting: cleanedGreeting,
           state_enabled: true,
-        });
+        }, afterToggle);
 
         // 确认是否有 Card_Akane 冲突，取唯一稳定 ID 供模拟器继续可见并对话！
         const existingCards = await listCards();
@@ -392,13 +392,13 @@ e2eDescribe('Traveler Android 全功能 Relay 端到端实测', () => {
           card_id: createdCardId,
           state_enabled: true,
           force: true,
-        });
+        }, stage4.session!);
         expect(committed.card_id).toBe(createdCardId);
         expect(committed.card.id).toBe(createdCardId);
         expect(committed.commit_sha).toBeTruthy();
 
         // 清理已提交会话，保持草稿区干净
-        await deleteArchitectSession().catch(() => undefined);
+        await deleteArchitectSession(committed.session).catch(() => undefined);
 
         console.log(
           '[E2E-3] 构建师 4 阶段建卡成功:',

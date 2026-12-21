@@ -467,11 +467,8 @@ async def test_full_turn_lifecycle_trigger_tiers_state_shift_and_streaming(tmp_p
                 state_shift_tool_done = True
                 tc = ToolCallBlock(
                     id="call_unlock_1",
-                    name="write_file",
-                    arguments={
-                        "path": "MainAgentWorkSpace/Worldbook/unlocked_watch.md",
-                        "content": "# 古旧怀表\n暗门后的古旧怀表刻着时间观测局的徽记。",
-                    },
+                    name="unlock_worldbook",
+                    arguments={"filename": "unlocked_watch.md"},
                 )
                 async for ev in _emit_simple_response(provider, model, tool_calls=[tc]):
                     yield ev
@@ -500,6 +497,9 @@ async def test_full_turn_lifecycle_trigger_tiers_state_shift_and_streaming(tmp_p
         tmp_path,
         _handler,
         on_turn_completed=_on_completed,
+    )
+    (settings.cards_dir / "Card_001/BackAgentWorkSpace/Worldbook/unlocked_watch.md").write_text(
+        "# 古旧怀表\n暗门后的古旧怀表刻着时间观测局的徽记。", encoding="utf-8",
     )
     await orchestrator.rescan_cards()
     await repo.update_card_fields(
@@ -825,11 +825,8 @@ async def test_regenerate_main_only_and_full_turn(tmp_path: Path) -> None:
                     director_wrote_step = True
                     tc = ToolCallBlock(
                         id="tc_dir_full",
-                        name="write_file",
-                        arguments={
-                            "path": "MainAgentWorkSpace/Worldbook/mystery_letter.md",
-                            "content": "# 匿名信\n门缝下多出一封没有署名的火漆信。",
-                        },
+                        name="unlock_worldbook",
+                        arguments={"filename": "mystery_letter.md"},
                     )
                     async for ev in _emit_simple_response(provider, model, tool_calls=[tc]):
                         yield ev
@@ -837,11 +834,8 @@ async def test_regenerate_main_only_and_full_turn(tmp_path: Path) -> None:
                 director_wrote_step = True
                 tc = ToolCallBlock(
                     id="tc_dir_orig",
-                    name="write_file",
-                    arguments={
-                        "path": "MainAgentWorkSpace/Worldbook/old_clue.md",
-                        "content": "# 旧线索\n桌面留有一把铜钥匙。",
-                    },
+                    name="unlock_worldbook",
+                    arguments={"filename": "old_clue.md"},
                 )
                 async for ev in _emit_simple_response(provider, model, tool_calls=[tc]):
                     yield ev
@@ -889,11 +883,14 @@ async def test_regenerate_main_only_and_full_turn(tmp_path: Path) -> None:
     await orchestrator.rescan_cards()
     card_dir = settings.cards_dir / "Card_001"
 
-    # 原始回合（强制导演写 old_clue.md，演员写 temp_note.md）
+    for filename in ("old_clue.md", "mystery_letter.md"):
+        (card_dir / "BackAgentWorkSpace/Worldbook" / filename).write_text(f"# {filename}\n导演预置线索。", encoding="utf-8")
+    # 原始回合（导演解封 old_clue.md，演员直接写便签应被拒绝）
     orig_turn = await orchestrator.submit_user_turn("Card_001", "我推开了书房的门。", force_director=True)
     assert len(director_invocations) == 1
     assert (card_dir / "MainAgentWorkSpace" / "Worldbook" / "old_clue.md").is_file()
-    assert (card_dir / "MainAgentWorkSpace" / "Memories" / "temp_note.md").is_file()
+    assert not (card_dir / "MainAgentWorkSpace" / "Memories" / "temp_note.md").exists()
+    assert any(t.get("tool_call_id") == "tc_main_memo" and t["is_error"] for t in orig_turn.tool_trace)
 
     # 1) main_only 重生成：保留导演成果 old_clue.md 与 director_note，撤销演员 temp_note.md，不重跑导演
     regen_main = await orchestrator.regenerate_last_turn("Card_001", mode="main_only")
@@ -948,18 +945,14 @@ async def test_rewind_to_turn_restores_files_db_fts_and_emits_event(tmp_path: Pa
     ) -> AsyncIterator[StreamEvent]:
         nonlocal turn_no
         _ = options
-        if context.messages and context.messages[-1].role == "tool_result":
-            async for ev in _emit_simple_response(provider, model, text=f"第 {turn_no} 轮已记录。"):
+        if model.model_name == "actor-v1" or context.messages[-1].role == "tool_result":
+            text = f"第 {turn_no} 轮已记录。" if model.model_name == "actor-v1" else '{"tier":"STATE_SHIFT","state_changed":true,"note":"解封"}'
+            async for ev in _emit_simple_response(provider, model, text=text):
                 yield ev
             return
         turn_no += 1
         tc = ToolCallBlock(
-            id=f"tc_era_{turn_no}",
-            name="write_file",
-            arguments={
-                "path": f"Worldbook/era{turn_no}.md",
-                "content": f"# 纪元{turn_no}\n这是第{turn_no}纪元的专属星象密码ERA{turn_no}TOKEN。",
-            },
+            id=f"tc_era_{turn_no}", name="unlock_worldbook", arguments={"filename": f"era{turn_no}.md"},
         )
         async for ev in _emit_simple_response(provider, model, tool_calls=[tc]):
             yield ev
@@ -972,9 +965,12 @@ async def test_rewind_to_turn_restores_files_db_fts_and_emits_event(tmp_path: Pa
         next_back_threshold=10,
     )
 
-    await orchestrator.submit_user_turn("Card_001", "记录纪元一")
-    await orchestrator.submit_user_turn("Card_001", "记录纪元二")
-    await orchestrator.submit_user_turn("Card_001", "记录纪元三")
+    for idx in range(1, 4):
+        (settings.cards_dir / f"Card_001/BackAgentWorkSpace/Worldbook/era{idx}.md").write_text(
+            f"# 纪元{idx}\n这是第{idx}纪元的专属星象密码ERA{idx}TOKEN。", encoding="utf-8",
+        )
+    for idx in range(1, 4):
+        await orchestrator.submit_user_turn("Card_001", f"记录纪元{idx}", force_director=True)
 
     wb_dir = settings.cards_dir / "Card_001" / "MainAgentWorkSpace" / "Worldbook"
     assert (wb_dir / "era1.md").is_file()
@@ -1124,7 +1120,7 @@ async def test_proactive_turn_heartbeat_and_cross_provider_prefix_rebuild(tmp_pa
 
     # 4) 跨供应商切换：修改 SOUL.md 并将 main 槽位切换到 mock_anthropic，验证用户发话清零未读且免费重建 Frozen Prefix
     old_version = card_after_p2.frozen_prompt_version
-    await vfs.write_file(AgentRole.MAIN, "SOUL.md", "跨供应商后更新的全新角色灵魂设定。")
+    await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/SOUL.md", "跨供应商后更新的全新角色灵魂设定。")
     await repo.upsert_model_slot(
         ModelSlotRecord(scope_id="__global__", slot_name="main", model_id="mock_anthropic/actor-v2")
     )
@@ -1447,7 +1443,7 @@ async def test_heartbeat_phase_events_skill_dynamic_enum_and_same_provider_model
         )
         await llm_registry.reload_from_db(db)
 
-        await vfs.write_file(AgentRole.MAIN, "SOUL.md", "同商跨模型切换后的新灵魂设定。")
+        await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/SOUL.md", "同商跨模型切换后的新灵魂设定。")
         t2 = await orchestrator.submit_user_turn("Card_001", "第二句")
         assert t2.model_used_main == "mock_openai/actor-v1-alt"
         card_v2 = await repo.get_card("Card_001")

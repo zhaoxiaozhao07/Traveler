@@ -37,6 +37,7 @@ import type {
   ArchitectSession,
   ArchitectStage,
   ArchitectWorldbookEntryView,
+  DraftRef,
 } from '@/api/types';
 import { MarkdownBlock } from '@/components/chat/MarkdownBlock';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
@@ -112,6 +113,7 @@ export function ArchitectDraftPane({
 
   const [editorMode, setEditorMode] = useState<DraftEditorMode>('preview');
   const [editContent, setEditContent] = useState<string>('');
+  const [editBase, setEditBase] = useState<DraftRef>(session);
   const [isDirty, setIsDirty] = useState<boolean>(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [treeCollapsed, setTreeCollapsed] = useState<boolean>(false);
@@ -221,8 +223,8 @@ export function ArchitectDraftPane({
     isLoading: isLoadingFile,
     error: fileLoadError,
   } = useQuery({
-    queryKey: queryKeys.architectFile(selectedPath ?? '__none__'),
-    queryFn: () => getArchitectFile(selectedPath!),
+    queryKey: queryKeys.architectFile(selectedPath ?? '__none__', session),
+    queryFn: () => getArchitectFile(selectedPath!, session),
     enabled:
       rightTab === 'files' && Boolean(selectedPath) && !isViewingGreetings,
     staleTime: 10_000,
@@ -239,6 +241,7 @@ export function ArchitectDraftPane({
     }
     if (!isDirty) {
       setEditContent(fileDetail.draft_content ?? '');
+      setEditBase({ id: fileDetail.session_id, revision: fileDetail.revision });
     }
   }, [fileDetail, isDirty]);
 
@@ -264,7 +267,7 @@ export function ArchitectDraftPane({
         ? (res as ArchitectDraftFileDetail)
         : null;
     if (detail) {
-      queryClient.setQueryData(queryKeys.architectFile(relPath), detail);
+      queryClient.setQueryData(queryKeys.architectFile(relPath, res.session), detail);
     } else {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.architectFile(relPath),
@@ -292,7 +295,7 @@ export function ArchitectDraftPane({
       updateArchitectFile(relPath, {
         content,
         review_status: 'approved',
-      }),
+      }, editBase),
     onSuccess: (res, vars) => {
       applyFileUpdateCache(vars.relPath, res);
       setIsDirty(false);
@@ -302,6 +305,7 @@ export function ArchitectDraftPane({
     onError: (err) => {
       const msg = err instanceof Error ? err.message : '保存草稿文件失败';
       setSaveError(msg);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.architectSession });
       toast.error(msg);
     },
   });
@@ -313,7 +317,7 @@ export function ArchitectDraftPane({
     }: {
       relPath: string;
       nextStatus: 'approved' | 'pending';
-    }) => updateArchitectFile(relPath, { review_status: nextStatus }),
+    }) => updateArchitectFile(relPath, { review_status: nextStatus }, session),
     onSuccess: (res, vars) => {
       applyFileUpdateCache(vars.relPath, res);
       toast.success(
@@ -330,7 +334,7 @@ export function ArchitectDraftPane({
       updateArchitectFile(relPath, {
         is_locked: false,
         unlock_confirm: true,
-      }),
+      }, session),
     onSuccess: (res, relPath) => {
       applyFileUpdateCache(relPath, res);
       setUnlockConfirmPath(null);
@@ -348,7 +352,7 @@ export function ArchitectDraftPane({
     }: {
       relPath: string;
       isDeleted: boolean;
-    }) => updateArchitectFile(relPath, { is_deleted: isDeleted }),
+    }) => updateArchitectFile(relPath, { is_deleted: isDeleted }, session),
     onSuccess: (res, vars) => {
       applyFileUpdateCache(vars.relPath, res);
       toast.success(vars.isDeleted ? '已标记该文件为待删除' : '已恢复该文件');
@@ -366,7 +370,7 @@ export function ArchitectDraftPane({
     try {
       const res = await updateArchitectFile(entry.back_path, {
         worldbook_unlock_to_main: unlock,
-      });
+      }, session);
       applyFileUpdateCache(entry.back_path, res);
       void queryClient.invalidateQueries({
         queryKey: queryKeys.architectFilesPrefix,
@@ -976,6 +980,13 @@ export function ArchitectDraftPane({
 
       {/* 底部固定审核与阶段推进 / 落盘操作栏 */}
       <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5">
+        {session.stage === 4 && session.audit && (session.audit.errors.length + session.audit.warnings.length > 0) && (
+          <details className="max-h-40 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs">
+            <summary className="cursor-pointer font-medium">落盘检查 · {session.audit.errors.length} 项待修复 · {session.audit.warnings.length} 项建议</summary>
+            {session.audit.errors.map((item, i) => <p key={i} className="mt-2 whitespace-pre-wrap break-words text-[var(--danger)]">{item}</p>)}
+            {session.audit.warnings.map((item, i) => <p key={i} className="mt-2 break-words text-[var(--text-secondary)]">{item}</p>)}
+          </details>
+        )}
         {/* 阶段 4 状态追踪落盘选项 */}
         {session.stage === 4 && (hasStateSchemaFile || hasSchemaModifiedInRefactor) && (
           <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)]">
@@ -1066,7 +1077,8 @@ export function ArchitectDraftPane({
             ) : (
               <button
                 type="button"
-                disabled={isStreaming || isCommitting || files.length === 0}
+                disabled={isStreaming || isDirty || isCommitting || isUpdatingSession || files.length === 0 ||
+                  (session.mode !== 'refactor' && Boolean(session.audit?.errors.length))}
                 onClick={onRequestCommit}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-1.5 text-xs font-semibold text-white shadow-xs transition-opacity hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#131314]"
               >

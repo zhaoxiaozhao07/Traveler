@@ -632,7 +632,7 @@ async def test_main_agent_broadcasts_tool_start_and_tool_end_events(tmp_path: Pa
         (card_dir / "MainAgentWorkSpace").mkdir(parents=True)
         (card_dir / "card.yaml").write_text("id: Card_Tool\nname: 工具测试\n", encoding="utf-8")
         await orchestrator.rescan_cards()
-        await orchestrator.get_card_vfs("Card_Tool").write_file(AgentRole.MAIN, "SOUL.md", "角色灵魂设定。")
+        await orchestrator.get_card_vfs("Card_Tool").write_file(AgentRole.ADMIN, "MainAgentWorkSpace/SOUL.md", "角色灵魂设定。")
         await repo.update_card_fields("Card_Tool", next_back_threshold=99)
 
         turn = await orchestrator.submit_user_turn("Card_Tool", "帮我读一下设定并画张图")

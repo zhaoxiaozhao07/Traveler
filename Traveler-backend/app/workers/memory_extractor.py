@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 from datetime import datetime
@@ -32,7 +31,7 @@ from app.llm.types import (
     UserMessage,
 )
 from app.sandbox.vfs import AgentRole, CardVFS
-from app.state.schema import load_card_state_current, load_card_state_schema
+from app.workers.facts import FACT_RULES, FACT_SCHEMA, fact_items, verified_facts
 
 logger = logging.getLogger(__name__)
 
@@ -51,35 +50,13 @@ _INTERNAL_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<current_state\b[^>]*>.*?</current_state>", re.IGNORECASE | re.DOTALL),
 )
 _USER_INPUT_WRAPPER_RE = re.compile(r"<user_input>\s*(.*?)\s*</user_input>", re.IGNORECASE | re.DOTALL)
-_RAW_USER_MACRO_RE = re.compile(r"\{\{\s*user\s*\}\}", re.IGNORECASE)
-_RAW_CHAR_MACRO_RE = re.compile(r"\{\{\s*char\s*\}\}", re.IGNORECASE)
-
 DIRECTOR_EXTRACTION_SYSTEM_PROMPT = (
-    "你是角色扮演系统的幕后导演记忆提取助手（BackAgent 视角）。\n"
-    "请阅读本轮完整交互（包含角色锚点、用户原话、幕后导演建议与角色回复），"
-    "仅提取具备跨轮次长期价值的事实与剧情信息：\n"
-    "1. 剧情因果推进、新埋设或推进的伏笔、隐藏设定解封、多角色动向与世界状态变化；\n"
-    "2. 用户展现出的长期偏好、雷区或重要承诺。\n"
-    "写作规范：\n"
-    "- 仅输出简洁的 Markdown 无序列表（每条以 `- ` 开头），使用客观声明式第三人称陈述句；\n"
-    "- 主语必须显式准确：文本中指代核心主角的“她/他/我”一律写为上方给定的具体主角姓名"
-    "（严禁降级写成“女生”“少女”“对坐的女孩”“角色”等无名泛称，严禁仅因单轮未直呼姓名就臆断“姓名尚未透露”）；"
-    "玩家一律称为“用户”（若已知玩家角色名/身份可写“用户（转学生）”等，严禁将用户称为“主角”，严禁输出 `{{user}}` 或 `{{char}}` 占位符）；\n"
-    "- 严禁使用祈使句指令，严禁编造对话中未确认的事实；\n"
-    "- 普通寒暄、琐碎过渡或无新信息时，必须严格只输出 `NONE`，不要附带任何解释。"
+    '你是幕后导演记忆提取助手。仅记录已发生的剧情因果、伏笔、明确偏好或承诺，不把幕后建议当事实。'
+    '只输出 {"facts": [...]}，没有则空数组，visibility 固定为 director。\n' + FACT_RULES
 )
-
 ACTOR_EXTRACTION_SYSTEM_PROMPT = (
-    "你是前台演员视角的记忆记录助手（MainAgent 有限认知视角）。\n"
-    "请严格站在前台已发生互动的已知边界内（严禁猜测幕后黑幕），根据角色锚点、用户与在场角色的直接互动内容，"
-    "提炼对未来互动有长期价值的亲历事件、人物关系变化、明确约定以及对用户的印象。\n"
-    "写作规范：\n"
-    "- 仅输出简洁的 Markdown 无序列表（每条以 `- ` 开头），统一使用具体角色姓名作主语的客观第三人称陈述句（兼容第一人称、第三人称限知与多角色群像）；\n"
-    "- 主语防混淆铁律：文本中指代核心主角的“她/他/我”必须明确写成上方给定的具体主角姓名（如“荒须朱音……”），"
-    "严禁退化为“女生”“少女”“角色”等无名泛称；涉及配角时同样写具体姓名；玩家统一称为“用户”，"
-    "严禁混用无主语、第一人称“我”、将用户称为“主角”或输出 `{{user}}`/`{{char}}` 占位符；\n"
-    "- 严禁使用祈使句指令，严禁猜测或编造未在对话中出现的幕后信息；\n"
-    "- 若本轮仅为日常寒暄或无值得长期记住的新事件，必须严格只输出 `NONE`，不要附带任何解释。"
+    '你是前台演员视角的记忆记录助手。只记录前台已知的亲历事件、重要约定与关系进展，不猜测幕后。'
+    '只输出 {"facts": [...]}，没有则空数组，visibility 固定为 public。\n' + FACT_RULES
 )
 
 
@@ -118,14 +95,6 @@ def extract_message_text(message: AssistantMessage) -> str:
     return "\n".join(parts).strip()
 
 
-def _sanitize_extracted_memory_entry(text: str, *, card_name: str | None = None) -> str:
-    """代码级兜底清理记忆提取结果中偶发残留的 {{user}}/{{char}} 占位符。"""
-    cleaned = _RAW_USER_MACRO_RE.sub("用户", text)
-    char_label = (card_name or "主角").strip()
-    cleaned = _RAW_CHAR_MACRO_RE.sub(char_label, cleaned)
-    return cleaned.strip()
-
-
 def _format_character_anchor_header(
     *,
     card_name: str | None = None,
@@ -134,7 +103,9 @@ def _format_character_anchor_header(
 ) -> str:
     """构造供记忆提取助手精准辨识主角与在场人物的元信息锚点头。"""
     parts: list[str] = []
-    if card_name and card_name.strip():
+    if narrative_mode == "third_person_ensemble":
+        parts.append("群像叙事：逐句识别实际行为人，没有唯一主角。")
+    elif card_name and card_name.strip():
         mode_part = f"（叙事模式：{narrative_mode}）" if narrative_mode else ""
         parts.append(f"本角色卡核心主角：{card_name.strip()}{mode_part}")
     if present_characters:
@@ -144,15 +115,6 @@ def _format_character_anchor_header(
     if not parts:
         return ""
     return "<character_context>\n" + "\n".join(parts) + "\n</character_context>\n\n"
-
-
-def _is_noop_memory_output(text: str) -> bool:
-    """判断模型输出是否为空白或显式 NONE（零噪音跳过写盘）。"""
-    stripped = text.strip()
-    if not stripped:
-        return True
-    normalized = stripped.strip("`").strip().rstrip(".。!！").upper()
-    return normalized == "NONE"
 
 
 class MemoryExtractor:
@@ -201,6 +163,8 @@ class MemoryExtractor:
         opts = StreamOptions(
             temperature=0.2,
             cache_retention="none",
+            json_schema=FACT_SCHEMA,
+            json_schema_name="turn_facts",
         )
         reply = await self.llm_registry.complete_for_slot(card_id, slot_name, ctx, opts)
         if reply.stop_reason in ("error", "aborted"):
@@ -279,17 +243,42 @@ class MemoryExtractor:
         date_str: str,
         turn_index: int,
         entry_text: str,
-    ) -> None:
-        """通过 SHADOW_MEMORY_EXTRACTOR 权限原子追加写入每日增量记忆日志。"""
+    ) -> bool:
+        """只追加新的来源事实，提取重试与压缩补录使用同一去重规则。"""
         try:
             existing = await vfs.read_file(AgentRole.SHADOW_MEMORY_EXTRACTOR, rel_path)
         except FileNotFoundError:
             existing = f"# {date_str} 每日增量记忆\n"
 
+        existing_facts = {line.partition("] ")[2] for line in existing.splitlines() if line.startswith(f"- [T{turn_index}|")}
+        new_lines = [line for line in entry_text.splitlines() if line.partition("] ")[2] not in existing_facts]
+        if not new_lines:
+            return False
         base = existing.rstrip()
-        block = f"### Turn #{turn_index}\n{entry_text.strip()}"
+        block = f"### Turn #{turn_index}\n" + "\n".join(new_lines)
         updated = f"{base}\n\n{block}\n" if base else f"# {date_str} 每日增量记忆\n\n{block}\n"
         await vfs.write_file(AgentRole.SHADOW_MEMORY_EXTRACTOR, rel_path, updated)
+        return True
+
+    @staticmethod
+    async def restore_retained_facts(
+        repo: Repository, vfs: CardVFS, tracker: GitTracker, card_id: str, through: int,
+    ) -> None:
+        """Git 回档会移除稍后才产生的日志；按留存轮次的真实证据重建，不向模型再次计费。"""
+        if through < 1:
+            return
+        changed = False
+        for turn, records in await repo.late_turn_facts(card_id, through):
+            date_str = datetime.fromtimestamp(turn.created_at).strftime('%Y-%m-%d')
+            for visibility, side in (('director', 'BackAgentWorkSpace'), ('public', 'MainAgentWorkSpace')):
+                entries = verified_facts(records, [turn], visibility)
+                if entries:
+                    changed |= await MemoryExtractor._append_daily_log(
+                        vfs=vfs, rel_path=f'{side}/Memories/daily/{date_str}.md', date_str=date_str,
+                        turn_index=turn.turn_index, entry_text='\n'.join(f.markdown() for f in entries),
+                    )
+        if changed:
+            await tracker.commit_snapshot('chore(memory): 恢复留存轮次延后提取的事实')
 
     async def extract_for_turn(
         self,
@@ -337,30 +326,13 @@ class MemoryExtractor:
                 "turn_id": turn_id,
             }
 
+        snapshot = turn.role_snapshot
+        if not snapshot:
+            return {"skipped": True, "reason": "no_turn_snapshot", "card_id": card_id, "turn_id": turn_id}
         slot_name = self._resolve_extraction_slot(card_id)
-
-        # 读取对演员可见的在场人物名单作为主语识别辅助（严禁读取隐藏字段）
-        present_characters: list[str] = []
-        try:
-            vfs_for_state = self.runtime.get_card_vfs(card_id)
-            if card.state_config.enabled:
-                schema = await asyncio.to_thread(load_card_state_schema, vfs_for_state.card_dir)
-                if schema is not None:
-                    cur_state = await asyncio.to_thread(
-                        load_card_state_current, vfs_for_state.card_dir, schema
-                    )
-                    for fld in schema.fields:
-                        if (
-                            fld.visible_to_main
-                            and fld.type == "tags"
-                            and ("present" in fld.key.lower() or "character" in fld.key.lower() or "在场" in fld.label)
-                        ):
-                            raw_list = cur_state.values.get(fld.key)
-                            if isinstance(raw_list, list):
-                                present_characters = [str(x).strip() for x in raw_list if str(x).strip()]
-                                break
-        except Exception:
-            present_characters = []
+        roles = snapshot.contract
+        focus = roles.focus.name if roles.focus else None
+        header = snapshot.render() + "\n"
 
         # 1. 导演视角独立提取（可读取用户原话 + director_note + 角色回复）
         director_prompt = self._build_director_prompt(
@@ -370,42 +342,36 @@ class MemoryExtractor:
             director_tier=turn.director_tier,
             director_note=turn.director_note,
             assistant_text=assistant_text,
-            card_name=card.name,
-            narrative_mode=card.narrative_mode,
-            present_characters=present_characters or None,
+            card_name=focus,
+            narrative_mode=roles.narrative.mode,
         )
         director_raw = await self._call_extraction_llm(
             card_id=card_id,
             slot_name=slot_name,
             system_prompt=DIRECTOR_EXTRACTION_SYSTEM_PROMPT,
-            user_prompt=director_prompt,
+            user_prompt=header + director_prompt,
         )
-        director_entry = (
-            ""
-            if _is_noop_memory_output(director_raw)
-            else _sanitize_extracted_memory_entry(director_raw, card_name=card.name)
-        )
+        director_facts = verified_facts(fact_items(director_raw), [turn], "director")
+        director_entry = "\n".join(f.markdown() for f in director_facts)
 
         # 2. 演员视角独立提取（严格防剧透：仅喂入公开角色锚点 + 用户原话 + 角色回复）
         actor_prompt = self._build_actor_prompt(
             turn_index=turn.turn_index,
             user_text=user_text,
             assistant_text=assistant_text,
-            card_name=card.name,
-            narrative_mode=card.narrative_mode,
-            present_characters=present_characters or None,
+            card_name=focus,
+            narrative_mode=roles.narrative.mode,
         )
         actor_raw = await self._call_extraction_llm(
             card_id=card_id,
             slot_name=slot_name,
             system_prompt=ACTOR_EXTRACTION_SYSTEM_PROMPT,
-            user_prompt=actor_prompt,
+            user_prompt=header + actor_prompt,
         )
-        actor_entry = (
-            ""
-            if _is_noop_memory_output(actor_raw)
-            else _sanitize_extracted_memory_entry(actor_raw, card_name=card.name)
-        )
+        actor_facts = verified_facts(fact_items(actor_raw), [turn], "public")
+        actor_entry = "\n".join(f.markdown() for f in actor_facts)
+        if self.runtime.get_card_generation(card_id) != baseline_generation:
+            return {"skipped": True, "reason": "generation_mismatch", "card_id": card_id, "turn_id": turn_id}
 
         if not director_entry and not actor_entry:
             return {
@@ -445,7 +411,8 @@ class MemoryExtractor:
                 }
 
             current_turn = await self.repo.get_turn(turn_id)
-            if current_turn is None or current_turn.status != "completed":
+            if (current_turn is None or current_turn.status != "completed"
+                    or current_turn.post_turn_commit != turn.post_turn_commit or current_turn.role_snapshot != snapshot):
                 logger.info("轮次 %s 在落盘前已不存在或非完成态，放弃写入增量记忆", turn_id)
                 return {
                     "skipped": True,
@@ -457,28 +424,27 @@ class MemoryExtractor:
             vfs = self.runtime.get_card_vfs(card_id)
             git_tracker = self.runtime.get_git_tracker(card_id)
 
+            await self.repo.store_turn_facts(turn, [f.model_dump() for f in (*director_facts, *actor_facts)])
             director_written = False
             actor_written = False
 
             if director_entry:
-                await self._append_daily_log(
+                director_written = await self._append_daily_log(
                     vfs=vfs,
                     rel_path=director_rel,
                     date_str=date_str,
                     turn_index=turn.turn_index,
                     entry_text=director_entry,
                 )
-                director_written = True
 
             if actor_entry:
-                await self._append_daily_log(
+                actor_written = await self._append_daily_log(
                     vfs=vfs,
                     rel_path=actor_rel,
                     date_str=date_str,
                     turn_index=turn.turn_index,
                     entry_text=actor_entry,
                 )
-                actor_written = True
 
             commit_sha: str | None = None
             if director_written or actor_written:

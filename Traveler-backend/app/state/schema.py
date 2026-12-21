@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.narrative import RoleContract, RoleId
 from app.sandbox.vfs import _atomic_write_text_sync
 
 logger = logging.getLogger(__name__)
@@ -146,6 +147,7 @@ class StateField(BaseModel):
     label: str
     type: StateFieldType
     group: str | None = None
+    owner_id: RoleId | None = None
     default: Any
     min: int | float | None = None
     max: int | float | None = None
@@ -296,9 +298,58 @@ class StatePatchInput(BaseModel):
     """StateAgent 输出的单条原始状态补丁输入结构。"""
 
     key: str
+    owner_id: str | None = None
     op: StatePatchOp
     value: Any
     reason: str = ""
+
+
+def get_present_characters(schema: StateSchema, current: StateCurrent) -> list[str]:
+    """只取前台可见名单。旧卡仅兼容明确表示在场的字段，不把人物清单当作在场人员。"""
+    for f in sorted(schema.fields, key=lambda x: x.key != "present_characters"):
+        if not f.visible_to_main or f.type != "tags":
+            continue
+        if f.key == "present_characters" or "present" in f.key or "在场" in f.label:
+            value = current.values.get(f.key, f.default)
+            return list(value) if isinstance(value, list) else []
+    return []
+
+
+def validate_role_bindings(schema: StateSchema, roles: RoleContract, current: StateCurrent | None = None) -> None:
+    groups = {g.id: g.label for g in schema.groups}
+    labels: dict[str, set[str | None]] = {}
+    for f in schema.fields:
+        owner = f.owner_id
+        if owner and owner not in roles.names:
+            raise ValueError(f"{f.key} 的 owner_id 不在角色契约中：{owner}")
+        group_owner = roles.resolve(groups.get(f.group, "")) if f.group else None
+        if group_owner and owner != group_owner:
+            raise ValueError(f"{f.key} 的 owner_id 必须与分组人物一致（{group_owner}）")
+        owners = labels.setdefault(f.label, set())
+        if len(roles.cast) > 1 and owners and (owner is None or None in owners or owner in owners):
+            raise ValueError(f"同名字段 {f.label} 必须使用不同的 owner_id 明确归属")
+        owners.add(owner)
+    present = schema.field_map().get("present_characters")
+    if present is None:
+        if len(roles.cast) > 1:
+            raise ValueError("多角色卡缺少 present_characters 在场名单")
+        return
+    if present.type != "tags" or not present.visible_to_main or present.hidden or present.owner_id:
+        raise ValueError("present_characters 必须是演员与玩家可见的公共 tags")
+    for values in (present.default, current.values.get(present.key, []) if current else []):
+        if not isinstance(values, list) or any(not isinstance(x, str) or not roles.resolve(x) for x in values):
+            raise ValueError("在场名单只能包含 cast 和 player 已登记的人物姓名或 ID")
+
+
+def validate_owner_migration(old: StateSchema | None, new: StateSchema) -> None:
+    """同名数字或背包不可无声转给另一个人；首度为旧字段补归属除外。"""
+    if old is None:
+        return
+    previous = old.field_map()
+    for field in new.fields:
+        original = previous.get(field.key)
+        if original and original.owner_id and original.owner_id != field.owner_id:
+            raise ValueError(f'{field.key} 原属于 {original.owner_id}；请使用新 key 或在改造中显式重置状态')
 
 
 def build_initial_state_current(schema: StateSchema) -> StateCurrent:
@@ -439,7 +490,8 @@ def _format_single_field_line(
         if not field.visible_to_main:
             markers.append("仅导演可见")
     marker_suffix = f" [{' / '.join(markers)}]" if markers else ""
-    return f"- {field.label} ({field.key}): {val_str}{marker_suffix}"
+    owner = f" [归属:{field.owner_id}]" if field.owner_id else ""
+    return f"- {field.label} ({field.key}){owner}: {val_str}{marker_suffix}"
 
 
 def format_state_for_prompt(

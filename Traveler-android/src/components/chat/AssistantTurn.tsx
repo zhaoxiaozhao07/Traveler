@@ -518,7 +518,7 @@ export const AssistantTurn = memo(function AssistantTurn({
               }}
             >
               {formatTimestamp(turn.created_at, 'time')} ·{' '}
-              {cardName ? `${cardName}主动发来消息` : '角色主动发来消息'}
+              {turn.turn_index === 1 && !turn.model_used_main ? '故事开场' : '主动消息'}
             </Text>
           </View>
           <View

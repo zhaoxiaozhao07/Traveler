@@ -56,6 +56,8 @@ export function ArchitectGreetingPanel({
   const [viewMode, setViewMode] = useState<GreetingViewMode>('preview');
   const [editBuffer, setEditBuffer] = useState<string>('');
   const [editDirty, setEditDirty] = useState<boolean>(false);
+  const [editRevision, setEditRevision] = useState(session.revision);
+  const stale = editDirty && editRevision !== session.revision;
 
   const activeItem = useMemo(
     () => greetings.find((item) => item.index === activeIndex) ?? greetings[0] ?? null,
@@ -71,8 +73,9 @@ export function ArchitectGreetingPanel({
     }
     if (!editDirty) {
       setEditBuffer(activeItem.cleaned_text);
+      setEditRevision(session.revision);
     }
-  }, [activeItem, editDirty]);
+  }, [activeItem, editDirty, session.revision]);
 
   // 当前活动项被删或变更时自动回落到第一项
   useEffect(() => {
@@ -315,7 +318,7 @@ export function ArchitectGreetingPanel({
                   {viewMode === 'edit' && (
                     <button
                       type="button"
-                      disabled={isSaving || !editDirty}
+                      disabled={isSaving || !editDirty || stale}
                       onClick={() => void handleSaveEdit()}
                       className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-3 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 dark:text-[#131314]"
                     >
@@ -324,7 +327,7 @@ export function ArchitectGreetingPanel({
                       ) : (
                         <Save className="h-3 w-3" />
                       )}
-                      <span>保存修改</span>
+                      <span>{stale ? '版本已变，请复制后重新打开' : '保存修改'}</span>
                     </button>
                   )}
                 </div>

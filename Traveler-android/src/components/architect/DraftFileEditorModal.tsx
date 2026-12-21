@@ -42,6 +42,7 @@ import type {
   ArchitectDraftFileDetail,
   ArchitectDraftFileMeta,
   ArchitectUpdateFileResponse,
+  DraftRef,
 } from '@/api/types';
 import { MarkdownBlock } from '@/components/chat';
 import { ConfirmDialog, LoadingSpinner, toast } from '@/components/common';
@@ -57,6 +58,7 @@ import {
 export type DraftEditorMode = 'preview' | 'edit' | 'diff';
 
 export interface DraftFileEditorModalProps {
+  session: DraftRef;
   visible: boolean;
   relPath: string | null;
   fileMeta: ArchitectDraftFileMeta | null;
@@ -68,6 +70,7 @@ export interface DraftFileEditorModalProps {
  * 全屏草稿文件审阅与编辑器弹窗。
  */
 export function DraftFileEditorModal({
+  session,
   visible,
   relPath,
   fileMeta,
@@ -80,6 +83,7 @@ export function DraftFileEditorModal({
 
   const [mode, setMode] = useState<DraftEditorMode>(initialMode);
   const [editContent, setEditContent] = useState<string>('');
+  const [editBase, setEditBase] = useState<DraftRef>(session);
   const [isDirty, setIsDirty] = useState<boolean>(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [unlockConfirmOpen, setUnlockConfirmOpen] = useState(false);
@@ -91,8 +95,8 @@ export function DraftFileEditorModal({
     error: loadError,
     refetch,
   } = useQuery({
-    queryKey: queryKeys.architectFile(relPath ?? '__none__'),
-    queryFn: () => getArchitectFile(relPath!),
+    queryKey: queryKeys.architectFile(relPath ?? '__none__', session),
+    queryFn: () => getArchitectFile(relPath!, session),
     enabled: visible && Boolean(relPath),
     staleTime: 10_000,
   });
@@ -116,6 +120,7 @@ export function DraftFileEditorModal({
     }
     if (!isDirty) {
       setEditContent(fileDetail.draft_content ?? '');
+      setEditBase({ id: fileDetail.session_id, revision: fileDetail.revision });
     }
   }, [fileDetail, isDirty]);
 
@@ -129,7 +134,7 @@ export function DraftFileEditorModal({
         ? (res as ArchitectDraftFileDetail)
         : null;
     if (detail) {
-      queryClient.setQueryData(queryKeys.architectFile(targetRelPath), detail);
+      queryClient.setQueryData(queryKeys.architectFile(targetRelPath, res.session), detail);
     } else {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.architectFile(targetRelPath),
@@ -151,7 +156,7 @@ export function DraftFileEditorModal({
       updateArchitectFile(target, {
         content,
         review_status: 'approved',
-      }),
+      }, editBase),
     onSuccess: (res, vars) => {
       applyFileUpdateCache(vars.target, res);
       setIsDirty(false);
@@ -163,6 +168,7 @@ export function DraftFileEditorModal({
     onError: (err) => {
       const msg = err instanceof Error ? err.message : '保存草稿文件失败';
       setSaveError(msg);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.architectSession });
       toast.error(msg);
     },
   });
@@ -174,7 +180,7 @@ export function DraftFileEditorModal({
     }: {
       target: string;
       nextStatus: 'approved' | 'pending';
-    }) => updateArchitectFile(target, { review_status: nextStatus }),
+    }) => updateArchitectFile(target, { review_status: nextStatus }, session),
     onSuccess: (res, vars) => {
       applyFileUpdateCache(vars.target, res);
       toast.success(
@@ -191,7 +197,7 @@ export function DraftFileEditorModal({
       updateArchitectFile(target, {
         is_locked: false,
         unlock_confirm: true,
-      }),
+      }, session),
     onSuccess: (res, target) => {
       applyFileUpdateCache(target, res);
       setUnlockConfirmOpen(false);
@@ -204,7 +210,7 @@ export function DraftFileEditorModal({
 
   const toggleDeleteMutation = useMutation({
     mutationFn: ({ target, isDeleted }: { target: string; isDeleted: boolean }) =>
-      updateArchitectFile(target, { is_deleted: isDeleted }),
+      updateArchitectFile(target, { is_deleted: isDeleted }, session),
     onSuccess: (res, vars) => {
       applyFileUpdateCache(vars.target, res);
       if (vars.isDeleted && mode === 'edit') {

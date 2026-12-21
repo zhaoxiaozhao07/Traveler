@@ -86,6 +86,8 @@ export function GreetingSelector({
   const [viewMode, setViewMode] = useState<GreetingViewMode>('preview');
   const [editBuffer, setEditBuffer] = useState<string>('');
   const [editDirty, setEditDirty] = useState<boolean>(false);
+  const [editRevision, setEditRevision] = useState(session.revision);
+  const stale = editDirty && editRevision !== session.revision;
 
   const activeItem = useMemo(
     () => greetings.find((item) => item.index === activeIndex) ?? greetings[0] ?? null,
@@ -101,8 +103,9 @@ export function GreetingSelector({
     }
     if (!editDirty) {
       setEditBuffer(activeItem.cleaned_text);
+      setEditRevision(session.revision);
     }
-  }, [activeItem, editDirty]);
+  }, [activeItem, editDirty, session.revision]);
 
   // 当前活动项失效时自动回落至首项
   useEffect(() => {
@@ -471,12 +474,12 @@ export function GreetingSelector({
                     />
                     <PrimaryButton
                       testID="architect-greeting-save-btn"
-                      label="保存开场白修改"
+                      label={stale ? '版本已变化，请复制修改后重新打开' : '保存开场白修改'}
                       variant="primary"
                       size="sm"
                       fullWidth
                       loading={isSaving}
-                      disabled={!editDirty || isSaving}
+                      disabled={!editDirty || stale || isSaving}
                       icon={<Save size={14} color={colors.primaryFg} />}
                       onPress={() => void handleSaveEdit()}
                     />

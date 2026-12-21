@@ -814,7 +814,7 @@ async def test_context_assembler_tail_only_state_and_sanitizers(tmp_path: Path) 
         card_dir = tmp_path / "CharacterCards" / "Card_Cache"
         vfs = CardVFS(card_dir=card_dir, global_skills_dir=global_skills, card_id="Card_Cache", repo=repo)
         await vfs.ensure_card_workspace_scaffold("林汐")
-        await vfs.write_file(AgentRole.MAIN, "SOUL.md", "冷静理性的雨夜侦探。")
+        await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/SOUL.md", "冷静理性的雨夜侦探。")
         _write_card_state_schema(card_dir)
 
         card = await repo.upsert_card(CardRecord(id="Card_Cache", name="林汐"))

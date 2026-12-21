@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS cards (
     id                          TEXT PRIMARY KEY,
     name                        TEXT NOT NULL,
     narrative_mode              TEXT NOT NULL DEFAULT 'first_person',
+    role_contract_json          TEXT,
     avatar_media_id             TEXT,
     trigger_config_json         TEXT NOT NULL,
     heartbeat_config_json       TEXT NOT NULL,
@@ -98,10 +99,23 @@ CREATE TABLE IF NOT EXISTS turns (
     model_used_back     TEXT,
     usage_json          TEXT DEFAULT '{}',
     state_patches_json  TEXT NOT NULL DEFAULT '[]',
+    role_snapshot_json  TEXT,
     created_at          INTEGER NOT NULL,
     UNIQUE(card_id, turn_index)
 );
 CREATE INDEX IF NOT EXISTS idx_turns_card_active ON turns(card_id, is_compacted, turn_index);
+
+-- 事实是按轮次提交的源数据；Markdown 只是供阅读与召回的投影。
+-- 不通过 /turns 暴露证据或导演侧事实，删除轮次时级联清理。
+CREATE TABLE IF NOT EXISTS turn_memory_facts (
+    turn_id             TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    source_commit       TEXT NOT NULL,
+    written_after       INTEGER NOT NULL,
+    visibility          TEXT NOT NULL,
+    fact                TEXT NOT NULL,
+    record_json         TEXT NOT NULL,
+    PRIMARY KEY (turn_id, visibility, fact)
+);
 
 -- 6. 上下文压缩摘要表
 CREATE TABLE IF NOT EXISTS compactions (
@@ -172,6 +186,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 -- 12. 角色卡构建师会话表 (业务逻辑约束：全局同一时间仅保留 1 条活跃会话记录)
 CREATE TABLE IF NOT EXISTS architect_sessions (
     id                          TEXT PRIMARY KEY,
+    revision                    INTEGER NOT NULL DEFAULT 1,
     mode                        TEXT NOT NULL,
     target_card_id              TEXT,
     base_commit_sha             TEXT,
@@ -274,6 +289,10 @@ class Database:
                 DEFAULT '{"enabled": true}'
                 """
             )
+        if "role_contract_json" not in existing_cols:
+            await conn.execute("ALTER TABLE cards ADD COLUMN role_contract_json TEXT")
+            if "frozen_system_prompt" in existing_cols:
+                await conn.execute("UPDATE cards SET frozen_system_prompt = NULL")
         if "narrative_mode" not in existing_cols:
             await conn.execute(
                 """
@@ -298,6 +317,8 @@ class Database:
         async with conn.execute("PRAGMA table_info(turns)") as cursor:
             turn_rows = await cursor.fetchall()
         turn_cols = {str(row["name"]) for row in turn_rows}
+        if "role_snapshot_json" not in turn_cols:
+            await conn.execute("ALTER TABLE turns ADD COLUMN role_snapshot_json TEXT")
         if "api_type_used_main" not in turn_cols:
             await conn.execute("ALTER TABLE turns ADD COLUMN api_type_used_main TEXT")
         if "state_patches_json" not in turn_cols:
@@ -320,6 +341,8 @@ class Database:
         async with conn.execute("PRAGMA table_info(architect_sessions)") as cursor:
             arch_rows = await cursor.fetchall()
         arch_cols = {str(row["name"]) for row in arch_rows}
+        if arch_cols and "revision" not in arch_cols:
+            await conn.execute("ALTER TABLE architect_sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
         if arch_cols and "pending_manual_edits_json" not in arch_cols:
             await conn.execute(
                 "ALTER TABLE architect_sessions ADD COLUMN pending_manual_edits_json TEXT NOT NULL DEFAULT '[]'"

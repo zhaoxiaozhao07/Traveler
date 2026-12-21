@@ -28,6 +28,8 @@ from app.llm.types import (
     UserMessage,
 )
 from app.llm.utils import AbortError, parse_json_with_repair
+from app.narrative import RoleContract
+from app.state.ownership import invalid_inventory_update, pending_note
 from app.state.schema import StateCurrent, StateSchema
 from app.state.validator import apply_state_patches
 
@@ -61,7 +63,10 @@ STATE_AGENT_SYSTEM_PROMPT = (
     "4. 文本型字段（text）使用 op=\"set\"，简明准确不超过 200 字。\n"
     "5. 标签列表字段（tags）使用 op=\"add\" / \"remove\" / \"set\"。\n"
     "6. 每条补丁的 reason 简明扼要（不超过 20 字），说明本轮触发变动的具体剧情依据。\n"
-    "7. 最终必须且仅输出符合指定 Schema 的 JSON 对象，不要包含额外解释文本。"
+    "7. 每条补丁原样返回字段的 owner_id（无归属用空字符串）。分清角色回复中的叙述、引语、玩家原话，严禁串用不同人物的量表。"
+    "present_characters 仅用契约中的人物姓名；被提及不表示在场。归属不明时不更新。\n"
+    "8. 提议、询问、打算或仅仅递出物品不是完成交接；持有人变更须有接收动作，而非事后回忆。\n"
+    "9. 最终必须且仅输出符合指定 Schema 的 JSON 对象，不要包含额外解释文本。"
 )
 
 PROACTIVE_STATE_CONSTRAINT = (
@@ -98,12 +103,13 @@ STATE_PATCH_JSON_SCHEMA: dict[str, Any] = {
                         ],
                         "description": "补丁值：数值字段传数字，文本字段传字符串，标签字段传字符串或字符串数组",
                     },
+                    "owner_id": {"type": "string", "description": "原样返回字段 owner_id；公共字段填空串"},
                     "reason": {
                         "type": "string",
                         "description": "简短变动原因（不超过 20 字）",
                     },
                 },
-                "required": ["key", "op", "value", "reason"],
+                "required": ["key", "owner_id", "op", "value", "reason"],
                 "additionalProperties": False,
             },
         }
@@ -203,11 +209,17 @@ class StateAgentExecutor:
         origin: str,
         user_text: str,
         assistant_text: str,
+        roles: RoleContract | None = None,
     ) -> str:
         """构造低成本、防注入且支持 proactive 约束的状态结算用户输入提示词。"""
+        groups = {g.id: g.label for g in schema.groups}
         schema_fields_payload = [
             {
                 "key": f.key,
+                "group": f.group,
+                "group_label": groups.get(f.group or ""),
+                "owner_id": f.owner_id or "",
+                "owner_name": roles.names.get(f.owner_id) if roles and f.owner_id else None,
                 "label": f.label,
                 "type": f.type,
                 "min": f.min,
@@ -232,7 +244,7 @@ class StateAgentExecutor:
         proactive_block = f"\n{PROACTIVE_STATE_CONSTRAINT}\n" if origin == "proactive" else ""
 
         return (
-            f"<state_schema>\n{schema_json}\n</state_schema>\n\n"
+            f"{roles.render() if roles else ''}\n<state_schema>\n{schema_json}\n</state_schema>\n\n"
             f"<current_values>\n{values_json}\n</current_values>\n"
             f"{proactive_block}\n"
             "<transcript>\n"
@@ -241,7 +253,7 @@ class StateAgentExecutor:
             f"[角色回复]\n{assistant_display}\n"
             "</transcript>\n\n"
             f"{TRANSCRIPT_GUARD}\n\n"
-            '请严格输出 JSON：{"patches": [{"key": "...", "op": "delta|set|add|remove", "value": ..., "reason": "..."}]}。'
+            '请严格输出 JSON：{"patches": [{"key": "...", "owner_id": "...", "op": "delta|set|add|remove", "value": ..., "reason": "..."}]}。'
         )
 
     async def settle_turn(
@@ -254,6 +266,9 @@ class StateAgentExecutor:
         origin: str = "user",
         user_text: str = "",
         assistant_text: str = "",
+        roles: RoleContract | None = None,
+        structured: bool = False,
+        pending_offers: dict[str, str] | None = None,
         abort_event: asyncio.Event | None = None,
         timeout_seconds: float | None = None,
     ) -> StateSettlementResult:
@@ -301,7 +316,10 @@ class StateAgentExecutor:
             origin=origin,
             user_text=user_text,
             assistant_text=assistant_text,
+            roles=roles,
         )
+        if roles and pending_offers:
+            user_prompt += '\n' + pending_note(pending_offers, roles)
         ctx = LLMContext(
             system_prompt=STATE_AGENT_SYSTEM_PROMPT,
             messages=[UserMessage(content=user_prompt)],
@@ -451,9 +469,17 @@ class StateAgentExecutor:
                 schema,
                 current,
                 parsed["patches"],
+                roles=roles if structured else None,
                 turn_index=turn_index,
                 origin=origin,
             )
+            if roles and pending_offers:
+                blocked = invalid_inventory_update(schema, new_current, roles, pending_offers)
+                if blocked:
+                    patches = [p for p in applied_patches if p['key'] not in blocked]
+                    new_current, applied_patches = apply_state_patches(
+                        schema, current, patches, roles=roles, turn_index=turn_index, origin=origin,
+                    )
         except Exception as exc:
             logger.warning(
                 "角色卡 %s 第 %d 轮 StateAgent 补丁硬校验异常，已软降级为空补丁: %s",

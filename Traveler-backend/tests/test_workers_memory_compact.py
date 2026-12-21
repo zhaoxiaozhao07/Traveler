@@ -30,6 +30,7 @@ from app.llm.types import (
     TextBlock,
     Usage,
 )
+from app.narrative import RoleContract, RoleSnapshot
 from app.sandbox.vfs import AgentRole, CardVFS
 from app.transport.ws_manager import WSManager
 from app.workers.compactor import ContextCompactor, strip_internal_tags
@@ -194,11 +195,20 @@ async def _setup_env(
 
     vfs = runtime.get_card_vfs("Card_001")
     await vfs.ensure_card_workspace_scaffold("艾琳")
-    await vfs.write_file(AgentRole.MAIN, "IDENTITY.md", "我是银钟塔守望者艾琳。")
-    await vfs.write_file(AgentRole.MAIN, "SOUL.md", "克制而温柔。")
+    await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/IDENTITY.md", "我是银钟塔守望者艾琳。")
+    await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/SOUL.md", "克制而温柔。")
     await runtime.get_git_tracker("Card_001").ensure_repo()
 
     return settings, db, repo, registry, runtime, ws_manager, ch
+
+
+def _snapshot() -> RoleSnapshot:
+    return RoleSnapshot(contract=RoleContract.legacy("艾琳", "first_person"))
+
+
+def _fact(fact: str, evidence: str, visibility: str = "public", subject: str = "player") -> dict[str, Any]:
+    return {"turn_index": 1, "subject_id": subject, "action": "约定", "object_id": "",
+            "participants": ["player", "lead"], "visibility": visibility, "fact": fact, "evidence": evidence}
 
 
 async def test_memory_extractor_dual_perspective_spoiler_isolation_and_cache_neutral(
@@ -209,8 +219,10 @@ async def test_memory_extractor_dual_perspective_spoiler_isolation_and_cache_neu
     def _responder(ctx: LLMContext, opts: StreamOptions, idx: int) -> str:
         _ = (ctx, opts)
         if idx == 0:
-            return "- 导演记录：用户触发银钟塔血脉伏笔，主角真实身份尚未解封。"
-        return "- 角色记忆：用户在雨夜提议去咖啡馆避雨，答应下次带热可可。"
+            fact = _fact("用户的提议触发银钟塔血脉伏笔。", "去街角咖啡馆", "director")
+        else:
+            fact = _fact("艾琳提到下次带热可可。", "带上你喜欢的肉桂热可可", subject="lead")
+        return json.dumps({"facts": [fact]}, ensure_ascii=False)
 
     driver = _FakeDriver(_responder)
     settings, db, repo, registry, runtime, _, _ = await _setup_env(tmp_path, driver)
@@ -242,6 +254,7 @@ async def test_memory_extractor_dual_perspective_spoiler_isolation_and_cache_neu
                 post_back_commit=head_before,
                 post_turn_commit=head_before,
                 status="completed",
+                role_snapshot=_snapshot(),
                 created_at=1777593600,  # 2026-05-01 00:00:00 UTC
             )
         )
@@ -340,6 +353,7 @@ async def test_memory_extractor_none_noop_incomplete_and_back_slot_fallback(tmp_
         done_turn = await repo.update_turn(
             running_turn.id,
             status="completed",
+            role_snapshot=_snapshot(),
             assistant_content=[{"type": "text", "text": "你好呀"}],
         )
         assert done_turn is not None
@@ -378,6 +392,7 @@ async def test_memory_extractor_aborts_write_on_concurrent_rewind_generation_dri
             TurnRecord(
                 card_id="Card_001",
                 turn_index=1,
+                role_snapshot=_snapshot(),
                 user_content=[{"type": "text", "text": "我们出发去北境"}],
                 assistant_content=[{"type": "text", "text": "好，我整理一下行囊"}],
                 pre_turn_commit=head_before,
@@ -652,7 +667,11 @@ async def test_compactor_structured_variants_extracted_facts_global_inherit_and_
         "p1_detailed": "第1至2轮详细摘要：双方在银钟塔下确认了共同寻找星盘碎片的约定。",
         "p2_compact": "双方约定共同寻找星盘碎片。",
         "p3_milestone": "确立寻找星盘的约定。",
-        "extracted_facts": ["主角与艾琳约定共同寻找星盘碎片", "艾琳对肉桂香气有好感"],
+        "extracted_facts": [
+            _fact("用户与艾琳约定共同寻找星盘碎片", "共同寻找星盘碎片"),
+            _fact("艾琳对肉桂香气有好感", "喜欢肉桂香气", subject="lead"),
+            "错误的自由文本不得写入每日记忆",
+        ],
     }
     driver = _FakeDriver(lambda ctx, opts, idx: json.dumps(payload, ensure_ascii=False))
     settings, db, repo, registry, runtime, ws_manager, _ = await _setup_env(
@@ -687,8 +706,9 @@ async def test_compactor_structured_variants_extracted_facts_global_inherit_and_
                 TurnRecord(
                     card_id="Card_001",
                     turn_index=idx,
-                    user_content=[{"type": "text", "text": f"第{idx}轮已完成用户输入。"}],
-                    assistant_content=[{"type": "text", "text": f"第{idx}轮已完成角色回复。"}],
+                    role_snapshot=_snapshot(),
+                    user_content=[{"type": "text", "text": f"第{idx}轮，约好共同寻找星盘碎片。"}],
+                    assistant_content=[{"type": "text", "text": f"第{idx}轮，我喜欢肉桂香气。"}],
                     pre_turn_commit="a" * 40,
                     post_back_commit="a" * 40,
                     post_turn_commit="a" * 40,
@@ -726,7 +746,8 @@ async def test_compactor_structured_variants_extracted_facts_global_inherit_and_
         daily_files = await vfs.list_dir(AgentRole.MAIN, "Memories/daily")
         assert len(daily_files) == 1
         daily_text = await vfs.read_file(AgentRole.MAIN, f"Memories/daily/{daily_files[0]['name']}")
-        assert "主角与艾琳约定共同寻找星盘碎片" in daily_text
+        assert "用户与艾琳约定共同寻找星盘碎片" in daily_text
+        assert "错误的自由文本" not in daily_text
         assert "艾琳对肉桂香气有好感" in daily_text
     finally:
         await db.close()

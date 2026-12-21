@@ -29,6 +29,7 @@ import type {
   TurnRecord,
   UserContentBlock,
 } from '@/api/types';
+import { narratorLabel } from '@/lib/narrative';
 import { AuthImage, ConfirmDialog, LoadingSpinner } from '@/components/common';
 import { PrimaryButton } from '@/components/ui';
 import {
@@ -531,7 +532,7 @@ export function MessageList({
       return (
         <TurnRow
           cardId={card.id}
-          cardName={card.name}
+          cardName={narratorLabel(card, turn)}
           cardAvatarMediaId={card.avatar_media_id}
           turn={turn}
           stream={boundStream}
@@ -544,9 +545,7 @@ export function MessageList({
     },
     [
       activeLiveStream,
-      card.avatar_media_id,
-      card.id,
-      card.name,
+      card,
       effectiveBusy,
       handleOpenActionSheet,
       handleQuickRegenerate,
@@ -641,7 +640,7 @@ export function MessageList({
         {shouldRenderTailLiveAssistant && tailStreamForRender ? (
           <AssistantTurn
             cardId={card.id}
-            cardName={card.name}
+            cardName={narratorLabel(card)}
             cardAvatarMediaId={card.avatar_media_id}
             stream={tailStreamForRender}
             isLatestTurn={false}
@@ -651,9 +650,7 @@ export function MessageList({
       </View>
     );
   }, [
-    card.avatar_media_id,
-    card.id,
-    card.name,
+    card,
     optimisticMessage,
     shouldRenderTailLiveAssistant,
     shouldRenderTailOptimistic,
@@ -729,7 +726,7 @@ export function MessageList({
               textAlign: 'center',
             }}
           >
-            与 {card.name} 开启对话
+            开启对话 · {narratorLabel(card)}
           </Text>
           <Text
             style={{

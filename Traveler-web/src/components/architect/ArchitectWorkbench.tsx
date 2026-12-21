@@ -22,8 +22,10 @@ import {
   uploadArchitectAvatar,
 } from '@/api/endpoints';
 import type {
+  ArchitectChatRequest,
   ArchitectCommitResponse,
   ArchitectGreetingItem,
+  ArchitectPatchSessionRequest,
   ArchitectSession,
   ArchitectStage,
   ArchitectStartSessionParams,
@@ -118,6 +120,16 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
 
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
+  useEffect(() => {
+    setDirtyConflictPending(null);
+    setCommitConflict(null);
+    setDiscardDialogOpen(false);
+  }, [session?.id, session?.revision]);
+  useEffect(() => {
+    setSelectedPath(null);
+    setResetStateValues(false);
+  }, [session?.id]);
+
   const targetCard = useMemo(() => {
     if (!session?.target_card_id) {
       return null;
@@ -131,7 +143,7 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
 
   const startMutation = useMutation({
     mutationFn: (params: ArchitectStartSessionParams) =>
-      startArchitectSession(params),
+      startArchitectSession(params, session),
     onSuccess: (res, vars) => {
       resetStream();
       queryClient.setQueryData(queryKeys.architectSession, res);
@@ -162,22 +174,24 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
         });
         return;
       }
+      void refetchSession();
       toast.error(err instanceof Error ? err.message : '开启构建师会话失败');
     },
   });
 
   const patchSessionMutation = useMutation({
-    mutationFn: patchArchitectSession,
+    mutationFn: (body: ArchitectPatchSessionRequest) => patchArchitectSession(body, session!),
     onSuccess: (res) => {
       queryClient.setQueryData(queryKeys.architectSession, res);
     },
     onError: (err) => {
+      void refetchSession();
       toast.error(err instanceof Error ? err.message : '更新会话配置失败');
     },
   });
 
   const uploadAvatarMutation = useMutation({
-    mutationFn: uploadArchitectAvatar,
+    mutationFn: (file: File) => uploadArchitectAvatar(file, session!),
     onSuccess: (res) => {
       queryClient.setQueryData(queryKeys.architectSession, res);
       setAvatarVersion((v) => v + 1);
@@ -189,7 +203,7 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
   });
 
   const chatMutation = useMutation({
-    mutationFn: sendArchitectChat,
+    mutationFn: (body: ArchitectChatRequest) => sendArchitectChat(body, session!),
     onSuccess: (res) => {
       queryClient.setQueryData(queryKeys.architectSession, {
         session: res.session,
@@ -208,12 +222,13 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
     },
     onError: (err) => {
       resetStream();
+      void refetchSession();
       toast.error(err instanceof Error ? err.message : '发送构建师消息失败');
     },
   });
 
   const abortMutation = useMutation({
-    mutationFn: abortArchitectChat,
+    mutationFn: () => abortArchitectChat(session!),
     onSuccess: () => {
       toast.info('已请求停止构建师生成');
       void queryClient.invalidateQueries({
@@ -231,7 +246,7 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
         force: Boolean(opts?.force),
         reset_state_values: resetStateValues,
         state_enabled: stateEnabled,
-      }),
+      }, session!),
     onSuccess: (res) => {
       setCommitConflict(null);
       setCommitSuccessResult(res);
@@ -255,12 +270,13 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
         setCommitConflict(conflict);
         return;
       }
+      void refetchSession();
       toast.error(err instanceof Error ? err.message : '落盘角色卡失败');
     },
   });
 
   const discardMutation = useMutation({
-    mutationFn: deleteArchitectSession,
+    mutationFn: () => deleteArchitectSession(session!),
     onSuccess: () => {
       resetStream();
       setDiscardDialogOpen(false);
@@ -558,6 +574,7 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
               )}
             >
               <ArchitectChatPane
+                key={session.id}
                 session={session}
                 isSending={chatMutation.isPending}
                 isAborting={abortMutation.isPending}
@@ -591,6 +608,7 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
               )}
             >
               <ArchitectDraftPane
+                key={session.id}
                 session={session}
                 rightTab={rightTab}
                 selectedPath={selectedPath}

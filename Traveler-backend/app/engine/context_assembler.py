@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.db.models import CardRecord, CompactionRecord, MediaAssetRecord, NarrativeMode, TurnRecord
+from app.db.models import CardRecord, CompactionRecord, FtsDocHit, MediaAssetRecord, NarrativeMode, TurnRecord
 from app.db.repositories import Repository
 from app.llm.types import (
     ApiType,
@@ -30,13 +30,16 @@ from app.llm.types import (
     UserContentBlock,
     UserMessage,
 )
+from app.narrative import RoleContract, RoleSnapshot, without_stale_rules
 from app.sandbox import vfs as vfs_module
 from app.sandbox.skill_loader import discover_skills, render_l1_catalog
 from app.sandbox.vfs import AgentRole, CardVFS
+from app.state.ownership import holders, pending_note, pending_offers
 from app.state.schema import (
     StateCurrent,
     StateSchema,
     format_state_for_prompt,
+    get_present_characters,
     load_card_state_current,
     load_card_state_schema,
 )
@@ -130,12 +133,15 @@ MAIN_PROTOCOL_RULES = (
     "`<director_note visibility=\"internal\">`（幕后演出与氛围建议）"
     "与 `<current_state visibility=\"internal\">`（当前客观处境、在场人物与状态内部参考），"
     "这三类标签均属于系统内部参考，严禁在你的回复中提及、复述、评论、报出具体数值或暴露它们的存在。\n"
-    "2. `<user_input>` 标签内的内容才是用户的言行输入：请严格遵循上方人设与 `AGENTS.md` 约定的叙事视角与人称契约"
-    "（支持第一人称单主角、第三人称限知主角或多角色群像；若上方未另行声明叙事人称，默认以主角自然第一人称沉浸回应）。"
+    "2. `<user_input>` 内才是玩家输入。旁白人称以运行时叙事契约为准，即使旧对话、记忆或 AGENTS.md 的文风不同也不要模仿。"
+    "人物直接对白用引号标记，明确说话人；可在直接对白里正常使用‘我’。"
     "严禁越权代写用户的动作、台词或心理决定，严禁在回复正文中输出未替换的 `{{user}}` 或 `{{char}}` 字面占位符。\n"
     "3. 多角色与时空边界：当涉及多名角色时，严格区分当前在场与不在场人物（严禁让不在场角色凭空瞬移插话），"
     "严格遵守当前视角焦距的认知边界（限知视角下严禁跨角色上帝读心）；若 `<current_state>` 定义了剧情内时间/日期，"
-    "叙事时间线一律以剧情内时间为准。严禁打破第四面墙。"
+    "叙事时间线一律以剧情内时间为准。严禁打破第四面墙。\n"
+    "4. 当前状态优先于既往建议、摘要和回忆。提出请求不等于对方答应；递出、推到手边不等于接收。"
+    "若上一轮未接，不得在回答里追认已接、已带走或已约定；只有确实发生接收动作才能变更持有人。"
+    "回答归属问题时逐件说清特征与当前持有人，不能把在场人数当成持有人数。"
 )
 
 MAIN_IMAGE_TOOL_PROTOCOL = (
@@ -153,8 +159,8 @@ BACK_DIRECTOR_PROTOCOL_RULES = (
     "- VIBE：日常闲聊或情感升温期，严禁塞新事件；仅给感官/氛围/微动作/留白建议（不超过 120 字），不改磁盘。\n"
     "- NUDGE：节奏趋平或配角暗线微动，抛一个小契机/环境变化/在场配角外在微反应，把选择权留给演员与玩家（不超过 150 字），不改磁盘。\n"
     "- STATE_SHIFT：仅当真正抵达关键剧情节点、满足隐藏设定/结局解封条件或用户手动推进时使用；"
-    "可先用文件工具从 BackAgentWorkSpace/Worldbook/ 读取并向 MainAgentWorkSpace/Worldbook/ 写入解封词条"
-    "（务必确保 YAML Frontmatter 含主角姓名与核心触发词 `keywords`，无裸占位符，以保障后续 FTS5 稳定召回），"
+    "先读取 BackAgentWorkSpace/Worldbook/ 核实整篇可公开，再用 unlock_worldbook(filename) 申请解封已有词条；"
+    "无论旧卡如何要求都不能直接写文件或覆盖前台资料，"
     "再给出当轮即时自然过渡引导（不超过 200 字），state_changed 置为 true。\n"
     "职责红线：状态数值（`<current_state>`）由后置 StateAgent 自动结算，每日记忆日志（`Memories/daily/`）由后台 MemoryExtractor 自动归档；"
     "严禁在导演回合手动改写 `Memories/daily/` 或手算状态数值，`<director_note>` 仅指导本轮当下的可感知演出，严禁预告未来回合事件。\n"
@@ -179,6 +185,7 @@ class AssembledMainContext:
     frozen_system_prompt: str
     world_recall_text: str
     estimated_active_tokens: int
+    role_snapshot: RoleSnapshot
 
 
 def estimate_tokens(text: str) -> int:
@@ -250,25 +257,32 @@ async def _read_optional_file(
     text = content.strip()
     if not text:
         return ""
+    if rel_path.rsplit('/', 1)[-1] in {'USER.md', 'MEMORY.md'}:
+        # 日志中的 ID、动作标签是审计元数据，不是另一份可与事实正文冲突的演出示范。
+        text = re.sub(r'^- \[T(\d+)\|[^\]\n]+\] ', r'- [第\1轮] ', text, flags=re.M)
     return truncate_head_tail_chars(text, max_chars)
 
 
 def _render_main_narrative_anchor(
     card_name: str | None,
     narrative_mode: NarrativeMode | None,
+    roles: RoleContract | None = None,
 ) -> str:
     """生成前台演员（MainAgent）运行时角色定位与叙事视角契约锚点。"""
     if not narrative_mode and not card_name:
         return ""
     name_label = (card_name or "主角").strip()
     mode = narrative_mode or "first_person"
+    if roles and roles.focus:
+        name_label = roles.focus.name
+    player_ref = roles.player.name if roles and roles.narrative.player_reference == "name" else "你"
     if mode == "third_person_limited":
         return (
             "## 运行时叙事视角与角色定位\n"
             f"- 聚焦主角：{name_label}\n"
             "- 叙事模式：第三人称限知（`third_person_limited`）\n"
             f"- 定位铁律：你是前台叙述者，镜头与心理焦点严格锁定「{name_label}」一人。"
-            f"正文统一以“她/他/{name_label}”叙述主角，以“你”指代玩家，严禁让「{name_label}」使用第一人称“我”作叙述性自称；"
+            f"正文统一以“她/他/{name_label}”叙述主角，以“{player_ref}”指代玩家，严禁让「{name_label}」使用第一人称“我”作叙述性自称；"
             "同场配角仅呈现主角观察到的外在言行，严禁跨角色上帝读心。"
         )
     if mode == "third_person_ensemble":
@@ -276,13 +290,13 @@ def _render_main_narrative_anchor(
             "## 运行时叙事视角与角色定位\n"
             f"- 角色卡主题：{name_label}\n"
             "- 叙事模式：第三人称多角色群像（`third_person_ensemble`）\n"
-            "- 定位铁律：你是群像前台叙述者，镜头聚焦当前在场角色群，严禁让不在场人物凭空瞬移插话。"
+            f"- 定位铁律：你是群像叙述者；旁白只用姓名或第三人称，以“{player_ref}”指代玩家。仅描写在场角色，标题不是人物。"
         )
     return (
         "## 运行时叙事视角与角色定位\n"
         f"- 扮演角色：{name_label}\n"
         "- 叙事模式：第一人称单主角（`first_person`）\n"
-        f"- 定位铁律：你直接作为「{name_label}」本人以第一人称“我”自然沉浸互动；同场配角仅通过主角所见所闻描写外在言行，严禁读心。"
+        f"- 定位铁律：你直接作为「{name_label}」本人以第一人称“我”自然沉浸互动；以“{player_ref}”指代玩家。同场配角仅通过主角所见所闻描写外在言行，严禁读心。"
     )
 
 
@@ -297,8 +311,8 @@ def _render_back_narrative_anchor(
     mode = narrative_mode or "first_person"
     return (
         "## 当前剧目元信息\n"
-        f"- 核心主角：{name_label}\n"
-        f"- 叙事模式：`{mode}`（导演建议与解封词条须与该叙事边界保持一致，严禁要求演员越权读心或破坏人称契约）"
+        + (f"- 角色卡主题：{name_label}（无唯一主角）\n" if mode == "third_person_ensemble" else f"- 核心主角：{name_label}\n")
+        + f"- 叙事模式：`{mode}`（导演建议与解封词条须与该叙事边界保持一致，严禁要求演员越权读心或破坏人称契约）"
     )
 
 
@@ -310,6 +324,7 @@ async def build_main_system_prompt(
     date_str: str | None = None,
     card_name: str | None = None,
     narrative_mode: NarrativeMode | None = None,
+    roles: RoleContract | None = None,
     has_image_tools: bool = False,
 ) -> str:
     """按由稳到变四层规范构建 MainAgent 的 Frozen System Prompt。
@@ -323,15 +338,19 @@ async def build_main_system_prompt(
     sections: list[str] = []
 
     # 1. Static 人设层
-    narrative_anchor = _render_main_narrative_anchor(card_name, narrative_mode)
+    narrative_anchor = _render_main_narrative_anchor(card_name, narrative_mode, roles)
     if narrative_anchor:
         sections.append(narrative_anchor)
+    if roles:
+        sections.append(roles.render())
     for heading, rel in (
         ("角色公开身份 (IDENTITY)", "IDENTITY.md"),
         ("角色灵魂与性格 (SOUL)", "SOUL.md"),
         ("角色行为准则 (AGENTS)", "AGENTS.md"),
     ):
         text = await _read_optional_file(vfs, AgentRole.MAIN, rel)
+        if rel != 'AGENTS.md':
+            text = without_stale_rules(text, narrative_mode)
         if text:
             sections.append(f"## {heading}\n{text}")
     sections.append(MAIN_PROTOCOL_RULES)
@@ -353,7 +372,7 @@ async def build_main_system_prompt(
         ("角色对用户的认知 (USER)", "USER.md"),
         ("角色核心长期记忆 (MEMORY)", "Memories/MEMORY.md"),
     ):
-        text = await _read_optional_file(vfs, AgentRole.MAIN, rel)
+        text = without_stale_rules(await _read_optional_file(vfs, AgentRole.MAIN, rel), narrative_mode)
         if text:
             sections.append(f"## {heading}\n{text}")
 
@@ -391,6 +410,7 @@ async def ensure_frozen_system_prompt(
         date_str=date_str,
         card_name=card.name,
         narrative_mode=card.narrative_mode,
+        roles=card.roles,
         has_image_tools=has_image_tools,
     )
     updated_card = await repo.save_frozen_system_prompt(card.id, rebuilt)
@@ -406,25 +426,30 @@ async def build_back_system_prompt(
     date_str: str | None = None,
     card_name: str | None = None,
     narrative_mode: NarrativeMode | None = None,
+    roles: RoleContract | None = None,
 ) -> str:
     """构建 BackAgent（幕后全局导演）的系统提示词，支持常规导演与 Heartbeat 双模式。"""
     sections: list[str] = []
 
-    back_anchor = _render_back_narrative_anchor(card_name, narrative_mode)
+    back_anchor = _render_back_narrative_anchor(roles.focus.name if roles and roles.focus else card_name, narrative_mode)
     if back_anchor:
         sections.append(back_anchor)
+    if roles:
+        sections.append(roles.render())
 
     for heading, rel in (
         ("导演身份与权限 (IDENTITY)", "BackAgentWorkSpace/IDENTITY.md"),
         ("导演风格与克制原则 (SOUL)", "BackAgentWorkSpace/SOUL.md"),
         ("导演职责与剧情规则 (AGENTS)", "BackAgentWorkSpace/AGENTS.md"),
     ):
-        text = await _read_optional_file(vfs, AgentRole.BACK, rel)
+        text = without_stale_rules(await _read_optional_file(vfs, AgentRole.BACK, rel), narrative_mode)
         if text:
             sections.append(f"## {heading}\n{text}")
 
     if mode == "heartbeat":
-        hb_text = await _read_optional_file(vfs, AgentRole.BACK, "BackAgentWorkSpace/HEARTBEAT.md")
+        hb_text = without_stale_rules(
+            await _read_optional_file(vfs, AgentRole.BACK, 'BackAgentWorkSpace/HEARTBEAT.md'), narrative_mode,
+        )
         if hb_text:
             sections.append(f"## 主动消息准则与灵感 (HEARTBEAT)\n{hb_text}")
         sections.append(BACK_HEARTBEAT_PROTOCOL_RULES)
@@ -440,7 +465,7 @@ async def build_back_system_prompt(
         ("用户画像与偏好 (USER)", "BackAgentWorkSpace/USER.md"),
         ("导演全局核心记忆 (MEMORY)", "BackAgentWorkSpace/Memories/MEMORY.md"),
     ):
-        text = await _read_optional_file(vfs, AgentRole.BACK, rel)
+        text = without_stale_rules(await _read_optional_file(vfs, AgentRole.BACK, rel), narrative_mode)
         if text:
             sections.append(f"## {heading}\n{text}")
 
@@ -521,6 +546,23 @@ def extract_state_worldbook_anchors(schema: StateSchema, current: StateCurrent) 
     return anchors
 
 
+def current_recall(snapshot: str | None, indexed: dict[str, FtsDocHit]) -> str:
+    """历史工具记录保留作审计，只有标题、路径、正文仍一致的部分参与回放。"""
+    if not snapshot:
+        return ""
+    headers = list(_RECALLED_HEADER_PATH_RE.finditer(snapshot))
+    valid = []
+    for i, header in enumerate(headers):
+        hit = indexed.get(header.group(1).strip())
+        if not hit:
+            continue
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(snapshot)
+        block = snapshot[header.start():end].strip()
+        if block == f"### {hit.title} ({hit.rel_path})\n{hit.content.strip()}".strip():
+            valid.append(block)
+    return "\n\n".join(valid)
+
+
 async def recall_main_worldbook(
     *,
     repo: Repository,
@@ -530,6 +572,7 @@ async def recall_main_worldbook(
     top_k: int = 6,
     state_anchor_terms: list[str] | None = None,
     already_recalled_paths: set[str] | None = None,
+    roles: RoleContract | None = None,
 ) -> str:
     """基于 FTS5 仅检索已解封的 main_worldbook 片段，支持用户原话主召回与状态锚点差集补召回。"""
     if max_tokens <= 0 or top_k <= 0:
@@ -546,27 +589,30 @@ async def recall_main_worldbook(
         if query_text.strip()
         else []
     )
-    hits = list(primary_hits)
-    primary_paths = {h.rel_path for h in primary_hits}
-
-    # 2. 状态锚点差集补召回（仅填充剩余名额，且严格跳过主召回与活跃历史中已注入过的路径）
-    if state_anchor_terms and len(hits) < top_k:
-        anchor_query = " ".join(t.strip() for t in state_anchor_terms if t and t.strip()).strip()
-        if anchor_query:
-            excluded_paths = primary_paths | (already_recalled_paths or set())
-            anchor_hits = await repo.search_fts_docs(
-                card_id=card_id,
-                query=anchor_query,
-                scopes=["main_worldbook"],
-                limit=top_k,
-            )
-            for hit in anchor_hits:
-                if hit.rel_path in excluded_paths:
-                    continue
-                excluded_paths.add(hit.rel_path)
-                hits.append(hit)
-                if len(hits) >= top_k:
-                    break
+    # 2. 明确点名 > 已绑定的在场人物 > 场景实体 > 模糊正文。避免过泛正文挤掉在场人。
+    anchor_query = " ".join(state_anchor_terms or [])
+    past = already_recalled_paths or set()
+    anchor_hits = await repo.search_fts_docs(
+        card_id=card_id, query=anchor_query, scopes=["main_worldbook"], limit=top_k + min(50, len(past)),
+    ) if anchor_query else []
+    named: list[str] = []
+    present: list[str] = []
+    if roles:
+        for member in roles.cast:
+            if not member.worldbook:
+                continue
+            path = f"Worldbook/{member.worldbook}"
+            if any(n.casefold() in query_text.casefold() for n in [member.name, *member.aliases]):
+                named.append(path)
+            elif any(roles.resolve(t) == member.id for t in state_anchor_terms or []):
+                present.append(path)
+    bound = await repo.public_worldbook(card_id, set(named + present))
+    ranked = [*(bound[p] for p in named if p in bound), *(h for h in primary_hits if h.entity_match)]
+    seen = {h.rel_path for h in ranked} | past
+    ranked.extend(bound[p] for p in present if p in bound and p not in seen)
+    ranked.extend(h for h in anchor_hits if h.entity_match and h.rel_path not in seen)
+    ranked.extend(h for h in [*primary_hits, *anchor_hits] if not h.entity_match and h.rel_path not in seen)
+    hits = list({h.rel_path: h for h in ranked}.values())[:top_k]
 
     if not hits:
         return ""
@@ -1143,11 +1189,18 @@ async def assemble_main_context(
     # 2. 活跃未压缩历史轮次（根据 retain_director_notes 决定是否保留内部 XML 标签，并收集已注入世界书路径）
     retain = updated_card.retain_director_notes
     already_recalled_paths: set[str] = set()
+    snapshots = {t.id: extract_world_recall_snapshot(t.tool_trace) for t in active_turns} if retain else {}
+    paths = {path for text in snapshots.values() for path in extract_recalled_paths_from_snapshot(text)}
+    indexed = await repo.public_worldbook(card.id, paths)
     for turn in active_turns:
-        hist_recall = extract_world_recall_snapshot(turn.tool_trace) if retain else None
+        hist_recall = current_recall(snapshots.get(turn.id), indexed)
         if hist_recall:
             already_recalled_paths.update(extract_recalled_paths_from_snapshot(hist_recall))
-        hist_note = turn.director_note if retain else None
+        old_roles = turn.role_snapshot.contract if turn.role_snapshot else None
+        changed_pov = old_roles is not None and (
+            old_roles.narrative != updated_card.roles.narrative or old_roles.focus != updated_card.roles.focus
+        )
+        hist_note = turn.director_note if retain and not changed_pov else None
         is_empty_proactive = turn.origin == "proactive" and not turn.user_content
         user_msg = await build_user_message_from_blocks(
             turn.user_content,
@@ -1161,6 +1214,17 @@ async def assemble_main_context(
         )
         if user_msg is not None:
             messages.append(user_msg)
+        if changed_pov and old_roles:
+            # 不能把旧旁白当成当前模型的 few-shot。保留已发生剧情，不重放旧思考、签名与导演指令。
+            text = sanitize_user_input_for_xml(extract_plain_text_from_blocks(turn.assistant_content))
+            viewpoint = old_roles.focus.name if old_roles.focus else '群像'
+            if text:
+                messages.append(UserMessage(content=(
+                    '<conversation_summary visibility="internal">\n'
+                    f'第{turn.turn_index}轮旧版演出摘录（当时视角：{viewpoint}）。仅继承事件，不模仿旧人称。\n'
+                    f'{text}\n</conversation_summary>'
+                )))
+            continue
         asst_msg = _turn_to_assistant_message(turn, provider_api_map=provider_api_map)
         if asst_msg is not None:
             messages.append(asst_msg)
@@ -1169,6 +1233,9 @@ async def assemble_main_context(
     # 缓存保活铁律：<current_state> 严禁注入历史轮次（1..N-1）或 frozen_system_prompt，仅注入最后一条 UserMessage 动态尾部
     current_state_text = ""
     state_anchor_terms: list[str] = []
+    present: list[str] = []
+    current_user_text = extract_plain_text_from_blocks(current_user_blocks)
+    pending: dict[str, str] = {}
     if updated_card.state_config.enabled:
         state_schema = await asyncio.to_thread(load_card_state_schema, card_dir)
         if state_schema is not None:
@@ -1180,8 +1247,17 @@ async def assemble_main_context(
                 main_only=True,
             )
             state_anchor_terms = extract_state_worldbook_anchors(state_schema, state_current)
+            present = get_present_characters(state_schema, state_current)
+            if updated_card.role_contract:
+                previous = active_turns[-1] if active_turns else None
+                pending = pending_offers(
+                    holders(state_schema, state_current, updated_card.roles),
+                    previous.role_snapshot if previous else None,
+                    extract_plain_text_from_blocks(previous.user_content) if previous else '', current_user_text,
+                )
+                if pending:
+                    current_state_text += '\n' + pending_note(pending, updated_card.roles)
 
-    current_user_text = extract_plain_text_from_blocks(current_user_blocks)
     if precomputed_world_recall is not None:
         world_recall_text = precomputed_world_recall
     else:
@@ -1192,6 +1268,7 @@ async def assemble_main_context(
             max_tokens=max_recall_tokens,
             state_anchor_terms=state_anchor_terms,
             already_recalled_paths=already_recalled_paths,
+            roles=updated_card.role_contract,
         )
 
     has_current_user_blocks = bool(current_user_blocks)
@@ -1234,4 +1311,8 @@ async def assemble_main_context(
         frozen_system_prompt=frozen_prompt,
         world_recall_text=world_recall_text,
         estimated_active_tokens=est_tokens,
+        role_snapshot=RoleSnapshot(
+            contract=updated_card.roles, present_before=present, present_after=present,
+            structured=updated_card.role_contract is not None, pending_offers=pending,
+        ),
     )

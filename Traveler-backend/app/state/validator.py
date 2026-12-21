@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from app.narrative import RoleContract
 from app.state.schema import (
     MAX_PATCH_REASON_LENGTH,
     MAX_TAGS_PER_FIELD,
@@ -183,6 +184,7 @@ def apply_state_patches(
     *,
     turn_index: int,
     origin: str = "user",
+    roles: RoleContract | None = None,
 ) -> tuple[StateCurrent, list[dict[str, Any]]]:
     """按 Schema 对原始补丁列表执行全量硬校验与状态归并，返回 (new_current, applied_patches)。"""
     field_map = schema.field_map()
@@ -221,6 +223,20 @@ def apply_state_patches(
         field = field_map.get(key)
         if field is None:
             continue
+        claimed = item.owner_id if isinstance(item, StatePatchInput) else item.get("owner_id")
+        if (claimed or None) != field.owner_id:
+            continue
+        if roles and field.owner_id and field.owner_id not in roles.names:
+            continue
+        if roles and key == "present_characters":
+            values = _extract_tag_operands(raw_value)
+            if values is None or field.type != "tags":
+                continue
+            ids = [roles.resolve(x) for x in values]
+            if None in ids:
+                continue
+            raw_value = [roles.names[r] for r in ids if r is not None]
+            next_values[key] = normalize_tags_list([roles.names.get(roles.resolve(x), x) for x in next_values[key]])
 
         before = next_values[key]
         effective_delta: int | float | None = None
@@ -260,6 +276,7 @@ def apply_state_patches(
             {
                 "key": field.key,
                 "label": field.label,
+                "owner_id": field.owner_id,
                 "op": op,
                 "value": list(raw_value) if isinstance(raw_value, list) else raw_value,
                 "effective_delta": effective_delta,

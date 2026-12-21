@@ -13,6 +13,7 @@ import type {
   ArchitectStartSessionParams,
   ArchitectUpdateFileRequest,
   ArchitectUpdateFileResponse,
+  DraftRef,
   BatchCreateModelsResponse,
   CardConfigPatchRequest,
   CardFileEntry,
@@ -103,7 +104,8 @@ export const queryKeys = {
   mcpServers: ['mcp', 'servers'] as const,
   architectSession: ['architect', 'session'] as const,
   architectFilesPrefix: ['architect', 'files'] as const,
-  architectFile: (relPath: string) => ['architect', 'files', relPath] as const,
+  architectFile: (relPath: string, ref?: DraftRef) =>
+    ['architect', 'files', relPath, ...(ref ? [ref.id, ref.revision] : [])] as const,
 };
 
 // =============================================================================
@@ -739,6 +741,11 @@ export function uploadMedia(
 /**
  * 获取当前活跃的构建师草稿会话（若无活跃草稿返回 { session: null }）。
  */
+function draftQuery(ref: DraftRef): string {
+  if (!ref?.id || !Number.isInteger(ref.revision)) throw new Error('缺少草稿版本，请刷新构建师');
+  return buildQueryString({ session_id: ref.id, revision: ref.revision });
+}
+
 export function getArchitectSession(): Promise<ArchitectSessionResponse> {
   return apiRequest<ArchitectSessionResponse>('/api/v1/architect/session', {
     method: 'GET',
@@ -771,7 +778,9 @@ export function fetchArchitectAvatarBlob(
  */
 export function startArchitectSession(
   params: ArchitectStartSessionParams,
+  previous: DraftRef | null = null,
 ): Promise<ArchitectSessionResponse> {
+  const url = `/api/v1/architect/session/start${previous ? draftQuery(previous) : ''}`;
   if (params.file) {
     const form = new FormData();
     form.append('mode', params.mode);
@@ -788,13 +797,13 @@ export function startArchitectSession(
       form.append('initial_idea', params.initial_idea);
     }
     form.append('file', params.file, params.file.name);
-    return apiRequest<ArchitectSessionResponse>('/api/v1/architect/session/start', {
+    return apiRequest<ArchitectSessionResponse>(url, {
       method: 'POST',
       body: form,
     });
   }
 
-  return apiRequest<ArchitectSessionResponse>('/api/v1/architect/session/start', {
+  return apiRequest<ArchitectSessionResponse>(url, {
     method: 'POST',
     body: {
       mode: params.mode,
@@ -811,8 +820,9 @@ export function startArchitectSession(
  */
 export function patchArchitectSession(
   body: ArchitectPatchSessionRequest,
+  ref: DraftRef,
 ): Promise<ArchitectSessionResponse> {
-  return apiRequest<ArchitectSessionResponse>('/api/v1/architect/session', {
+  return apiRequest<ArchitectSessionResponse>(`/api/v1/architect/session${draftQuery(ref)}`, {
     method: 'PATCH',
     body,
   });
@@ -823,10 +833,11 @@ export function patchArchitectSession(
  */
 export function uploadArchitectAvatar(
   file: File,
+  ref: DraftRef,
 ): Promise<ArchitectSessionResponse> {
   const form = new FormData();
   form.append('avatar_file', file, file.name);
-  return apiRequest<ArchitectSessionResponse>('/api/v1/architect/session', {
+  return apiRequest<ArchitectSessionResponse>(`/api/v1/architect/session${draftQuery(ref)}`, {
     method: 'PATCH',
     body: form,
   });
@@ -837,8 +848,9 @@ export function uploadArchitectAvatar(
  */
 export function sendArchitectChat(
   body: ArchitectChatRequest,
+  ref: DraftRef,
 ): Promise<ArchitectChatResponse> {
-  return apiRequest<ArchitectChatResponse>('/api/v1/architect/session/chat', {
+  return apiRequest<ArchitectChatResponse>(`/api/v1/architect/session/chat${draftQuery(ref)}`, {
     method: 'POST',
     body,
   });
@@ -847,8 +859,8 @@ export function sendArchitectChat(
 /**
  * 中断构建师当前正在执行的流式生成。
  */
-export function abortArchitectChat(): Promise<ArchitectAbortResponse> {
-  return apiRequest<ArchitectAbortResponse>('/api/v1/architect/session/abort', {
+export function abortArchitectChat(ref: DraftRef): Promise<ArchitectAbortResponse> {
+  return apiRequest<ArchitectAbortResponse>(`/api/v1/architect/session/abort${draftQuery(ref)}`, {
     method: 'POST',
   });
 }
@@ -858,9 +870,10 @@ export function abortArchitectChat(): Promise<ArchitectAbortResponse> {
  */
 export function getArchitectFile(
   relPath: string,
+  ref: DraftRef,
 ): Promise<ArchitectDraftFileDetail> {
   return apiRequest<ArchitectDraftFileDetail>(
-    `/api/v1/architect/files/${encodePathSegments(relPath)}`,
+    `/api/v1/architect/files/${encodePathSegments(relPath)}${draftQuery(ref)}`,
     { method: 'GET' },
   );
 }
@@ -871,9 +884,10 @@ export function getArchitectFile(
 export function updateArchitectFile(
   relPath: string,
   body: ArchitectUpdateFileRequest,
+  ref: DraftRef,
 ): Promise<ArchitectUpdateFileResponse> {
   return apiRequest<ArchitectUpdateFileResponse>(
-    `/api/v1/architect/files/${encodePathSegments(relPath)}`,
+    `/api/v1/architect/files/${encodePathSegments(relPath)}${draftQuery(ref)}`,
     {
       method: 'PUT',
       body,
@@ -885,9 +899,10 @@ export function updateArchitectFile(
  * 执行构建师草稿原子落盘（新建角色卡或增量更新已有角色卡）。
  */
 export function commitArchitectSession(
-  body: ArchitectCommitRequest = {},
+  body: ArchitectCommitRequest,
+  ref: DraftRef,
 ): Promise<ArchitectCommitResponse> {
-  return apiRequest<ArchitectCommitResponse>('/api/v1/architect/commit', {
+  return apiRequest<ArchitectCommitResponse>(`/api/v1/architect/commit${draftQuery(ref)}`, {
     method: 'POST',
     body,
   });
@@ -896,8 +911,8 @@ export function commitArchitectSession(
 /**
  * 放弃并彻底清空当前活跃构建师草稿会话（同步清理临时头像文件）。
  */
-export function deleteArchitectSession(): Promise<ArchitectDeleteSessionResponse> {
-  return apiRequest<ArchitectDeleteSessionResponse>('/api/v1/architect/session', {
+export function deleteArchitectSession(ref: DraftRef): Promise<ArchitectDeleteSessionResponse> {
+  return apiRequest<ArchitectDeleteSessionResponse>(`/api/v1/architect/session${draftQuery(ref)}`, {
     method: 'DELETE',
   });
 }

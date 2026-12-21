@@ -474,6 +474,7 @@ class Repository:
             id=row["id"],
             name=row["name"],
             narrative_mode=narrative_mode,  # type: ignore[arg-type]
+            role_contract=_json_loads(row["role_contract_json"], None),
             avatar_media_id=row["avatar_media_id"],
             trigger_config=TriggerConfig.model_validate(_json_loads(row["trigger_config_json"], {})),
             heartbeat_config=HeartbeatConfig.model_validate(_json_loads(row["heartbeat_config_json"], {})),
@@ -512,16 +513,17 @@ class Repository:
         await self.db.execute_write(
             """
             INSERT INTO cards (
-                id, name, narrative_mode, avatar_media_id, trigger_config_json, heartbeat_config_json,
+                id, name, narrative_mode, role_contract_json, avatar_media_id, trigger_config_json, heartbeat_config_json,
                 dream_config_json, state_config_json, compact_ratio, compact_max_tokens, retain_director_notes,
                 turns_since_back, next_back_threshold, unread_proactive_count,
                 ui_unread_proactive_count, last_user_activity_at, last_dream_at,
                 frozen_system_prompt, frozen_prompt_version,
                 prefix_dirty, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 narrative_mode = excluded.narrative_mode,
+                role_contract_json = excluded.role_contract_json,
                 avatar_media_id = excluded.avatar_media_id,
                 trigger_config_json = excluded.trigger_config_json,
                 heartbeat_config_json = excluded.heartbeat_config_json,
@@ -545,6 +547,7 @@ class Repository:
                 updated.id,
                 updated.name,
                 updated.narrative_mode,
+                updated.role_contract.model_dump_json() if updated.role_contract else None,
                 updated.avatar_media_id,
                 _json_dumps(updated.trigger_config.model_dump()),
                 _json_dumps(updated.heartbeat_config.model_dump()),
@@ -576,6 +579,7 @@ class Repository:
         column_map: dict[str, str] = {
             "name": "name",
             "narrative_mode": "narrative_mode",
+            "role_contract": "role_contract_json",
             "avatar_media_id": "avatar_media_id",
             "trigger_config": "trigger_config_json",
             "heartbeat_config": "heartbeat_config_json",
@@ -600,7 +604,7 @@ class Repository:
             if key not in column_map:
                 raise ValueError(f"不支持的 cards 更新字段: {key}")
             col = column_map[key]
-            if key in ("trigger_config", "heartbeat_config", "dream_config", "state_config"):
+            if key in ("trigger_config", "heartbeat_config", "dream_config", "state_config", "role_contract"):
                 dumped = val.model_dump() if hasattr(val, "model_dump") else val
                 values.append(_json_dumps(dumped))
             elif key in ("retain_director_notes", "prefix_dirty"):
@@ -738,6 +742,7 @@ class Repository:
             model_used_back=row["model_used_back"],
             usage=_json_loads(row["usage_json"], {}),
             state_patches=state_patches,
+            role_snapshot=_json_loads(row["role_snapshot_json"], None),
             created_at=row["created_at"],
         )
 
@@ -802,11 +807,11 @@ class Repository:
         return [self._row_to_turn(r) for r in rows]
 
     async def list_active_turns(self, card_id: str) -> list[TurnRecord]:
-        """获取未被压缩归档的全部活跃轮次（按 turn_index 升序）。"""
+        """仅完成的轮次可作为剧情历史；中断与失败记录仅供界面查阅。"""
         rows = await self.db.fetchall(
             """
             SELECT * FROM turns
-            WHERE card_id = ? AND is_compacted = 0
+            WHERE card_id = ? AND is_compacted = 0 AND status = 'completed'
             ORDER BY turn_index ASC
             """,
             (card_id,),
@@ -822,8 +827,8 @@ class Repository:
                 director_tier, director_note, assistant_content, tool_trace_json,
                 pre_turn_commit, post_back_commit, post_turn_commit,
                 status, is_compacted, model_used_main, api_type_used_main, model_used_back,
-                usage_json, state_patches_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                usage_json, state_patches_json, role_snapshot_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 turn.id,
@@ -845,6 +850,7 @@ class Repository:
                 turn.model_used_back,
                 _json_dumps(turn.usage),
                 _json_dumps(turn.state_patches),
+                turn.role_snapshot.model_dump_json() if turn.role_snapshot else None,
                 turn.created_at,
             ),
         )
@@ -871,6 +877,7 @@ class Repository:
             "model_used_back": "model_used_back",
             "usage": "usage_json",
             "state_patches": "state_patches_json",
+            "role_snapshot": "role_snapshot_json",
         }
         assignments: list[str] = []
         values: list[Any] = []
@@ -878,7 +885,9 @@ class Repository:
             if key not in column_map:
                 raise ValueError(f"不支持的 turns 更新字段: {key}")
             col = column_map[key]
-            if key in ("user_content", "tool_trace", "usage", "state_patches"):
+            if key == "role_snapshot":
+                values.append(val.model_dump_json() if val is not None else None)
+            elif key in ("user_content", "tool_trace", "usage", "state_patches"):
                 values.append(_json_dumps(val))
             elif key == "assistant_content":
                 values.append(_json_dumps(val) if val is not None else None)
@@ -894,6 +903,52 @@ class Repository:
             values,
         )
         return await self.get_turn(turn_id)
+
+    async def store_turn_facts(self, turn: TurnRecord, facts: list[dict[str, Any]]) -> None:
+        """仅存已校验的结构化事实和引文，记录提取时磁盘已经到达的轮次。调用方持卡锁。"""
+        if not facts or turn.status != 'completed':
+            return
+        async with self.db.transaction() as conn:
+            await conn.executemany(
+                '''INSERT OR IGNORE INTO turn_memory_facts
+                   (turn_id, source_commit, written_after, visibility, fact, record_json)
+                   VALUES (?, ?, (SELECT max(turn_index) FROM turns WHERE card_id=?), ?, ?, ?)''',
+                [(turn.id, turn.post_turn_commit, turn.card_id, f['visibility'], f['fact'], _json_dumps(f))
+                 for f in facts],
+            )
+
+    async def verified_records(self, card_id: str, visibility: str, indices: set[int]) -> list[dict[str, Any]]:
+        """只返回同卡、同侧且来源轮次仍有效的事实；不从 Markdown 反推可信内容。"""
+        result: list[dict[str, Any]] = []
+        ordered = sorted(indices)
+        for i in range(0, len(ordered), 400):
+            batch = ordered[i:i+400]
+            marks = ','.join('?' for _ in batch)
+            rows = await self.db.fetchall(
+                f'''SELECT f.record_json FROM turns t JOIN turn_memory_facts f ON t.id=f.turn_id
+                    WHERE t.card_id=? AND f.visibility=? AND t.post_turn_commit=f.source_commit
+                    AND t.status='completed' AND t.turn_index IN ({marks}) ORDER BY t.turn_index, f.rowid''',
+                [card_id, visibility, *batch],
+            )
+            result.extend(_json_loads(row['record_json'], {}) for row in rows)
+        return result
+
+    async def late_turn_facts(self, card_id: str, through: int) -> list[tuple[TurnRecord, list[dict[str, Any]]]]:
+        """回档点之前发生、但回档点之后才提取的事实；只恢复仍属于同一版本的轮次。"""
+        rows = await self.db.fetchall(
+            '''SELECT t.*, json_group_array(json(f.record_json)) AS records
+               FROM turns t JOIN turn_memory_facts f ON t.id=f.turn_id AND t.post_turn_commit=f.source_commit
+               WHERE t.card_id=? AND t.status='completed' AND t.turn_index<=? AND f.written_after>=?
+               GROUP BY t.id ORDER BY t.turn_index''',
+            (card_id, through, through),
+        )
+        return [(self._row_to_turn(row), _json_loads(row['records'], [])) for row in rows]
+
+    async def restart_turn(self, turn_id: str) -> None:
+        """main_only 复用同一个 turn_id，也必须移除旧版本的证据。"""
+        async with self.db.transaction() as conn:
+            await conn.execute('DELETE FROM turn_memory_facts WHERE turn_id = ?', (turn_id,))
+            await conn.execute("UPDATE turns SET status='running', role_snapshot_json=NULL WHERE id=?", (turn_id,))
 
     async def delete_turn(self, turn_id: str) -> bool:
         """删除单条对话轮次（用于 full_turn 重生成）。"""
@@ -945,7 +1000,7 @@ class Repository:
         cursor = await self.db.execute_write(
             """
             UPDATE turns SET is_compacted = 1
-            WHERE card_id = ? AND turn_index >= ? AND turn_index <= ?
+            WHERE card_id = ? AND status = 'completed' AND turn_index >= ? AND turn_index <= ?
             """,
             (card_id, from_index, to_index),
         )
@@ -1025,7 +1080,7 @@ class Repository:
             await conn.execute(
                 """
                 UPDATE turns SET is_compacted = 1
-                WHERE card_id = ? AND turn_index >= ? AND turn_index <= ?
+                WHERE card_id = ? AND status = 'completed' AND turn_index >= ? AND turn_index <= ?
                 """,
                 (compaction.card_id, compaction.from_turn_index, compaction.to_turn_index),
             )
@@ -1244,19 +1299,30 @@ class Repository:
         card_id: str,
         *,
         job_types: list[JobType] | None = None,
+        retain_turns_through: int = 0,
+        generation: int = 0,
     ) -> int:
-        """取消指定角色卡排队中的影子/心跳任务（用于 Rewind / full_turn 重生成）。"""
+        """只取消失效任务。留存轮次尚未执行的记忆提取任务随分支更新代际。"""
         ts = now_ts()
         if job_types:
             placeholders = ",".join("?" for _ in job_types)
-            cursor = await self.db.execute_write(
-                f"""
-                UPDATE scheduled_jobs
-                SET status = 'cancelled', updated_at = ?
-                WHERE card_id = ? AND status = 'pending' AND job_type IN ({placeholders})
-                """,
-                [ts, card_id, *job_types],
-            )
+            async with self.db.transaction() as conn:
+                if retain_turns_through > 0 and 'memory_extract' in job_types:
+                    await conn.execute(
+                        '''UPDATE scheduled_jobs SET payload_json=json_set(payload_json, '$.generation', ?)
+                           WHERE card_id=? AND status='pending' AND job_type='memory_extract'
+                           AND EXISTS (SELECT 1 FROM turns t WHERE t.card_id=scheduled_jobs.card_id
+                               AND t.id=json_extract(scheduled_jobs.payload_json, '$.turn_id')
+                               AND t.turn_index<=? AND t.status='completed'
+                               AND t.post_turn_commit=json_extract(scheduled_jobs.payload_json, '$.source_commit'))''',
+                        (generation, card_id, retain_turns_through),
+                    )
+                cursor = await conn.execute(
+                    f'''UPDATE scheduled_jobs SET status = 'cancelled', updated_at = ?
+                        WHERE card_id = ? AND status = 'pending' AND job_type IN ({placeholders})
+                        AND NOT (? > 0 AND job_type='memory_extract' AND coalesce(json_extract(payload_json, '$.generation'), -1)=?)''',
+                    [ts, card_id, *job_types, retain_turns_through, generation],
+                )
         else:
             cursor = await self.db.execute_write(
                 """
@@ -1526,6 +1592,21 @@ class Repository:
         else:
             await self.db.execute_write("DELETE FROM fts_docs WHERE card_id = ?", (card_id,))
 
+    async def public_worldbook(self, card_id: str, paths: set[str]) -> dict[str, FtsDocHit]:
+        """按路径核对本卡已经公开的快照，只读前台作用域。"""
+        ordered = sorted(paths)
+        hits: dict[str, FtsDocHit] = {}
+        for i in range(0, len(ordered), 400):
+            batch = ordered[i : i + 400]
+            placeholders = ','.join('?' for _ in batch)
+            rows = await self.db.fetchall(
+                f"SELECT * FROM fts_docs WHERE card_id = ? AND scope = 'main_worldbook' AND rel_path IN ({placeholders})",
+                [card_id, *batch],
+            )
+            for row in rows:
+                hits[row["rel_path"]] = FtsDocHit.model_validate(dict(row))
+        return hits
+
     async def search_fts_docs(
         self,
         card_id: str,
@@ -1614,6 +1695,7 @@ class Repository:
                         keywords=row["keywords"],
                         content=row["content"],
                         score=float(-1000.0 - max_len),
+                        entity_match=True,
                     )
                 )
 
@@ -1651,6 +1733,11 @@ class Repository:
 
         # 第 3 阶：对长度 < 3 的独立短词（如 1-2 字正文词）或长词无命中时，降级到精确子串扫描兜底
         short_tokens = [tok for tok in raw_tokens if 1 <= len(tok) < 3]
+        if scopes == ["main_worldbook"]:
+            # 实体关键词已精确检索；普通代词/语气词不能通过正文 LIKE 占满人物名额。
+            short_tokens = [t for t in short_tokens if len(t) >= 2 and not re.fullmatch(
+                r"[我他她它你您谁那这][们的呢吗啊呀在是说好个里]?|然后|继续|什么|怎么|好吧|好的", t
+            )]
         fallback_tokens = short_tokens if short_tokens else (trigram_tokens if not hits else [])
         if len(hits) < limit and fallback_tokens:
             like_clauses: list[str] = []
@@ -1730,23 +1817,31 @@ class Repository:
         """按 seq_id 升序补拉离线错过的持久化同步事件。"""
         rows = await self.db.fetchall(
             """
-            SELECT * FROM sync_events
-            WHERE seq_id > ?
-            ORDER BY seq_id ASC
+            SELECT e.*, t.state_patches_json AS active_patches FROM sync_events e
+            LEFT JOIN turns t ON e.event_type = 'state_updated' AND e.card_id = t.card_id
+                AND t.id = json_extract(e.payload_json, '$.turn_id') AND t.status = 'completed'
+            WHERE e.seq_id > ?
+            ORDER BY e.seq_id ASC
             LIMIT ?
             """,
             (after_seq, limit),
         )
-        return [
-            SyncEventRecord(
-                seq_id=row["seq_id"],
-                card_id=row["card_id"],
-                event_type=row["event_type"],
-                payload=_json_loads(row["payload_json"], {}),
-                created_at=row["created_at"],
-            )
-            for row in rows
-        ]
+        events = []
+        for row in rows:
+            event_type = row['event_type']
+            payload = _json_loads(row['payload_json'], {})
+            if event_type == 'state_updated' and payload.get('turn_id'):
+                patches = _json_loads(row['active_patches'], [])
+                visible = [p for p in patches if not p.get('hidden')]
+                if row['active_patches'] is None or payload.get('visible_patches', []) != visible:
+                    # 保留同步序号、禁止离线设备回放已回档或同 ID 重生成前的旧数值。
+                    event_type = 'turn_updated'
+                    payload = {'card_id': row['card_id'], 'superseded': True}
+            events.append(SyncEventRecord(
+                seq_id=row['seq_id'], card_id=row['card_id'], event_type=event_type,
+                payload=payload, created_at=row['created_at'],
+            ))
+        return events
 
     async def get_latest_sync_seq(self) -> int:
         """获取当前 sync_events 表最新 seq_id。"""
@@ -1815,6 +1910,7 @@ class Repository:
         return ArchitectSessionRecord(
             id=row["id"],
             mode=row["mode"],
+            revision=row["revision"],
             target_card_id=row["target_card_id"],
             base_commit_sha=row["base_commit_sha"],
             stage=clamped_stage,  # type: ignore[arg-type]
@@ -1869,6 +1965,7 @@ class Repository:
                 pending_manual_edits_json, has_dirty_changes, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
+                revision = architect_sessions.revision + 1,
                 mode = excluded.mode,
                 target_card_id = excluded.target_card_id,
                 base_commit_sha = excluded.base_commit_sha,
@@ -1904,7 +2001,9 @@ class Repository:
                 updated.updated_at,
             ),
         )
-        return updated
+        current = await self.update_architect_session_fields(updated.id)
+        assert current is not None
+        return current
 
     async def update_architect_session_fields(
         self,
@@ -1951,7 +2050,7 @@ class Repository:
                 values.append(val)
             assignments.append(f"{col} = ?")
 
-        assignments.append("updated_at = ?")
+        assignments.extend(("revision = revision + 1", "updated_at = ?"))
         values.append(now_ts())
         values.append(session_id)
         await self.db.execute_write(

@@ -409,6 +409,7 @@ class IdleScheduler:
         """前台对话完成后调用：入队记忆提取、按阈值入队压缩、重置 Heartbeat 随机倒计时。"""
         now = now_epoch if now_epoch is not None else now_ts()
         generation = self.runtime.get_card_generation(card_id)
+        turn = await self.repo.get_turn(turn_id)
 
         mem_job = await self.repo.create_job(
             ScheduledJobRecord(
@@ -419,6 +420,7 @@ class IdleScheduler:
                 payload={
                     "turn_id": turn_id,
                     "generation": generation,
+                    "source_commit": turn.post_turn_commit if turn else None,
                     "retry_count": 0,
                 },
             )
@@ -451,7 +453,8 @@ class IdleScheduler:
 
         heartbeat_job_id: str | None = None
         card = await self.repo.get_card(card_id)
-        if card is not None:
+        # 主动发送由当前心跳任务自己重排，不能额外创建重复心跳。
+        if card is not None and (not turn or turn.origin != "proactive"):
             hb_job = await self.ensure_heartbeat_job(card, reset_existing=True, now_epoch=now)
             heartbeat_job_id = hb_job.id if hb_job is not None else None
 
@@ -1002,6 +1005,14 @@ class IdleScheduler:
             return
         raw_gen = job.payload.get("generation")
         expected_gen = int(raw_gen) if isinstance(raw_gen, int) else None
+        if job.payload.get("source_commit"):
+            turn = await self.repo.get_turn(turn_id)
+            if not turn or turn.post_turn_commit != job.payload["source_commit"]:
+                await self.repo.finish_job(job.id, status="cancelled")
+                return
+            # 重启会清空内存代际；仍是同一轮同一提交时可继续未完成任务。
+            if self.runtime.get_card_generation(job.card_id) == 0:
+                expected_gen = 0
         await self.memory_extractor.extract_for_turn(
             job.card_id,
             turn_id,
@@ -1034,6 +1045,8 @@ class IdleScheduler:
             return
 
         result = await self.dreamer.run_dream(job.card_id, manual=is_manual_recovery, now_epoch=now)
+        if result.get('rejected') or result.get('status') == 'aborted':
+            raise RuntimeError('梦境整理未通过来源或版本校验，已保留日志')
         reset_payload = {**job.payload, "retry_count": 0}
         if not is_manual_recovery and result.get("status") == "skipped" and result.get("reason") == "dream_disabled":
             await self.repo.finish_job(job.id, status="cancelled")

@@ -37,12 +37,15 @@ from app.llm.types import (
     ToolResultMessage,
     Usage,
     UserContentBlock,
+    UserMessage,
 )
 from app.llm.utils import AbortError
+from app.narrative import prose_error
 from app.sandbox.mcp_hub import MCPExposedTool, MCPHub
 from app.sandbox.script_runner import ScriptRunner
 from app.sandbox.skill_loader import SkillMeta, discover_skills, load_l2_skill
 from app.sandbox.vfs import AgentRole, CardVFS
+from app.state.ownership import transfer_error
 from app.transport.ws_manager import WSManager
 from app.workers.media_worker import MediaWorker
 
@@ -219,31 +222,6 @@ def _build_builtin_main_tools(skill_names: Sequence[str] | None = None) -> list[
                     }
                 },
                 "required": ["path"],
-            },
-        ),
-        ToolDef(
-            name="write_file",
-            description="在角色自身工作区（MainAgentWorkSpace）内创建或覆盖文本文件。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "相对于 MainAgentWorkSpace 的文件路径。"},
-                    "content": {"type": "string", "description": "完整 UTF-8 文本内容。"},
-                },
-                "required": ["path", "content"],
-            },
-        ),
-        ToolDef(
-            name="edit_file",
-            description="对角色自身工作区（MainAgentWorkSpace）内的文件执行唯一精确子串替换。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "相对于 MainAgentWorkSpace 的文件路径。"},
-                    "target": {"type": "string", "description": "待替换的唯一原始文本片段。"},
-                    "replacement": {"type": "string", "description": "替换后的新文本片段。"},
-                },
-                "required": ["path", "target", "replacement"],
             },
         ),
         ToolDef(
@@ -570,18 +548,8 @@ class MainAgentExecutor:
                 path = str(args.get("path", ""))
                 result_text = await vfs.read_file(AgentRole.MAIN, path)
 
-            elif name == "write_file":
-                path = str(args.get("path", ""))
-                content = str(args.get("content", ""))
-                written_rel = await vfs.write_file(AgentRole.MAIN, path, content)
-                result_text = json.dumps({"status": "ok", "path": written_rel}, ensure_ascii=False)
-
-            elif name == "edit_file":
-                path = str(args.get("path", ""))
-                target = str(args.get("target", ""))
-                replacement = str(args.get("replacement", ""))
-                edited_rel = await vfs.edit_file(AgentRole.MAIN, path, target, replacement)
-                result_text = json.dumps({"status": "ok", "path": edited_rel}, ensure_ascii=False)
+            elif name in {"write_file", "edit_file", "delete_file"}:
+                raise PermissionError("前台演员不能改写角色档案或记忆")
 
             elif name == "list_dir":
                 path = str(args.get("path", ".") or ".")
@@ -778,6 +746,8 @@ class MainAgentExecutor:
         vfs: CardVFS,
         context: LLMContext,
         turn_id: str,
+        pending_offers: dict[str, str] | None = None,
+        user_text: str = '',
         abort_event: asyncio.Event | None = None,
     ) -> MainAgentResult:
         """执行 MainAgent 单轮流式对话（支持最多 6 轮工具循环、增量广播与 Abort 保留落库）。"""
@@ -1006,6 +976,38 @@ class MainAgentExecutor:
             accumulated_non_tool_blocks.extend(non_tool_blocks)
 
             if not tool_calls or step >= MAX_MAIN_TOOL_STEPS - 1:
+                # 只重写可见正文，不重跑工具；最终 turn_completed 是持久化正文的权威版本。
+                visible = "\n".join(b.text for b in accumulated_non_tool_blocks if isinstance(b, TextBlock))
+
+                def review(text: str) -> str | None:
+                    issue = prose_error(text, card.roles, user_text=user_text if card.role_contract else None)
+                    return issue or transfer_error(pending_offers or {}, text)
+
+                issue = review(visible)
+                if issue:
+                    correction = await self.llm_registry.complete_for_slot(
+                        card.id, "main", LLMContext(
+                            system_prompt=context.system_prompt,
+                            messages=[*working_messages, AssistantMessage(content=[TextBlock(text=visible)]),
+                                      UserMessage(content=f"【旁白校对】{issue}。按角色契约原意重写，仅返回完整正文，不调用工具。")],
+                            tools=[],
+                        ), opts,
+                    )
+                    _accumulate_usage(total_usage, correction.usage)
+                    fixed = [b for b in correction.content if isinstance(b, TextBlock)]
+                    fixed_text = "\n".join(b.text for b in fixed).strip()
+                    if correction.stop_reason == "aborted":
+                        return _make_aborted_result()
+                    failed = correction.stop_reason != "stop" or not fixed_text or review(fixed_text)
+                    tool_trace.append({"type": "narrative_review", "reason": issue, "corrected": not failed})
+                    if failed:
+                        return MainAgentResult(
+                            assistant_message=correction.model_copy(update={"content": [], "stop_reason": "error"}),
+                            assistant_content_dicts=[], status="error", error_message=f"叙事校验未通过：{issue}",
+                            tool_trace=tool_trace, usage=total_usage, model_used=model_used, api_type_used=api_type_used,
+                        )
+                    accumulated_non_tool_blocks = list(fixed)
+                    step_msg = correction
                 final_msg = step_msg.model_copy(
                     update={"content": list(accumulated_non_tool_blocks)}
                 )

@@ -38,15 +38,15 @@ async def test_frozen_prefix_cache_stability_and_xml_assembly(tmp_path: Path) ->
     vfs = CardVFS(card_dir=card_dir, global_skills_dir=global_skills, card_id="Card_001", repo=repo)
     await vfs.ensure_card_workspace_scaffold("艾琳")
 
-    await vfs.write_file(AgentRole.MAIN, "IDENTITY.md", "我是银钟塔守望者艾琳。")
-    await vfs.write_file(AgentRole.MAIN, "SOUL.md", "温柔而克制。")
+    await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/IDENTITY.md", "我是银钟塔守望者艾琳。")
+    await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/SOUL.md", "温柔而克制。")
     await vfs.write_file(
-        AgentRole.MAIN,
-        "Worldbook/clock.md",
+        AgentRole.ADMIN,
+        "MainAgentWorkSpace/Worldbook/clock.md",
         "# 银钟塔\n午夜钟声响起时，时间会在雨幕中停滞三秒。",
     )
     await vfs.write_file(
-        AgentRole.BACK,
+        AgentRole.ADMIN,
         "BackAgentWorkSpace/Worldbook/hidden.md",
         "# 银钟塔终极秘密\n不可剧透给演员：主角其实是时间观测员。",
     )
@@ -77,7 +77,7 @@ async def test_frozen_prefix_cache_stability_and_xml_assembly(tmp_path: Path) ->
     assert "<user_input>\n带我去看看银钟塔吧\n</user_input>" in last_user.content
 
     # 模拟 STATE_SHIFT 改写了磁盘并置 prefix_dirty=1，普通对话仍必须逐字节复用 frozen_v1
-    await vfs.write_file(AgentRole.MAIN, "SOUL.md", "觉醒了全新记忆。")
+    await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/SOUL.md", "觉醒了全新记忆。")
     await repo.mark_prefix_dirty("Card_001")
     card_dirty = await repo.get_card("Card_001")
     assert card_dirty is not None and card_dirty.prefix_dirty is True
@@ -110,7 +110,7 @@ async def test_frozen_prefix_cache_stability_and_xml_assembly(tmp_path: Path) ->
             director_tier="VIBE",
             director_note="上一轮导演建议",
             assistant_content=[{"type": "text", "text": "上一轮角色回复"}],
-            tool_trace=[{"type": "world_recall_snapshot", "content": "上一轮世界书快照"}],
+            tool_trace=[{"type": "world_recall_snapshot", "content": assembled1.world_recall_text}],
             pre_turn_commit="a" * 40,
             post_back_commit="a" * 40,
             post_turn_commit="a" * 40,
@@ -130,7 +130,7 @@ async def test_frozen_prefix_cache_stability_and_xml_assembly(tmp_path: Path) ->
     )
     # messages: [summary_u, summary_a, turn1_u, turn1_a, curr_u]
     hist_user_msg = assembled2.llm_context.messages[2]
-    assert "上一轮世界书快照" in str(hist_user_msg.content)
+    assert assembled1.world_recall_text in str(hist_user_msg.content)
     assert "上一轮导演建议" in str(hist_user_msg.content)
 
     # retain_director_notes=False：历史轮次剥离内部标签
@@ -148,7 +148,7 @@ async def test_frozen_prefix_cache_stability_and_xml_assembly(tmp_path: Path) ->
     assert "觉醒了全新记忆" in assembled3.frozen_system_prompt
     hist_user_stripped = assembled3.llm_context.messages[2]
     assert "上一轮导演建议" not in str(hist_user_stripped.content)
-    assert "上一轮世界书快照" not in str(hist_user_stripped.content)
+    assert assembled1.world_recall_text not in str(hist_user_stripped.content)
     assert "<user_input>\n上一轮发言\n</user_input>" in str(hist_user_stripped.content)
 
     await db.close()
@@ -440,37 +440,37 @@ async def test_state_aware_differential_worldbook_recall_lifecycle(tmp_path: Pat
         card_dir = tmp_path / "CharacterCards" / "Card_Group"
         vfs = CardVFS(card_dir=card_dir, global_skills_dir=global_skills, card_id="Card_Group", repo=repo)
         await vfs.ensure_card_workspace_scaffold("江海群像")
-        await vfs.write_file(AgentRole.MAIN, "IDENTITY.md", "江海市群像舞台叙事者。")
+        await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/IDENTITY.md", "江海市群像舞台叙事者。")
 
         # 写入多角色与地点公开世界书（含二字名与三字名，以及一个纯幕后字段对应词条）
         await vfs.write_file(
-            AgentRole.MAIN,
-            "Worldbook/江海一中.md",
+            AgentRole.ADMIN,
+            "MainAgentWorkSpace/Worldbook/江海一中.md",
             "---\ntitle: 江海一中\nkeywords:\n  - 江海一中\n  - 二楼连廊\n---\n位于铁路以北的重点中学，下午阳光穿过银杏叶。",
         )
         await vfs.write_file(
-            AgentRole.MAIN,
-            "Worldbook/苏念.md",
+            AgentRole.ADMIN,
+            "MainAgentWorkSpace/Worldbook/苏念.md",
             "---\ntitle: 苏念\nkeywords:\n  - 苏念\n---\n十五岁表妹，说话轻声细语。",
         )
         await vfs.write_file(
-            AgentRole.MAIN,
-            "Worldbook/姜晚晴.md",
+            AgentRole.ADMIN,
+            "MainAgentWorkSpace/Worldbook/姜晚晴.md",
             "---\ntitle: 姜晚晴\nkeywords:\n  - 姜晚晴\n---\n高三绘画特长生，随身带着旧速写本。",
         )
         await vfs.write_file(
-            AgentRole.MAIN,
-            "Worldbook/温酒.md",
+            AgentRole.ADMIN,
+            "MainAgentWorkSpace/Worldbook/温酒.md",
             "---\ntitle: 温酒\nkeywords:\n  - 温酒\n---\n隔壁单元爱看书的初三女孩。",
         )
         await vfs.write_file(
-            AgentRole.MAIN,
-            "Worldbook/张晨.md",
+            AgentRole.ADMIN,
+            "MainAgentWorkSpace/Worldbook/张晨.md",
             "---\ntitle: 张晨\nkeywords:\n  - 张晨\n---\n计算机系室友兼创业合伙人。",
         )
         await vfs.write_file(
-            AgentRole.MAIN,
-            "Worldbook/神秘黑衣人.md",
+            AgentRole.ADMIN,
+            "MainAgentWorkSpace/Worldbook/神秘黑衣人.md",
             "---\ntitle: 神秘黑衣人\nkeywords:\n  - 神秘黑衣人\n---\n仅在导演幕后字段记录的隐藏观察者，演员不可知。",
         )
 

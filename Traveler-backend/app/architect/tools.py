@@ -29,6 +29,7 @@ from app.db.models import (
 from app.db.repositories import Repository
 from app.engine.trigger import MAX_TRIGGER_REGEX_LENGTH, is_safe_trigger_regex
 from app.llm.types import ToolDef
+from app.narrative import profile_error, prose_error, role_fields, without_stale_rules
 from app.sandbox.vfs import (
     CardVFS,
     VFSPathViolationError,
@@ -36,7 +37,7 @@ from app.sandbox.vfs import (
     _extract_markdown_fts_meta,
     _scan_sensitive_content,
 )
-from app.state.schema import StateCurrent, StateSchema, is_finite_number
+from app.state.schema import StateCurrent, StateSchema, is_finite_number, validate_role_bindings
 from app.transport.ws_manager import WSManager
 
 # 需要触发前置 VFS 威胁扫描的核心常驻文件名（大小写不敏感）
@@ -70,6 +71,7 @@ _ALLOWED_STATE_GROUP_KEYS: frozenset[str] = frozenset({"id", "label"})
 _ALLOWED_STATE_FIELD_KEYS: frozenset[str] = frozenset(
     {
         "key",
+        "owner_id",
         "label",
         "type",
         "group",
@@ -347,6 +349,8 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
                 f"仅允许: {', '.join(sorted(_ALLOWED_NARRATIVE_MODES))}"
             )
 
+    if parsed.get("initial_greeting") is not None and not isinstance(parsed["initial_greeting"], str):
+        raise DraftValidationError("card.yaml initial_greeting 必须是文本或 null")
     if isinstance(parsed.get("initial_greeting"), str) and parsed["initial_greeting"].strip():
         g_text = parsed["initial_greeting"]
         if _BARE_PLACEHOLDER_RE.search(g_text) or _ST_MACRO_OR_EJS_RE.search(g_text):
@@ -355,6 +359,12 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
             )
 
     card_name_str = str(parsed.get("name") or "").strip()
+    try:
+        contract = role_fields(parsed, "待命名")["role_contract"]
+    except ValueError as exc:
+        raise DraftValidationError(f"card.yaml 角色契约无效：{exc}") from exc
+    if contract:
+        card_name_str = contract.focus.name if contract.focus else ""
 
     if parsed.get("trigger_config") is not None:
         if not isinstance(parsed["trigger_config"], dict):
@@ -373,7 +383,7 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
 
         # 拦截将主角自身姓名或系统元词塞入导演触发词，防止每轮呼唤主角即无意义高频唤醒 BackAgent
         bad_trig_kws: list[str] = []
-        name_candidates: set[str] = set()
+        name_candidates: set[str] = set(contract.focus.aliases if contract and contract.focus else ())
         if len(card_name_str) >= 2:
             name_candidates.add(card_name_str)
             # 4 字日系/复合姓名（如“荒须朱音”）同时防其后两字常称（“朱音”）触发每轮唤醒
@@ -456,12 +466,80 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
     return parsed
 
 
+async def greeting_fields_from_yaml(repo: Repository, session_id: str, text: str) -> dict[str, Any]:
+    """YAML 编辑也更新开场白选择器；保留原始 ST 文本，不用旧选项覆盖人工编辑。"""
+    meta = yaml.safe_load(text)
+    session = await repo.get_active_architect_session()
+    if not session or session.id != session_id:
+        raise DraftValidationError("草稿会话已变更")
+    if "initial_greeting" not in meta:
+        previous = await repo.get_architect_draft_file(session_id, 'card.yaml')
+        # 新导入的 ST 候选尚未同步进 YAML 时保留；从已有 YAML 删除键则是明确清空。
+        if not previous or 'initial_greeting' not in (yaml.safe_load(previous.draft_content) or {}):
+            return {}
+    value = (meta.get('initial_greeting') or '').strip() or None
+    if value == session.selected_greeting:
+        return {}
+    items = list(session.greetings)
+    if value and not any(g.get("cleaned_text") == value for g in items):
+        items.append({
+            "index": len(items), "label": "卡片配置开场白", "raw_text": value,
+            "cleaned_text": value, "was_cleaned": False, "strip_notes": [],
+        })
+    return {"selected_greeting": value, "greetings": items}
+
+
+async def sync_draft_yaml(
+    repo: Repository, session_id: str, *, selected: Any = ..., state_enabled: bool | None = None,
+    manual: bool = False,
+) -> bool:
+    """开场白面板/工具与状态开关共用一个 YAML 更新，避免读旧版本相互覆盖。"""
+    rec = await repo.get_architect_draft_file(session_id, "card.yaml")
+    if rec is None or rec.is_deleted:
+        return False
+    meta = yaml.safe_load(rec.draft_content)
+    if not isinstance(meta, dict):
+        raise DraftValidationError("card.yaml 必须是对象")
+    if selected is not ...:
+        if selected:
+            meta["initial_greeting"] = selected
+        else:
+            meta.pop("initial_greeting", None)
+    if state_enabled is not None:
+        meta["state_config"] = {**(meta.get("state_config") or {}), "enabled": state_enabled}
+    if meta == yaml.safe_load(rec.draft_content):
+        return False
+    if rec.is_locked:
+        raise DraftLockedError("card.yaml 已锁定，请先解锁")
+    await repo.upsert_architect_draft_file(rec.model_copy(update={
+        "draft_content": yaml.safe_dump(meta, allow_unicode=True, sort_keys=False),
+        "source_type": "manual" if manual else rec.source_type,
+        "review_status": "approved" if manual else "pending",
+    }))
+    return True
+
+
+def retained_worldbook_copy(
+    main: ArchitectDraftFileRecord, back: ArchitectDraftFileRecord | None, back_path: str,
+) -> ArchitectDraftFileRecord:
+    """先保留唯一副本；已有导演版可能包含未公开的内容，不能用公开版覆盖。"""
+    if main.is_locked or (back and back.is_locked and back.is_deleted):
+        raise DraftLockedError(f"词条 {back_path} 或其前台副本已锁定")
+    if back is not None:
+        return back.model_copy(update={"is_deleted": False})
+    return main.model_copy(update={
+        "rel_path": back_path, "base_content": None, "is_deleted": False,
+        "source_type": "converted", "summary": "从前台收回，保留导演副本",
+    })
+
+
 def validate_draft_content(
     rel_path: str,
     content: str,
     *,
     existing_schema_content: str | None = None,
     protected_secret_titles: list[str] | None = None,
+    unchanged_legacy: bool = False,
 ) -> None:
     """前置内容自检红线（构建师工具写入与用户 PUT 编辑共用）。
 
@@ -511,6 +589,12 @@ def validate_draft_content(
                     f"防剧透隔离拦截：{rel_path} 属于前台演员常驻文件，严禁提及由事件控制器独占封存的幕后隐藏结局/剧情词条标题 {leaked}；"
                     "请彻底移除相关描述（包括“在条件达成前不得表演”之类的反面提示），将其独占保留在 BackAgentWorkSpace。"
                 )
+
+        if not unchanged_legacy and (filename.upper() in ("USER.MD", "MEMORY.MD") or rel_path in (
+            "MainAgentWorkSpace/IDENTITY.md", "MainAgentWorkSpace/SOUL.md", "MainAgentWorkSpace/AGENTS.md",
+        )):
+            if issue := profile_error(content):
+                raise DraftValidationError(f"{rel_path}: {issue}")
 
     if is_main_wb:
         slug_stem = filename[:-3] if filename.lower().endswith(".md") else filename
@@ -572,7 +656,7 @@ def validate_draft_content(
                     raise DraftValidationError(
                         f"State/schema.json 字段 {fld_hint!r} 包含非标准字段 {unknown_fld}（会被状态引擎忽略）；"
                         "枚举可选值与字段说明请统一写入 update_rule；合法键仅限: "
-                        "key, label, type, group, default, min, max, max_delta_per_turn, pinned, hidden, visible_to_main, update_rule。"
+                        "key, owner_id, label, type, group, default, min, max, max_delta_per_turn, pinned, hidden, visible_to_main, update_rule。"
                     )
 
         try:
@@ -670,6 +754,7 @@ def audit_draft_workspace(
                 f.draft_content,
                 existing_schema_content=(schema_text if f.rel_path == "State/current.json" else None),
                 protected_secret_titles=protected_titles,
+                unchanged_legacy=bool(session.target_card_id and f.base_content == f.draft_content and f.source_type == "existing"),
             )
         except (DraftValidationError, VFSThreatDetectedError) as exc:
             errors.append(f"内容不合规 {f.rel_path}: {exc}")
@@ -734,9 +819,46 @@ def audit_draft_workspace(
         "BackAgentWorkSpace/HEARTBEAT.md",
         "BackAgentWorkSpace/USER.md",
     )
-    missing_core = [p for p in recommended_core if p not in by_path]
+    new_card = not session.target_card_id and session.mode != "refactor"
+    missing_core = [p for p in recommended_core if p not in by_path or not by_path[p].draft_content.strip()]
     if missing_core:
-        warnings.append(f"以下推荐标准核心文件尚未编写（落盘将使用空白骨架）：{', '.join(missing_core)}")
+        (errors if new_card else warnings).append(f"缺失或空白的标准核心文件：{', '.join(missing_core)}")
+    for draft in drafts:
+        if draft.rel_path in recommended_core and draft.base_content and (draft.is_deleted or not draft.draft_content.strip()):
+            errors.append(f"不能删除或清空核心文件：{draft.rel_path}")
+
+    yaml_rec = by_path.get("card.yaml")
+    if yaml_rec is None:
+        errors.append("缺少 card.yaml")
+    else:
+        try:
+            meta = _validate_card_yaml_content(yaml_rec.draft_content)
+            rule = by_path.get("MainAgentWorkSpace/AGENTS.md")
+            fields = role_fields(meta, str(session.raw_source.get("card_name") or ""),
+                                 rules=rule.draft_content if rule else "", new=new_card)
+            roles = fields["role_contract"]
+            if roles:
+                err = prose_error(sel_g or meta.get("initial_greeting") or "", roles, user_text='')
+                if err:
+                    errors.append(f"开场白：{err}")
+                for path in recommended_core:
+                    record = by_path.get(path)
+                    if not record or path == 'MainAgentWorkSpace/AGENTS.md':
+                        continue
+                    raw = record.draft_content.strip()
+                    if without_stale_rules(raw, roles.narrative.mode).strip() != raw.replace('\r\n', '\n'):
+                        warnings.append(f'{path} 存在旧视角声明，运行时已忽略冲突行；受锁定保护的原文无需解锁或覆盖')
+                profile = by_path.get("MainAgentWorkSpace/IDENTITY.md")
+                if profile and roles.focus and roles.focus.name not in profile.draft_content:
+                    errors.append(f"IDENTITY.md 未明确写入视角人物 {roles.focus.name}")
+                for member in roles.cast:
+                    if member.worldbook and _MAIN_WORLDBOOK_PREFIX + member.worldbook not in by_path:
+                        errors.append(f"{member.name} 的 worldbook 未在前台找到：{member.worldbook}")
+                schema = StateSchema.model_validate_json(schema_text or "{}")
+                initial = by_path.get("State/current.json")
+                validate_role_bindings(schema, roles, StateCurrent.model_validate_json(initial.draft_content) if initial else None)
+        except ValueError as exc:
+            errors.append(f"角色与叙事契约：{exc}")
 
     main_id = by_path.get("MainAgentWorkSpace/IDENTITY.md")
     if main_id and len(main_id.draft_content) > 3500:
@@ -1368,9 +1490,7 @@ class ArchitectToolExecutor:
             is_deleted=False,
             summary=summary or (existing.summary if existing is not None else ""),
         )
-        await self.repo.upsert_architect_draft_file(draft)
-        await self.repo.update_architect_session_fields(session_id, has_dirty_changes=True)
-        await self._broadcast_draft_update(session_id=session_id, changed_paths=[rel_path])
+        await self._save_draft(draft)
 
         short = rel_path.rsplit("/", 1)[-1]
         result_payload: dict[str, Any] = {
@@ -1388,6 +1508,16 @@ class ArchitectToolExecutor:
             target_path=rel_path,
             summary=draft.summary or f"写入 {len(content)} 字",
             changed_paths=[rel_path],
+        )
+
+    async def _save_draft(self, draft: ArchitectDraftFileRecord) -> None:
+        fields = {}
+        if draft.rel_path == "card.yaml":
+            fields = await greeting_fields_from_yaml(self.repo, draft.session_id, draft.draft_content)
+        await self.repo.upsert_architect_draft_file(draft)
+        await self.repo.update_architect_session_fields(draft.session_id, has_dirty_changes=True, **fields)
+        await self._broadcast_draft_update(
+            session_id=draft.session_id, changed_paths=[draft.rel_path], greetings_updated=bool(fields),
         )
 
     async def _tool_patch_draft_file(
@@ -1457,9 +1587,7 @@ class ArchitectToolExecutor:
                 "summary": summary or existing.summary,
             }
         )
-        await self.repo.upsert_architect_draft_file(draft)
-        await self.repo.update_architect_session_fields(session_id, has_dirty_changes=True)
-        await self._broadcast_draft_update(session_id=session_id, changed_paths=[rel_path])
+        await self._save_draft(draft)
 
         short = rel_path.rsplit("/", 1)[-1]
         return ArchitectToolExecutionOutcome(
@@ -1484,6 +1612,8 @@ class ArchitectToolExecutor:
         args: dict[str, Any],
     ) -> ArchitectToolExecutionOutcome:
         rel_path = validate_draft_rel_path(str(args.get("rel_path") or ""))
+        if rel_path == "card.yaml":
+            raise DraftValidationError("不能删除 card.yaml")
         summary = str(args.get("summary") or "").strip()[:240]
 
         existing = await self.repo.get_architect_draft_file(session_id, rel_path)
@@ -1569,8 +1699,13 @@ class ArchitectToolExecutor:
                 errors.append(f"未找到世界书词条: {slug}")
                 continue
 
+            if any(rec is not None and rec.is_locked for rec in (main_rec, back_rec)):
+                errors.append(f"词条 {slug!r} 有已锁定的副本，未修改")
+                continue
+
             if action == "unlock_to_main":
-                source_rec = back_rec or main_rec
+                # 一个已收回的前台版仍是公开资料的来源，不能因再次点解封而曝光幕后版。
+                source_rec = main_rec or back_rec
                 assert source_rec is not None
                 if _MVU_FORBIDDEN_WORLDBOOK_NAME_RE.search(slug) or _ST_MACRO_OR_EJS_RE.search(
                     source_rec.draft_content
@@ -1601,13 +1736,9 @@ class ArchitectToolExecutor:
                     if actual_back_rel not in changed_paths:
                         changed_paths.append(actual_back_rel)
 
-                if main_rec is not None and main_rec.is_locked:
-                    errors.append(f"词条 {actual_main_rel} 已锁定，跳过")
-                    continue
-
-                # 推导与 Back 同名的规范 Main 路径，并自动清洗 ST 冗余 Frontmatter 与过泛单字关键词
+                # 沿用已有文件大小写，避免在大小写敏感文件系统上创建另一份。
                 canonical_slug_file = actual_back_rel.rsplit("/", 1)[-1]
-                target_main_rel = f"{_MAIN_WORLDBOOK_PREFIX}{canonical_slug_file}"
+                target_main_rel = actual_main_rel if main_rec else f"{_MAIN_WORLDBOOK_PREFIX}{canonical_slug_file}"
                 existing_target_main = by_path.get(target_main_rel)
                 cleaned_main_md, dropped_kws = sanitize_main_worldbook_markdown(
                     source_rec.draft_content, slug
@@ -1621,7 +1752,7 @@ class ArchitectToolExecutor:
                     base_content=(
                         existing_target_main.base_content
                         if existing_target_main is not None
-                        else source_rec.base_content
+                        else None
                     ),
                     draft_content=cleaned_main_md,
                     source_type="converted",
@@ -1638,7 +1769,9 @@ class ArchitectToolExecutor:
                 applied_counts["unlock_to_main"] += 1
 
             elif action == "keep_back_only":
-                if back_rec is not None and not back_rec.is_locked:
+                if main_rec is not None:
+                    back_rec = retained_worldbook_copy(main_rec, back_rec, actual_back_rel)
+                if back_rec is not None:
                     updated_back = back_rec.model_copy(
                         update={
                             "is_deleted": False,
@@ -1647,12 +1780,10 @@ class ArchitectToolExecutor:
                     )
                     await self.repo.upsert_architect_draft_file(updated_back)
                     by_path[actual_back_rel] = updated_back
+                    lower_path_map[actual_back_rel.lower()] = actual_back_rel
                     if actual_back_rel not in changed_paths:
                         changed_paths.append(actual_back_rel)
                 if main_rec is not None:
-                    if main_rec.is_locked:
-                        errors.append(f"词条 {actual_main_rel} 已锁定，无法收回")
-                        continue
                     updated_main = main_rec.model_copy(
                         update={
                             "is_deleted": True,
@@ -1799,13 +1930,16 @@ class ArchitectToolExecutor:
                 else None
             )
 
+        changed_yaml = await sync_draft_yaml(self.repo, session_id, selected=selected_greeting)
         await self.repo.update_architect_session_fields(
             session_id,
             greetings=normalized_greetings,
             selected_greeting=selected_greeting,
             has_dirty_changes=True,
         )
-        await self._broadcast_draft_update(session_id=session_id, greetings_updated=True)
+        await self._broadcast_draft_update(
+            session_id=session_id, greetings_updated=True, changed_paths=["card.yaml"] if changed_yaml else [],
+        )
 
         return ArchitectToolExecutionOutcome(
             result_text=json.dumps(

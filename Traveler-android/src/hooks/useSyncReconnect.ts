@@ -29,6 +29,7 @@ import {
   showProactiveMessageNotification,
   subscribeProactiveNotificationClicks,
 } from '@/background/ProactiveNotifier';
+import { narratorLabel } from '@/lib/narrative';
 import { createScopedStorage, type KvStorage } from '@/lib/storage';
 import { useArchitectStreamStore } from '@/stores/useArchitectStreamStore';
 import { useHostStore } from '@/stores/useHostStore';
@@ -205,7 +206,7 @@ export function useSyncReconnect(
         }
       }
       const cardName =
-        card?.name ||
+        (card && narratorLabel(card)) ||
         (typeof eventPayload.card_name === 'string' && eventPayload.card_name.trim()
           ? eventPayload.card_name.trim()
           : cardId);

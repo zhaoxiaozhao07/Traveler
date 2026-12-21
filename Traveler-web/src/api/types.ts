@@ -148,6 +148,7 @@ export interface StateGroup {
 
 export interface StateField {
   key: string;
+  owner_id?: string | null;
   label: string;
   type: StateFieldType;
   group?: string | null;
@@ -169,6 +170,7 @@ export interface StateSchema {
 
 export interface StatePatchRecord {
   key: string;
+  owner_id?: string | null;
   label?: string;
   op: 'delta' | 'set' | 'add' | 'remove' | string;
   value: unknown;
@@ -202,8 +204,24 @@ export interface WsStateUpdatedPayload {
   has_hidden_changes: boolean;
 }
 
+export type NarrativeMode = 'first_person' | 'third_person_limited' | 'third_person_ensemble';
+
+export interface RoleContract {
+  narrative: {
+    mode: NarrativeMode;
+    viewpoint_character_id?: string | null;
+    player_reference: 'second_person' | 'name';
+    allow_npc_inner_thoughts: boolean;
+    allow_player_control: false;
+  };
+  cast: Array<{ id: string; name: string; role: 'protagonist' | 'supporting'; aliases: string[]; worldbook?: string | null }>;
+  player: { id: 'player'; name: string; identity: string };
+}
+
 export interface CardRecord {
   id: string;
+  narrative_mode?: NarrativeMode;
+  role_contract?: RoleContract | null;
   name: string;
   avatar_media_id: string | null;
   trigger_config: TriggerConfig;
@@ -235,6 +253,8 @@ export interface CardRecord {
 
 export interface CardConfigPatchRequest {
   name?: string;
+  narrative_mode?: NarrativeMode;
+  role_contract?: RoleContract;
   avatar_media_id?: string | null;
   trigger_config?: TriggerConfig;
   heartbeat_config?: HeartbeatConfig;
@@ -401,6 +421,13 @@ export type ToolTraceEntry =
   | Record<string, unknown>;
 
 export interface TurnRecord {
+  role_snapshot?: {
+    contract: RoleContract;
+    present_before: string[];
+    present_after: string[];
+    pending_offers: Record<string, string>;
+    structured: boolean;
+  } | null;
   id: string;
   card_id: string;
   turn_index: number;
@@ -688,6 +715,7 @@ export interface RelayPairingOfferResponse {
 // =============================================================================
 
 export interface DreamRunResponse {
+  rejected?: boolean;
   status: 'completed' | 'skipped' | 'deferred' | 'aborted';
   card_id: string;
   manual?: boolean;
@@ -989,6 +1017,8 @@ export interface ArchitectDraftFileMeta {
 }
 
 export interface ArchitectDraftFileDetail {
+  session_id: string;
+  revision: number;
   rel_path: string;
   base_content: string | null;
   draft_content: string;
@@ -1039,8 +1069,13 @@ export interface ArchitectChatMessage {
   created_at: number;
 }
 
-export interface ArchitectSession {
+export interface DraftRef {
   id: string;
+  revision: number;
+}
+
+export interface ArchitectSession extends DraftRef {
+  audit?: { errors: string[]; warnings: string[] } | null;
   mode: ArchitectMode;
   target_card_id: string | null;
   base_commit_sha: string | null;
@@ -1124,6 +1159,7 @@ export interface ArchitectCommitRequest {
 }
 
 export interface ArchitectCommitResponse {
+  audit_warnings?: string[];
   card_id: string;
   mode: ArchitectMode;
   commit_sha: string;

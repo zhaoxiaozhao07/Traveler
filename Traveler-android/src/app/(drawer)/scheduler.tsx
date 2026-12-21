@@ -274,7 +274,9 @@ export default function SchedulerScreen() {
       void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
       void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
       const cardName = cardNameMap.get(cardId) ?? cardId;
-      if (res.status === 'completed') {
+      if (res.rejected) {
+        toast.error(res.warnings?.[0] ?? '记忆未通过来源校验，原始日志已保留');
+      } else if (res.status === 'completed') {
         toast.success(
           `「${cardName}」做梦完成，写入 ${res.written_files?.length ?? 0} 个文件`,
         );

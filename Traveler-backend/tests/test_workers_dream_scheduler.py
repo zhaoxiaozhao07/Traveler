@@ -43,6 +43,7 @@ from app.llm.types import (
     ToolCallBlock,
     Usage,
 )
+from app.narrative import RoleContract, RoleSnapshot
 from app.sandbox.mcp_hub import MCPExposedTool
 from app.sandbox.vfs import AgentRole, CardVFS, VFSReadOnlyError
 from app.transport.ws_manager import WSManager
@@ -362,8 +363,8 @@ async def _setup_env(
 
     vfs = runtime.get_card_vfs("Card_001")
     await vfs.ensure_card_workspace_scaffold("艾琳")
-    await vfs.write_file(AgentRole.MAIN, "IDENTITY.md", "我是银钟塔守望者艾琳。")
-    await vfs.write_file(AgentRole.MAIN, "SOUL.md", "核心人设：不可被 Dreamer 篡改。")
+    await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/IDENTITY.md", "我是银钟塔守望者艾琳。")
+    await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/SOUL.md", "核心人设：不可被 Dreamer 篡改。")
     await runtime.get_git_tracker("Card_001").ensure_repo()
 
     return settings, db, repo, registry, runtime, ws_manager, ch
@@ -833,6 +834,7 @@ async def test_scheduler_crash_recovery_dream_cron_and_retry_backoff(tmp_path: P
                 card_id="Card_001",
                 turn_index=1,
                 user_content=[{"type": "text", "text": "晚安"}],
+                role_snapshot=RoleSnapshot(contract=RoleContract.legacy("艾琳", "first_person")),
                 assistant_content=[{"type": "text", "text": "晚安，明天见"}],
                 pre_turn_commit="a" * 40,
                 post_back_commit="a" * 40,
@@ -985,7 +987,7 @@ async def test_dreamer_watermark_archive_readonly_tools_core_immunity_and_active
         # 预置核心约定条目 + 昨日/今日每日日志 + 世界书供只读工具核查
         protected_line = "- [核心约定] 严禁向任何外人透露主角与银钟塔之间的真实血脉渊源。"
         await vfs.write_file(
-            AgentRole.BACK,
+            AgentRole.ADMIN,
             "BackAgentWorkSpace/Worldbook/lore.md",
             "# 银钟塔档案\n银钟塔底层刻有古老的星盘铭文。",
         )

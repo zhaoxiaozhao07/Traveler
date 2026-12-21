@@ -810,7 +810,7 @@ export const AssistantTurn = memo(function AssistantTurn({
             <Clock className="h-3 w-3 text-[var(--accent)]" />
             <span className="tabular-nums">
               {formatTimestamp(turn.created_at, 'time')} ·{' '}
-              {cardName ? `${cardName}主动发来消息` : '角色主动发来消息'}
+              {turn.turn_index === 1 && !turn.model_used_main ? '故事开场' : '主动消息'}
             </span>
           </div>
           <div className="h-px flex-1 bg-[var(--border-subtle)]" />

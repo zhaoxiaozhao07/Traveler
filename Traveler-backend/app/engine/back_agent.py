@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.architect.tools import sanitize_main_worldbook_markdown, validate_draft_content
 from app.config import Settings
 from app.db.models import CardRecord, DirectorTier, FtsScope, SlotName, TurnRecord
 from app.db.repositories import Repository
@@ -445,39 +446,12 @@ def _build_builtin_back_tools(skill_names: Sequence[str] | None = None) -> list[
             },
         ),
         ToolDef(
-            name="write_file",
-            description="原子写入或创建受控文本文件（可用于向 MainAgentWorkSpace/Worldbook/ 解封新设定或写入导演备忘）。",
+            name="unlock_worldbook",
+            description="申请解封已有导演世界书单篇公开副本，仅 STATE_SHIFT 最终确认后生效。先核实整篇可公开。",
             parameters={
                 "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "相对文件路径。"},
-                    "content": {"type": "string", "description": "完整 UTF-8 文件内容。"},
-                },
-                "required": ["path", "content"],
-            },
-        ),
-        ToolDef(
-            name="edit_file",
-            description="对受控文件执行唯一精确子串替换。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "相对文件路径。"},
-                    "target": {"type": "string", "description": "需要被替换的原始唯一文本片段。"},
-                    "replacement": {"type": "string", "description": "替换后的新文本片段。"},
-                },
-                "required": ["path", "target", "replacement"],
-            },
-        ),
-        ToolDef(
-            name="delete_file",
-            description="删除受控工作区内的非只读文件，并同步清理 FTS5 索引。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "相对文件路径。"},
-                },
-                "required": ["path"],
+                "properties": {"filename": {"type": "string", "description": "仅文件名，例如 旧信.md"}},
+                "required": ["filename"], "additionalProperties": False,
             },
         ),
         ToolDef(
@@ -580,8 +554,7 @@ def _format_recent_turns_for_director(
     if not active_turns:
         return "（尚无历史对话轮次，当前为初始互动阶段。）"
 
-    asst_label = f"前台叙事（{card_name}）" if card_name and card_name.strip() else "角色"
-    recent = active_turns[-limit:]
+    recent = [turn for turn in active_turns if turn.status == 'completed'][-limit:]
     lines: list[str] = []
     for turn in recent:
         user_txt = extract_plain_text_from_blocks(turn.user_content)
@@ -593,6 +566,9 @@ def _format_recent_turns_for_director(
             note_preview = turn.director_note or "(无)"
             lines.append(f"- 当轮导演介入：{turn.director_tier} | {note_preview}")
         if asst_txt:
+            old = turn.role_snapshot.contract if turn.role_snapshot else None
+            viewpoint = old.focus.name if old and old.focus else ('群像' if old else card_name)
+            asst_label = f'前台叙事（当轮视角：{viewpoint}）' if viewpoint else '前台叙事'
             lines.append(f"- {asst_label}：{asst_txt}")
     return "\n".join(lines)
 
@@ -739,26 +715,17 @@ class BackAgentExecutor:
                 content = await vfs.read_file(AgentRole.BACK, path)
                 result_text = content
 
-            elif name == "write_file":
-                path = str(args.get("path", ""))
-                content = str(args.get("content", ""))
-                written_rel = await vfs.write_file(AgentRole.BACK, path, content)
-                wrote_file = True
-                result_text = json.dumps({"status": "ok", "path": written_rel}, ensure_ascii=False)
+            elif name == "unlock_worldbook":
+                filename = str(args.get("filename") or "").strip()
+                if CardVFS._parse_and_sanitize_rel_path(filename) != (filename,) or not filename.endswith(".md"):
+                    raise ValueError("只允许一个 .md 文件名")
+                content = await vfs.read_file(AgentRole.BACK, f"BackAgentWorkSpace/Worldbook/{filename}")
+                validate_draft_content(f"MainAgentWorkSpace/Worldbook/{filename}", content)
+                extra_trace["pending_unlock"] = filename
+                result_text = "已暂存解封申请；仅最终 STATE_SHIFT 时生效。"
 
-            elif name == "edit_file":
-                path = str(args.get("path", ""))
-                target = str(args.get("target", ""))
-                replacement = str(args.get("replacement", ""))
-                edited_rel = await vfs.edit_file(AgentRole.BACK, path, target, replacement)
-                wrote_file = True
-                result_text = json.dumps({"status": "ok", "path": edited_rel}, ensure_ascii=False)
-
-            elif name == "delete_file":
-                path = str(args.get("path", ""))
-                deleted = await vfs.delete_file(AgentRole.BACK, path)
-                wrote_file = bool(deleted)
-                result_text = json.dumps({"status": "ok", "deleted": deleted}, ensure_ascii=False)
+            elif name in {"write_file", "edit_file", "delete_file"}:
+                raise PermissionError("导演不能直接改写文件；请使用 unlock_worldbook")
 
             elif name == "list_dir":
                 path = str(args.get("path", ".") or ".")
@@ -955,6 +922,10 @@ class BackAgentExecutor:
         model_used = resolved.model.id
 
         tool_defs, mcp_map = self._collect_tools(card_dir=vfs.card_dir)
+        if session_suffix == "heartbeat":
+            tool_defs = [t for t in tool_defs if t.name in {"read_file", "list_dir", "read_skill", "search_docs"}]
+            mcp_map = {}
+        allowed_tools = {t.name for t in tool_defs}
         messages: list[Message] = [UserMessage(content=initial_user_prompt)]
         total_usage = _empty_usage_dict()
         tool_trace: list[dict[str, Any]] = []
@@ -1020,6 +991,8 @@ class BackAgentExecutor:
             messages.append(assistant_msg)
             for tc in tool_calls:
                 check_abort(abort_event)
+                if tc.name not in allowed_tools:
+                    tc = tc.model_copy(update={"arguments_error": "当前导演模式不允许此工具"})
                 tool_result, did_write, trace_entry = await self._execute_tool(
                     card=card,
                     vfs=vfs,
@@ -1109,9 +1082,12 @@ class BackAgentExecutor:
             mode="director",
             card_name=card.name,
             narrative_mode=card.narrative_mode,
+            roles=card.roles,
         )
 
-        transcript_text = _format_recent_turns_for_director(active_turns, card_name=card.name)
+        transcript_text = _format_recent_turns_for_director(
+            active_turns, card_name=card.roles.focus.name if card.roles.focus else None,
+        )
         state_section = await asyncio.to_thread(_load_director_state_section, card, vfs.card_dir)
         hint_section = f"\n<director_hint>\n{hint.strip()}\n</director_hint>\n" if hint and hint.strip() else ""
         user_prompt = (
@@ -1154,6 +1130,18 @@ class BackAgentExecutor:
                 tool_trace=tool_trace,
             )
 
+        if str(parsed.get("tier", "")).strip().upper() == "STATE_SHIFT":
+            # 先得到合法最终决策，再由主机发布已审定内容，不能接受模型提供的任意路径或正文。
+            for item in tool_trace:
+                filename = item.get("pending_unlock")
+                if not filename or item.get("is_error"):
+                    continue
+                check_abort(abort_event)
+                content = await vfs.read_file(AgentRole.BACK, f"BackAgentWorkSpace/Worldbook/{filename}")
+                public, _ = sanitize_main_worldbook_markdown(content, filename[:-3])
+                validate_draft_content(f"MainAgentWorkSpace/Worldbook/{filename}", public)
+                item["wrote_file"] = await vfs.publish_worldbook(filename, public)
+                wrote_files |= item["wrote_file"]
         try:
             raw_tier = str(parsed.get("tier", "PASS")).strip().upper()
             if raw_tier not in TIER_NOTE_LIMITS:
@@ -1223,11 +1211,12 @@ class BackAgentExecutor:
                 mode="heartbeat",
                 card_name=card.name,
                 narrative_mode=card.narrative_mode,
+                roles=card.roles,
             )
 
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
             transcript_text = _format_recent_turns_for_director(
-                active_turns, limit=8, card_name=card.name
+                active_turns, limit=8, card_name=card.roles.focus.name if card.roles.focus else None
             )
             state_section = await asyncio.to_thread(_load_director_state_section, card, vfs.card_dir)
             user_prompt = (

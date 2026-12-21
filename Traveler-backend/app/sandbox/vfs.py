@@ -583,20 +583,8 @@ class CardVFS:
         if role == AgentRole.SHADOW_COMPACTOR:
             raise VFSReadOnlyError("SHADOW_COMPACTOR 对工作区仅具备只读权限")
 
-        if role == AgentRole.MAIN:
-            if not _is_within(resolved_target, self.main_dir.resolve(strict=False)):
-                raise VFSPathViolationError("MainAgent 仅允许写入 MainAgentWorkSpace 内部文件")
-            return
-
-        if role == AgentRole.BACK:
-            if len(card_parts) == 1 and card_parts[0].lower() == "card.yaml":
-                raise VFSReadOnlyError("BackAgent 无权修改卡片根目录 card.yaml")
-            if not (
-                _is_within(resolved_target, self.back_dir.resolve(strict=False))
-                or _is_within(resolved_target, self.main_dir.resolve(strict=False))
-            ):
-                raise VFSPathViolationError("BackAgent 仅允许写入 BackAgentWorkSpace 与 MainAgentWorkSpace")
-            return
+        if role in (AgentRole.MAIN, AgentRole.BACK):
+            raise VFSReadOnlyError("演出期间工作区只读；导演仅能申请 STATE_SHIFT 解封已有世界书")
 
         if role == AgentRole.SHADOW_MEMORY_EXTRACTOR:
             try:
@@ -729,6 +717,23 @@ class CardVFS:
         """原子持锁完成路径校验、威胁扫描、原子写盘与 FTS5 增量索引更新（消除 TOCTOU）。"""
         async with self._lock:
             return await self._write_file_unlocked(role, rel_path, content)
+
+    async def publish_worldbook(self, filename: str, public_content: str) -> bool:
+        """编排器确认 STATE_SHIFT 后专用：只新增同名公开副本，禁止覆盖、跨区或链接。"""
+        if self._parse_and_sanitize_rel_path(filename) != (filename,) or not filename.endswith(".md"):
+            raise VFSPathViolationError("解封对象必须为单个 Markdown 文件名")
+        async with self._lock:
+            for ws in (_BACK_WORKSPACE, _MAIN_WORKSPACE):
+                path = f"{ws}/Worldbook/{filename}"
+                logical, resolved, _, _ = self._validate_and_resolve(AgentRole.ADMIN, path, write=False)
+                if logical != resolved or _is_link_or_junction(logical):
+                    raise VFSPathViolationError("禁止通过链接发布世界书")
+                if ws == _BACK_WORKSPACE and not resolved.is_file():
+                    raise FileNotFoundError(path)
+                if ws == _MAIN_WORKSPACE and resolved.exists():
+                    return False
+            await self._write_file_unlocked(AgentRole.ADMIN, f"{_MAIN_WORKSPACE}/Worldbook/{filename}", public_content)
+            return True
 
     async def edit_file(
         self,

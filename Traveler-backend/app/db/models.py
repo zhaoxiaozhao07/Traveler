@@ -11,6 +11,9 @@ from typing import Any, Literal
 from croniter import croniter
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.narrative import NarrativeMode as NarrativeMode
+from app.narrative import RoleContract, RoleSnapshot
+
 _HH_MM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
 ApiType = Literal[
@@ -30,7 +33,6 @@ JobType = Literal["heartbeat", "dream", "memory_extract", "compact"]
 JobStatus = Literal["pending", "running", "done", "cancelled", "failed"]
 MediaStatus = Literal["pending", "ready", "failed"]
 FtsScope = Literal["back_worldbook", "main_worldbook", "back_memory", "main_memory"]
-NarrativeMode = Literal["first_person", "third_person_limited", "third_person_ensemble"]
 ArchitectMode = Literal["import_st", "from_scratch", "refactor"]
 ArchitectStage = Literal[1, 2, 3, 4]
 ArchitectStatus = Literal["drafting", "committed"]
@@ -195,6 +197,7 @@ class CardRecord(BaseModel):
     id: str
     name: str
     narrative_mode: NarrativeMode = "first_person"
+    role_contract: RoleContract | None = None
     avatar_media_id: str | None = None
     trigger_config: TriggerConfig = Field(default_factory=TriggerConfig)
     heartbeat_config: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
@@ -214,6 +217,29 @@ class CardRecord(BaseModel):
     prefix_dirty: bool = True
     created_at: int = Field(default_factory=now_ts)
     updated_at: int = Field(default_factory=now_ts)
+
+    @property
+    def roles(self) -> RoleContract:
+        return self.role_contract or RoleContract.legacy(self.name, self.narrative_mode)
+
+
+CARD_SETTINGS = {
+    'trigger_config': TriggerConfig,
+    'heartbeat_config': HeartbeatConfig,
+    'dream_config': DreamConfig,
+    'state_config': StateConfig,
+}
+
+
+def card_settings_from_yaml(meta: dict[str, Any], previous: CardRecord | None = None) -> dict[str, Any]:
+    """同一份配置在导入、改造、工作区编辑及回档时使用同一个解析器；旧文件省略的配置不清空。"""
+    settings = {}
+    for name, model in CARD_SETTINGS.items():
+        if name in meta:
+            settings[name] = model.model_validate(meta[name])
+        elif previous is None:
+            settings[name] = model()
+    return settings
 
 
 class TurnRecord(BaseModel):
@@ -238,6 +264,7 @@ class TurnRecord(BaseModel):
     model_used_back: str | None = None
     usage: dict[str, Any] = Field(default_factory=dict)
     state_patches: list[dict[str, Any]] = Field(default_factory=list)
+    role_snapshot: RoleSnapshot | None = None
     created_at: int = Field(default_factory=now_ts)
 
 
@@ -292,6 +319,7 @@ class FtsDocHit(BaseModel):
     keywords: str
     content: str
     score: float = 0.0
+    entity_match: bool = False
 
 
 class SyncEventRecord(BaseModel):
@@ -309,6 +337,7 @@ class ArchitectSessionRecord(BaseModel):
 
     id: str = Field(default_factory=new_uuid7)
     mode: ArchitectMode
+    revision: int = Field(default=1, ge=1)
     target_card_id: str | None = None
     base_commit_sha: str | None = None
     stage: ArchitectStage = 1

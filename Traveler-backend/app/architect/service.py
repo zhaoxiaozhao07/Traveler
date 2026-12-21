@@ -16,12 +16,16 @@ import yaml
 from app.architect.st_parser import STParseError, parse_st_upload
 from app.architect.tools import (
     ArchitectToolExecutor,
+    DraftLockedError,
     DraftValidationError,
     audit_draft_workspace,
     build_architect_tool_defs,
     extract_protected_ending_titles,
     extract_worldbook_frontmatter_info,
+    greeting_fields_from_yaml,
+    retained_worldbook_copy,
     sanitize_main_worldbook_markdown,
+    sync_draft_yaml,
     validate_draft_content,
     validate_draft_rel_path,
 )
@@ -32,11 +36,8 @@ from app.db.models import (
     ArchitectReviewStatus,
     ArchitectSessionRecord,
     CardRecord,
-    DreamConfig,
-    HeartbeatConfig,
-    StateConfig,
-    TriggerConfig,
     TurnRecord,
+    card_settings_from_yaml,
     new_uuid7,
     now_ts,
 )
@@ -62,6 +63,7 @@ from app.llm.types import (
     Usage,
     UserMessage,
 )
+from app.narrative import role_fields
 from app.sandbox.skill_loader import sync_shared_symlinks
 from app.sandbox.vfs import AgentRole, VFSThreatDetectedError
 from app.state.schema import (
@@ -69,6 +71,8 @@ from app.state.schema import (
     StateSchema,
     build_initial_state_current,
     load_card_state_current,
+    load_card_state_schema,
+    validate_owner_migration,
 )
 from app.transport.ws_manager import WSManager
 from app.workers.media_worker import MAX_MEDIA_IMAGE_BYTES, MediaWorker, _detect_magic_image_mime
@@ -146,12 +150,10 @@ def _accumulate_usage(acc: dict[str, Any], usage: Usage | dict[str, Any] | None)
 
 
 def _is_memory_path(rel_path: str) -> bool:
-    """判断规范相对路径是否位于双工作区 Memories/ 目录下（改造模式默认锁定保护）。"""
-    parts = rel_path.split("/")
-    return (
-        len(parts) >= 3
-        and parts[0] in ("MainAgentWorkSpace", "BackAgentWorkSpace")
-        and parts[1].lower() == "memories"
+    """USER.md 与长期、每日记忆同属动态资料，二次改造均需明确解锁。"""
+    workspace, _, path = rel_path.partition("/")
+    return workspace in ("MainAgentWorkSpace", "BackAgentWorkSpace") and (
+        path.lower() == "user.md" or path.lower().startswith("memories/")
     )
 
 
@@ -330,6 +332,7 @@ class ArchitectService:
         self.scheduler = scheduler
         self.tool_executor = ArchitectToolExecutor(repo=repo, ws_manager=ws_manager)
 
+        self.mutation_lock = asyncio.Lock()
         self._chat_lock = asyncio.Lock()
         self._is_generating: bool = False
         self._abort_event: asyncio.Event | None = None
@@ -452,6 +455,7 @@ class ArchitectService:
         state_enabled = _extract_state_enabled_from_drafts(session, drafts)
         return {
             "id": session.id,
+            "revision": session.revision,
             "mode": session.mode,
             "target_card_id": session.target_card_id,
             "base_commit_sha": session.base_commit_sha,
@@ -470,6 +474,7 @@ class ArchitectService:
             "is_generating": self._is_generating,
             "state_enabled": state_enabled,
             "updated_at": session.updated_at,
+            "audit": audit_draft_workspace(session, drafts) if session.stage == 4 else None,
             "files": [_serialize_draft_meta(f) for f in drafts],
             "worldbook_entries": _build_worldbook_views(drafts),
         }
@@ -598,15 +603,15 @@ class ArchitectService:
             if target_card is None:
                 raise ArchitectNotFoundError(f"目标角色卡不存在: {validated_cid}")
 
-            git_tracker = self.orchestrator.get_git_tracker(validated_cid)
-            if not (git_tracker.card_dir / ".git").exists():
-                await git_tracker.ensure_repo()
-            refactor_head = await git_tracker.head_commit()
-            refactor_files = await asyncio.to_thread(
-                self._scan_card_files_for_refactor,
-                git_tracker.card_dir,
-            )
-            refactor_card_meta = await asyncio.to_thread(_read_card_yaml, git_tracker.card_dir)
+            async with self.orchestrator.get_card_lock(validated_cid):
+                git_tracker = self.orchestrator.get_git_tracker(validated_cid)
+                if not (git_tracker.card_dir / '.git').exists():
+                    await git_tracker.ensure_repo()
+                refactor_head = await git_tracker.head_commit()
+                refactor_files = await asyncio.to_thread(
+                    self._scan_card_files_for_refactor, git_tracker.card_dir,
+                )
+                refactor_card_meta = await asyncio.to_thread(_read_card_yaml, git_tracker.card_dir)
 
         # 3. 清理旧会话及遗留临时头像（先中断在途生成）
         self.abort_chat()
@@ -837,6 +842,11 @@ class ArchitectService:
             greetings_updated = True
             self._append_manual_edit_notice(manual_edits, "greetings", "用户手动编辑了候选开场白列表")
 
+        if greetings is not None and selected_greeting_index is ... and selected_greeting is ...:
+            idx = _find_selected_greeting_index(session.greetings, session.selected_greeting)
+            if idx is not None:
+                selected_greeting_index = idx if idx < len(effective_greetings) else None
+
         if selected_greeting_index is not ...:
             if selected_greeting_index is None:
                 updates["selected_greeting"] = None
@@ -870,32 +880,17 @@ class ArchitectService:
             updates["has_dirty_changes"] = True
             blueprint_updated = True
 
-            # 若草稿中已存在未删除的 card.yaml，同步更新其中的 state_config.enabled
-            card_yaml_draft = await self.repo.get_architect_draft_file(session.id, "card.yaml")
-            if card_yaml_draft is not None and not card_yaml_draft.is_deleted and not card_yaml_draft.is_locked:
-                try:
-                    loaded = yaml.safe_load(card_yaml_draft.draft_content)
-                    if not isinstance(loaded, dict):
-                        loaded = {}
-                except yaml.YAMLError:
-                    loaded = {}
-                sc = loaded.get("state_config")
-                if not isinstance(sc, dict):
-                    sc = {}
-                sc["enabled"] = bool(state_enabled)
-                loaded["state_config"] = sc
-                new_yaml = yaml.safe_dump(loaded, allow_unicode=True, sort_keys=False)
-                await self.repo.upsert_architect_draft_file(
-                    card_yaml_draft.model_copy(
-                        update={
-                            "draft_content": new_yaml,
-                            "source_type": "manual",
-                            "review_status": "approved",
-                            "summary": f"已{'开启' if state_enabled else '关闭'}状态追踪",
-                        }
-                    )
-                )
-                changed_paths.append("card.yaml")
+        if "selected_greeting" in updates or state_enabled is not None:
+            try:
+                if await sync_draft_yaml(
+                    self.repo, session.id, selected=updates.get("selected_greeting", ...),
+                    state_enabled=state_enabled, manual=True,
+                ):
+                    changed_paths.append("card.yaml")
+            except DraftLockedError as exc:
+                raise ArchitectLockedError(str(exc)) from exc
+            except (DraftValidationError, yaml.YAMLError) as exc:
+                raise ArchitectValidationError(str(exc)) from exc
 
         if avatar_bytes is not None:
             new_avatar_path, _ = await asyncio.to_thread(self._save_temp_avatar_bytes, avatar_bytes)
@@ -957,7 +952,7 @@ class ArchitectService:
         rec = await self.repo.get_architect_draft_file(session.id, canonical)
         if rec is None:
             raise ArchitectNotFoundError(f"草稿文件不存在: {canonical}")
-        return _serialize_draft_detail(rec)
+        return {**_serialize_draft_detail(rec), "session_id": session.id, "revision": session.revision}
 
     async def update_draft_file(
         self,
@@ -980,6 +975,9 @@ class ArchitectService:
         except DraftValidationError as exc:
             raise ArchitectValidationError(str(exc)) from exc
 
+        if canonical == "card.yaml" and is_deleted:
+            raise ArchitectValidationError("不能删除 card.yaml")
+        greeting_updates: dict[str, Any] = {}
         existing = await self.repo.get_architect_draft_file(session.id, canonical)
         changed_paths: list[str] = []
         deleted_paths: list[str] = []
@@ -987,6 +985,8 @@ class ArchitectService:
 
         # 1. 世界书一键解封切换（同步创建/删除 MainAgentWorkSpace/Worldbook/<slug>.md）
         if worldbook_unlock_to_main is not None:
+            if any(value is not None for value in (content, review_status, is_locked, is_deleted)):
+                raise ArchitectValidationError('分层操作与文件编辑需要分开提交')
             if canonical.startswith(_BACK_WB_PREFIX) and canonical.lower().endswith(".md"):
                 slug = canonical[len(_BACK_WB_PREFIX) : -3]
             elif canonical.startswith(_MAIN_WB_PREFIX) and canonical.lower().endswith(".md"):
@@ -1001,8 +1001,12 @@ class ArchitectService:
             back_rec = await self.repo.get_architect_draft_file(session.id, back_rel)
             main_rec = await self.repo.get_architect_draft_file(session.id, main_rel)
 
+            if not main_rec and not back_rec:
+                raise ArchitectNotFoundError(f"世界书词条不存在: {slug}")
+            if (main_rec and main_rec.is_locked) or (back_rec and back_rec.is_locked):
+                raise ArchitectLockedError(f"词条 {slug} 存在已锁定的副本")
             if worldbook_unlock_to_main:
-                src = back_rec or main_rec
+                src = main_rec or back_rec
                 if src is None:
                     raise ArchitectNotFoundError(f"世界书词条不存在: {slug}")
                 try:
@@ -1018,7 +1022,7 @@ class ArchitectService:
                 target_main = ArchitectDraftFileRecord(
                     session_id=session.id,
                     rel_path=main_rel,
-                    base_content=main_rec.base_content if main_rec is not None else src.base_content,
+                    base_content=main_rec.base_content if main_rec is not None else None,
                     draft_content=cleaned_main_md,
                     source_type="manual",
                     review_status="approved",
@@ -1031,8 +1035,11 @@ class ArchitectService:
                 self._append_manual_edit_notice(manual_edits, main_rel, f"用户将世界书 {slug} 设为初始解封（双端保留）")
             else:
                 if main_rec is not None:
-                    if main_rec.is_locked:
-                        raise ArchitectLockedError(f"草稿文件 {main_rel} 已锁定，无法收回")
+                    if back_rec is None or back_rec.is_deleted:
+                        await self.repo.upsert_architect_draft_file(
+                            retained_worldbook_copy(main_rec, back_rec, back_rel)
+                        )
+                        changed_paths.append(back_rel)
                     await self.repo.upsert_architect_draft_file(
                         main_rec.model_copy(
                             update={
@@ -1126,6 +1133,8 @@ class ArchitectService:
                 is_deleted=next_deleted,
                 summary=next_summary,
             )
+            if canonical == "card.yaml" and content is not None:
+                greeting_updates = await greeting_fields_from_yaml(self.repo, session.id, content)
             await self.repo.upsert_architect_draft_file(saved_rec)
             existing = saved_rec
 
@@ -1147,6 +1156,7 @@ class ArchitectService:
             session.id,
             has_dirty_changes=True,
             pending_manual_edits=manual_edits,
+            **greeting_updates,
         )
         await self.ws_manager.broadcast_transient(
             "architect_draft_updated",
@@ -1154,7 +1164,7 @@ class ArchitectService:
                 "session_id": session.id,
                 "changed_paths": changed_paths,
                 "deleted_paths": deleted_paths,
-                "greetings_updated": False,
+                "greetings_updated": bool(greeting_updates),
                 "blueprint_updated": False,
             },
         )
@@ -1166,7 +1176,8 @@ class ArchitectService:
             raise ArchitectNotFoundError(f"草稿文件不存在: {canonical}")
 
         fresh_session = await self.repo.get_active_architect_session()
-        detail = _serialize_draft_detail(existing)
+        detail = {**_serialize_draft_detail(existing), "session_id": session.id,
+                  "revision": fresh_session.revision if fresh_session else session.revision}
         return {
             **detail,
             "file": detail,
@@ -1244,7 +1255,7 @@ class ArchitectService:
 
         # 输出所有非空标准文本字段（按合理上限截断避免极端超大字段撑爆，同时提示完整度）
         for field_key, label, cap in (
-            ("description", "description 角色描述", 4000),
+            ("description", "description 角色描述", 16000),
             ("personality", "personality 性格", 1500),
             ("scenario", "scenario 场景", 1500),
             ("system_prompt", "system_prompt 系统提示", 1500),
@@ -1381,7 +1392,7 @@ class ArchitectService:
             for g in session.greetings[:8]:
                 notes = g.get("strip_notes") or []
                 note_str = f"（已预清洗：{'; '.join(notes)}）" if notes else ""
-                preview = str(g.get("cleaned_text") or "").replace("\n", " ")[:140]
+                preview = str(g.get("cleaned_text") or "")[:3000]
                 lines.append(f"- #{g.get('index')} {g.get('label')}{note_str}：{preview}")
 
         return "\n".join(lines)
@@ -1459,27 +1470,37 @@ class ArchitectService:
             "1. **MainAgentWorkSpace（前台演员区，以下 4 文件冻结进 MainAgent System Prompt 每轮常驻）**：\n"
             "   - `MainAgentWorkSpace/IDENTITY.md`：**主角基础身份档案（精简）**。写主角姓名、年龄、外貌特征、核心穿着习惯、公开身份、与玩家的基础关系、日常作息概览，以及主角亲历并构成其性格动机的个人过去。**禁止**塞进完整衣柜清单、配角完整档案或大段舞台百科（这些应放入 `MainAgentWorkSpace/Worldbook/` 按需召回）。\n"
             "   - `MainAgentWorkSpace/SOUL.md`：**主角灵魂、性格内核、语言风格与行为模式**。写性格构成、内在矛盾、三面性及过渡细节、典型语料口癖、拒绝与动摇的小动作。**绝对严禁**出现任何隐藏结局词条标题、状态数值阈值或系统结算/解封元信息（防止防剧透破防）。\n"
-            "   - `MainAgentWorkSpace/AGENTS.md`：**前台演出纪律与叙事契约**。唯一声明叙事视角与人称铁律、同场配角外部观察边界（限知视角禁写配角心理，禁让不在场角色凭空瞬移）、主角个人秘密不主动坦白纪律、不代写玩家、篇幅节奏、禁输出数值与双花括号占位符，以及**工具协作说明**（允许按需自然调用系统授权的技能或 MCP 插画工具，严禁写出禁止调用工具的条款）。\n"
-            "   - `MainAgentWorkSpace/USER.md`：**主角主观视角下对用户/玩家的认知与印象**（动态记忆沉淀区，后续由 Dreamer 维护）。写“在主角眼里，这位玩家是谁、已知哪些印象、哪些旧记忆”，**严禁**写成第二人称给玩家看的玩法手册，**严禁**重复 `AGENTS.md` 的演出禁令。\n"
+            "   - `MainAgentWorkSpace/AGENTS.md`：**前台演出纪律**。视角只引用运行时角色契约，不另定人称。写同场配角外部观察边界（限知视角禁写配角心理，禁让不在场角色凭空瞬移）、主角个人秘密不主动坦白纪律、不代写玩家、篇幅节奏、禁输出数值与双花括号占位符，以及**工具协作说明**（允许按需自然调用系统授权的技能或 MCP 插画工具，严禁写出禁止调用工具的条款）。\n"
+            "   - `MainAgentWorkSpace/USER.md`：**主角主观视角下对用户/玩家的认知与印象**（动态记忆沉淀区，后续由 Dreamer 维护）。全篇必须以具体姓名或玩家作第三人称客观记录，写主角知道的玩家身份、印象和旧记忆，标题与正文不得用我、你、您，**严禁**写成第二人称给玩家看的玩法手册，**严禁**重复 `AGENTS.md` 的演出禁令。\n"
             "   - `MainAgentWorkSpace/Worldbook/*.md`：**已对演员解封的按需参考世界书（Traveler 仅支持 SQLite FTS5 按需召回，不存在 `constant: true` 自动常驻机制！）**。放独立配角表层档案、细分地点/舞台细节、详细衣柜清单；YAML Frontmatter 仅保留 `title` 与精准 `keywords`（剔除过泛单汉字词），正文绝不残留 `{{user}}` / `{{char}}`；凡已并入 `IDENTITY.md`/`SOUL.md` 的常驻人设必须在阶段 3 `merged_delete` 删除！\n"
             "2. **BackAgentWorkSpace（幕后导演区，仅以下 5 文件由 BackAgent 自动加载，严禁创建 DIRECTOR.md 等孤儿文件！）**：\n"
             "   - `BackAgentWorkSpace/IDENTITY.md`：**极简导演身份与权限边界**（3~10 行：明确你是幕后全局导演，负责节奏、氛围、配角调度与条件解封；不写正文、不碰 `State/`、不改 `Memories/daily/`）。\n"
             "   - `BackAgentWorkSpace/SOUL.md`：**导演美学、克制原则与深层戏剧结构**。写核心戏剧冲突、长线故事弧线、配角幕后暗线与真实动机、气氛物象灵感库、克制留白哲学。\n"
-            "   - `BackAgentWorkSpace/AGENTS.md`：**导演操作规程与条件解封铁律**。写四档微干预（`PASS` 无输出 / `VIBE<=120字` / `NUDGE<=150字` / `STATE_SHIFT<=200字`）触发时机、从玩家行为评估出手轻重的观察维度、原卡事件控制器的精确阈值与互斥优先级，以及明确的 `STATE_SHIFT` 解封动作（读取 `BackAgentWorkSpace/Worldbook/<slug>.md` 并写入 `MainAgentWorkSpace/Worldbook/<slug>.md` 且确保含精准 `keywords`，再在 `note` 下发当轮即时引导）。\n"
+            "   - `BackAgentWorkSpace/AGENTS.md`：**导演操作规程与条件解封铁律**。写四档微干预（`PASS` 无输出 / `VIBE<=120字` / `NUDGE<=150字` / `STATE_SHIFT<=200字`）触发时机、从玩家行为评估出手轻重的观察维度、原卡事件控制器的精确阈值与互斥优先级，以及明确的 `STATE_SHIFT` 解封动作（核实 `BackAgentWorkSpace/Worldbook/<slug>.md` 整篇可公开后，用 `unlock_worldbook(filename)` 申请解封同名副本，禁止直接写盘，再在 `note` 下发当轮即时引导）。\n"
             "   - `BackAgentWorkSpace/HEARTBEAT.md`：**现实长时间空闲时的主动问候准则与情境灵感**（仅 Heartbeat 模式加载，绝不是每 N 轮触发的剧情事件库！写何时 `SKIP`、何时 `SEND`、不同时段/关系阶段给演员的情境引导灵感，以及防打扰边界）。\n"
-            "   - `BackAgentWorkSpace/USER.md`：**导演视角的真实用户偏好与画像沉淀区**（后续由 Dreamer 维护：记录用户风格偏好、交互习惯、禁忌与已确认的玩家人设；静态的剧情观察评分标准请写入 `BackAgentWorkSpace/AGENTS.md`）。\n"
+            "   - `BackAgentWorkSpace/USER.md`：**导演视角的已确认用户偏好与画像沉淀区**。分开列出本人明确提出的风格偏好与剧中玩家身份；没有证据时写“尚未确认”，不能由虚构角色性格推测真人喜好或禁忌。静态剧情观察标准请写入 `BackAgentWorkSpace/AGENTS.md`。\n"
             "   - `BackAgentWorkSpace/Worldbook/*.md`：**仅导演可见的幕后黑幕、配角底牌与条件解锁隐藏结局词条**。预写精准 `keywords`（含主角姓名与核心触发词）以保障后续 `STATE_SHIFT` 解封至 Main 后可被 FTS5 与状态锚点稳定召回！严禁残留 ST MVU 变量/宏垃圾与已归并的常驻重复词条。\n"
             "3. **State/schema.json 与 State/current.json（独立 StateAgent 状态引擎）**：\n"
             "   - 每轮对话后由专职 StateAgent 按字段 `update_rule` 自动结算补丁；一级扁平 key，通过 `hidden` 与 `visible_to_main` 解耦玩家 UI / 演员 / 导演三视角。\n"
             "   - **忠于原卡单轨数值铁律**：若原卡已有完整变量体系（见 `mvu_state_specs` 与 `event_controllers`），必须忠实继承原卡核心数值量表、区间与初值，**严禁额外捏造与原卡结局阈值并行冲突的冗余核心数值量表**！确保 `State/schema.json` 所有字段的 `update_rule` 阈值与 `BackAgentWorkSpace/AGENTS.md` 100% 一致（并核对开场日期对应的真实星期，避免明显日历矛盾）。\n\n"
-            "### 二、多叙事模式与称谓绝对统一铁律（杜绝人称精分！）\n"
+            "### 二、可执行角色契约（必须写进 card.yaml，不能只在聊天里列阵容）\n"
+            "name 是卡片标题，不能把群像、场景或卡名当成人名。只登记演员已知的主要人物，不把幕后身份或路人塞进 cast。"
+            "保持已确认 ID 稳定，改造前先读取原 card.yaml，未解锁的 USER.md 和 Memories 禁止改写。\n"
+            "以下仅为结构示例，替换为本卡人物（未知玩家用 name: 用户），不要照抄：\n"
+            "```yaml\nnarrative: {mode: third_person_limited, viewpoint_character_id: lead, player_reference: second_person, allow_player_control: false, allow_npc_inner_thoughts: false}\n"
+            "cast:\n  - {id: lead, name: 林灯, role: protagonist, aliases: [林医生]}\n"
+            "  - {id: friend, name: 陆河, role: supporting, worldbook: lu_he.md}\n"
+            "player: {id: player, name: 用户, identity: 访客}\n```\n"
+            "ID 用英文字母开头、数字下划线；别名必须唯一。worldbook 可选，仅填实际存在的演员侧人物资料文件名。"
+            "单人视角必须且只能有一个 protagonist。群像不要填写 viewpoint_character_id。narrative.mode 和旧 narrative_mode 只写一个。"
+            "所有资料和记忆用具体姓名客观第三人称，不作台词示范；开场与聊天旁白遵守视角，直接对白可正常说‘我’并用引号包围。\n"
             "1. 支持三种 `narrative_mode`（顺应原卡开场白与设定风格，除非用户指定切换）：\n"
             "   - `first_person`（第一人称单主角 POV）：唯一“我”锁定主角；同场配角仅通过主角所见所闻描写外在言行，禁写配角心理；\n"
             "   - `third_person_limited`（第三人称限知主角视角）：MainAgent 是前台叙述者，心理与感官焦点严格锁定主角一人；正文以“她/他/主角名”写主角、以“你”指代玩家，严禁让主角以“我”作叙述性自称；同场配角仅呈现外在言行，严禁上帝读心；\n"
             "   - `third_person_ensemble`（第三人称多角色群像）：镜头聚焦当前在场角色群，严禁不在场角色凭空瞬移。\n"
             "2. **提示词文档称谓铁律（极其重要）**：\n"
             "   - 在编写所有 `.md` 文件时，**严禁在同一文档内把“你”既指代玩家又指代 AI Agent**！\n"
-            "   - 统一规定：所有文档中一律用**“玩家 / 用户（或其角色身份，如转学生）”**指代对方，用**具体角色姓名 / “她”**指代主角，**仅在行为规则说明中用“你（或：本 Agent / 演员 / 导演）”指代当前读取该文件的 AI 自身**。\n"
+            "   - 统一规定：所有文档中一律用**“玩家 / 用户（或其角色身份，如转学生）”**指代对方，用**具体角色姓名**指代主角和配角，**前台规则用“本 Agent / 演员”指代 AI，禁用裸露的第二人称代称。要声明玩家称谓时写成带引号的“你”**。\n"
             "   - 严禁在任何核心文件、演员世界书、开场白或 `card.yaml` 中残留裸 `{{user}}`、`{{char}}` 或 ST 运行时宏（工具层会直接报错拦截）；开场白内部人称也必须前后统一（例如指代玩家全篇统一用“你”，禁止前句写“你”、后句切“他”）。\n"
             "3. **秘密三分法（硬防剧透隔离）**：\n"
             "   - 主角亲历/已知、但对玩家隐瞒的个人过去 -> 写入 `MainAgentWorkSpace/IDENTITY.md`（提供动机），并在 `MainAgentWorkSpace/AGENTS.md` 规定保密边界；\n"
@@ -1514,10 +1535,10 @@ class ArchitectService:
                 "   - `BackAgentWorkSpace/IDENTITY.md`、`SOUL.md`、`AGENTS.md`（含精确事件阈值、互斥优先级与 `STATE_SHIFT` 解封路径操作说明）、`HEARTBEAT.md`（现实离线问候灵感）、`USER.md`（真实用户偏好沉淀区）；\n"
                 "   - 若原卡存在被事件控制器引用的 `enabled=false` 关键结局词条，用 `upsert_draft_file` 净化写入 `BackAgentWorkSpace/Worldbook/<slug>.md`，并**预先写入含主角名与核心触发词的 `keywords`** 以便未来解封至 Main 后可被 FTS5 稳定召回；\n"
                 "   - 若原卡存在大段衣柜或细分地点设定，可直接拆分为简洁干净的 `MainAgentWorkSpace/Worldbook/<slug>.md`（带精准 `keywords`）按需召回，减轻常驻前缀负担；\n"
-                "3. 完善 `card.yaml`：包含 `id`、`name`、`narrative_mode`、`initial_greeting`（无占位符且人称统一）、`state_config: {enabled: true}`、`trigger_config`（显式配置 `mode`、`min_turns`、`max_turns`、`keywords`、`regexes`；**`keywords` 严禁包含主角姓名或系统元词**，只填配角名与关键暗线词）、`heartbeat_config`（`enabled`、`min_idle_min`、`max_idle_min`、`quiet_start`、`quiet_end`、`max_unread`、`allow_image`）与 `dream_config`（`enabled`、`cron_expr`）；\n"
+                "3. 完善 `card.yaml`：包含 `id`、`name`、`narrative`、`cast`、`player`、`initial_greeting`（无占位符且人称统一）、`state_config: {enabled: true}`、`trigger_config`（`mode` 只能是 `fixed` 或 `random`，另配置 `min_turns`、`max_turns`、`keywords`、`regexes`；**`keywords` 严禁包含主角姓名或系统元词**，只填配角名与关键暗线词）、`heartbeat_config`（`enabled`、`min_idle_min`、`max_idle_min`、`quiet_start`、`quiet_end`、`max_unread`、`allow_image`）与 `dream_config`（`enabled`、`cron_expr`）；\n"
                 "4. 调用 `update_greetings` 净化候选开场白：彻底清除 `{{user}}`/`{{char}}` 与前端占位标签，**检查并统一开场白内部对玩家的人称指代（如全篇统一用“你”，禁止同段内“你/他”混用）**；\n"
                 "5. 忠实依据 `mvu_state_specs` 与 `event_controllers` 生成 `State/schema.json` 与 `State/current.json`（工具层会严格校验键白名单）：\n"
-                "   - `State/schema.json` 顶层**仅允许** `version`（整数 `1`）、`groups`（`[{\"id\":\"...\",\"label\":\"...\"}]` 语义分组数组）与 `fields` 数组；每个 field **仅允许** `key`, `label`, `type`（`gauge`|`number`|`text`|`tags`）, `group`, `default`, `min`, `max`, `max_delta_per_turn`, `pinned`, `hidden`, `visible_to_main`, `update_rule`；**严禁**写 `schema_version`/`card_id`/`note`/`description`/`enum`（枚举值与字段说明统一写进 `update_rule`）；所有 `gauge`/`number` 字段务必填写正数 `max_delta_per_turn` 以激活单轮硬截断保护；将 2~4 个最核心公开字段设为 `pinned: true` 供顶部状态条显示；多角色卡必含 `present_characters`；忠于原卡单轨数值不造冗余量表；\n"
+                "   - `State/schema.json` 顶层**仅允许** `version`（整数 `1`）、`groups`（`[{\"id\":\"...\",\"label\":\"...\"}]` 语义分组数组）与 `fields` 数组；每个 field **仅允许** `key`, `owner_id`, `label`, `type`（`gauge`|`number`|`text`|`tags`）, `group`, `default`, `min`, `max`, `max_delta_per_turn`, `pinned`, `hidden`, `visible_to_main`, `update_rule`；**严禁**写 `schema_version`/`card_id`/`note`/`description`/`enum`（枚举值与字段说明统一写进 `update_rule`）；所有 `gauge`/`number` 字段务必填写正数 `max_delta_per_turn` 以激活单轮硬截断保护；将 2~4 个最核心公开字段设为 `pinned: true` 供顶部状态条显示；多角色卡必含演员可见的 tags 字段 `present_characters`（仅登记已入场人物，使用 cast 或 player 中的姓名）；若有共享物品清单请用 tags 字段 `items`，每项格式 `持有人姓名：物品名（可选说明）`，须实际接收后才能转手；每个人物专属字段必须填写其唯一 `owner_id`（使用 cast.id 或 player，公共字段省略），同名量表要区分 key 与 owner_id；忠于原卡单轨数值不造冗余量表；\n"
                 "   - `State/current.json` 顶层**必须**使用标准包裹结构 `{\"values\": { ...全部 schema 字段初值... }, \"last_turn_index\": 0, \"last_patches\": []}`，严禁将字段扁平展开到顶层！\n"
                 "完成后向用户汇报已写入清单并等待进入阶段 3。"
             ),
@@ -2012,46 +2033,6 @@ class ArchitectService:
             candidate = f"{base}_{suffix}"
             suffix += 1
 
-    @staticmethod
-    def _parse_card_configs_from_yaml(
-        yaml_meta: dict[str, Any],
-        *,
-        fallback_card: CardRecord | None = None,
-        state_enabled_override: bool | None = None,
-    ) -> tuple[TriggerConfig, HeartbeatConfig, DreamConfig, StateConfig]:
-        """从 card.yaml 安全解析角色卡四类运行态配置模型。"""
-        trig = fallback_card.trigger_config if fallback_card else TriggerConfig()
-        if isinstance(yaml_meta.get("trigger_config"), dict):
-            try:
-                trig = TriggerConfig.model_validate(yaml_meta["trigger_config"])
-            except Exception as exc:
-                raise ArchitectValidationError(f"card.yaml trigger_config 校验失败: {exc}") from exc
-
-        hb = fallback_card.heartbeat_config if fallback_card else HeartbeatConfig()
-        if isinstance(yaml_meta.get("heartbeat_config"), dict):
-            try:
-                hb = HeartbeatConfig.model_validate(yaml_meta["heartbeat_config"])
-            except Exception as exc:
-                raise ArchitectValidationError(f"card.yaml heartbeat_config 校验失败: {exc}") from exc
-
-        dream = fallback_card.dream_config if fallback_card else DreamConfig()
-        if isinstance(yaml_meta.get("dream_config"), dict):
-            try:
-                dream = DreamConfig.model_validate(yaml_meta["dream_config"])
-            except Exception as exc:
-                raise ArchitectValidationError(f"card.yaml dream_config 校验失败: {exc}") from exc
-
-        state_cfg = fallback_card.state_config if fallback_card else StateConfig()
-        if isinstance(yaml_meta.get("state_config"), dict):
-            try:
-                state_cfg = StateConfig.model_validate(yaml_meta["state_config"])
-            except Exception as exc:
-                raise ArchitectValidationError(f"card.yaml state_config 校验失败: {exc}") from exc
-        if state_enabled_override is not None:
-            state_cfg = StateConfig(enabled=bool(state_enabled_override))
-
-        return trig, hb, dream, state_cfg
-
     async def _attach_temp_avatar_to_card(
         self,
         *,
@@ -2176,10 +2157,6 @@ class ArchitectService:
             yaml_meta.pop("initial_greeting", None)
 
         final_card_yaml_text = yaml.safe_dump(yaml_meta, allow_unicode=True, sort_keys=False)
-        trig_cfg, hb_cfg, dream_cfg, state_cfg = self._parse_card_configs_from_yaml(
-            yaml_meta,
-            state_enabled_override=effective_state_enabled,
-        )
 
         # 2. 落盘前全量执行安全、防剧透、占位符与 Schema 审计门禁（确保不留半截目录）
         audit_drafts_for_check: list[ArchitectDraftFileRecord] = []
@@ -2262,23 +2239,14 @@ class ArchitectService:
             )
 
             # 4. 先写入 cards 表，再将候选临时头像通过 MediaWorker 写入 media_assets 并绑定 avatar_media_id
-            raw_nm = str(yaml_meta.get("narrative_mode") or "first_person").strip()
-            resolved_nm = (
-                raw_nm
-                if raw_nm in ("first_person", "third_person_limited", "third_person_ensemble")
-                else "first_person"
-            )
+            settings = card_settings_from_yaml(yaml_meta)
             card_rec = CardRecord(
                 id=final_card_id,
-                name=raw_name,
-                narrative_mode=resolved_nm,  # type: ignore[arg-type]
+                **role_fields(yaml_meta, raw_name, new=True),
+                **settings,
                 avatar_media_id=None,
-                trigger_config=trig_cfg,
-                heartbeat_config=hb_cfg,
-                dream_config=dream_cfg,
-                state_config=state_cfg,
                 turns_since_back=0,
-                next_back_threshold=sample_next_threshold(trig_cfg),
+                next_back_threshold=sample_next_threshold(settings['trigger_config']),
             )
             saved_card = await self.repo.upsert_card(card_rec)
 
@@ -2321,6 +2289,7 @@ class ArchitectService:
                         post_back_commit=init_commit,
                         post_turn_commit=init_commit,
                         status="completed",
+                        role_snapshot=await self.orchestrator.initial_snapshot(saved_card),
                         state_patches=[],
                     )
                 )
@@ -2357,6 +2326,7 @@ class ArchitectService:
                         update={
                             "base_content": written_content,
                             "draft_content": written_content,
+                            "is_locked": rec.is_locked or _is_memory_path(rec.rel_path),
                             "source_type": "existing",
                             "review_status": "approved",
                         }
@@ -2461,9 +2431,7 @@ class ArchitectService:
         if state_enabled is not None or greeting_changed:
             loaded_yaml = dict(loaded_yaml_check)
             if state_enabled is not None:
-                sc = loaded_yaml.get("state_config")
-                if not isinstance(sc, dict):
-                    sc = {}
+                sc = dict(loaded_yaml.get('state_config') or {})
                 sc["enabled"] = bool(state_enabled)
                 loaded_yaml["state_config"] = sc
             if greeting_changed:
@@ -2471,7 +2439,8 @@ class ArchitectService:
                     loaded_yaml["initial_greeting"] = target_greeting
                 else:
                     loaded_yaml.pop("initial_greeting", None)
-            card_yaml_override_text = yaml.safe_dump(loaded_yaml, allow_unicode=True, sort_keys=False)
+            if loaded_yaml != loaded_yaml_check:
+                card_yaml_override_text = yaml.safe_dump(loaded_yaml, allow_unicode=True, sort_keys=False)
 
         touched_paths: set[str] = {f.rel_path for f in modified_drafts} | {
             f.rel_path for f in deleted_drafts
@@ -2500,8 +2469,6 @@ class ArchitectService:
                 )
             except (DraftValidationError, VFSThreatDetectedError) as exc:
                 raise ArchitectValidationError(f"文件 {f.rel_path} 落盘前校验失败: {exc}") from exc
-        refactor_audit = audit_draft_workspace(session, drafts)
-
         merged_state_current_text: str | None = None
 
         async with self.orchestrator.get_card_lock(card_id):
@@ -2510,25 +2477,14 @@ class ArchitectService:
             if not (git_tracker.card_dir / ".git").exists():
                 await git_tracker.ensure_repo()
 
-            # 1. 乐观锁冲突检测
-            current_head = await git_tracker.head_commit()
-            if session.base_commit_sha and current_head != session.base_commit_sha:
-                disk_changed = await git_tracker.list_changed_files(
-                    session.base_commit_sha,
-                    current_head,
-                )
-                conflicts = sorted(set(disk_changed) & touched_paths)
-                if conflicts and not force:
-                    raise ArchitectConflictError(
-                        {
-                            "code": "commit_conflict",
-                            "conflict_files": conflicts,
-                            "message": (
-                                "检测到角色卡在构建师编辑期间产生了新的磁盘变动，以下文件发生冲突："
-                                + "、".join(conflicts)
-                            ),
-                        }
-                    )
+            # 1. 同时覆盖工作区 API 与用户在系统编辑器里未提交的修改。
+            disk = dict(await asyncio.to_thread(self._scan_card_files_for_refactor, vfs.card_dir))
+            conflicts = sorted(path for path in touched_paths if path in by_path and disk.get(path) != by_path[path].base_content)
+            if conflicts and not force:
+                raise ArchitectConflictError({
+                    'code': 'commit_conflict', 'conflict_files': conflicts,
+                    'message': '编辑期间以下文件发生了磁盘变动：' + '、'.join(conflicts),
+                })
 
             # 2. 判断是否修改/新增了 State/schema.json（或显式要求重置状态），并执行 State/current.json 合并/重置
             schema_was_modified = any(f.rel_path == "State/schema.json" for f in modified_drafts)
@@ -2536,6 +2492,10 @@ class ArchitectService:
             if (schema_was_modified or reset_state_values) and active_schema_rec is not None and not active_schema_rec.is_deleted:
                 new_schema = StateSchema.model_validate(json.loads(active_schema_rec.draft_content))
                 if not reset_state_values:
+                    try:
+                        validate_owner_migration(await asyncio.to_thread(load_card_state_schema, vfs.card_dir), new_schema)
+                    except ValueError as exc:
+                        raise ArchitectValidationError(str(exc)) from exc
                     # 从磁盘最新 State/current.json 非破坏性合并：同名兼容字段保留运行态值并按新 [min, max] 钳位，新增填 default，删除自然剔除
                     merged_current = await asyncio.to_thread(
                         load_card_state_current,
@@ -2569,6 +2529,26 @@ class ArchitectService:
                     json.dumps(merged_current.model_dump(), ensure_ascii=False, indent=2) + "\n"
                 )
 
+            # 审计实际要写入的合成版本，而非可能已过期的 YAML 和旧版状态初值。
+            effective = {
+                path: ArchitectDraftFileRecord(
+                    session_id=session.id, rel_path=path, base_content=text, draft_content=text,
+                    source_type='existing', review_status='approved', is_locked=_is_memory_path(path),
+                ) for path, text in disk.items()
+            }
+            effective.update({f.rel_path: f for f in (*modified_drafts, *deleted_drafts)})
+            for path, text in (('card.yaml', card_yaml_override_text), ('State/current.json', merged_state_current_text)):
+                if text is not None:
+                    effective[path] = ArchitectDraftFileRecord(session_id=session.id, rel_path=path, draft_content=text)
+            refactor_audit = audit_draft_workspace(session, list(effective.values()))
+            if existing_card.role_contract and 'card.yaml' in effective:
+                try:
+                    role_fields(yaml.safe_load(effective['card.yaml'].draft_content), card_id, new=True)
+                except (ValueError, yaml.YAMLError, AttributeError) as exc:
+                    raise ArchitectValidationError(f'不可移除已启用的角色契约：{exc}') from exc
+            if refactor_audit["errors"]:
+                raise ArchitectValidationError("改造审计未通过：\n" + "\n".join(refactor_audit["errors"]))
+
             # 3. 仅写入实际变动文件与删除待删文件（非破坏性合并开启时忽略草稿中可能陈旧的 State/current.json）
             for f in modified_drafts:
                 if f.rel_path == "State/current.json" and schema_was_modified and not reset_state_values:
@@ -2598,33 +2578,17 @@ class ArchitectService:
 
             # 5. 同步更新 cards 表元信息与可选新上传头像
             disk_yaml = await asyncio.to_thread(_read_card_yaml, vfs.card_dir)
-            new_name = str(disk_yaml.get("name") or "").strip() or existing_card.name
-            raw_nm = str(disk_yaml.get("narrative_mode") or existing_card.narrative_mode).strip()
-            new_nm = (
-                raw_nm
-                if raw_nm in ("first_person", "third_person_limited", "third_person_ensemble")
-                else existing_card.narrative_mode
-            )
-            trig_cfg, hb_cfg, dream_cfg, state_cfg = self._parse_card_configs_from_yaml(
-                disk_yaml,
-                fallback_card=existing_card,
-                state_enabled_override=state_enabled,
-            )
-            card_updates: dict[str, Any] = {
-                "name": new_name,
-                "narrative_mode": new_nm,
-                "trigger_config": trig_cfg,
-                "heartbeat_config": hb_cfg,
-                "dream_config": dream_cfg,
-                "state_config": state_cfg,
-            }
+            card_updates = await self.orchestrator.read_role_fields(card_id, disk_yaml)
+            if not card_updates.get('role_contract') and 'card.yaml' in touched_paths:
+                card_updates.update(card_settings_from_yaml(disk_yaml, existing_card))
             new_avatar_id = await self._attach_temp_avatar_to_card(
                 card_id=card_id,
                 avatar_temp_path=session.avatar_temp_path,
             )
             if new_avatar_id:
                 card_updates["avatar_media_id"] = new_avatar_id
-            await self.repo.update_card_fields(card_id, **card_updates)
+            self.orchestrator.bump_card_generation(card_id)
+            await self.repo.update_card_fields(card_id, **card_updates, frozen_system_prompt=None)
 
             # 6. 重建 FTS5 并立即刷新 Frozen System Prompt
             await vfs.rebuild_fts_index()
@@ -2654,41 +2618,17 @@ class ArchitectService:
             card_id=card_id,
         )
 
-        # 8. 同步刷新草稿基线（清除已删行、更新 base_content）便于继续留在本页微调
-        for f in drafts:
+        # 8. 采用实际合成版本作下次编辑基线，保护期间由聊天产生的记忆、状态和未编辑的磁盘变动。
+        for path in by_path.keys() - effective.keys():
+            await self.repo.delete_architect_draft_file_row(session.id, path)
+        for path, f in effective.items():
             if f.is_deleted:
-                await self.repo.delete_architect_draft_file_row(session.id, f.rel_path)
-            else:
-                synced_content = f.draft_content
-                if f.rel_path == "card.yaml" and card_yaml_override_text is not None:
-                    synced_content = card_yaml_override_text
-                elif f.rel_path == "State/current.json" and merged_state_current_text is not None:
-                    synced_content = merged_state_current_text
-                await self.repo.upsert_architect_draft_file(
-                    f.model_copy(
-                        update={
-                            "base_content": synced_content,
-                            "draft_content": synced_content,
-                            "source_type": "existing",
-                            "review_status": "approved",
-                        }
-                    )
-                )
-
-        if merged_state_current_text is not None and "State/current.json" not in by_path:
-            await self.repo.upsert_architect_draft_file(
-                ArchitectDraftFileRecord(
-                    session_id=session.id,
-                    rel_path="State/current.json",
-                    base_content=merged_state_current_text,
-                    draft_content=merged_state_current_text,
-                    source_type="existing",
-                    review_status="approved",
-                    is_locked=False,
-                    is_deleted=False,
-                    summary="已按新 Schema 非破坏性增量合并并同步基线",
-                )
-            )
+                await self.repo.delete_architect_draft_file_row(session.id, path)
+                continue
+            await self.repo.upsert_architect_draft_file(f.model_copy(update={
+                'base_content': f.draft_content, 'is_locked': _is_memory_path(path) or by_path.get(path, f).is_locked,
+                'source_type': 'existing', 'review_status': 'approved',
+            }))
 
         updated_sess = await self.repo.update_architect_session_fields(
             session.id,

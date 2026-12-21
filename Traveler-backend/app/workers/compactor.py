@@ -32,12 +32,15 @@ from app.engine.context_assembler import (
 from app.llm.registry import LLMRegistry, SlotResolutionError
 from app.llm.types import LLMContext, SlotName, StreamOptions, UserMessage
 from app.llm.utils import parse_json_with_repair
-from app.sandbox.vfs import AgentRole, CardVFS
+from app.state.ownership import transfer_error
 from app.transport.ws_manager import WSManager
+from app.workers.facts import FACT_ITEM, FACT_RULES, unsafe_memory, verified_facts
 from app.workers.memory_extractor import (
     TRANSCRIPT_GUARD,
     CardRuntimeProtocol,
+    MemoryExtractor,
     extract_message_text,
+    sanitize_actor_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,8 +83,8 @@ COMPACT_OUTPUT_JSON_SCHEMA: dict[str, Any] = {
         },
         "extracted_facts": {
             "type": "array",
-            "items": {"type": "string"},
-            "description": "尚未落盘但具备长期价值的客观事实或明确约定列表（无则返回空数组）",
+            "items": FACT_ITEM,
+            "description": "有直接证据的 public 事实对象（无则返回空数组）",
         },
     },
     "required": ["importance", "p1_detailed", "p2_compact", "p3_milestone", "extracted_facts"],
@@ -95,11 +98,12 @@ COMPACT_SYSTEM_PROMPT = (
     "2. p1_detailed：高密度时间线详细摘要，保留关键事件因果、各角色关系变化、重要物品/地点/时间节点与硬约束；\n"
     "3. p2_compact：精简版摘要（约 p1 的一半篇幅），仅保留核心进展与决定；\n"
     "4. p3_milestone：极简里程碑摘要（1-3 句），用于远期记忆锚点；\n"
-    "5. extracted_facts：提取其中尚未落盘的长期事实、关系承诺或重要偏好列表（简洁陈述句，无则为空数组 []）。\n"
+    f"5. extracted_facts：仅输出 visibility=public 的事实对象数组，无则 []。{FACT_RULES}\n"
     "压缩禁令：\n"
     "- 主语显式化：摘要与事实中所有卡内人物均须写明具体角色姓名（区分主角与各配角言行，严禁退化为“女生/少女/角色”），玩家统一称为“用户”（或“用户（姓名）”），严禁把用户称为“主角”，严禁输出 `{{user}}` 或 `{{char}}` 占位符；\n"
     "- 剥离日常寒暄、重复修辞与无长期价值的过渡细节；\n"
-    "- 严禁编造对话中未曾发生的剧情或心理活动；\n"
+    "- 严禁编造对话中未曾发生的剧情或心理活动。提议、询价、请求、递出不等于双方达成约定或对方已接收；\n"
+    "- 三档摘要一律用具体姓名转述，不复述台词或直接引语，不能含‘我’‘你’‘您’，只有 evidence 可以逐字摘引台词；\n"
     "- 严禁输出多余寒暄或元说明，严格输出符合 Schema 的 JSON 对象。"
 )
 
@@ -111,14 +115,14 @@ class ParsedCompactionOutput:
     summary_text: str
     importance: int = 50
     variants: dict[str, str] = field(default_factory=dict)
-    extracted_facts: list[str] = field(default_factory=list)
+    extracted_facts: list[dict[str, Any]] = field(default_factory=list)
 
 
 def strip_internal_tags(text: str) -> str:
     """剥离历史文本中可能残留的 <director_note>、<world_recall> 内部标签与 <user_input> 外壳。"""
     if not text:
         return ""
-    cleaned = _DIRECTOR_NOTE_RE.sub("", text)
+    cleaned = _DIRECTOR_NOTE_RE.sub("", sanitize_actor_text(text))
     cleaned = _WORLD_RECALL_RE.sub("", cleaned)
     cleaned = _USER_INPUT_RE.sub(r"\1", cleaned)
     cleaned = _MULTI_NEWLINE_RE.sub("\n\n", cleaned)
@@ -215,14 +219,7 @@ def parse_compaction_output(raw_text: str) -> ParsedCompactionOutput:
                 variants["p3_milestone"] = p3
 
             raw_facts = parsed.get("extracted_facts")
-            facts: list[str] = []
-            if isinstance(raw_facts, list):
-                seen_facts: set[str] = set()
-                for item in raw_facts:
-                    cleaned = strip_internal_tags(str(item or "")).lstrip("-•* ").strip()
-                    if cleaned and cleaned not in seen_facts:
-                        seen_facts.add(cleaned)
-                        facts.append(cleaned)
+            facts = [item for item in raw_facts if isinstance(item, dict)] if isinstance(raw_facts, list) else []
 
             return ParsedCompactionOutput(
                 summary_text=primary,
@@ -294,8 +291,8 @@ class ContextCompactor:
 
     @staticmethod
     def _filter_settled_turns(active_turns: list[TurnRecord]) -> list[TurnRecord]:
-        """过滤掉尚未结束的 status == 'running' 轮次，防止压缩半截对话。"""
-        return [t for t in active_turns if t.status != "running"]
+        """失败、中断和仍在流式输出的片段均不能进入正式记忆。"""
+        return [t for t in active_turns if t.status == "completed"]
 
     @staticmethod
     def _select_turns_to_fold(active_turns: list[TurnRecord]) -> list[TurnRecord]:
@@ -312,15 +309,20 @@ class ContextCompactor:
         return settled[:fold_count]
 
     @staticmethod
-    def _build_compaction_transcript(
-        turns: list[TurnRecord],
-        *,
-        card_name: str | None = None,
-    ) -> str:
+    def _build_compaction_transcript(turns: list[TurnRecord]) -> str:
         """拼接待压缩对话纯文本：严格剥离 <director_note> 与 <world_recall> 内部标签。"""
-        asst_label = f"前台叙事（主角：{card_name}）" if card_name and card_name.strip() else "角色"
         segments: list[str] = []
+        previous_contract = None
         for turn in turns:
+            if turn.status != "completed":
+                continue
+            snapshot = turn.role_snapshot
+            if snapshot and snapshot.contract != previous_contract:
+                segments.append(snapshot.contract.render())
+                previous_contract = snapshot.contract
+            at_scene = f"轮初：{snapshot.present_before}；轮末：{snapshot.present_after}" if snapshot else "无人物快照，不推测代词"
+            if snapshot and snapshot.pending_offers:
+                at_scene += f"；尚未成交（物品:原持有人ID）：{snapshot.pending_offers}"
             user_raw = extract_plain_text_from_blocks(turn.user_content)
             assistant_raw = extract_plain_text_from_blocks(turn.assistant_content)
             user_clean = strip_internal_tags(user_raw)
@@ -329,9 +331,9 @@ class ContextCompactor:
             user_line = user_clean if user_clean else "（主动问候/无用户输入）"
             assistant_line = assistant_clean if assistant_clean else "（无回复内容）"
             segments.append(
-                f"[第 {turn.turn_index} 轮]\n"
+                f"[第 {turn.turn_index} 轮] {at_scene}\n"
                 f"用户：{user_line}\n"
-                f"{asst_label}：{assistant_line}"
+                f"前台叙事：{assistant_line}"
             )
         return "\n\n".join(segments)
 
@@ -340,14 +342,13 @@ class ContextCompactor:
         turns_to_fold: list[TurnRecord],
         *,
         max_transcript_tokens: int,
-        card_name: str | None = None,
     ) -> tuple[list[TurnRecord], str]:
         """保护待压缩 transcript 不超过 compact 模型上下文窗口的 70%。"""
         selected = list(turns_to_fold)
-        transcript = self._build_compaction_transcript(selected, card_name=card_name)
+        transcript = self._build_compaction_transcript(selected)
         while len(selected) > 1 and estimate_tokens(transcript) > max_transcript_tokens:
             selected.pop()
-            transcript = self._build_compaction_transcript(selected, card_name=card_name)
+            transcript = self._build_compaction_transcript(selected)
 
         if estimate_tokens(transcript) > max_transcript_tokens:
             logger.warning(
@@ -358,40 +359,6 @@ class ContextCompactor:
             transcript = _clip_transcript_to_tokens(transcript, max_transcript_tokens)
 
         return selected, transcript
-
-    @staticmethod
-    async def _append_extracted_facts_to_daily_log(
-        *,
-        vfs: CardVFS,
-        facts: list[str],
-        date_str: str,
-        from_turn_index: int,
-        to_turn_index: int,
-    ) -> bool:
-        """压缩前兜底将未落盘关键事实经 SHADOW_MEMORY_EXTRACTOR 安全追加至演员每日日志。"""
-        if not facts:
-            return False
-        rel_path = f"MainAgentWorkSpace/Memories/daily/{date_str}.md"
-        try:
-            existing = await vfs.read_file(AgentRole.SHADOW_MEMORY_EXTRACTOR, rel_path)
-        except FileNotFoundError:
-            existing = f"# {date_str} 每日增量记忆\n"
-
-        # 过滤已完全出现在当日日志中的事实，避免重复追加
-        new_facts = [fact for fact in facts if fact not in existing]
-        if not new_facts:
-            return False
-
-        bullet_lines = "\n".join(f"- {fact}" for fact in new_facts)
-        block = f"### Compaction 兜底归档（第 {from_turn_index}–{to_turn_index} 轮）\n{bullet_lines}"
-        base = existing.rstrip()
-        updated = f"{base}\n\n{block}\n" if base else f"# {date_str} 每日增量记忆\n\n{block}\n"
-        try:
-            await vfs.write_file(AgentRole.SHADOW_MEMORY_EXTRACTOR, rel_path, updated)
-            return True
-        except Exception as exc:
-            logger.warning("压缩前兜底写入 extracted_facts 失败，跳过不阻断压缩: %s", exc)
-            return False
 
     async def _call_compact_llm(
         self,
@@ -420,13 +387,20 @@ class ContextCompactor:
                     f"上下文压缩 LLM 调用失败 ({slot_name}, {reply.stop_reason}): {reply.error_message}"
                 )
             parsed_output = parse_compaction_output(extract_message_text(reply))
-            if parsed_output.summary_text:
-                break
+            if parsed_output.summary_text and not any(
+                unsafe_memory(text) or transfer_error({}, text)
+                for text in [parsed_output.summary_text, *parsed_output.variants.values()]
+            ):
+                return parsed_output
             if attempt == 0:
-                logger.warning("角色卡 %s 上下文压缩首次返回空摘要，立即自动重试 1 次", card_id)
+                logger.warning("角色卡 %s 首次压缩为空或存在人称冲突，立即纠正一次", card_id)
+                ctx = ctx.model_copy(update={"messages": [UserMessage(content=(
+                    user_prompt + "\n【重新校对】上一版摘要为空或人称、持有人数冲突。三档均须有正文。逐件核对转交结果。"
+                    "请把所有原话改成简短的第三人称转述，不得出现我、你、您、占位符或内部标签。"
+                ))]})
         if not parsed_output.summary_text:
             raise RuntimeError(f"角色卡 {card_id} 上下文压缩摘要为空，拒绝提交")
-        return parsed_output
+        raise RuntimeError("压缩重试后仍有人称、内部标签、占位符或持有人数错误，已保留原始轮次")
 
     async def should_compact(self, card_id: str) -> tuple[bool, int, int]:
         """判定角色卡活跃上下文是否达到压缩阈值，返回 (needs_compact, estimated_tokens, threshold_tokens)。"""
@@ -465,6 +439,7 @@ class ContextCompactor:
         if card is None:
             return None
 
+        baseline_generation = self.runtime.get_card_generation(card_id)
         active_turns = await self.repo.list_active_turns(card_id)
         initial_turns = self._select_turns_to_fold(active_turns)
         if not initial_turns:
@@ -477,11 +452,9 @@ class ContextCompactor:
         turns_to_fold, transcript = self._fit_turns_within_compact_budget(
             initial_turns,
             max_transcript_tokens=max_transcript_tokens,
-            card_name=card.name,
         )
         first_turn = turns_to_fold[0]
         last_turn = turns_to_fold[-1]
-        baseline_generation = self.runtime.get_card_generation(card_id)
         original_tokens = estimate_tokens(transcript)
 
         base_user_prompt = (
@@ -528,11 +501,7 @@ class ContextCompactor:
                     f"（原文 {original_tokens} tokens -> 摘要 {summary_tokens} tokens，>=85%），拒绝提交"
                 )
 
-        date_str = (
-            datetime.fromtimestamp(last_turn.created_at).strftime("%Y-%m-%d")
-            if last_turn.created_at > 0
-            else datetime.now().strftime("%Y-%m-%d")
-        )
+        facts = verified_facts(parsed_output.extracted_facts, turns_to_fold, "public")
 
         card_lock = self.runtime.get_card_lock(card_id)
         async with card_lock:
@@ -552,8 +521,8 @@ class ContextCompactor:
                 or cur_last is None
                 or cur_first.is_compacted
                 or cur_last.is_compacted
-                or cur_first.status == "running"
-                or cur_last.status == "running"
+                or cur_first.status != "completed"
+                or cur_last.status != "completed"
             ):
                 logger.info(
                     "角色卡 %s 压缩区间首尾轮次（%s..%s）已变更或被回退，放弃提交",
@@ -565,13 +534,17 @@ class ContextCompactor:
 
             vfs = self.runtime.get_card_vfs(card_id)
             # 压缩前兜底将提取出的未落盘关键事实安全写入演员侧每日日志并提交 Git 快照
-            facts_written = await self._append_extracted_facts_to_daily_log(
-                vfs=vfs,
-                facts=parsed_output.extracted_facts,
-                date_str=date_str,
-                from_turn_index=first_turn.turn_index,
-                to_turn_index=last_turn.turn_index,
-            )
+            facts_written = False
+            for turn in turns_to_fold:
+                entries = [f for f in facts if f.turn_index == turn.turn_index]
+                if entries:
+                    await self.repo.store_turn_facts(turn, [f.model_dump() for f in entries])
+                    lines = [f.markdown() for f in entries]
+                    date_str = datetime.fromtimestamp(turn.created_at).strftime("%Y-%m-%d")
+                    facts_written |= await MemoryExtractor._append_daily_log(
+                        vfs=vfs, rel_path=f"MainAgentWorkSpace/Memories/daily/{date_str}.md",
+                        date_str=date_str, turn_index=turn.turn_index, entry_text="\n".join(lines),
+                    )
             if facts_written:
                 git_tracker = self.runtime.get_git_tracker(card_id)
                 await git_tracker.commit_snapshot("chore(compactor): 压缩前兜底归档关键事实")

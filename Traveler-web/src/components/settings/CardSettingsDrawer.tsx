@@ -37,6 +37,7 @@ import type {
   CardRecord,
   CompactTriggerResponse,
   DreamRunResponse,
+  NarrativeMode,
 } from '@/api/types';
 import { AuthImage } from '@/components/common/AuthImage';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
@@ -315,12 +316,56 @@ function StateTrackingSection({
     },
   });
 
+  const modes = [
+    ['first_person', '第一人称'],
+    ['third_person_limited', '第三人称限知'],
+    ['third_person_ensemble', '第三人称群像'],
+  ] as const;
+  const contract = card.role_contract;
+  const changeMode = useMutation({
+    mutationFn: (mode: NarrativeMode) => patchCardConfig(card.id, { narrative_mode: mode }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: ['cards', updated.id, 'files'] });
+      toast.success('已更新叙事视角，历史消息保持不变');
+    },
+    onError: (e) => toast.error(e instanceof Error ? e.message : '视角更新失败，请用构建师核对开场白与阵容'),
+  });
   const fieldCount = stateData?.schema?.fields?.length ?? 0;
   const pinnedCount =
     stateData?.schema?.fields?.filter((field) => field.pinned).length ?? 0;
 
   return (
     <div className="space-y-4 pb-[env(safe-area-inset-bottom)]">
+      <section className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+        <h3 className="text-sm font-semibold text-[var(--text-primary)]">叙事视角与角色</h3>
+        <div className="flex flex-wrap gap-1.5" aria-label="旁白人称">
+          {modes.map(([id, label]) => {
+            const active = (card.narrative_mode ?? 'first_person') === id;
+            return (
+              <button key={id} type="button" aria-pressed={active}
+                disabled={active || changeMode.isPending} onClick={() => changeMode.mutate(id)}
+                className={cn('rounded-lg px-3 py-2 text-xs font-medium transition-colors', active
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>
+                {label}
+              </button>
+            );
+          })}
+        </div>
+        <div className="space-y-1 text-xs leading-relaxed text-[var(--text-secondary)]">
+          {contract ? <>
+            <p>玩家 · {contract.player.name} {contract.player.identity}</p>
+            {contract.cast.map((m) => <p key={m.id}>
+              {m.role === 'protagonist' ? '主角' : '配角'} · {m.name}
+              {m.id === contract.narrative.viewpoint_character_id ? '（视角人物）' : ''}
+              {m.aliases.length > 0 ? ` · ${m.aliases.join('、')}` : ''}
+            </p>)}
+          </> : <p>旧版卡尚无人物阵容。可使用构建师补齐角色与玩家身份。</p>}
+          <p>只切换旁白，不改变角色对白。修改阵容或开场白请使用「二次改造」。</p>
+        </div>
+      </section>
       {/* 状态追踪（StateAgent）总开关 */}
       <div className="flex items-start justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
         <div className="min-w-0 space-y-1">
@@ -386,7 +431,7 @@ function StateTrackingSection({
               </span>
             </div>
             <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
-              运行态数值 <span className="font-mono">State/current.json</span> 全链路严格只读，支持随重生成与时空回退自动回档，保障状态与剧情 100% 一致。
+              运行态数值 <span className="font-mono">State/current.json</span> 由状态引擎维护，重生成或回退时会恢复对应的状态快照。
             </p>
           </div>
         ) : (
@@ -1427,7 +1472,9 @@ function DreamAndCompactSection({
       setDreamResult(res);
       void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
       void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
-      if (res.status === 'completed') {
+      if (res.rejected) {
+        toast.error(res.warnings?.[0] ?? '记忆未通过来源校验，原始日志已保留');
+      } else if (res.status === 'completed') {
         toast.success(
           `做梦整理完成，写入 ${res.written_files?.length ?? 0} 个记忆文件`,
         );
@@ -1811,7 +1858,7 @@ function DreamAndCompactSection({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
                 <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success)]" />
-                做梦结果：{dreamResult.status}
+                做梦结果：{dreamResult.rejected ? '未通过记忆校验' : dreamResult.status}
               </span>
               {dreamResult.commit_sha && (
                 <span className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">

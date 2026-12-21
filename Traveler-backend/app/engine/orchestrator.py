@@ -9,6 +9,7 @@ import os
 import shutil
 import stat
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,13 +19,9 @@ from app.config import Settings
 from app.db.models import (
     CardRecord,
     DirectorTier,
-    DreamConfig,
-    HeartbeatConfig,
     JobType,
-    NarrativeMode,
-    StateConfig,
-    TriggerConfig,
     TurnRecord,
+    card_settings_from_yaml,
 )
 from app.db.repositories import Repository
 from app.engine.back_agent import BackAgentExecutor
@@ -39,21 +36,26 @@ from app.engine.trigger import evaluate_back_trigger, sample_next_threshold
 from app.llm.registry import LLMRegistry, SlotResolutionError
 from app.llm.types import ApiType
 from app.llm.utils import AbortError
+from app.narrative import RoleSnapshot, prose_error, role_fields
 from app.sandbox.mcp_hub import MCPHub
 from app.sandbox.script_runner import ScriptRunner
 from app.sandbox.skill_loader import sync_shared_symlinks
-from app.sandbox.vfs import CardVFS
+from app.sandbox.vfs import AgentRole, CardVFS
+from app.state.ownership import still_pending
 from app.state.schema import (
     StateCurrent,
     StateSchema,
     filter_state_for_view,
+    get_present_characters,
     load_card_state_current,
     load_card_state_schema,
     save_card_state_current,
+    validate_role_bindings,
 )
 from app.state.state_agent import StateAgentExecutor
 from app.transport.ws_manager import WSManager
 from app.workers.media_worker import MediaWorker
+from app.workers.memory_extractor import MemoryExtractor
 
 logger = logging.getLogger(__name__)
 
@@ -203,14 +205,6 @@ def _remove_tree_safe_sync(target_dir: Path, *, global_skills_dir: Path | None =
 
     shutil.rmtree(target_dir, onexc=_handle_remove_readonly)
     return True
-
-
-def _parse_narrative_mode(raw: Any, default: NarrativeMode = "first_person") -> NarrativeMode:
-    """规范化解析 card.yaml 中的 narrative_mode，不合法时回退默认值。"""
-    val = str(raw or "").strip()
-    if val in ("first_person", "third_person_limited", "third_person_ensemble"):
-        return val  # type: ignore[return-value]
-    return default
 
 
 def _read_card_yaml(card_dir: Path) -> dict[str, Any]:
@@ -602,6 +596,83 @@ class TurnOrchestrator:
     # 角色卡扫描与初始化（POST /cards/rescan）
     # =========================================================================
 
+    async def read_role_fields(
+        self, card_id: str, meta: dict[str, Any] | None = None, *, rules: str | None = None,
+        restoring: bool = False,
+    ) -> dict[str, Any]:
+        """在写入前检查合成的 YAML 和前台规则；快照恢复也从同一来源加载。"""
+        vfs = self.get_card_vfs(card_id)
+        if meta is None:
+            try:
+                meta = yaml.safe_load(await vfs.read_file(AgentRole.ADMIN, "card.yaml"))
+            except (FileNotFoundError, yaml.YAMLError) as exc:
+                raise ValueError(f"无法读取 card.yaml：{exc}") from exc
+        if not isinstance(meta, dict):
+            raise ValueError("card.yaml 不是对象")
+        if rules is None:
+            try:
+                rules = await vfs.read_file(AgentRole.MAIN, "AGENTS.md")
+            except FileNotFoundError:
+                rules = ""
+        previous = await self.repo.get_card(card_id)
+        fields = role_fields(meta, card_id, rules=rules, new=bool(not restoring and previous and previous.role_contract))
+        contract = fields["role_contract"]
+        if contract:
+            if contract.focus:
+                try:
+                    identity = await vfs.read_file(AgentRole.MAIN, 'IDENTITY.md')
+                except FileNotFoundError:
+                    identity = ''
+                if contract.focus.name not in identity:
+                    raise ValueError(f'IDENTITY.md 未写入视角人物 {contract.focus.name}，请同时修订阵容和身份档案')
+            for member in contract.cast:
+                if member.worldbook:
+                    try:
+                        await vfs.read_file(AgentRole.MAIN, f'Worldbook/{member.worldbook}')
+                    except FileNotFoundError as exc:
+                        raise ValueError(f'缺少 {member.name} 的公开档案 {member.worldbook}') from exc
+            error = prose_error(str(meta.get("initial_greeting") or ""), contract, user_text='')
+            if error:
+                raise ValueError(f"开场白：{error}")
+            schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir) or StateSchema()
+            current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema)
+            validate_role_bindings(schema, contract, current)
+        if contract or previous is None:
+            # 存量无契约卡的开关可能仅保存在 DB，不能在启动时用旧 YAML 覆盖。
+            fields.update(card_settings_from_yaml(meta, previous))
+            trig = fields.get('trigger_config')
+            if trig and (not previous or previous.trigger_config != trig):
+                fields['next_back_threshold'] = sample_next_threshold(trig)
+        return fields
+
+    async def initial_snapshot(self, card: CardRecord) -> RoleSnapshot:
+        """开场白不经过模型装配，也要保存开局人物。"""
+        directory = self.get_card_vfs(card.id).card_dir
+        names: list[str] = []
+        if card.state_config.enabled:
+            schema = await asyncio.to_thread(load_card_state_schema, directory)
+            if schema:
+                current = await asyncio.to_thread(load_card_state_current, directory, schema)
+                names = get_present_characters(schema, current)
+        return RoleSnapshot(contract=card.roles, present_before=names, present_after=names,
+                            structured=card.role_contract is not None)
+
+    @staticmethod
+    def _finish_snapshot(snapshot: RoleSnapshot, schema: StateSchema | None, current: StateCurrent | None) -> RoleSnapshot:
+        if schema is None or current is None:
+            return snapshot
+        return snapshot.model_copy(update={"present_after": get_present_characters(schema, current)})
+
+    async def restore_card_metadata(self, card_id: str) -> CardRecord:
+        """磁盘已回档，废弃此前版本的身份和长期记忆缓存；调用方持有卡锁。"""
+        fields = await self.read_role_fields(card_id, restoring=True)
+        updated = await self.repo.update_card_fields(
+            card_id, **fields, frozen_system_prompt=None, prefix_dirty=True, last_dream_at=0,
+        )
+        if updated is None:
+            raise CardNotFoundError(card_id)
+        return updated
+
     async def rescan_cards(self) -> list[CardRecord]:
         """扫描 CharacterCards 目录，初始化双工作区、共享 Skills 软链接、隐式 Git、数据库记录与 FTS5。"""
         self.settings.ensure_workspace_layout()
@@ -651,51 +722,22 @@ class TurnOrchestrator:
                 )
 
                 # 3. 初始化隐式 Git 仓库与基线提交
-                await git_tracker.ensure_repo()
+                baseline = await git_tracker.ensure_repo()
 
                 # 4. Upsert cards 表（已存在卡片保留其运行态指针与用户配置）
-                yaml_narrative_mode = _parse_narrative_mode(meta.get("narrative_mode"), "first_person")
                 existing = await self.repo.get_card(card_id)
+                try:
+                    fields = await self.read_role_fields(card_id)
+                except ValueError as exc:
+                    logger.warning("跳过叙事契约无效的卡 %s，保留原数据：%s", card_id, exc)
+                    continue
                 if existing is not None:
-                    sync_fields: dict[str, Any] = {}
-                    if raw_name and card_name != existing.name:
-                        sync_fields["name"] = card_name
-                    if meta.get("narrative_mode") is not None and yaml_narrative_mode != existing.narrative_mode:
-                        sync_fields["narrative_mode"] = yaml_narrative_mode
-                    if sync_fields:
-                        updated = await self.repo.update_card_fields(card_id, **sync_fields)
-                        record = updated or existing
-                    else:
-                        record = existing
+                    if any(getattr(existing, key) != val for key, val in fields.items()):
+                        self.bump_card_generation(card_id)
+                        await self.repo.update_card_fields(card_id, **fields, frozen_system_prompt=None)
+                    # 扫描也是显式的外部文件同步点：人设文件可能独立于 YAML 被修改。
+                    record = await self.rebuild_card_frozen_prefix(card_id, lock_held=True, reason="rescan")
                 else:
-                    trigger_cfg = TriggerConfig()
-                    if isinstance(meta.get("trigger_config"), dict):
-                        try:
-                            trigger_cfg = TriggerConfig.model_validate(meta["trigger_config"])
-                        except Exception as exc:
-                            logger.warning("卡片 %s trigger_config 校验失败，使用默认值: %s", card_id, exc)
-
-                    hb_cfg = HeartbeatConfig()
-                    if isinstance(meta.get("heartbeat_config"), dict):
-                        try:
-                            hb_cfg = HeartbeatConfig.model_validate(meta["heartbeat_config"])
-                        except Exception as exc:
-                            logger.warning("卡片 %s heartbeat_config 校验失败，使用默认值: %s", card_id, exc)
-
-                    dream_cfg = DreamConfig()
-                    if isinstance(meta.get("dream_config"), dict):
-                        try:
-                            dream_cfg = DreamConfig.model_validate(meta["dream_config"])
-                        except Exception as exc:
-                            logger.warning("卡片 %s dream_config 校验失败，使用默认值: %s", card_id, exc)
-
-                    state_cfg = StateConfig()
-                    if isinstance(meta.get("state_config"), dict):
-                        try:
-                            state_cfg = StateConfig.model_validate(meta["state_config"])
-                        except Exception as exc:
-                            logger.warning("卡片 %s state_config 校验失败，使用默认值: %s", card_id, exc)
-
                     # 新卡未在 card.yaml 显式指定 compact_ratio 时存 None，真正继承全局默认压缩比例
                     compact_ratio: float | None = None
                     if isinstance(meta.get("compact_ratio"), (int, float)):
@@ -708,24 +750,27 @@ class TurnOrchestrator:
                         compact_max_tokens = meta["compact_max_tokens"]
 
                     retain_notes = bool(meta.get("retain_director_notes", True))
-                    initial_threshold = sample_next_threshold(trigger_cfg)
-
                     record = await self.repo.upsert_card(
                         CardRecord(
                             id=card_id,
-                            name=card_name,
-                            narrative_mode=yaml_narrative_mode,
-                            trigger_config=trigger_cfg,
-                            heartbeat_config=hb_cfg,
-                            dream_config=dream_cfg,
-                            state_config=state_cfg,
+                            **fields,
                             compact_ratio=compact_ratio,
                             compact_max_tokens=compact_max_tokens,
                             retain_director_notes=retain_notes,
                             turns_since_back=0,
-                            next_back_threshold=initial_threshold,
                         )
                     )
+                    # 从备份目录首次扫描结构化卡时，与构建师新建保持一致。重扫不重复插入开场。
+                    greeting = meta.get('initial_greeting')
+                    if record.role_contract and isinstance(greeting, str) and greeting.strip():
+                        await self.repo.create_turn(TurnRecord(
+                            card_id=card_id, turn_index=1, origin='proactive', status='completed',
+                            assistant_content=[{'type': 'text', 'text': greeting.strip()}],
+                            pre_turn_commit=baseline, post_back_commit=baseline, post_turn_commit=baseline,
+                            role_snapshot=await self.initial_snapshot(record),
+                        ))
+                    if record.role_contract:
+                        record = await self.rebuild_card_frozen_prefix(card_id, lock_held=True, reason='rescan')
 
                 # 5. 全量重建该卡 FTS5 索引
                 await vfs.rebuild_fts_index()
@@ -852,6 +897,7 @@ class TurnOrchestrator:
         origin: str,
         user_text: str,
         assistant_text: str,
+        snapshot: RoleSnapshot,
         abort_event: asyncio.Event | None = None,
     ) -> tuple[
         StateSchema | None,
@@ -869,6 +915,7 @@ class TurnOrchestrator:
             return None, None, [], None, False
 
         current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema)
+        snapshot.pending_offers = still_pending(snapshot.pending_offers, assistant_text)
         try:
             settlement = await self.state_agent.settle_turn(
                 card_id=card.id,
@@ -878,6 +925,9 @@ class TurnOrchestrator:
                 origin=origin,
                 user_text=user_text,
                 assistant_text=assistant_text,
+                roles=card.roles,
+                structured=card.role_contract is not None,
+                pending_offers=snapshot.pending_offers,
                 abort_event=abort_event,
             )
         except Exception as exc:
@@ -1102,8 +1152,8 @@ class TurnOrchestrator:
                 back_usage = decision.usage
                 back_tool_trace = list(decision.tool_trace)
 
-                # PASS / VIBE（含解析失败降级 PASS）严格零写盘副作用：若工作区有残留改动强制硬回滚并重建 FTS5
-                if decision.tier in ("PASS", "VIBE"):
+                # 仅显式 STATE_SHIFT 允许解封；包括 NUDGE 在内的其他档位不得留有副作用。
+                if decision.tier != "STATE_SHIFT":
                     rolled_back = await self._rollback_dirty_workspace(
                         git_tracker=git_tracker,
                         vfs=vfs,
@@ -1181,7 +1231,7 @@ class TurnOrchestrator:
             # 8. 执行 MainAgent 流式生成（若 BackAgent 期间已收到 Abort，直接落 aborted 终态）
             if abort_event.is_set():
                 aborted_turn = await _cleanup_and_mark_aborted(
-                    rollback_back=bool(director_tier in (None, "PASS", "VIBE")),
+                    rollback_back=director_tier != "STATE_SHIFT",
                     trace=base_trace,
                 )
                 assert aborted_turn is not None
@@ -1195,6 +1245,8 @@ class TurnOrchestrator:
                     vfs=vfs,
                     context=assembled.llm_context,
                     turn_id=turn.id,
+                    pending_offers=assembled.role_snapshot.pending_offers,
+                    user_text=user_text,
                     abort_event=abort_event,
                 ),
             )
@@ -1232,6 +1284,7 @@ class TurnOrchestrator:
                     turn_index=turn_index,
                     origin="user",
                     user_text=user_text,
+                    snapshot=assembled.role_snapshot,
                     assistant_text=extract_plain_text_from_blocks(merged_assistant_content),
                     abort_event=abort_event,
                 )
@@ -1256,6 +1309,7 @@ class TurnOrchestrator:
                 model_used_back=model_used_back,
                 usage=combined_usage,
                 state_patches=applied_state_patches,
+                role_snapshot=self._finish_snapshot(assembled.role_snapshot, state_schema, state_current),
             )
             assert final_turn is not None
 
@@ -1274,7 +1328,7 @@ class TurnOrchestrator:
 
         except AbortError:
             aborted_turn = await _cleanup_and_mark_aborted(
-                rollback_back=in_back_stage or director_tier in (None, "PASS", "VIBE"),
+                rollback_back=in_back_stage or director_tier != "STATE_SHIFT",
                 trace=back_tool_trace,
             )
             assert aborted_turn is not None
@@ -1283,7 +1337,7 @@ class TurnOrchestrator:
         except asyncio.CancelledError:
             await asyncio.shield(
                 _cleanup_and_mark_aborted(
-                    rollback_back=in_back_stage or director_tier in (None, "PASS", "VIBE"),
+                    rollback_back=in_back_stage or director_tier != "STATE_SHIFT",
                     trace=back_tool_trace,
                 )
             )
@@ -1365,8 +1419,8 @@ class TurnOrchestrator:
         支持通过 on_turn_created(turn_id) 在创建 running Turn 后再传入真实 turn_id 入队 MediaWorker。
         """
         cid = _validate_card_id(card_id)
-        if lock_held:
-            return await self._run_proactive_turn_locked(
+        async with nullcontext() if lock_held else self.get_card_lock(cid):
+            turn = await self._run_proactive_turn_locked(
                 cid,
                 director_note=director_note,
                 model_used_back=model_used_back,
@@ -1374,16 +1428,9 @@ class TurnOrchestrator:
                 on_turn_created=on_turn_created,
                 increment_unread=increment_unread,
             )
-
-        async with self.get_card_lock(cid):
-            return await self._run_proactive_turn_locked(
-                cid,
-                director_note=director_note,
-                model_used_back=model_used_back,
-                media_id=media_id,
-                on_turn_created=on_turn_created,
-                increment_unread=increment_unread,
-            )
+        if turn.status == "completed":
+            await self._invoke_turn_completed_hook(cid, turn.id)
+        return turn
 
     async def _run_proactive_turn_locked(
         self,
@@ -1488,6 +1535,7 @@ class TurnOrchestrator:
                     vfs=vfs,
                     context=assembled.llm_context,
                     turn_id=turn.id,
+                    pending_offers=assembled.role_snapshot.pending_offers,
                     abort_event=abort_event,
                 ),
             )
@@ -1547,6 +1595,7 @@ class TurnOrchestrator:
                     turn_index=turn_index,
                     origin="proactive",
                     user_text="",
+                    snapshot=assembled.role_snapshot,
                     assistant_text=extract_plain_text_from_blocks(merged_assistant_blocks),
                     abort_event=abort_event,
                 )
@@ -1571,6 +1620,7 @@ class TurnOrchestrator:
                 model_used_back=model_used_back,
                 usage=proactive_usage,
                 state_patches=applied_state_patches,
+                role_snapshot=self._finish_snapshot(assembled.role_snapshot, state_schema, state_current),
             )
             assert final_turn is not None
 
@@ -1661,10 +1711,15 @@ class TurnOrchestrator:
                 orig_director_note = last_turn.director_note or ""
                 orig_model_back = last_turn.model_used_back
 
-                self.bump_card_generation(cid)
-                await self.repo.cancel_pending_jobs(cid, job_types=_REWIND_CANCEL_JOB_TYPES)
+                generation = self.bump_card_generation(cid)
+                await self.repo.cancel_pending_jobs(
+                    cid, job_types=_REWIND_CANCEL_JOB_TYPES,
+                    retain_turns_through=last_turn.turn_index - 1, generation=generation,
+                )
                 await git_tracker.reset_hard(last_turn.pre_turn_commit)
+                await self.restore_card_metadata(cid)
                 await self.repo.delete_turn(last_turn.id)
+                await MemoryExtractor.restore_retained_facts(self.repo, vfs, git_tracker, cid, last_turn.turn_index - 1)
                 await vfs.rebuild_fts_index()
 
                 if orig_origin == "proactive":
@@ -1686,8 +1741,11 @@ class TurnOrchestrator:
                         hint=hint,
                     )
             else:
-                self.bump_card_generation(cid)
-                await self.repo.cancel_pending_jobs(cid, job_types=_MAIN_ONLY_CANCEL_JOB_TYPES)
+                generation = self.bump_card_generation(cid)
+                await self.repo.cancel_pending_jobs(
+                    cid, job_types=_MAIN_ONLY_CANCEL_JOB_TYPES,
+                    retain_turns_through=last_turn.turn_index - 1, generation=generation,
+                )
                 final_turn = await self._regenerate_main_only_locked(
                     cid,
                     last_turn=last_turn,
@@ -1709,10 +1767,10 @@ class TurnOrchestrator:
     ) -> TurnRecord:
         """在单卡锁保护下执行 main_only 重生成：仅回滚到 post_back_commit 并重跑 MainAgent。"""
         await git_tracker.reset_hard(last_turn.post_back_commit)
+        await self.restore_card_metadata(card_id)
+        await MemoryExtractor.restore_retained_facts(self.repo, vfs, git_tracker, card_id, last_turn.turn_index - 1)
         await vfs.rebuild_fts_index()
-
-        # 先将原轮次置回 running 态
-        await self.repo.update_turn(last_turn.id, status="running")
+        await self.repo.restart_turn(last_turn.id)
 
         abort_event = asyncio.Event()
         self._abort_events[card_id] = abort_event
@@ -1795,6 +1853,8 @@ class TurnOrchestrator:
                     card=card,
                     vfs=vfs,
                     context=assembled.llm_context,
+                    pending_offers=assembled.role_snapshot.pending_offers,
+                    user_text=extract_plain_text_from_blocks(last_turn.user_content),
                     turn_id=last_turn.id,
                     abort_event=abort_event,
                 ),
@@ -1836,6 +1896,7 @@ class TurnOrchestrator:
                     turn_index=last_turn.turn_index,
                     origin=last_turn.origin,
                     user_text=extract_plain_text_from_blocks(last_turn.user_content),
+                    snapshot=assembled.role_snapshot,
                     assistant_text=extract_plain_text_from_blocks(merged_assistant_content),
                     abort_event=abort_event,
                 )
@@ -1857,6 +1918,7 @@ class TurnOrchestrator:
                 api_type_used_main=main_result.api_type_used,
                 usage=_combine_usage(main_result.usage, preserved_back_usage, state_usage),
                 state_patches=applied_state_patches,
+                role_snapshot=self._finish_snapshot(assembled.role_snapshot, state_schema, state_current),
             )
             assert updated_turn is not None
 
@@ -1954,6 +2016,8 @@ class TurnOrchestrator:
             cancelled_jobs = await self.repo.cancel_pending_jobs(
                 cid,
                 job_types=_REWIND_CANCEL_JOB_TYPES,
+                retain_turns_through=target_turn_index,
+                generation=generation,
             )
 
             # 3. 取消该卡在途生图任务，并在删除 turns 之前将属于被回退轮次的 pending 媒体置为 failed
@@ -1978,9 +2042,11 @@ class TurnOrchestrator:
 
             # 4. 隐式 Git 原子硬回档并清理未跟踪文件
             commit_sha = await git_tracker.reset_hard(target_commit)
+            card = await self.restore_card_metadata(cid)
 
             # 5. 原子清理后续轮次与失效压缩摘要
             deleted_turns = await self.repo.rewind_turns_and_compactions(cid, target_turn_index)
+            await MemoryExtractor.restore_retained_facts(self.repo, vfs, git_tracker, cid, target_turn_index)
 
             # 5.5 若回退至第 0 轮且 card.yaml 配置了非空 initial_greeting，自动恢复干净的初始开场白轮次
             restored_initial_greeting = False
@@ -1999,6 +2065,7 @@ class TurnOrchestrator:
                             post_back_commit=commit_sha,
                             post_turn_commit=commit_sha,
                             status="completed",
+                            role_snapshot=await self.initial_snapshot(card),
                             state_patches=[],
                         )
                     )

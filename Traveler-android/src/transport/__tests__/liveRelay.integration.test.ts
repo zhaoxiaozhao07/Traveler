@@ -315,6 +315,7 @@ liveDescribe('真实本地后端 + 局域网 Traveler-relay 双模式互通实�
       expect(pngStat.size).toBeGreaterThan(256 * 1024);
 
       const progressMarks: Array<{ sent: number; total: number }> = [];
+      let uploaded: import('@/api/types').DraftRef | null = null;
       try {
         const startRes = await startArchitectSession({
           mode: 'import_st',
@@ -329,6 +330,7 @@ liveDescribe('真实本地后端 + 局域网 Traveler-relay 双模式互通实�
           },
         });
 
+        uploaded = startRes.session;
         expect(startRes.session).not.toBeNull();
         expect(progressMarks.length).toBeGreaterThanOrEqual(2);
         const lastProgress = progressMarks[progressMarks.length - 1];
@@ -338,7 +340,7 @@ liveDescribe('真实本地后端 + 局域网 Traveler-relay 双模式互通实�
         expect(serialized).toContain('荒须朱音');
       } finally {
         // 无论断言成功与否，立刻清理构建师草稿保持后端环境干净
-        await deleteArchitectSession().catch(() => {});
+        if (uploaded) await deleteArchitectSession(uploaded).catch(() => {});
       }
 
       // 6. 验证 TransportManager 在 Relay <-> Direct 档案间无缝切换

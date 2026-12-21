@@ -28,6 +28,7 @@ import type {
 import { AuthImage } from '@/components/common/AuthImage';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { useAutoScroll } from '@/hooks/useAutoScroll';
+import { narratorLabel } from '@/lib/narrative';
 import { cn, getInitials } from '@/lib/utils';
 import {
   createEmptyCardStream,
@@ -626,7 +627,7 @@ export function MessageList({
                 )}
               </div>
               <h2 className="text-lg font-semibold text-[var(--text-primary)]">
-                与 {card.name} 开启对话
+                开启对话 · {narratorLabel(card)}
               </h2>
               <p className="mt-2 max-w-md text-sm leading-relaxed text-[var(--text-secondary)]">
                 在下方输入你想说的话，或附带图片分享此刻的场景。开启「推进剧情」可主动唤醒幕后导演推进故事节奏。
@@ -655,7 +656,7 @@ export function MessageList({
                   <TurnRow
                     key={turn.id}
                     cardId={card.id}
-                    cardName={card.name}
+                    cardName={narratorLabel(card, turn)}
                     cardAvatarMediaId={card.avatar_media_id}
                     turn={turn}
                     stream={boundStream}
@@ -682,7 +683,7 @@ export function MessageList({
                   {shouldRenderTailLiveAssistant && tailStreamForRender && (
                     <AssistantTurn
                       cardId={card.id}
-                      cardName={card.name}
+                      cardName={narratorLabel(card)}
                       cardAvatarMediaId={card.avatar_media_id}
                       stream={tailStreamForRender}
                       isLatestTurn={false}

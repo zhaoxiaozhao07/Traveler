@@ -54,6 +54,7 @@ import type {
   CardRecord,
   CompactTriggerResponse,
   DreamRunResponse,
+  NarrativeMode,
 } from '@/api/types';
 import {
   AuthImage,
@@ -308,6 +309,22 @@ function StateTrackingSection({
     },
   });
 
+  const modes = [
+    ['first_person', '第一人称'],
+    ['third_person_limited', '第三人称限知'],
+    ['third_person_ensemble', '第三人称群像'],
+  ] as const;
+  const contract = card.role_contract;
+  const changeMode = useMutation({
+    mutationFn: (mode: NarrativeMode) => patchCardConfig(card.id, { narrative_mode: mode }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: ['cards', updated.id, 'files'] });
+      toast.success('已更新叙事视角，历史消息保持不变');
+    },
+    onError: (e) => toast.error(e instanceof Error ? e.message : '视角更新失败，请用构建师核对开场白与阵容'),
+  });
   const fields = stateData?.schema?.fields ?? [];
   const groups = stateData?.schema?.groups ?? [];
   const pinnedFields = fields.filter((f) => f.pinned);
@@ -319,6 +336,31 @@ function StateTrackingSection({
       contentContainerStyle={styles.tabContent}
       showsVerticalScrollIndicator={false}
     >
+      <SurfaceCard variant="card" style={{ gap: 10 }}>
+        <Text style={[styles.sectionTitle, { color: colors.foreground }]}>叙事视角与角色</Text>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+          {modes.map(([id, label]) => {
+            const active = (card.narrative_mode ?? 'first_person') === id;
+            return (
+              <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: active }}
+                disabled={active || changeMode.isPending} onPress={() => changeMode.mutate(id)}
+                style={{ paddingHorizontal: 10, paddingVertical: 12, borderRadius: radii.md,
+                  backgroundColor: active ? colors.primary : colors.background }}>
+                <Text style={{ color: active ? colors.primaryFg : colors.foreground, fontSize: 12 }}>{label}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        {contract ? <>
+          <Text style={{ color: colors.foreground }}>玩家 · {contract.player.name} {contract.player.identity}</Text>
+          {contract.cast.map((m) => <Text key={m.id} style={{ color: colors.foreground }}>
+            {m.role === 'protagonist' ? '主角' : '配角'} · {m.name}
+            {m.id === contract.narrative.viewpoint_character_id ? '（视角人物）' : ''}
+            {m.aliases.length > 0 ? ` · ${m.aliases.join('、')}` : ''}
+          </Text>)}
+        </> : <Text style={{ color: colors.foregroundMuted }}>旧版卡尚无人物阵容，可使用构建师补齐。</Text>}
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>只切换旁白，不改变角色对白。修改阵容或开场白请使用「二次改造」。</Text>
+      </SurfaceCard>
       <SurfaceCard variant="card" padded={false} style={{ paddingHorizontal: 14 }}>
         <SwitchRow
           testID="card-state-enabled-switch"
@@ -1478,7 +1520,9 @@ function DreamAndCompactSection({
       setDreamResult(res);
       void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
       void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
-      if (res.status === 'completed') {
+      if (res.rejected) {
+        toast.error(res.warnings?.[0] ?? '记忆未通过来源校验，原始日志已保留');
+      } else if (res.status === 'completed') {
         toast.success(
           `做梦整理完成，写入 ${res.written_files?.length ?? 0} 个记忆文件`,
         );
@@ -1934,7 +1978,7 @@ function DreamAndCompactSection({
                     color: colors.foreground,
                   }}
                 >
-                  做梦结果：{dreamResult.status}
+                  做梦结果：{dreamResult.rejected ? '未通过记忆校验' : dreamResult.status}
                 </Text>
               </View>
               {dreamResult.commit_sha ? (

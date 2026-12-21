@@ -10,6 +10,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Keyboard,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -59,6 +60,7 @@ import {
   type ArchitectDraftFileDetail,
   type ArchitectGreetingItem,
   type ArchitectMode,
+  type ArchitectPatchSessionRequest,
   type ArchitectSession,
   type ArchitectStage,
   type ArchitectStartSessionParams,
@@ -236,6 +238,20 @@ export default function ArchitectScreen() {
     }
   }, [session?.id, session?.state_enabled]);
 
+  useEffect(() => {
+    setEditingFilePath(null);
+    setCommitModalOpen(false);
+    setCommitSuccessResult(null);
+    setResetStateValues(false);
+    setAvatarSheetOpen(false);
+  }, [session?.id]);
+  useEffect(() => {
+    setDirtyConflictPending(null);
+    setCommitConflict(null);
+    setDiscardDialogOpen(false);
+    setUnlockConfirmPath(null);
+  }, [session?.id, session?.revision]);
+
   // 消费来自单卡设置页等入口的一次性改造预设
   useEffect(() => {
     if (isLoadingSession || !architectEntryPreset) {
@@ -333,7 +349,7 @@ export default function ArchitectScreen() {
             setStartUploadProgress(Math.min(100, (sent / total) * 100));
           }
         },
-      }),
+      }, session),
     onMutate: () => {
       setStartUploadProgress(0);
     },
@@ -371,16 +387,18 @@ export default function ArchitectScreen() {
         });
         return;
       }
+      void refetchSession();
       toast.error(err instanceof Error ? err.message : '开启构建师会话失败');
     },
   });
 
   const patchSessionMutation = useMutation({
-    mutationFn: patchArchitectSession,
+    mutationFn: (body: ArchitectPatchSessionRequest) => patchArchitectSession(body, session!),
     onSuccess: (res) => {
       queryClient.setQueryData(queryKeys.architectSession, res);
     },
     onError: (err) => {
+      void refetchSession();
       toast.error(err instanceof Error ? err.message : '更新会话配置失败');
     },
   });
@@ -389,7 +407,7 @@ export default function ArchitectScreen() {
     mutationFn: (
       file: Omit<MultipartFilePart, 'fieldName'> & { fieldName?: string },
     ) =>
-      uploadArchitectAvatar(file, {
+      uploadArchitectAvatar(file, session!, {
         onProgress: (sent, total) => {
           if (total > 0) {
             setAvatarUploadProgress(Math.min(100, (sent / total) * 100));
@@ -416,7 +434,7 @@ export default function ArchitectScreen() {
   });
 
   const chatMutation = useMutation({
-    mutationFn: (body: ArchitectChatRequest) => sendArchitectChat(body),
+    mutationFn: (body: ArchitectChatRequest) => sendArchitectChat(body, session!),
     onSuccess: (res) => {
       queryClient.setQueryData(queryKeys.architectSession, {
         session: res.session,
@@ -434,12 +452,13 @@ export default function ArchitectScreen() {
     },
     onError: (err) => {
       resetStream();
+      void refetchSession();
       toast.error(err instanceof Error ? err.message : '发送构建师消息失败');
     },
   });
 
   const abortMutation = useMutation({
-    mutationFn: abortArchitectChat,
+    mutationFn: () => abortArchitectChat(session!),
     onSuccess: () => {
       toast.info('已请求中断构建师生成');
       void queryClient.invalidateQueries({
@@ -456,7 +475,7 @@ export default function ArchitectScreen() {
       updateArchitectFile(relPath, {
         is_locked: false,
         unlock_confirm: true,
-      }),
+      }, session!),
     onSuccess: (res, relPath) => {
       const detail: ArchitectDraftFileDetail | null = res.file
         ? res.file
@@ -464,7 +483,7 @@ export default function ArchitectScreen() {
           ? (res as ArchitectDraftFileDetail)
           : null;
       if (detail) {
-        queryClient.setQueryData(queryKeys.architectFile(relPath), detail);
+        queryClient.setQueryData(queryKeys.architectFile(relPath, res.session), detail);
       } else {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.architectFile(relPath),
@@ -489,7 +508,7 @@ export default function ArchitectScreen() {
 
   const commitMutation = useMutation({
     mutationFn: (payload: ArchitectCommitRequest) =>
-      commitArchitectSession(payload),
+      commitArchitectSession(payload, session!),
     onSuccess: (res) => {
       setCommitConflict(null);
       setCommitSuccessResult(res);
@@ -513,12 +532,13 @@ export default function ArchitectScreen() {
         setCommitConflict(conflict);
         return;
       }
+      void refetchSession();
       toast.error(err instanceof Error ? err.message : '落盘角色卡失败');
     },
   });
 
   const discardMutation = useMutation({
-    mutationFn: deleteArchitectSession,
+    mutationFn: () => deleteArchitectSession(session!),
     onSuccess: () => {
       resetStream();
       setDiscardDialogOpen(false);
@@ -599,28 +619,17 @@ export default function ArchitectScreen() {
 
   /**
    * 底部行动栏「确认并进入下一阶段」：
-   * 先更新会话 stage，再自动发送阶段推进指令启动构建师下一步。
+   * chat 请求同时推进 stage，避免 PATCH 更新版本后再用旧版本发起生成。
    */
   const handleAdvanceToNextStage = async () => {
     if (!session || session.stage >= 4 || isBusyGenerating) {
       return;
     }
     const nextStage = (session.stage + 1) as ArchitectStage;
-    try {
-      const updated = await patchSessionMutation.mutateAsync({
-        stage: nextStage,
-      });
-      if (nextStage === 3 && (updated.session?.worldbook_entries?.length ?? 0) > 0) {
-        setDraftSubTab('worldbook');
-      } else if (nextStage === 4) {
-        setDraftSubTab('greetings');
-      }
-      setActiveTab('chat');
-      const prompt = getStageAdvancePrompt(nextStage);
-      handleSendMessage(prompt, { stage: nextStage, autoTrigger: true });
-    } catch {
-      // patchSessionMutation.onError 已弹出错误提示
-    }
+    if (nextStage === 3 && session.worldbook_entries.length) setDraftSubTab('worldbook');
+    else if (nextStage === 4) setDraftSubTab('greetings');
+    setActiveTab('chat');
+    handleSendMessage(getStageAdvancePrompt(nextStage), { stage: nextStage, autoTrigger: true });
   };
 
   const handleSelectModel = (modelId: string | null) => {
@@ -667,7 +676,7 @@ export default function ArchitectScreen() {
     try {
       const res = await updateArchitectFile(entry.back_path, {
         worldbook_unlock_to_main: unlock,
-      });
+      }, session!);
       if (res.session) {
         queryClient.setQueryData(queryKeys.architectSession, {
           session: res.session,
@@ -1078,6 +1087,7 @@ export default function ArchitectScreen() {
           <View style={styles.paneHost}>
             {activeTab === 'chat' ? (
               <ArchitectChatTab
+                key={session.id}
                 session={session}
                 isSending={chatMutation.isPending}
                 isAborting={abortMutation.isPending}
@@ -1087,6 +1097,7 @@ export default function ArchitectScreen() {
               />
             ) : (
               <ArchitectDraftTab
+                key={session.id}
                 session={session}
                 targetCard={targetCard}
                 avatarVersion={avatarVersionKey}
@@ -1123,6 +1134,16 @@ export default function ArchitectScreen() {
                 },
               ]}
             >
+              {session.stage === 4 && session.audit && (session.audit.errors.length + session.audit.warnings.length > 0) ? (
+                <ScrollView style={{ maxHeight: 108 }} nestedScrollEnabled>
+                  <Text style={{ color: colors.directorWarn, fontSize: 12, fontWeight: '600' }}>
+                    落盘检查 · {session.audit.errors.length} 项待修复 · {session.audit.warnings.length} 项建议
+                  </Text>
+                  {[...session.audit.errors, ...session.audit.warnings].map((item, i) => (
+                    <Text key={i} selectable style={{ color: colors.foreground, fontSize: 12, marginTop: 4 }}>{item}</Text>
+                  ))}
+                </ScrollView>
+              ) : null}
               {session.stage === 4 && pendingAiFiles.length > 0 ? (
                 <Pressable
                   testID="architect-stage4-pending-banner"
@@ -1201,8 +1222,8 @@ export default function ArchitectScreen() {
                     size="md"
                     disabled={
                       isBusyGenerating ||
-                      commitMutation.isPending ||
-                      files.length === 0
+                      commitMutation.isPending || patchSessionMutation.isPending ||
+                      (session.mode !== 'refactor' && Boolean(session.audit?.errors.length)) || files.length === 0
                     }
                     icon={<CheckCircle2 size={16} color="#FFFFFF" />}
                     onPress={() => {
@@ -1450,7 +1471,9 @@ export default function ArchitectScreen() {
       ) : null}
 
       {/* 4. 全屏草稿文件审阅、编辑与单列红绿 Diff 弹窗 */}
-      <DraftFileEditorModal
+      {session && <DraftFileEditorModal
+        key={session.id}
+        session={session}
         visible={Boolean(editingFilePath)}
         relPath={editingFilePath}
         fileMeta={editingFileMeta}
@@ -1459,7 +1482,7 @@ export default function ArchitectScreen() {
           setEditingFilePath(null);
           setEditingFileInitialMode('preview');
         }}
-      />
+      />}
 
       {/* 5. 阶段 4 落盘确认、409 乐观锁冲突与落盘成功双选项弹窗 */}
       {session ? (
