@@ -1081,12 +1081,11 @@ class BackAgentExecutor:
             global_skills_dir=self.settings.global_skills_dir,
             mode="director",
             card_name=card.name,
-            narrative_mode=card.narrative_mode,
-            roles=card.roles,
+            roles=card.role_contract,
         )
 
         transcript_text = _format_recent_turns_for_director(
-            active_turns, card_name=card.roles.focus.name if card.roles.focus else None,
+            active_turns, card_name=card.role_contract.focus.name if card.role_contract.focus else None,
         )
         state_section = await asyncio.to_thread(_load_director_state_section, card, vfs.card_dir)
         hint_section = f"\n<director_hint>\n{hint.strip()}\n</director_hint>\n" if hint and hint.strip() else ""
@@ -1210,13 +1209,12 @@ class BackAgentExecutor:
                 global_skills_dir=self.settings.global_skills_dir,
                 mode="heartbeat",
                 card_name=card.name,
-                narrative_mode=card.narrative_mode,
-                roles=card.roles,
+                roles=card.role_contract,
             )
 
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
             transcript_text = _format_recent_turns_for_director(
-                active_turns, limit=8, card_name=card.roles.focus.name if card.roles.focus else None
+                active_turns, limit=8, card_name=card.role_contract.focus.name if card.role_contract.focus else None
             )
             state_section = await asyncio.to_thread(_load_director_state_section, card, vfs.card_dir)
             user_prompt = (

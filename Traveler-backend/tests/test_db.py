@@ -20,6 +20,7 @@ from app.db.models import (
     new_uuid7,
 )
 from app.db.repositories import Repository
+from tests.factories import make_role_contract
 
 
 @pytest.fixture
@@ -125,7 +126,7 @@ async def test_providers_models_slots_and_fallback(repo: Repository) -> None:
 
 async def test_turns_compaction_and_rewind_consistency(repo: Repository) -> None:
     """验证轮次递增、压缩归档以及 Rewind 时失效压缩的原子回滚与轮次解封。"""
-    card = await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
+    card = await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", role_contract=make_role_contract("艾琳")))
     assert card.prefix_dirty is True
 
     updated = await repo.save_frozen_system_prompt("Card_001", "Frozen prompt v1")
@@ -312,7 +313,7 @@ async def test_fts5_two_char_chinese_entity_and_boundary_safety(repo: Repository
 
 async def test_scheduled_jobs_media_and_sync_events(repo: Repository) -> None:
     """验证调度任务到期抢占/取消/恢复、多媒体冷却统计与离线同步事件顺序补拉。"""
-    await repo.upsert_card(CardRecord(id="Card_001", name="林夕"))
+    await repo.upsert_card(CardRecord(id="Card_001", name="林夕", role_contract=make_role_contract("林夕")))
 
     j1 = await repo.create_job(
         ScheduledJobRecord(card_id="Card_001", job_type="heartbeat", run_at=1000)

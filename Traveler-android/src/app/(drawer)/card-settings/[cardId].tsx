@@ -340,7 +340,7 @@ function StateTrackingSection({
         <Text style={[styles.sectionTitle, { color: colors.foreground }]}>叙事视角与角色</Text>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
           {modes.map(([id, label]) => {
-            const active = (card.narrative_mode ?? 'first_person') === id;
+            const active = contract?.narrative.mode === id;
             return (
               <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: active }}
                 disabled={active || changeMode.isPending} onPress={() => changeMode.mutate(id)}

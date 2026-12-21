@@ -128,18 +128,6 @@ class RoleContract(ContractModel):
             lines.append(f"- {'主角' if m.role == 'protagonist' else '配角'} [{m.id}] {m.name}{aliases}")
         return "\n".join(lines)
 
-    @classmethod
-    def legacy(cls, name: str, mode: NarrativeMode) -> RoleContract:
-        # 无阵容的存量单人卡保留旧语义，群像绝不从标题推断人物。
-        cast = []
-        if mode != "third_person_ensemble":
-            label = re.sub(r"[\x00-\x1f<>{}]", "", name).strip()[:96]
-            if not label or label.casefold() in ("player", "user", "玩家", "用户", "我", "你", "他", "她"):
-                label = "主角"
-            cast = [CastMember(id="lead", name=label, role="protagonist")]
-        return cls(narrative=Narrative(mode=mode), cast=cast)
-
-
 class RoleSnapshot(ContractModel):
     contract: RoleContract
     present_before: list[str] = Field(default_factory=list)
@@ -200,39 +188,28 @@ def without_stale_rules(text: str, mode: NarrativeMode | None) -> str:
     return "\n".join(lines)
 
 
-def role_fields(
-    meta: dict[str, Any], fallback_name: str, *, rules: str = "", new: bool = False
-) -> dict[str, Any]:
-    """唯一的 YAML → 数据库转换入口。严格区分旧版单人卡与新建结构化卡。"""
-    name = str(meta.get("name") or fallback_name).strip()
+def role_fields(meta: dict[str, Any], *, rules: str = "") -> dict[str, Any]:
+    """唯一的 YAML → 数据库转换入口；所有卡片必须使用显式角色与叙事契约。"""
+    if "narrative_mode" in meta:
+        raise ValueError("顶层 narrative_mode 已移除，请改用 narrative.mode")
+    name = str(meta.get("name") or "").strip()
     if not name:
         raise ValueError("card.yaml 缺少 name 展示名称")
-    raw = meta.get("narrative") or {}
-    if not isinstance(raw, dict):
-        raise ValueError("narrative 必须是对象")
-    if raw.get("mode") and meta.get("narrative_mode") and raw["mode"] != meta["narrative_mode"]:
-        raise ValueError("narrative.mode 与 narrative_mode 冲突，请只填写一种")
-    explicit = raw.get("mode") or meta.get("narrative_mode")
-    if new and (not explicit or not meta.get("cast") or not isinstance(meta.get("player"), dict)):
-        raise ValueError(
-            "新卡或已启用角色契约的卡必须明确填写 narrative.mode（或 narrative_mode）、cast 与 player"
-        )
+    raw = meta.get("narrative")
+    if not isinstance(raw, dict) or not raw.get("mode"):
+        raise ValueError("card.yaml 必须明确填写 narrative.mode")
+    cast = meta.get("cast")
+    if not isinstance(cast, list) or not cast:
+        raise ValueError("card.yaml 必须提供非空 cast，不能用卡片标题代替人物")
+    player = meta.get("player")
+    if not isinstance(player, dict):
+        raise ValueError("card.yaml 必须提供 player 映射")
+    narrative = Narrative.model_validate(raw)
     hint = declared_mode(rules) if rules else None
-    narrative = Narrative.model_validate({**raw, "mode": explicit or hint or "first_person"})
     if hint and hint != narrative.mode:
         raise ValueError(f"AGENTS.md 声明 {hint}，与卡片 {narrative.mode} 冲突")
-    contract = None
-    if any(k in meta for k in ("cast", "narrative", "player")):
-        if not meta.get("cast"):
-            raise ValueError("结构化角色卡必须提供非空 cast，不能用标题代替人物")
-        contract = RoleContract.model_validate(
-            {
-                "narrative": narrative,
-                "cast": meta["cast"],
-                "player": meta.get("player", {}),
-            }
-        )
-    return {"name": name, "narrative_mode": narrative.mode, "role_contract": contract}
+    contract = RoleContract.model_validate({"narrative": narrative, "cast": cast, "player": player})
+    return {"name": name, "role_contract": contract}
 
 
 # 只检查去除对白后的叙述片段；不把第三人称故事中人物说的“我”误判为旁白。

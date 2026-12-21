@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.db.models import CardRecord, CompactionRecord, FtsDocHit, MediaAssetRecord, NarrativeMode, TurnRecord
+from app.db.models import CardRecord, CompactionRecord, FtsDocHit, MediaAssetRecord, TurnRecord
 from app.db.repositories import Repository
 from app.llm.types import (
     ApiType,
@@ -263,19 +263,11 @@ async def _read_optional_file(
     return truncate_head_tail_chars(text, max_chars)
 
 
-def _render_main_narrative_anchor(
-    card_name: str | None,
-    narrative_mode: NarrativeMode | None,
-    roles: RoleContract | None = None,
-) -> str:
+def _render_main_narrative_anchor(card_name: str, roles: RoleContract) -> str:
     """生成前台演员（MainAgent）运行时角色定位与叙事视角契约锚点。"""
-    if not narrative_mode and not card_name:
-        return ""
-    name_label = (card_name or "主角").strip()
-    mode = narrative_mode or "first_person"
-    if roles and roles.focus:
-        name_label = roles.focus.name
-    player_ref = roles.player.name if roles and roles.narrative.player_reference == "name" else "你"
+    name_label = roles.focus.name if roles.focus else card_name
+    mode = roles.narrative.mode
+    player_ref = roles.player.name if roles.narrative.player_reference == "name" else "你"
     if mode == "third_person_limited":
         return (
             "## 运行时叙事视角与角色定位\n"
@@ -300,15 +292,10 @@ def _render_main_narrative_anchor(
     )
 
 
-def _render_back_narrative_anchor(
-    card_name: str | None,
-    narrative_mode: NarrativeMode | None,
-) -> str:
+def _render_back_narrative_anchor(card_name: str, roles: RoleContract) -> str:
     """生成幕后导演（BackAgent）运行时角色与叙事模式参考锚点。"""
-    if not narrative_mode and not card_name:
-        return ""
-    name_label = (card_name or "主角").strip()
-    mode = narrative_mode or "first_person"
+    name_label = roles.focus.name if roles.focus else card_name
+    mode = roles.narrative.mode
     return (
         "## 当前剧目元信息\n"
         + (f"- 角色卡主题：{name_label}（无唯一主角）\n" if mode == "third_person_ensemble" else f"- 核心主角：{name_label}\n")
@@ -322,9 +309,8 @@ async def build_main_system_prompt(
     card_dir: Path,
     global_skills_dir: Path,
     date_str: str | None = None,
-    card_name: str | None = None,
-    narrative_mode: NarrativeMode | None = None,
-    roles: RoleContract | None = None,
+    card_name: str,
+    roles: RoleContract,
     has_image_tools: bool = False,
 ) -> str:
     """按由稳到变四层规范构建 MainAgent 的 Frozen System Prompt。
@@ -338,11 +324,9 @@ async def build_main_system_prompt(
     sections: list[str] = []
 
     # 1. Static 人设层
-    narrative_anchor = _render_main_narrative_anchor(card_name, narrative_mode, roles)
-    if narrative_anchor:
-        sections.append(narrative_anchor)
-    if roles:
-        sections.append(roles.render())
+    sections.append(_render_main_narrative_anchor(card_name, roles))
+    sections.append(roles.render())
+    narrative_mode = roles.narrative.mode
     for heading, rel in (
         ("角色公开身份 (IDENTITY)", "IDENTITY.md"),
         ("角色灵魂与性格 (SOUL)", "SOUL.md"),
@@ -409,8 +393,7 @@ async def ensure_frozen_system_prompt(
         global_skills_dir=global_skills_dir,
         date_str=date_str,
         card_name=card.name,
-        narrative_mode=card.narrative_mode,
-        roles=card.roles,
+        roles=card.role_contract,
         has_image_tools=has_image_tools,
     )
     updated_card = await repo.save_frozen_system_prompt(card.id, rebuilt)
@@ -424,18 +407,15 @@ async def build_back_system_prompt(
     global_skills_dir: Path,
     mode: str = "director",
     date_str: str | None = None,
-    card_name: str | None = None,
-    narrative_mode: NarrativeMode | None = None,
-    roles: RoleContract | None = None,
+    card_name: str,
+    roles: RoleContract,
 ) -> str:
     """构建 BackAgent（幕后全局导演）的系统提示词，支持常规导演与 Heartbeat 双模式。"""
     sections: list[str] = []
 
-    back_anchor = _render_back_narrative_anchor(roles.focus.name if roles and roles.focus else card_name, narrative_mode)
-    if back_anchor:
-        sections.append(back_anchor)
-    if roles:
-        sections.append(roles.render())
+    sections.append(_render_back_narrative_anchor(card_name, roles))
+    sections.append(roles.render())
+    narrative_mode = roles.narrative.mode
 
     for heading, rel in (
         ("导演身份与权限 (IDENTITY)", "BackAgentWorkSpace/IDENTITY.md"),
@@ -607,34 +587,49 @@ async def recall_main_worldbook(
             elif any(roles.resolve(t) == member.id for t in state_anchor_terms or []):
                 present.append(path)
     bound = await repo.public_worldbook(card_id, set(named + present))
-    ranked = [*(bound[p] for p in named if p in bound), *(h for h in primary_hits if h.entity_match)]
-    seen = {h.rel_path for h in ranked} | past
-    ranked.extend(bound[p] for p in present if p in bound and p not in seen)
-    ranked.extend(h for h in anchor_hits if h.entity_match and h.rel_path not in seen)
-    ranked.extend(h for h in [*primary_hits, *anchor_hits] if not h.entity_match and h.rel_path not in seen)
-    hits = list({h.rel_path: h for h in ranked}.values())[:top_k]
-
-    if not hits:
+    ranked: list[tuple[FtsDocHit, bool]] = []
+    for p in named:
+        if p in bound:
+            ranked.append((bound[p], True))
+    ranked.extend((h, bool(h.entity_match)) for h in primary_hits)
+    seen = {h.rel_path for h, _ in ranked} | past
+    ranked.extend((bound[p], True) for p in present if p in bound and p not in seen)
+    ranked.extend((h, bool(h.entity_match)) for h in anchor_hits if h.rel_path not in seen)
+    ranked.extend((h, False) for h in [*primary_hits, *anchor_hits] if not h.entity_match and h.rel_path not in seen)
+    deduped: dict[str, tuple[FtsDocHit, bool]] = {}
+    for hit, priority in ranked:
+        existing = deduped.get(hit.rel_path)
+        if existing is None or (priority and not existing[1]):
+            deduped[hit.rel_path] = (hit, priority)
+    # 明确点名/在场绑定条目必须排在泛化命中之前，避免被长泛化文档挤出预算。
+    selected = sorted(deduped.values(), key=lambda item: not item[1])[:top_k]
+    if not selected:
         return ""
 
+    # 多个被点名或在场的长档案必须公平共享召回预算，首个长条目不能独占并挤掉其余人。
+    priority_count = sum(1 for _, is_priority in selected if is_priority)
+    priority_cap = max(96, max_tokens // priority_count) if priority_count else max_tokens
     selected_blocks: list[str] = []
     used_tokens = 0
-    for hit in hits:
+    for hit, is_priority in selected:
         header = f"### {hit.title} ({hit.rel_path})\n"
         body = hit.content.strip()
         block = f"{header}{body}"
         sep_cost = 1 if selected_blocks else 0
+        remaining_tokens = max_tokens - used_tokens - sep_cost
+        if remaining_tokens < 16:
+            break
+        allowed = min(remaining_tokens, priority_cap) if is_priority else remaining_tokens
         block_tokens = estimate_tokens(block)
-
-        if used_tokens + sep_cost + block_tokens <= max_tokens:
+        if block_tokens <= allowed:
             selected_blocks.append(block)
             used_tokens += sep_cost + block_tokens
-        else:
-            remaining_tokens = max_tokens - used_tokens - sep_cost
-            if remaining_tokens >= 16:
-                clipped = _clip_text_to_token_budget(block, remaining_tokens)
-                if clipped:
-                    selected_blocks.append(clipped)
+            continue
+        clipped = _clip_text_to_token_budget(block, allowed)
+        if clipped:
+            selected_blocks.append(clipped)
+            used_tokens += sep_cost + estimate_tokens(clipped)
+        if not is_priority:
             break
 
     return "\n\n".join(selected_blocks)
@@ -1198,7 +1193,7 @@ async def assemble_main_context(
             already_recalled_paths.update(extract_recalled_paths_from_snapshot(hist_recall))
         old_roles = turn.role_snapshot.contract if turn.role_snapshot else None
         changed_pov = old_roles is not None and (
-            old_roles.narrative != updated_card.roles.narrative or old_roles.focus != updated_card.roles.focus
+            old_roles.narrative != updated_card.role_contract.narrative or old_roles.focus != updated_card.role_contract.focus
         )
         hist_note = turn.director_note if retain and not changed_pov else None
         is_empty_proactive = turn.origin == "proactive" and not turn.user_content
@@ -1248,15 +1243,14 @@ async def assemble_main_context(
             )
             state_anchor_terms = extract_state_worldbook_anchors(state_schema, state_current)
             present = get_present_characters(state_schema, state_current)
-            if updated_card.role_contract:
-                previous = active_turns[-1] if active_turns else None
-                pending = pending_offers(
-                    holders(state_schema, state_current, updated_card.roles),
-                    previous.role_snapshot if previous else None,
-                    extract_plain_text_from_blocks(previous.user_content) if previous else '', current_user_text,
-                )
-                if pending:
-                    current_state_text += '\n' + pending_note(pending, updated_card.roles)
+            previous = active_turns[-1] if active_turns else None
+            pending = pending_offers(
+                holders(state_schema, state_current, updated_card.role_contract),
+                previous.role_snapshot if previous else None,
+                extract_plain_text_from_blocks(previous.user_content) if previous else '', current_user_text,
+            )
+            if pending:
+                current_state_text += '\n' + pending_note(pending, updated_card.role_contract)
 
     if precomputed_world_recall is not None:
         world_recall_text = precomputed_world_recall
@@ -1312,7 +1306,7 @@ async def assemble_main_context(
         world_recall_text=world_recall_text,
         estimated_active_tokens=est_tokens,
         role_snapshot=RoleSnapshot(
-            contract=updated_card.roles, present_before=present, present_after=present,
-            structured=updated_card.role_contract is not None, pending_offers=pending,
+            contract=updated_card.role_contract, present_before=present, present_after=present,
+            structured=True, pending_offers=pending,
         ),
     )

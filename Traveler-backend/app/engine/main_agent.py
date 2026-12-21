@@ -980,7 +980,7 @@ class MainAgentExecutor:
                 visible = "\n".join(b.text for b in accumulated_non_tool_blocks if isinstance(b, TextBlock))
 
                 def review(text: str) -> str | None:
-                    issue = prose_error(text, card.roles, user_text=user_text if card.role_contract else None)
+                    issue = prose_error(text, card.role_contract, user_text=user_text)
                     return issue or transfer_error(pending_offers or {}, text)
 
                 issue = review(visible)

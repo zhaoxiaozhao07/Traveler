@@ -55,8 +55,7 @@ CREATE TABLE IF NOT EXISTS model_slots (
 CREATE TABLE IF NOT EXISTS cards (
     id                          TEXT PRIMARY KEY,
     name                        TEXT NOT NULL,
-    narrative_mode              TEXT NOT NULL DEFAULT 'first_person',
-    role_contract_json          TEXT,
+    role_contract_json          TEXT NOT NULL,
     avatar_media_id             TEXT,
     trigger_config_json         TEXT NOT NULL,
     heartbeat_config_json       TEXT NOT NULL,
@@ -293,14 +292,9 @@ class Database:
             await conn.execute("ALTER TABLE cards ADD COLUMN role_contract_json TEXT")
             if "frozen_system_prompt" in existing_cols:
                 await conn.execute("UPDATE cards SET frozen_system_prompt = NULL")
-        if "narrative_mode" not in existing_cols:
-            await conn.execute(
-                """
-                ALTER TABLE cards
-                ADD COLUMN narrative_mode TEXT NOT NULL
-                DEFAULT 'first_person'
-                """
-            )
+        if "narrative_mode" in existing_cols:
+            # 旧单人卡字段已废弃；叙事模式只允许存在 role_contract_json 的 narrative 段。
+            await conn.execute("ALTER TABLE cards DROP COLUMN narrative_mode")
 
         async with conn.execute("PRAGMA table_info(models)") as cursor:
             model_rows = await cursor.fetchall()

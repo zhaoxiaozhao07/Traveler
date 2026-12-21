@@ -758,10 +758,8 @@ def build_api_router() -> APIRouter:
                 raise HTTPException(status_code=422, detail="角色卡名称不能为空")
             updates["name"] = body.name.strip()
 
-        if "narrative_mode" in fields_set:
-            if body.narrative_mode is None:
-                raise HTTPException(status_code=422, detail="narrative_mode 不能为空")
-            updates["narrative_mode"] = body.narrative_mode
+        if "narrative_mode" in fields_set and body.narrative_mode is None:
+            raise HTTPException(status_code=422, detail="narrative_mode 不能为空")
 
         if "avatar_media_id" in fields_set:
             updates["avatar_media_id"] = body.avatar_media_id
@@ -813,7 +811,7 @@ def build_api_router() -> APIRouter:
             updates["state_config"] = merged_state
 
         identity_change = {'role_contract', 'name', 'narrative_mode'} & fields_set
-        if identity_change or (existing.role_contract and CARD_SETTINGS.keys() & updates.keys()):
+        if identity_change or CARD_SETTINGS.keys() & updates.keys():
             async with rt.orchestrator.get_card_lock(card_id):
                 vfs = rt.orchestrator.get_card_vfs(card_id)
                 try:
@@ -828,19 +826,16 @@ def build_api_router() -> APIRouter:
                         if not body.role_contract or not body.role_contract.cast:
                             raise ValueError("角色契约和 cast 不能为空")
                         meta.update(body.role_contract.model_dump(exclude_none=True))
-                        meta.pop("narrative_mode", None)
                     if body.narrative_mode:
                         if body.role_contract and body.narrative_mode != body.role_contract.narrative.mode:
                             raise ValueError("narrative_mode 与 role_contract 冲突")
-                        if isinstance(meta.get("narrative"), dict):
-                            meta.pop("narrative_mode", None)
-                            meta["narrative"]["mode"] = body.narrative_mode
-                            if body.narrative_mode == "third_person_ensemble":
-                                meta["narrative"].pop("viewpoint_character_id", None)
-                            else:
-                                meta["narrative"]["allow_npc_inner_thoughts"] = False
+                        if not isinstance(meta.get("narrative"), dict):
+                            raise ValueError("card.yaml 缺少 canonical narrative，无法切换视角")
+                        meta["narrative"]["mode"] = body.narrative_mode
+                        if body.narrative_mode == "third_person_ensemble":
+                            meta["narrative"].pop("viewpoint_character_id", None)
                         else:
-                            meta["narrative_mode"] = body.narrative_mode
+                            meta["narrative"]["allow_npc_inner_thoughts"] = False
                     content = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
                     validate_draft_content("card.yaml", content)
                     parsed = await rt.orchestrator.read_role_fields(card_id, meta)

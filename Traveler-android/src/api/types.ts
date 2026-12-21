@@ -224,8 +224,7 @@ export interface RoleContract {
 
 export interface CardRecord {
   id: string;
-  narrative_mode?: NarrativeMode;
-  role_contract?: RoleContract | null;
+  role_contract: RoleContract;
   name: string;
   avatar_media_id: string | null;
   trigger_config: TriggerConfig;
@@ -745,8 +744,6 @@ export interface DreamRunResponse {
   back_expired_items?: string[];
   main_conflicts_resolved?: string[];
   main_expired_items?: string[];
-  back_tool_calls_used?: number;
-  main_tool_calls_used?: number;
 }
 
 export interface CompactionRecord {

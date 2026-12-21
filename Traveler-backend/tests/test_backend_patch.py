@@ -51,6 +51,7 @@ from app.llm.types import (
     Usage,
 )
 from app.main import create_app
+from app.narrative import RoleSnapshot
 from app.sandbox.mcp_hub import MCPCallResult, MCPExposedTool
 from app.sandbox.script_runner import ScriptRunner
 from app.sandbox.vfs import AgentRole, CardVFS
@@ -58,9 +59,11 @@ from app.transport.relay_adapter import TransportKind
 from app.transport.ws_manager import WSManager
 from app.workers.compactor import ContextCompactor
 from app.workers.dreamer import MemoryDreamer
+from app.workers.facts import MemoryFact
 from app.workers.media_worker import MediaWorker
 from app.workers.memory_extractor import MemoryExtractor
 from app.workers.scheduler import IdleScheduler
+from tests.factories import ensure_role_identity, make_role_contract, role_yaml
 
 _TINY_PNG = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
@@ -204,10 +207,10 @@ async def test_db_idempotent_migration_app_settings_and_list_media(tmp_path: Pat
     await db.connect()
     try:
         repo = Repository(db)
-        legacy_card = await repo.get_card("LegacyCard")
-        assert legacy_card is not None
-        assert legacy_card.dream_config.enabled is True
-        assert legacy_card.dream_config.cron_expr is None
+        # 缺契约的旧行不会被推断为有效角色卡；迁移列仍可从原始数据读取。
+        assert await repo.get_card("LegacyCard") is None
+        row = await db.fetchone("SELECT dream_config_json FROM cards WHERE id = ?", ("LegacyCard",))
+        assert row is not None and row["dream_config_json"] is not None
 
         # app_settings 读写（含布尔 False 与数值 0 等边界值）
         assert await repo.get_app_setting("missing_key", "fallback") == "fallback"
@@ -219,7 +222,7 @@ async def test_db_idempotent_migration_app_settings_and_list_media(tmp_path: Pat
         assert await repo.get_app_setting("zero_val") == 0
 
         # list_media_assets 倒序与多条件过滤
-        await repo.upsert_card(CardRecord(id="Card_B", name="角色B"))
+        await repo.upsert_card(CardRecord(id="Card_B", name="角色B", role_contract=make_role_contract("角色B")))
         m1 = await repo.create_media_asset(
             MediaAssetRecord(
                 id="m_1",
@@ -327,9 +330,10 @@ async def test_dream_config_disable_override_and_manual_execution(tmp_path: Path
         (card_dir / "MainAgentWorkSpace" / "Memories" / "daily").mkdir(parents=True)
         (card_dir / "BackAgentWorkSpace" / "Memories" / "daily").mkdir(parents=True)
         (card_dir / "card.yaml").write_text(
-            "id: Card_Dream\nname: 织梦者\ndream_config:\n  enabled: false\n  cron_expr: '30 4 * * *'\n",
+            role_yaml("织梦者", card_id="Card_Dream", extra={"dream_config": {"enabled": False, "cron_expr": "30 4 * * *"}}),
             encoding="utf-8",
         )
+        ensure_role_identity(card_dir, "织梦者")
         (card_dir / "MainAgentWorkSpace" / "Memories" / "daily" / "2026-05-01.md").write_text(
             "- 今日新增角色记忆。\n",
             encoding="utf-8",
@@ -377,10 +381,10 @@ async def test_dream_config_disable_override_and_manual_execution(tmp_path: Path
         assert cancelled_job is not None and cancelled_job.status == "cancelled"
         assert len(driver.calls) == 0
 
-        # 2) manual=True 绕过开关照常执行
+        # 2) manual=True 绕过开关但严格溯源：无可验证事实时不调用模型、不写入长期记忆。
         manual_res = await dreamer.run_dream("Card_Dream", manual=True, now_epoch=base_ts)
-        assert manual_res["status"] == "completed"
-        assert len(driver.calls) >= 1
+        assert manual_res["status"] == "completed" and manual_res["rejected"]
+        assert len(driver.calls) == 0
 
         # 3) 开启单卡做梦并校验单卡 cron_expr ('30 4 * * *') 生效
         await repo.update_card_fields(
@@ -468,7 +472,7 @@ async def test_context_assembler_media_ref_and_base64_image_compat(tmp_path: Pat
         card_dir = tmp_path / "CharacterCards" / "Card_Vision"
         vfs = CardVFS(card_dir=card_dir, global_skills_dir=global_skills, card_id="Card_Vision", repo=repo)
         await vfs.ensure_card_workspace_scaffold("视觉测试角色")
-        card = await repo.upsert_card(CardRecord(id="Card_Vision", name="视觉测试角色"))
+        card = await repo.upsert_card(CardRecord(id="Card_Vision", name="视觉测试角色", role_contract=make_role_contract("视觉测试角色")))
 
         rel = "Card_Vision/202612/uploaded_001.png"
         abs_img = media_dir / rel
@@ -630,7 +634,8 @@ async def test_main_agent_broadcasts_tool_start_and_tool_end_events(tmp_path: Pa
 
         card_dir = settings.cards_dir / "Card_Tool"
         (card_dir / "MainAgentWorkSpace").mkdir(parents=True)
-        (card_dir / "card.yaml").write_text("id: Card_Tool\nname: 工具测试\n", encoding="utf-8")
+        (card_dir / "card.yaml").write_text(role_yaml("工具测试", card_id="Card_Tool"), encoding="utf-8")
+        ensure_role_identity(card_dir, "工具测试")
         await orchestrator.rescan_cards()
         await orchestrator.get_card_vfs("Card_Tool").write_file(AgentRole.ADMIN, "MainAgentWorkSpace/SOUL.md", "角色灵魂设定。")
         await repo.update_card_fields("Card_Tool", next_back_threshold=99)
@@ -687,14 +692,15 @@ def test_rest_api_patch_endpoints_and_runtime_settings_persistence(
     settings.ensure_workspace_layout()
 
     # 预置两张角色卡：Card_A 沿用全局做梦 Cron，Card_B 自定义单卡 Cron
-    for cid, yaml_body in (
-        ("Card_A", "id: Card_A\nname: 艾琳\n"),
-        ("Card_B", "id: Card_B\nname: 塞琳\ndream_config:\n  enabled: true\n  cron_expr: '45 5 * * *'\n"),
+    for cid, card_name, extra in (
+        ("Card_A", "艾琳", None),
+        ("Card_B", "塞琳", {"dream_config": {"enabled": True, "cron_expr": "45 5 * * *"}}),
     ):
         cdir = settings.cards_dir / cid
         (cdir / "MainAgentWorkSpace" / "Memories" / "daily").mkdir(parents=True)
         (cdir / "BackAgentWorkSpace" / "Memories" / "daily").mkdir(parents=True)
-        (cdir / "card.yaml").write_text(yaml_body, encoding="utf-8")
+        (cdir / "card.yaml").write_text(role_yaml(card_name, card_id=cid, extra=extra), encoding="utf-8")
+        ensure_role_identity(cdir, card_name)
         (cdir / "MainAgentWorkSpace" / "Memories" / "daily" / "2026-05-01.md").write_text(
             "- 每日测试记忆。\n",
             encoding="utf-8",
@@ -994,7 +1000,8 @@ def test_fetch_models_batch_create_refresh_skills_and_mcp_crud(tmp_path: Path) -
     # 预置一张角色卡
     cdir = settings.cards_dir / "Card_One"
     (cdir / "MainAgentWorkSpace").mkdir(parents=True)
-    (cdir / "card.yaml").write_text("id: Card_One\nname: 测试角色\n", encoding="utf-8")
+    (cdir / "card.yaml").write_text(role_yaml("测试角色", card_id="Card_One"), encoding="utf-8")
+    ensure_role_identity(cdir, "测试角色")
 
     def _mock_handler(request: httpx.Request) -> httpx.Response:
         if request.url == httpx.URL("https://mock.vendor.local/v1/models"):
@@ -1149,13 +1156,14 @@ def test_critical_job_failure_audit_recovery_and_retry_endpoints(
     cdir = settings.cards_dir / "Card_Rel"
     (cdir / "MainAgentWorkSpace" / "Memories" / "daily").mkdir(parents=True)
     (cdir / "BackAgentWorkSpace" / "Memories" / "daily").mkdir(parents=True)
-    (cdir / "card.yaml").write_text("id: Card_Rel\nname: 韧性测试\n", encoding="utf-8")
+    (cdir / "card.yaml").write_text(role_yaml("韧性测试", card_id="Card_Rel"), encoding="utf-8")
+    ensure_role_identity(cdir, "韧性测试")
     (cdir / "MainAgentWorkSpace" / "Memories" / "daily" / "2026-05-02.md").write_text(
         "- 需要被做梦整理的今日记忆条目。\n",
         encoding="utf-8",
     )
 
-    state = {"fail_mode": "upstream_error", "dream_invalid_once": True}
+    state = {"fail_mode": "upstream_error"}
 
     class _FlakyDriver(BaseDriver):
         api_type = "openai-completions"
@@ -1172,21 +1180,11 @@ def test_critical_job_failure_audit_recovery_and_retry_endpoints(
             if state["fail_mode"] == "upstream_error":
                 raise RuntimeError("模拟上游 503 瞬态故障")
 
-            sys_prompt = context.system_prompt
-            if "离线整理" in sys_prompt or "memory_md" in sys_prompt or "离线记忆" in sys_prompt:
-                if state["dream_invalid_once"]:
-                    # 首次返回非 JSON，验证 dreamer 内部即时自动重试
-                    state["dream_invalid_once"] = False
-                    reply_text = "这不是合法 JSON 输出"
-                else:
-                    reply_text = json.dumps(
-                        {
-                            "memory_md": "# 长期记忆\n- 补偿做梦成功整理。",
-                            "user_md": "# 用户画像\n- 验证高可靠续跑。",
-                            "summary": "补偿做梦成功。",
-                        },
-                        ensure_ascii=False,
-                    )
+            if options.json_schema_name == "dream_selection":
+                reply_text = json.dumps(
+                    {"keep_ids": [1], "summary": "保留已核事实",
+                     "conflicts_resolved": [], "expired_items": []}, ensure_ascii=False,
+                )
             else:
                 reply_text = "这是一段简洁的对话回复。"
 
@@ -1213,6 +1211,27 @@ def test_critical_job_failure_audit_recovery_and_retry_endpoints(
 
     with TestClient(app) as client:
         assert client.post("/api/v1/cards/rescan").status_code == 200
+        rt = app.state.runtime
+        card = client.portal.call(rt.repo.get_card, "Card_Rel")
+        turn = TurnRecord(
+            card_id="Card_Rel", turn_index=1, origin="user", status="completed",
+            role_snapshot=RoleSnapshot(contract=card.role_contract),
+            pre_turn_commit="a", post_back_commit="b", post_turn_commit="c",
+        )
+        client.portal.call(rt.repo.create_turn, turn)
+        facts = [
+            MemoryFact(turn_index=1, subject_id="lead", action="记录", object_id="", participants=["lead"],
+                       visibility="public", fact="补偿做梦成功整理。", evidence="补偿做梦成功整理。"),
+            MemoryFact(turn_index=1, subject_id="lead", action="记录", object_id="", participants=["lead"],
+                       visibility="director", fact="导演侧确认了梦境整理结果。", evidence="导演侧确认了梦境整理结果。"),
+        ]
+        client.portal.call(rt.repo.store_turn_facts, turn, [fact.model_dump() for fact in facts])
+        (cdir / "MainAgentWorkSpace" / "Memories" / "daily" / "2026-05-02.md").write_text(
+            facts[0].markdown() + "\n", encoding="utf-8",
+        )
+        (cdir / "BackAgentWorkSpace" / "Memories" / "daily" / "2026-05-02.md").write_text(
+            facts[1].markdown() + "\n", encoding="utf-8",
+        )
         assert (
             client.post(
                 "/api/v1/providers",
@@ -1269,7 +1288,6 @@ def test_critical_job_failure_audit_recovery_and_retry_endpoints(
         assert retried_job["status"] == "done"
         assert retried_job["payload"]["total_failures"] == 1
         assert retried_job["payload"].get("last_success_at") is not None
-        assert state["dream_invalid_once"] is False  # 证明内部 JSON 自动重试已生效
 
         # 确认做梦结果确实落盘 Memories/MEMORY.md
         mem_content = (cdir / "MainAgentWorkSpace" / "Memories" / "MEMORY.md").read_text(encoding="utf-8")
@@ -1336,7 +1354,7 @@ async def test_media_worker_url_download_and_auto_retry(tmp_path: Path) -> None:
     repo = Repository(db)
 
     try:
-        await repo.upsert_card(CardRecord(id="Card_Img", name="生图测试"))
+        await repo.upsert_card(CardRecord(id="Card_Img", name="生图测试", role_contract=make_role_contract("生图测试")))
         ws_manager = WSManager()
         channel = _MemWSChannel()
         await ws_manager.register(channel)
@@ -1589,7 +1607,8 @@ def test_import_skill_folders_global_and_card_recursive(
     cdir = settings.cards_dir / "Card_Skill"
     (cdir / "MainAgentWorkSpace").mkdir(parents=True)
     (cdir / "BackAgentWorkSpace").mkdir(parents=True)
-    (cdir / "card.yaml").write_text("id: Card_Skill\nname: 技能测试卡\n", encoding="utf-8")
+    (cdir / "card.yaml").write_text(role_yaml("技能测试卡", card_id="Card_Skill"), encoding="utf-8")
+    ensure_role_identity(cdir, "技能测试卡")
 
     app = create_app(settings=settings)
     with TestClient(app) as client:
@@ -1716,9 +1735,10 @@ def test_main_lifespan_startup_recovery_rewind_heartbeat_and_script_secrets(
     cdir = settings.cards_dir / "Card_Life"
     (cdir / "MainAgentWorkSpace").mkdir(parents=True)
     (cdir / "card.yaml").write_text(
-        "id: Card_Life\nname: 生命周期测试\nheartbeat_config:\n  enabled: true\n  min_idle_min: 10\n  max_idle_min: 20\n",
+        role_yaml("生命周期测试", card_id="Card_Life", extra={"heartbeat_config": {"enabled": True, "min_idle_min": 10, "max_idle_min": 20}}),
         encoding="utf-8",
     )
+    ensure_role_identity(cdir, "生命周期测试")
 
     headers = {"Authorization": "Bearer super-auth-token-999"}
     drain_called = {"count": 0}

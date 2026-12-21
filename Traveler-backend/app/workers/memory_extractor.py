@@ -31,7 +31,7 @@ from app.llm.types import (
     UserMessage,
 )
 from app.sandbox.vfs import AgentRole, CardVFS
-from app.workers.facts import FACT_RULES, FACT_SCHEMA, fact_items, verified_facts
+from app.workers.facts import FACT_RULES, FACT_SCHEMA, MemoryFact, fact_items, verified_facts
 
 logger = logging.getLogger(__name__)
 
@@ -334,41 +334,48 @@ class MemoryExtractor:
         focus = roles.focus.name if roles.focus else None
         header = snapshot.render() + "\n"
 
-        # 1. 导演视角独立提取（可读取用户原话 + director_note + 角色回复）
-        director_prompt = self._build_director_prompt(
-            turn_index=turn.turn_index,
-            origin=turn.origin,
-            user_text=user_text,
-            director_tier=turn.director_tier,
-            director_note=turn.director_note,
-            assistant_text=assistant_text,
-            card_name=focus,
-            narrative_mode=roles.narrative.mode,
-        )
-        director_raw = await self._call_extraction_llm(
-            card_id=card_id,
-            slot_name=slot_name,
-            system_prompt=DIRECTOR_EXTRACTION_SYSTEM_PROMPT,
-            user_prompt=header + director_prompt,
-        )
-        director_facts = verified_facts(fact_items(director_raw), [turn], "director")
-        director_entry = "\n".join(f.markdown() for f in director_facts)
+        # 重试或重复补录时先恢复该轮已校验的事实，避免同轮事实换一种措辞重复写入每日日志。
+        existing_director = await self.repo.verified_records(card_id, "director", {turn.turn_index})
+        existing_actor = await self.repo.verified_records(card_id, "public", {turn.turn_index})
+        if existing_director or existing_actor:
+            director_facts = [MemoryFact.model_validate(r) for r in existing_director]
+            actor_facts = [MemoryFact.model_validate(r) for r in existing_actor]
+        else:
+            # 1. 导演视角独立提取（可读取用户原话 + director_note + 角色回复）
+            director_prompt = self._build_director_prompt(
+                turn_index=turn.turn_index,
+                origin=turn.origin,
+                user_text=user_text,
+                director_tier=turn.director_tier,
+                director_note=turn.director_note,
+                assistant_text=assistant_text,
+                card_name=focus,
+                narrative_mode=roles.narrative.mode,
+            )
+            director_raw = await self._call_extraction_llm(
+                card_id=card_id,
+                slot_name=slot_name,
+                system_prompt=DIRECTOR_EXTRACTION_SYSTEM_PROMPT,
+                user_prompt=header + director_prompt,
+            )
+            director_facts = verified_facts(fact_items(director_raw), [turn], "director")
 
-        # 2. 演员视角独立提取（严格防剧透：仅喂入公开角色锚点 + 用户原话 + 角色回复）
-        actor_prompt = self._build_actor_prompt(
-            turn_index=turn.turn_index,
-            user_text=user_text,
-            assistant_text=assistant_text,
-            card_name=focus,
-            narrative_mode=roles.narrative.mode,
-        )
-        actor_raw = await self._call_extraction_llm(
-            card_id=card_id,
-            slot_name=slot_name,
-            system_prompt=ACTOR_EXTRACTION_SYSTEM_PROMPT,
-            user_prompt=header + actor_prompt,
-        )
-        actor_facts = verified_facts(fact_items(actor_raw), [turn], "public")
+            # 2. 演员视角独立提取（严格防剧透：仅喂入公开角色锚点 + 用户原话 + 角色回复）
+            actor_prompt = self._build_actor_prompt(
+                turn_index=turn.turn_index,
+                user_text=user_text,
+                assistant_text=assistant_text,
+                card_name=focus,
+                narrative_mode=roles.narrative.mode,
+            )
+            actor_raw = await self._call_extraction_llm(
+                card_id=card_id,
+                slot_name=slot_name,
+                system_prompt=ACTOR_EXTRACTION_SYSTEM_PROMPT,
+                user_prompt=header + actor_prompt,
+            )
+            actor_facts = verified_facts(fact_items(actor_raw), [turn], "public")
+        director_entry = "\n".join(f.markdown() for f in director_facts)
         actor_entry = "\n".join(f.markdown() for f in actor_facts)
         if self.runtime.get_card_generation(card_id) != baseline_generation:
             return {"skipped": True, "reason": "generation_mismatch", "card_id": card_id, "turn_id": turn_id}

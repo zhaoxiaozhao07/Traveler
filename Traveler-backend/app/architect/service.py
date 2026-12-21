@@ -1492,9 +1492,10 @@ class ArchitectService:
             "  - {id: friend, name: 陆河, role: supporting, worldbook: lu_he.md}\n"
             "player: {id: player, name: 用户, identity: 访客}\n```\n"
             "ID 用英文字母开头、数字下划线；别名必须唯一。worldbook 可选，仅填实际存在的演员侧人物资料文件名。"
-            "单人视角必须且只能有一个 protagonist。群像不要填写 viewpoint_character_id。narrative.mode 和旧 narrative_mode 只写一个。"
+            "单人视角必须且只能有一个 protagonist。群像不要填写 viewpoint_character_id。card.yaml 顶层不得写 narrative_mode，视角只能定义在 narrative.mode。"
+            "所有卡片必须同时包含 narrative、cast 与 player，系统不再推定旧格式卡主角。"
             "所有资料和记忆用具体姓名客观第三人称，不作台词示范；开场与聊天旁白遵守视角，直接对白可正常说‘我’并用引号包围。\n"
-            "1. 支持三种 `narrative_mode`（顺应原卡开场白与设定风格，除非用户指定切换）：\n"
+            "1. `narrative.mode` 支持三种取值（顺应原卡开场白与设定风格，除非用户指定切换）：\n"
             "   - `first_person`（第一人称单主角 POV）：唯一“我”锁定主角；同场配角仅通过主角所见所闻描写外在言行，禁写配角心理；\n"
             "   - `third_person_limited`（第三人称限知主角视角）：MainAgent 是前台叙述者，心理与感官焦点严格锁定主角一人；正文以“她/他/主角名”写主角、以“你”指代玩家，严禁让主角以“我”作叙述性自称；同场配角仅呈现外在言行，严禁上帝读心；\n"
             "   - `third_person_ensemble`（第三人称多角色群像）：镜头聚焦当前在场角色群，严禁不在场角色凭空瞬移。\n"
@@ -1517,10 +1518,10 @@ class ArchitectService:
             1: (
                 "【当前阶段：阶段 1 - 蓝图诊断与写入规划】\n"
                 "请仔细分析下方的原始素材、MVU 状态规格、事件控制器与已有草稿，向用户输出清晰、结构化的诊断报告：\n"
-                "1. 原卡概览、**叙事视角模式判定（`first_person` / `third_person_limited` / `third_person_ensemble`）** 与 **角色阵容矩阵**；\n"
+                "1. 原卡概览、**`narrative.mode` 视角判定（`first_person` / `third_person_limited` / `third_person_ensemble`）** 与 **角色阵容矩阵**；\n"
                 "2. 按 SSOT 职责划分的写入映射表：明确哪些精简进 `Main/{IDENTITY,SOUL,AGENTS,USER}.md`，哪些拆出至 `Main/Worldbook/`（如配角档案、详细衣柜、舞台地点），哪些独占留在 `Back/`（幕后暗线与隐藏结局，确保前台零剧透）；\n"
                 "3. 完整汇总 `mvu_state_specs` 与 `event_controllers`（及其引用的 `enabled=false` 隐藏结局词条），确认忠于原卡单轨数值与精确触发阈值；\n"
-                "4. 拟规划的 `State/schema.json` 字段草案（多角色卡必含 `present_characters`）与世界书路由预案（已并入核心的常驻词条须标为 `merged_delete`）。\n"
+                "4. 拟规划的 `State/schema.json` 字段草案（所有卡必含公共可见字段 `present_characters`）与世界书路由预案（已并入核心的常驻词条须标为 `merged_delete`）。\n"
                 "注意：阶段 1 以诊断与确认方案为主（优先用 `read_draft_file` 查阅常驻词条与配角条目），输出蓝图后询问用户确认再进入阶段 2。"
             ),
             2: (
@@ -1538,7 +1539,7 @@ class ArchitectService:
                 "3. 完善 `card.yaml`：包含 `id`、`name`、`narrative`、`cast`、`player`、`initial_greeting`（无占位符且人称统一）、`state_config: {enabled: true}`、`trigger_config`（`mode` 只能是 `fixed` 或 `random`，另配置 `min_turns`、`max_turns`、`keywords`、`regexes`；**`keywords` 严禁包含主角姓名或系统元词**，只填配角名与关键暗线词）、`heartbeat_config`（`enabled`、`min_idle_min`、`max_idle_min`、`quiet_start`、`quiet_end`、`max_unread`、`allow_image`）与 `dream_config`（`enabled`、`cron_expr`）；\n"
                 "4. 调用 `update_greetings` 净化候选开场白：彻底清除 `{{user}}`/`{{char}}` 与前端占位标签，**检查并统一开场白内部对玩家的人称指代（如全篇统一用“你”，禁止同段内“你/他”混用）**；\n"
                 "5. 忠实依据 `mvu_state_specs` 与 `event_controllers` 生成 `State/schema.json` 与 `State/current.json`（工具层会严格校验键白名单）：\n"
-                "   - `State/schema.json` 顶层**仅允许** `version`（整数 `1`）、`groups`（`[{\"id\":\"...\",\"label\":\"...\"}]` 语义分组数组）与 `fields` 数组；每个 field **仅允许** `key`, `owner_id`, `label`, `type`（`gauge`|`number`|`text`|`tags`）, `group`, `default`, `min`, `max`, `max_delta_per_turn`, `pinned`, `hidden`, `visible_to_main`, `update_rule`；**严禁**写 `schema_version`/`card_id`/`note`/`description`/`enum`（枚举值与字段说明统一写进 `update_rule`）；所有 `gauge`/`number` 字段务必填写正数 `max_delta_per_turn` 以激活单轮硬截断保护；将 2~4 个最核心公开字段设为 `pinned: true` 供顶部状态条显示；多角色卡必含演员可见的 tags 字段 `present_characters`（仅登记已入场人物，使用 cast 或 player 中的姓名）；若有共享物品清单请用 tags 字段 `items`，每项格式 `持有人姓名：物品名（可选说明）`，须实际接收后才能转手；每个人物专属字段必须填写其唯一 `owner_id`（使用 cast.id 或 player，公共字段省略），同名量表要区分 key 与 owner_id；忠于原卡单轨数值不造冗余量表；\n"
+                "   - `State/schema.json` 顶层**仅允许** `version`（整数 `1`）、`groups`（`[{\"id\":\"...\",\"label\":\"...\"}]` 语义分组数组）与 `fields` 数组；每个 field **仅允许** `key`, `owner_id`, `label`, `type`（`gauge`|`number`|`text`|`tags`）, `group`, `default`, `min`, `max`, `max_delta_per_turn`, `pinned`, `hidden`, `visible_to_main`, `update_rule`；**严禁**写 `schema_version`/`card_id`/`note`/`description`/`enum`（枚举值与字段说明统一写进 `update_rule`）；所有 `gauge`/`number` 字段务必填写正数 `max_delta_per_turn` 以激活单轮硬截断保护；将 2~4 个最核心公开字段设为 `pinned: true` 供顶部状态条显示；所有卡必含演员与玩家可见的公共 tags 字段 `present_characters`（仅登记已入场人物，使用 cast 或 player 中的姓名，不可隐藏或归属个人）；若有共享物品清单请用 tags 字段 `items`，每项格式 `持有人姓名：物品名（可选说明）`，须实际接收后才能转手；每个人物专属字段必须填写其唯一 `owner_id`（使用 cast.id 或 player，公共字段省略），同名量表要区分 key 与 owner_id；忠于原卡单轨数值不造冗余量表；\n"
                 "   - `State/current.json` 顶层**必须**使用标准包裹结构 `{\"values\": { ...全部 schema 字段初值... }, \"last_turn_index\": 0, \"last_patches\": []}`，严禁将字段扁平展开到顶层！\n"
                 "完成后向用户汇报已写入清单并等待进入阶段 3。"
             ),
@@ -2242,7 +2243,7 @@ class ArchitectService:
             settings = card_settings_from_yaml(yaml_meta)
             card_rec = CardRecord(
                 id=final_card_id,
-                **role_fields(yaml_meta, raw_name, new=True),
+                **role_fields(yaml_meta),
                 **settings,
                 avatar_media_id=None,
                 turns_since_back=0,
@@ -2541,11 +2542,11 @@ class ArchitectService:
                 if text is not None:
                     effective[path] = ArchitectDraftFileRecord(session_id=session.id, rel_path=path, draft_content=text)
             refactor_audit = audit_draft_workspace(session, list(effective.values()))
-            if existing_card.role_contract and 'card.yaml' in effective:
+            if 'card.yaml' in effective:
                 try:
-                    role_fields(yaml.safe_load(effective['card.yaml'].draft_content), card_id, new=True)
+                    role_fields(yaml.safe_load(effective['card.yaml'].draft_content))
                 except (ValueError, yaml.YAMLError, AttributeError) as exc:
-                    raise ArchitectValidationError(f'不可移除已启用的角色契约：{exc}') from exc
+                    raise ArchitectValidationError(f'角色契约必须保持有效：{exc}') from exc
             if refactor_audit["errors"]:
                 raise ArchitectValidationError("改造审计未通过：\n" + "\n".join(refactor_audit["errors"]))
 
@@ -2579,8 +2580,6 @@ class ArchitectService:
             # 5. 同步更新 cards 表元信息与可选新上传头像
             disk_yaml = await asyncio.to_thread(_read_card_yaml, vfs.card_dir)
             card_updates = await self.orchestrator.read_role_fields(card_id, disk_yaml)
-            if not card_updates.get('role_contract') and 'card.yaml' in touched_paths:
-                card_updates.update(card_settings_from_yaml(disk_yaml, existing_card))
             new_avatar_id = await self._attach_temp_avatar_to_card(
                 card_id=card_id,
                 avatar_temp_path=session.avatar_temp_path,

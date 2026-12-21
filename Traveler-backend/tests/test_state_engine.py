@@ -75,6 +75,7 @@ from app.transport.relay_adapter import TransportKind
 from app.transport.ws_manager import WSManager
 from app.workers.media_worker import MediaWorker
 from app.workers.memory_extractor import sanitize_actor_text
+from tests.factories import ensure_role_identity, make_role_contract, role_yaml
 
 
 def _sample_schema_dict() -> dict[str, Any]:
@@ -341,18 +342,19 @@ async def test_slots_and_idempotent_db_migrations(tmp_path: Path) -> None:
     try:
         repo = Repository(db)
 
-        # 旧数据应自动获得默认 state_config.enabled == True 与 state_patches == []
-        old_card = await repo.get_card("Card_Old")
-        assert old_card is not None
-        assert old_card.state_config == StateConfig(enabled=True)
+        # 缺契约旧行不再参与运行；其余列迁移仍有效，状态配置可从原始数据核对。
+        assert await repo.get_card("Card_Old") is None
+        row = await db.fetchone("SELECT state_config_json FROM cards WHERE id = ?", ("Card_Old",))
+        assert row is not None and StateConfig.model_validate_json(row["state_config_json"]).enabled is True
 
         old_turn = await repo.get_turn("t1")
         assert old_turn is not None
         assert old_turn.state_patches == []
 
-        # 局部更新 state_config 与 state_patches
-        updated_card = await repo.update_card_fields("Card_Old", state_config=StateConfig(enabled=False))
-        assert updated_card is not None and updated_card.state_config.enabled is False
+        # 局部更新 state_config 仍能写库；旧卡本身未被隐式升级。
+        assert await repo.update_card_fields("Card_Old", state_config=StateConfig(enabled=False)) is None
+        row = await db.fetchone("SELECT state_config_json FROM cards WHERE id = ?", ("Card_Old",))
+        assert StateConfig.model_validate_json(row["state_config_json"]).enabled is False
 
         sample_patch = [{"key": "affection", "op": "delta", "before": 40, "after": 42, "hidden": False}]
         updated_turn = await repo.update_turn("t1", state_patches=sample_patch)
@@ -817,7 +819,7 @@ async def test_context_assembler_tail_only_state_and_sanitizers(tmp_path: Path) 
         await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/SOUL.md", "冷静理性的雨夜侦探。")
         _write_card_state_schema(card_dir)
 
-        card = await repo.upsert_card(CardRecord(id="Card_Cache", name="林汐"))
+        card = await repo.upsert_card(CardRecord(id="Card_Cache", name="林汐", role_contract=make_role_contract("林汐")))
 
         # 先造 1 轮历史
         await repo.create_turn(
@@ -1016,13 +1018,11 @@ async def test_orchestrator_three_paths_regen_soft_degrade_and_rewind_greeting(t
         (card_dir / "MainAgentWorkSpace").mkdir(parents=True)
         (card_dir / "BackAgentWorkSpace").mkdir(parents=True)
         (card_dir / "card.yaml").write_text(
-            "id: Card_001\n"
-            "name: 艾琳\n"
-            "initial_greeting: 雨滴落在了便利店的玻璃窗上，你终于来了。\n"
-            "state_config:\n"
-            "  enabled: true\n",
-            encoding="utf-8",
+            role_yaml("艾琳", card_id="Card_001", extra={
+                "initial_greeting": "雨滴落在了便利店的玻璃窗上，你终于来了。", "state_config": {"enabled": True},
+            }), encoding="utf-8",
         )
+        (card_dir / "MainAgentWorkSpace" / "IDENTITY.md").write_text("便于识别的店员艾琳。", encoding="utf-8")
         (card_dir / "MainAgentWorkSpace" / "SOUL.md").write_text("温柔细心的同桌。", encoding="utf-8")
         (card_dir / "BackAgentWorkSpace" / "HEARTBEAT.md").write_text("雨停时可以发个问候。", encoding="utf-8")
         _write_card_state_schema(card_dir)
@@ -1172,7 +1172,8 @@ def test_rest_api_state_visibility_and_file_security_boundaries(tmp_path: Path) 
     card_dir = settings.cards_dir / "Card_REST"
     (card_dir / "MainAgentWorkSpace").mkdir(parents=True)
     (card_dir / "BackAgentWorkSpace").mkdir(parents=True)
-    (card_dir / "card.yaml").write_text("id: Card_REST\nname: 星野\n", encoding="utf-8")
+    (card_dir / "card.yaml").write_text(role_yaml("星野", card_id="Card_REST"), encoding="utf-8")
+    ensure_role_identity(card_dir, "星野")
     (card_dir / "MainAgentWorkSpace" / "SOUL.md").write_text("星野人设。", encoding="utf-8")
     _write_card_state_schema(card_dir)
 
@@ -1180,7 +1181,8 @@ def test_rest_api_state_visibility_and_file_security_boundaries(tmp_path: Path) 
     card2_dir = settings.cards_dir / "Card_NoState"
     (card2_dir / "MainAgentWorkSpace").mkdir(parents=True)
     (card2_dir / "BackAgentWorkSpace").mkdir(parents=True)
-    (card2_dir / "card.yaml").write_text("id: Card_NoState\nname: 普通卡\n", encoding="utf-8")
+    (card2_dir / "card.yaml").write_text(role_yaml("普通卡", card_id="Card_NoState"), encoding="utf-8")
+    ensure_role_identity(card2_dir, "普通卡")
 
     async def _handler(
         provider: ProviderConfig,

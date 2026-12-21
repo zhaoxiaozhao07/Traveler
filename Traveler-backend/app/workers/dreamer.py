@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -30,22 +29,16 @@ from pathlib import Path
 from typing import Any
 
 from app.config import Settings
-from app.db.models import FtsScope, now_ts
+from app.db.models import now_ts
 from app.db.repositories import Repository
 from app.engine.context_assembler import ensure_frozen_system_prompt
 from app.llm.registry import LLMRegistry, SlotResolutionError
 from app.llm.types import (
     LLMContext,
-    Message,
     SlotName,
     StreamOptions,
-    TextBlock,
-    ToolCallBlock,
-    ToolDef,
-    ToolResultMessage,
     UserMessage,
 )
-from app.llm.utils import parse_json_with_repair
 from app.narrative import RoleContract
 from app.sandbox.vfs import (
     AgentRole,
@@ -72,9 +65,7 @@ DEFAULT_MEMORY_MAX_CHARS = 6000
 DEFAULT_USER_MAX_CHARS = 3000
 
 # 受限只读工具循环最大步数
-MAX_DREAM_TOOL_STEPS = 3
 # 工具单次读取文件内容最大返回字符数
-_MAX_DREAM_READ_CHARS = 4000
 
 # 防腰斩校验参数
 SHRINK_GUARD_MIN_OLD_CHARS = 100
@@ -102,67 +93,13 @@ _PROTECTED_CORE_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _CORE_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{3,}")
-_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.IGNORECASE | re.DOTALL)
 _DREAM_USER_MACRO_RE = re.compile(r"\{\{\s*user\s*\}\}", re.IGNORECASE)
 _DREAM_CHAR_MACRO_RE = re.compile(r"\{\{\s*char\s*\}\}", re.IGNORECASE)
 
 # 单侧工作区对应的 FTS5 只读作用域（严格隔离防剧透）
-_WORKSPACE_FTS_SCOPES: dict[str, tuple[FtsScope, ...]] = {
-    "BackAgentWorkSpace": ("back_worldbook", "back_memory"),
-    "MainAgentWorkSpace": ("main_worldbook", "main_memory"),
-}
 
-DREAM_OUTPUT_JSON_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "memory_md": {"type": "string", "description": "整理后的完整 MEMORY.md 正文"},
-        "user_md": {"type": "string", "description": "整理后的完整 USER.md 正文"},
-        "summary": {"type": "string", "description": "本次整理的变更说明（若大幅精简必须给出具体去重/过时淘汰依据）"},
-        "conflicts_resolved": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "本次识别并解决的记忆冲突说明列表（无则返回空数组）",
-        },
-        "expired_items": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "本次清理或淘汰的过时/失效条目说明列表（无则返回空数组）",
-        },
-    },
-    "required": ["memory_md", "user_md", "summary", "conflicts_resolved", "expired_items"],
-    "additionalProperties": False,
-}
 
-DIRECTOR_DREAM_SYSTEM_PROMPT = (
-    "你是角色扮演系统的幕后导演离线记忆整理器（BackAgentWorkSpace）。\n"
-    "你可以按需使用只读工具 search_docs / read_file 核查本工作区历史设定与旧记忆（最多 3 步），"
-    "然后通读现有导演侧 MEMORY.md、USER.md 与新增每日增量日志 daily/*.md，执行保守的离线沉淀整理：\n"
-    "1. 将每日增量日志中具备长期剧情价值的因果、伏笔、隐藏设定与关系转折合入 MEMORY.md；"
-    "注意：动态时间、好感度、压力值等运行态数值由独立 State/ 实时维护，严禁把 Worldbook/ 中的静态初始设定或过期数值抄录为“当前世界状态”；\n"
-    "2. USER.md 仅记录用户本人明确的场外偏好；剧中玩家言行不能被当作真人偏好或身份。\n"
-    "3. 对重复或同源条目做去重合并，改写为简洁的客观第三人称声明式陈述句（严禁祈使句指令）；"
-    "主角与配角一律写具体角色姓名（严禁退化为“女生/少女/角色”），玩家统称“用户”，严禁输出 `{{user}}` 或 `{{char}}` 占位符；\n"
-    "4. 发现新旧事实冲突或已失效的临时事项时，分别记录在 conflicts_resolved 与 expired_items 数组中；\n"
-    "5. 严格禁止无中生有编造新事实，严格禁止静默清空或删除核心指令、禁忌约定与仍在生效的长期伏笔；\n"
-    "6. 最终输出严格 JSON：{\"memory_md\": \"...\", \"user_md\": \"...\", \"summary\": \"...\", "
-    "\"conflicts_resolved\": [...], \"expired_items\": [...]}。\n"
-    "若某文件无变动请原样保留其原有内容；若因去重或淘汰过时条目导致篇幅大幅缩减，必须在 summary 与数组中具体说明。"
-)
 
-ACTOR_DREAM_SYSTEM_PROMPT = (
-    "你是角色长期记忆的离线整理器（MainAgentWorkSpace 演员视角）。\n"
-    "你可以按需使用只读工具 search_docs / read_file 核查角色自身工作区的公开设定与记忆（最多 3 步），"
-    "并仅依据角色自身现有的 MEMORY.md、USER.md 与新增角色每日增量日志 daily/*.md 进行保守整理：\n"
-    "1. 将主角亲历的重要事件、关系进展、承诺与情感记忆沉淀至 MEMORY.md；\n"
-    "2. 更新主角主观视角下对用户的稳定认知与印象至 USER.md（不写入演出规则或祈使句禁令）；\n"
-    "3. 人称与主语铁律：MEMORY.md 与 USER.md 用实际行为人姓名写第三人称事实；不能把配角或玩家的行为转移到视角人物名下。"
-    "**严禁使用第一人称“我”**（防止记忆文件与第三人称限知角色卡的叙事契约冲突），**严禁输出 `{{user}}` 或 `{{char}}` 占位符**，严禁将主角降级称为“女生/少女”；\n"
-    "4. 识别出的事实冲突与过时临时事项请分别写入 conflicts_resolved 与 expired_items 数组；\n"
-    "5. 严格禁止编造未发生事件，严禁静默清空或删除核心指令、禁忌约定与长期承诺；\n"
-    "6. 最终输出严格 JSON：{\"memory_md\": \"...\", \"user_md\": \"...\", \"summary\": \"...\", "
-    "\"conflicts_resolved\": [...], \"expired_items\": [...]}。\n"
-    "若某文件无变动请原样保留其原有内容；若因去重或淘汰过时条目导致篇幅大幅缩减，必须在 summary 与数组中具体说明。"
-)
 
 
 @dataclass
@@ -190,8 +127,6 @@ class WorkspaceDreamPlan:
     expired_items: list[str] = field(default_factory=list)
     pending_writes: list[tuple[str, str]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-    tool_calls_used: int = 0
-    compression_retried: bool = False
     rejected: bool = False
 
 
@@ -375,98 +310,10 @@ def validate_dream_file_update(
     return True, final_body + "\n", warnings
 
 
-def _coerce_str_list(raw: Any) -> list[str]:
-    """将 JSON 字段安全归一化为非空去重字符串列表。"""
-    if not isinstance(raw, list):
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        s = str(item or "").strip()
-        if s and s not in seen:
-            seen.add(s)
-            out.append(s)
-    return out
 
 
-def parse_dream_json(raw_text: str) -> dict[str, Any]:
-    """容错解析 Dreamer 返回的结构化 JSON（含 conflicts_resolved 与 expired_items）。"""
-    text = (raw_text or "").strip()
-    fence_match = _CODE_FENCE_RE.match(text)
-    if fence_match:
-        text = fence_match.group(1).strip()
-
-    parsed: Any = None
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
-            candidate = text[start : end + 1]
-            try:
-                parsed = json.loads(candidate)
-            except json.JSONDecodeError:
-                try:
-                    parsed = parse_json_with_repair(candidate)
-                except Exception as exc:
-                    raise ValueError(f"Dreamer 输出无法解析为合法 JSON: {exc}") from exc
-        else:
-            raise ValueError("Dreamer 输出中未找到有效 JSON 对象") from None
-
-    if not isinstance(parsed, dict):
-        raise ValueError(f"Dreamer 输出 JSON 根类型必须为对象，实际为 {type(parsed).__name__}")
-
-    if "memory_md" not in parsed and "user_md" not in parsed:
-        raise ValueError("Dreamer 输出 JSON 缺少 memory_md 与 user_md 核心字段")
-
-    memory_md = parsed.get("memory_md")
-    user_md = parsed.get("user_md")
-    summary = parsed.get("summary")
-
-    return {
-        "memory_md": str(memory_md) if memory_md is not None else "",
-        "user_md": str(user_md) if user_md is not None else "",
-        "summary": str(summary) if summary is not None else "",
-        "conflicts_resolved": _coerce_str_list(parsed.get("conflicts_resolved")),
-        "expired_items": _coerce_str_list(parsed.get("expired_items")),
-    }
 
 
-def _build_dream_readonly_tools(workspace: str) -> list[ToolDef]:
-    """构造仅限当前工作区的受限只读工具（search_docs / read_file），严禁越界写盘或跨区剧透。"""
-    return [
-        ToolDef(
-            name="search_docs",
-            description=f"在当前工作区（{workspace}）的 FTS5 索引中只读检索相关世界书与历史记忆，用于核查冲突或前情。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "检索关键词或短语。"},
-                    "limit": {
-                        "type": "integer",
-                        "description": "最大返回条目数（1-10），默认 5。",
-                        "default": 5,
-                    },
-                },
-                "required": ["query"],
-            },
-        ),
-        ToolDef(
-            name="read_file",
-            description=f"只读读取当前工作区（{workspace}）内的指定文档片段（用于核对细节，严禁访问另一侧工作区）。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": f"位于 {workspace}/ 内的相对文件路径。",
-                    },
-                },
-                "required": ["path"],
-            },
-        ),
-    ]
 
 
 def _parse_daily_filename_date(filename: str) -> date | None:
@@ -627,258 +474,9 @@ class MemoryDreamer:
                 )
         return results
 
-    def _build_workspace_prompt(
-        self,
-        *,
-        workspace: str,
-        old_memory: str,
-        old_user: str,
-        daily_files: list[DailyLogFile],
-        roles: RoleContract | None = None,
-    ) -> str:
-        """构造单侧工作区隔离整理提示词（绝不混入另一侧工作区的任何内容）。"""
-        daily_chunks: list[str] = []
-        for df in daily_files:
-            daily_chunks.append(f"### {df.name}\n{df.content}")
-        daily_section = "\n\n".join(daily_chunks) if daily_chunks else "（无新增每日增量日志）"
-        char_line = f"{roles.render()}\n" if roles else ""
 
-        return (
-            f"当前整理工作区：{workspace}\n"
-            f"{char_line}"
-            f"长度预算：MEMORY.md 不超过 {self.memory_max_chars} 字符，USER.md 不超过 {self.user_max_chars} 字符。\n"
-            "重要保护要求：严禁删除或稀释任何核心指令、底线约束或禁忌约定条目。\n\n"
-            "<transcript>\n"
-            f"## 现有 MEMORY.md\n{old_memory.strip() or '（空）'}\n\n"
-            f"## 现有 USER.md\n{old_user.strip() or '（空）'}\n\n"
-            f"## 待整理每日增量日志 (Memories/daily/*.md)\n{daily_section}\n"
-            "</transcript>\n\n"
-            f"{TRANSCRIPT_GUARD}\n\n"
-            "可按需先调用 search_docs / read_file 核查本工作区历史设定；整理完成后请严格返回 JSON 对象，"
-            "包含 memory_md、user_md、summary、conflicts_resolved、expired_items 五个字段。"
-        )
 
-    async def _execute_dream_readonly_tool(
-        self,
-        *,
-        card_id: str,
-        vfs: CardVFS,
-        workspace: str,
-        tool_call: ToolCallBlock,
-    ) -> ToolResultMessage:
-        """执行 Dreamer 受限只读工具（严格锁死单侧工作区，禁止写盘与跨区访问）。"""
-        name = tool_call.name
-        args = tool_call.arguments
 
-        if tool_call.arguments_error:
-            return ToolResultMessage(
-                tool_call_id=tool_call.id,
-                tool_name=name,
-                content=[TextBlock(text=f"工具参数 JSON 解析失败: {tool_call.arguments_error}")],
-                is_error=True,
-            )
-
-        try:
-            if name == "search_docs":
-                query = str(args.get("query", "")).strip()
-                limit = max(1, min(10, int(args.get("limit", 5) or 5)))
-                allowed_scopes = list(_WORKSPACE_FTS_SCOPES.get(workspace, ()))
-                if not query or not allowed_scopes:
-                    result_text = "[]"
-                else:
-                    hits = await self.repo.search_fts_docs(
-                        card_id=card_id,
-                        query=query,
-                        scopes=allowed_scopes,
-                        limit=limit,
-                    )
-                    payload = [
-                        {
-                            "scope": h.scope,
-                            "rel_path": (
-                                h.rel_path
-                                if h.rel_path.startswith(f"{workspace}/")
-                                else f"{workspace}/{h.rel_path.lstrip('/')}"
-                            ),
-                            "title": h.title,
-                            "keywords": h.keywords,
-                            "content": h.content[:1200],
-                        }
-                        for h in hits
-                    ]
-                    result_text = json.dumps(payload, ensure_ascii=False)
-
-            elif name == "read_file":
-                raw_path = str(args.get("path", "")).strip().replace("\\", "/")
-                if not raw_path:
-                    raise ValueError("读取路径不能为空")
-                # 严防跨工作区访问（例如演员侧 Dreamer 试图读取 BackAgentWorkSpace）
-                other_ws = (
-                    "MainAgentWorkSpace"
-                    if workspace == "BackAgentWorkSpace"
-                    else "BackAgentWorkSpace"
-                )
-                if raw_path.lower().startswith(f"{other_ws.lower()}/") or raw_path.lower() == other_ws.lower():
-                    raise PermissionError(f"Dreamer 当前仅允许只读访问 {workspace}，严禁跨工作区读取 {other_ws}")
-                if not raw_path.startswith(f"{workspace}/"):
-                    anchored = f"{workspace}/{raw_path.lstrip('/')}"
-                else:
-                    anchored = raw_path
-                content = await vfs.read_file(AgentRole.SHADOW_DREAMER, anchored)
-                result_text = content[:_MAX_DREAM_READ_CHARS]
-
-            else:
-                raise PermissionError(f"Dreamer 仅允许只读调用 search_docs 或 read_file，拒绝工具: {name}")
-
-            return ToolResultMessage(
-                tool_call_id=tool_call.id,
-                tool_name=name,
-                content=[TextBlock(text=result_text)],
-                is_error=False,
-            )
-        except Exception as exc:
-            return ToolResultMessage(
-                tool_call_id=tool_call.id,
-                tool_name=name,
-                content=[TextBlock(text=f"只读工具 {name} 执行失败: {exc}")],
-                is_error=True,
-            )
-
-    async def _run_dream_llm_with_tools(
-        self,
-        *,
-        card_id: str,
-        vfs: CardVFS,
-        workspace: str,
-        slot_name: SlotName,
-        system_prompt: str,
-        user_prompt: str,
-    ) -> tuple[dict[str, Any], int]:
-        """执行最多 3 步受限只读工具循环并提取合法结构化 JSON，返回 (parsed_dict, tool_calls_used)。"""
-        tools = _build_dream_readonly_tools(workspace)
-        messages: list[Message] = [UserMessage(content=user_prompt)]
-        tool_calls_used = 0
-        last_parse_err: Exception | None = None
-
-        for _step in range(MAX_DREAM_TOOL_STEPS):
-            ctx = LLMContext(
-                system_prompt=system_prompt,
-                messages=list(messages),
-                tools=tools,
-            )
-            opts = StreamOptions(
-                temperature=0.2,
-                cache_retention="none",
-                json_schema=DREAM_OUTPUT_JSON_SCHEMA,
-                json_schema_name="dream_consolidation",
-            )
-            reply = await self.llm_registry.complete_for_slot(card_id, slot_name, ctx, opts)
-            if reply.stop_reason in ("error", "aborted"):
-                raise RuntimeError(
-                    f"Dreamer ({workspace}) LLM 调用失败 ({slot_name}, {reply.stop_reason}): {reply.error_message}"
-                )
-
-            tool_calls = [b for b in reply.content if isinstance(b, ToolCallBlock)]
-            if not tool_calls:
-                raw_text = extract_message_text(reply)
-                try:
-                    return parse_dream_json(raw_text), tool_calls_used
-                except ValueError as exc:
-                    last_parse_err = exc
-                    logger.warning("Dreamer (%s) 首次输出 JSON 解析失败，将转入无工具收尾重试: %s", workspace, exc)
-                    messages.append(reply)
-                    break
-
-            messages.append(reply)
-            for tc in tool_calls:
-                tool_calls_used += 1
-                tr = await self._execute_dream_readonly_tool(
-                    card_id=card_id,
-                    vfs=vfs,
-                    workspace=workspace,
-                    tool_call=tc,
-                )
-                messages.append(tr)
-
-        # 工具循环达到上限或首次非 JSON：强制无工具 + json_schema 收尾输出（偶发解析失败再重试 1 次）
-        finalize_prompt = (
-            "请停止调用工具，直接输出严格符合 JSON Schema 的最终整理结果 JSON 对象"
-            "（包含 memory_md、user_md、summary、conflicts_resolved、expired_items），不要包含额外解释。"
-        )
-        messages.append(UserMessage(content=finalize_prompt))
-
-        final_ctx = LLMContext(
-            system_prompt=system_prompt,
-            messages=list(messages),
-            tools=[],
-        )
-        final_opts = StreamOptions(
-            temperature=0.2,
-            cache_retention="none",
-            json_schema=DREAM_OUTPUT_JSON_SCHEMA,
-            json_schema_name="dream_consolidation",
-        )
-        for attempt in range(2):
-            final_reply = await self.llm_registry.complete_for_slot(card_id, slot_name, final_ctx, final_opts)
-            if final_reply.stop_reason in ("error", "aborted"):
-                raise RuntimeError(
-                    f"Dreamer ({workspace}) 收尾 LLM 调用失败 ({slot_name}, {final_reply.stop_reason}): {final_reply.error_message}"
-                )
-            raw_final = extract_message_text(final_reply)
-            try:
-                return parse_dream_json(raw_final), tool_calls_used
-            except ValueError as exc:
-                last_parse_err = exc
-                if attempt == 0:
-                    logger.warning("Dreamer (%s) 收尾输出 JSON 解析失败，立即自动重试 1 次: %s", workspace, exc)
-                    continue
-                raise
-
-        raise last_parse_err or ValueError(f"Dreamer ({workspace}) 未能生成合法 JSON 输出")
-
-    async def _retry_compact_oversized_dream(
-        self,
-        *,
-        card_id: str,
-        workspace: str,
-        slot_name: SlotName,
-        system_prompt: str,
-        oversized_parsed: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        """当 Dreamer 产出超过字符上限时，先触发 1 次二次精简重试而非直接硬截断末尾。"""
-        mem_len = len(str(oversized_parsed.get("memory_md", "")).strip())
-        user_len = len(str(oversized_parsed.get("user_md", "")).strip())
-        retry_prompt = (
-            f"你刚才整理的 {workspace} 长期记忆内容超出了预算上限：\n"
-            f"- 当前 MEMORY.md 约 {mem_len} 字符（硬上限 {self.memory_max_chars} 字符）\n"
-            f"- 当前 USER.md 约 {user_len} 字符（硬上限 {self.user_max_chars} 字符）\n\n"
-            "请执行一次高质量二次精简重写，务必满足：\n"
-            f"1. MEMORY.md 严格控制在 {self.memory_max_chars} 字符以内，USER.md 严格控制在 {self.user_max_chars} 字符以内；\n"
-            "2. 合并高度重复或措辞冗余的条目，删除琐碎过渡细节；\n"
-            "3. 完整保留全部核心指令、底线约束、禁忌约定及长期关键关系与剧情节点；\n"
-            "4. 严格返回完整 JSON（memory_md、user_md、summary、conflicts_resolved、expired_items）。\n\n"
-            f"<draft_memory_md>\n{oversized_parsed.get('memory_md', '')}\n</draft_memory_md>\n\n"
-            f"<draft_user_md>\n{oversized_parsed.get('user_md', '')}\n</draft_user_md>"
-        )
-        ctx = LLMContext(
-            system_prompt=system_prompt,
-            messages=[UserMessage(content=retry_prompt)],
-            tools=[],
-        )
-        opts = StreamOptions(
-            temperature=0.1,
-            cache_retention="none",
-            json_schema=DREAM_OUTPUT_JSON_SCHEMA,
-            json_schema_name="dream_consolidation",
-        )
-        try:
-            reply = await self.llm_registry.complete_for_slot(card_id, slot_name, ctx, opts)
-            if reply.stop_reason in ("error", "aborted"):
-                return None
-            return parse_dream_json(extract_message_text(reply))
-        except Exception as exc:
-            logger.warning("Dreamer (%s) 超限二次精简重试失败，将回退截断保护: %s", workspace, exc)
-            return None
 
     async def _select_verified_facts(
         self, *, plan: WorkspaceDreamPlan, card_id: str, roles: RoleContract,
@@ -923,7 +521,9 @@ class MemoryDreamer:
                           json_schema_name='dream_selection'),
         )
         if reply.stop_reason != 'stop':
-            raise RuntimeError(f'Dreamer ({plan.workspace}) 选择事实失败：{reply.stop_reason}')
+            raise RuntimeError(
+                f'Dreamer ({plan.workspace}) 选择事实失败：{reply.stop_reason} {reply.error_message or ""}'
+            )
         try:
             raw = extract_message_text(reply)
             selection = DreamSelection.model_validate_json(raw[raw.index('{'):raw.rindex('}') + 1])
@@ -941,11 +541,9 @@ class MemoryDreamer:
         card_id: str,
         vfs: CardVFS,
         workspace: str,
-        system_prompt: str,
         manual: bool,
         last_dream_at: int = 0,
         roles: RoleContract,
-        structured: bool,
     ) -> WorkspaceDreamPlan:
         """对单个工作区（BackAgentWorkSpace 或 MainAgentWorkSpace）执行隔离整理与护栏校验。"""
         memory_path = f"{workspace}/Memories/MEMORY.md"
@@ -984,61 +582,19 @@ class MemoryDreamer:
 
         slot_name = self._resolve_dream_slot(card_id)
         card_name = roles.focus.name if roles.focus else None
-        # 旧卡产生的新式溯源日志也不能降回自由改写；只对纯历史格式保持旧版兼容。
-        structured = structured or any('- [T' in doc.content for doc in daily_files) or '- [T' in old_memory
-        if structured:
-            parsed = await self._select_verified_facts(
-                plan=plan, card_id=card_id, roles=roles, slot_name=slot_name,
-                old_memory=old_memory, old_user=old_user,
-            )
-            if parsed is None:
-                return plan
-        else:
-            user_prompt = self._build_workspace_prompt(
-                workspace=workspace, old_memory=old_memory, old_user=old_user,
-                daily_files=daily_files, roles=roles,
-            )
-            parsed, plan.tool_calls_used = await self._run_dream_llm_with_tools(
-                card_id=card_id, vfs=vfs, workspace=workspace, slot_name=slot_name,
-                system_prompt=system_prompt, user_prompt=user_prompt,
-            )
-
-        # 超限时先触发 1 次二次精简重试，而非直接硬截断末尾
+        parsed = await self._select_verified_facts(
+            plan=plan, card_id=card_id, roles=roles, slot_name=slot_name,
+            old_memory=old_memory, old_user=old_user,
+        )
+        if parsed is None:
+            return plan
         if (
             len(str(parsed.get("memory_md", "")).strip()) > self.memory_max_chars
             or len(str(parsed.get("user_md", "")).strip()) > self.user_max_chars
         ):
-            if structured:
-                plan.rejected = True
-                plan.warnings.append(f'{workspace} 所选事实超出预算，保留原件，不截断或改写')
-                return plan
-            plan.compression_retried = True
-            logger.info(
-                "Dreamer (%s) 产出超出字符预算（MEMORY=%d/%d, USER=%d/%d），触发二次精简重试",
-                workspace,
-                len(str(parsed.get("memory_md", "")).strip()),
-                self.memory_max_chars,
-                len(str(parsed.get("user_md", "")).strip()),
-                self.user_max_chars,
-            )
-            retried = await self._retry_compact_oversized_dream(
-                card_id=card_id,
-                workspace=workspace,
-                slot_name=slot_name,
-                system_prompt=system_prompt,
-                oversized_parsed=parsed,
-            )
-            if retried is not None:
-                # 合并冲突/淘汰审计说明
-                merged_conflicts = list(
-                    dict.fromkeys([*parsed.get("conflicts_resolved", []), *retried.get("conflicts_resolved", [])])
-                )
-                merged_expired = list(
-                    dict.fromkeys([*parsed.get("expired_items", []), *retried.get("expired_items", [])])
-                )
-                retried["conflicts_resolved"] = merged_conflicts
-                retried["expired_items"] = merged_expired
-                parsed = retried
+            plan.rejected = True
+            plan.warnings.append(f'{workspace} 所选事实超出预算，保留原件，不截断或改写')
+            return plan
 
         plan.summary = str(parsed.get("summary", "")).strip()
         plan.conflicts_resolved = list(parsed.get("conflicts_resolved", []))
@@ -1159,21 +715,17 @@ class MemoryDreamer:
             card_id=card_id,
             vfs=vfs,
             workspace="BackAgentWorkSpace",
-            system_prompt=DIRECTOR_DREAM_SYSTEM_PROMPT,
             manual=manual,
             last_dream_at=card.last_dream_at,
-            roles=card.roles,
-            structured=card.role_contract is not None,
+            roles=card.role_contract,
         )
         main_plan = await self._consolidate_workspace(
             card_id=card_id,
             vfs=vfs,
             workspace="MainAgentWorkSpace",
-            system_prompt=ACTOR_DREAM_SYSTEM_PROMPT,
             manual=manual,
             last_dream_at=card.last_dream_at,
-            roles=card.roles,
-            structured=card.role_contract is not None,
+            roles=card.role_contract,
         )
 
         all_warnings = [*back_plan.warnings, *main_plan.warnings]
@@ -1228,8 +780,8 @@ class MemoryDreamer:
                     if (await self._read_optional_file(vfs, entry.rel_path)).strip() != entry.content:
                         return {"status": "aborted", "card_id": card_id, "reason": "daily_changed"}
             rejected = back_plan.rejected or main_plan.rejected
-            if rejected and card.role_contract:
-                # 结构化卡不发布半套记忆，后续可用未消费的日志重试。
+            if rejected:
+                # 不发布半套记忆，后续可用未消费的日志重试。
                 all_pending.clear()
             # 强制经 AgentRole.SHADOW_DREAMER 写入，代码级锁死最小权限并触发注入扫描
             for rel_path, content in all_pending:
@@ -1313,7 +865,5 @@ class MemoryDreamer:
             "back_expired_items": back_plan.expired_items,
             "main_conflicts_resolved": main_plan.conflicts_resolved,
             "main_expired_items": main_plan.expired_items,
-            "back_tool_calls_used": back_plan.tool_calls_used,
-            "main_tool_calls_used": main_plan.tool_calls_used,
             "warnings": all_warnings,
         }

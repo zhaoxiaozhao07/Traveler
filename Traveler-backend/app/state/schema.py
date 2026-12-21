@@ -305,14 +305,12 @@ class StatePatchInput(BaseModel):
 
 
 def get_present_characters(schema: StateSchema, current: StateCurrent) -> list[str]:
-    """只取前台可见名单。旧卡仅兼容明确表示在场的字段，不把人物清单当作在场人员。"""
-    for f in sorted(schema.fields, key=lambda x: x.key != "present_characters"):
-        if not f.visible_to_main or f.type != "tags":
-            continue
-        if f.key == "present_characters" or "present" in f.key or "在场" in f.label:
-            value = current.values.get(f.key, f.default)
-            return list(value) if isinstance(value, list) else []
-    return []
+    """取唯一约定的 present_characters 在场名单，不以关键词猜测其他标签字段。"""
+    field = schema.field_map().get("present_characters")
+    if field is None or field.type != "tags" or not field.visible_to_main or field.hidden:
+        return []
+    value = current.values.get(field.key, field.default)
+    return list(value) if isinstance(value, list) else []
 
 
 def validate_role_bindings(schema: StateSchema, roles: RoleContract, current: StateCurrent | None = None) -> None:
@@ -332,7 +330,7 @@ def validate_role_bindings(schema: StateSchema, roles: RoleContract, current: St
     present = schema.field_map().get("present_characters")
     if present is None:
         if len(roles.cast) > 1:
-            raise ValueError("多角色卡缺少 present_characters 在场名单")
+            raise ValueError("多角色卡必须定义 present_characters 在场名单")
         return
     if present.type != "tags" or not present.visible_to_main or present.hidden or present.owner_id:
         raise ValueError("present_characters 必须是演员与玩家可见的公共 tags")

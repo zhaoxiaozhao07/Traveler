@@ -598,9 +598,8 @@ class TurnOrchestrator:
 
     async def read_role_fields(
         self, card_id: str, meta: dict[str, Any] | None = None, *, rules: str | None = None,
-        restoring: bool = False,
     ) -> dict[str, Any]:
-        """在写入前检查合成的 YAML 和前台规则；快照恢复也从同一来源加载。"""
+        """在写入前检查合成的 YAML、角色契约、前台规则与状态归属；快照恢复也走同一入口。"""
         vfs = self.get_card_vfs(card_id)
         if meta is None:
             try:
@@ -615,34 +614,31 @@ class TurnOrchestrator:
             except FileNotFoundError:
                 rules = ""
         previous = await self.repo.get_card(card_id)
-        fields = role_fields(meta, card_id, rules=rules, new=bool(not restoring and previous and previous.role_contract))
+        fields = role_fields(meta, rules=rules)
         contract = fields["role_contract"]
-        if contract:
-            if contract.focus:
+        if contract.focus:
+            try:
+                identity = await vfs.read_file(AgentRole.MAIN, 'IDENTITY.md')
+            except FileNotFoundError:
+                identity = ''
+            if contract.focus.name not in identity:
+                raise ValueError(f'IDENTITY.md 未写入视角人物 {contract.focus.name}，请同时修订阵容和身份档案')
+        for member in contract.cast:
+            if member.worldbook:
                 try:
-                    identity = await vfs.read_file(AgentRole.MAIN, 'IDENTITY.md')
-                except FileNotFoundError:
-                    identity = ''
-                if contract.focus.name not in identity:
-                    raise ValueError(f'IDENTITY.md 未写入视角人物 {contract.focus.name}，请同时修订阵容和身份档案')
-            for member in contract.cast:
-                if member.worldbook:
-                    try:
-                        await vfs.read_file(AgentRole.MAIN, f'Worldbook/{member.worldbook}')
-                    except FileNotFoundError as exc:
-                        raise ValueError(f'缺少 {member.name} 的公开档案 {member.worldbook}') from exc
-            error = prose_error(str(meta.get("initial_greeting") or ""), contract, user_text='')
-            if error:
-                raise ValueError(f"开场白：{error}")
-            schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir) or StateSchema()
-            current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema)
-            validate_role_bindings(schema, contract, current)
-        if contract or previous is None:
-            # 存量无契约卡的开关可能仅保存在 DB，不能在启动时用旧 YAML 覆盖。
-            fields.update(card_settings_from_yaml(meta, previous))
-            trig = fields.get('trigger_config')
-            if trig and (not previous or previous.trigger_config != trig):
-                fields['next_back_threshold'] = sample_next_threshold(trig)
+                    await vfs.read_file(AgentRole.MAIN, f'Worldbook/{member.worldbook}')
+                except FileNotFoundError as exc:
+                    raise ValueError(f'缺少 {member.name} 的公开档案 {member.worldbook}') from exc
+        error = prose_error(str(meta.get("initial_greeting") or ""), contract, user_text='')
+        if error:
+            raise ValueError(f"开场白：{error}")
+        schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir) or StateSchema()
+        current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema)
+        validate_role_bindings(schema, contract, current)
+        fields.update(card_settings_from_yaml(meta, previous))
+        trig = fields.get('trigger_config')
+        if trig and (not previous or previous.trigger_config != trig):
+            fields['next_back_threshold'] = sample_next_threshold(trig)
         return fields
 
     async def initial_snapshot(self, card: CardRecord) -> RoleSnapshot:
@@ -654,8 +650,7 @@ class TurnOrchestrator:
             if schema:
                 current = await asyncio.to_thread(load_card_state_current, directory, schema)
                 names = get_present_characters(schema, current)
-        return RoleSnapshot(contract=card.roles, present_before=names, present_after=names,
-                            structured=card.role_contract is not None)
+        return RoleSnapshot(contract=card.role_contract, present_before=names, present_after=names, structured=True)
 
     @staticmethod
     def _finish_snapshot(snapshot: RoleSnapshot, schema: StateSchema | None, current: StateCurrent | None) -> RoleSnapshot:
@@ -665,7 +660,7 @@ class TurnOrchestrator:
 
     async def restore_card_metadata(self, card_id: str) -> CardRecord:
         """磁盘已回档，废弃此前版本的身份和长期记忆缓存；调用方持有卡锁。"""
-        fields = await self.read_role_fields(card_id, restoring=True)
+        fields = await self.read_role_fields(card_id)
         updated = await self.repo.update_card_fields(
             card_id, **fields, frozen_system_prompt=None, prefix_dirty=True, last_dream_at=0,
         )
@@ -762,15 +757,14 @@ class TurnOrchestrator:
                     )
                     # 从备份目录首次扫描结构化卡时，与构建师新建保持一致。重扫不重复插入开场。
                     greeting = meta.get('initial_greeting')
-                    if record.role_contract and isinstance(greeting, str) and greeting.strip():
+                    if isinstance(greeting, str) and greeting.strip():
                         await self.repo.create_turn(TurnRecord(
                             card_id=card_id, turn_index=1, origin='proactive', status='completed',
                             assistant_content=[{'type': 'text', 'text': greeting.strip()}],
                             pre_turn_commit=baseline, post_back_commit=baseline, post_turn_commit=baseline,
                             role_snapshot=await self.initial_snapshot(record),
                         ))
-                    if record.role_contract:
-                        record = await self.rebuild_card_frozen_prefix(card_id, lock_held=True, reason='rescan')
+                    record = await self.rebuild_card_frozen_prefix(card_id, lock_held=True, reason='rescan')
 
                 # 5. 全量重建该卡 FTS5 索引
                 await vfs.rebuild_fts_index()
@@ -925,8 +919,8 @@ class TurnOrchestrator:
                 origin=origin,
                 user_text=user_text,
                 assistant_text=assistant_text,
-                roles=card.roles,
-                structured=card.role_contract is not None,
+                roles=card.role_contract,
+                structured=True,
                 pending_offers=snapshot.pending_offers,
                 abort_event=abort_event,
             )

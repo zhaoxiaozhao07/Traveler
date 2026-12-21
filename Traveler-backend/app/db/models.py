@@ -196,8 +196,7 @@ class CardRecord(BaseModel):
 
     id: str
     name: str
-    narrative_mode: NarrativeMode = "first_person"
-    role_contract: RoleContract | None = None
+    role_contract: RoleContract
     avatar_media_id: str | None = None
     trigger_config: TriggerConfig = Field(default_factory=TriggerConfig)
     heartbeat_config: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
@@ -217,10 +216,6 @@ class CardRecord(BaseModel):
     prefix_dirty: bool = True
     created_at: int = Field(default_factory=now_ts)
     updated_at: int = Field(default_factory=now_ts)
-
-    @property
-    def roles(self) -> RoleContract:
-        return self.role_contract or RoleContract.legacy(self.name, self.narrative_mode)
 
 
 CARD_SETTINGS = {

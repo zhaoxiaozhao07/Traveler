@@ -46,6 +46,7 @@ from app.workers.compactor import ContextCompactor
 from app.workers.dreamer import MemoryDreamer
 from app.workers.media_worker import MediaWorker
 from app.workers.memory_extractor import MemoryExtractor
+from tests.factories import ensure_role_identity, role_yaml
 
 
 def _make_solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
@@ -321,7 +322,8 @@ async def test_live_cross_provider_handoff_dual_agent_and_m3_workers(tmp_path: P
         card_dir = settings.cards_dir / "LiveCard"
         (card_dir / "MainAgentWorkSpace" / "Worldbook").mkdir(parents=True)
         (card_dir / "BackAgentWorkSpace" / "Worldbook").mkdir(parents=True)
-        (card_dir / "card.yaml").write_text("id: LiveCard\nname: 艾琳\n", encoding="utf-8")
+        (card_dir / "card.yaml").write_text(role_yaml("艾琳", card_id="LiveCard"), encoding="utf-8")
+        ensure_role_identity(card_dir, "艾琳")
         (card_dir / "MainAgentWorkSpace" / "SOUL.md").write_text(
             "你是温柔克制的银钟塔守望者艾琳，每次回复简洁自然（不超过80字）。",
             encoding="utf-8",

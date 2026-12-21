@@ -57,6 +57,7 @@ from app.sandbox.vfs import AgentRole
 from app.transport.relay_adapter import TransportKind
 from app.transport.ws_manager import WSManager
 from app.workers.media_worker import MediaWorker
+from tests.factories import ensure_role_identity, role_yaml
 
 # 极简合法 1x1 透明 PNG 字节，用于验证异步生图落盘回填链路
 _TINY_PNG_BYTES = (
@@ -332,7 +333,8 @@ async def _setup_test_env(
     card_dir = settings.cards_dir / "Card_001"
     (card_dir / "BackAgentWorkSpace" / "Worldbook").mkdir(parents=True, exist_ok=True)
     (card_dir / "MainAgentWorkSpace" / "Worldbook").mkdir(parents=True, exist_ok=True)
-    (card_dir / "card.yaml").write_text("id: Card_001\nname: 艾琳\n", encoding="utf-8")
+    (card_dir / "card.yaml").write_text(role_yaml("艾琳", card_id="Card_001"), encoding="utf-8")
+    ensure_role_identity(card_dir, "艾琳")
     (card_dir / "BackAgentWorkSpace" / "SOUL.md").write_text(
         "幕后绝密设定：TOP_SECRET_DIRECTOR_TOKEN_9981。",
         encoding="utf-8",

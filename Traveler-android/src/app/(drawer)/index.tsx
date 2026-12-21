@@ -553,9 +553,7 @@ export default function ChatScreen() {
 
           <Composer
             cardId={activeCard.id}
-            cardName={activeCard.role_contract
-              ? activeCard.role_contract.cast.find((m) => m.id === activeCard.role_contract?.narrative.viewpoint_character_id)?.name
-              : activeCard.name}
+            cardName={activeCard.role_contract.cast.find((m) => m.id === activeCard.role_contract.narrative.viewpoint_character_id)?.name ?? activeCard.name}
             isStreaming={isStreaming || isSubmitting || isRegenerating}
             isBusy={isRewinding}
             onSubmit={handleSubmit}

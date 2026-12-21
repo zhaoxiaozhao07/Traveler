@@ -11,9 +11,10 @@ from app.db.models import TurnRecord
 from app.llm.registry import LLMRegistry
 from app.llm.types import AssistantMessage, TextBlock, ToolCallBlock
 from app.main import create_app
-from app.narrative import RoleContract, RoleSnapshot, prose_error, role_fields
+from app.narrative import RoleSnapshot, prose_error, role_fields
 from app.state.ownership import transfer_error
 from app.workers.facts import DreamSelection, verified_facts
+from tests.factories import make_role_contract
 from tests.test_architect import TestClient, _ArchitectScriptedDriver, _setup_provider_and_models
 
 ARCH = "/api/v1/architect"
@@ -49,7 +50,7 @@ def draft(c, cid="river", name="陆河", greeting="陆河向你招手。"):
     meta = {
         "id": cid,
         "name": name,
-        "narrative_mode": "third_person_limited",
+        "narrative": {"mode": "third_person_limited"},
         "initial_greeting": greeting,
         "cast": [{"id": "lead", "name": name, "role": "protagonist"}],
         "player": {"id": "player", "name": "访客"},
@@ -115,9 +116,11 @@ def test_greeting_locks_and_main_only_worldbook_retention(sandbox):
 def test_required_identity_pov_and_quoted_dialogue(sandbox):
     c, _, _ = sandbox
     c.post(f"{ARCH}/session/start", json={"mode": "from_scratch"}).raise_for_status()
-    put(c, "card.yaml", "name: 诊所")
-    failure = c.post(f"{ARCH}/commit", json={})
-    assert not failure.is_success and "cast" in failure.text and "IDENTITY" in failure.text
+    invalid = c.put(f"{ARCH}/files/card.yaml", json={"content": "name: 诊所"})
+    assert invalid.status_code == 400 and "narrative.mode" in invalid.text
+    assert not c.put(f"{ARCH}/files/card.yaml", json={
+        "content": "name: 诊所\nnarrative_mode: first_person\ncast: [{id: l, name: 林灯, role: protagonist}]\nplayer: {}",
+    }).is_success
     c.delete(f"{ARCH}/session").raise_for_status()
     draft(c, greeting="我向你招手。")
     assert (
@@ -135,6 +138,7 @@ def test_required_identity_pov_and_quoted_dialogue(sandbox):
     assert "冲突" in c.post(f"{ARCH}/commit", json={}).text
     put(c, f"{MAIN}/AGENTS.md", "第三人称限知，不得在旁白使用第一人称。")
     assert commit(c)["created_initial_greeting"]
+    assert not c.put(f"{CARDS}/river/files/card.yaml", json={"content": "name: river"}).is_success
 
 
 def test_contract_metadata_edit_rescan_and_rewind(sandbox):
@@ -147,9 +151,10 @@ def test_contract_metadata_edit_rescan_and_rewind(sandbox):
     c.post(f"{CARDS}/rescan").raise_for_status()
     card = c.get(route).json()
     assert card["name"] == "峡谷诊所" and "角色卡主题：峡谷诊所" in card["frozen_system_prompt"]
+    assert card["role_contract"]["narrative"]["mode"] == "third_person_ensemble" and "narrative_mode" not in card
     meta["name"] = "新卡片"
     meta["initial_greeting"] = "我向你招手。"
-    meta["narrative_mode"] = "first_person"
+    meta["narrative"]["mode"] = "first_person"
     c.put(
         f"{route}/files/card.yaml", json={"content": yaml.safe_dump(meta, allow_unicode=True)}
     ).raise_for_status()
@@ -168,7 +173,7 @@ def test_contract_metadata_edit_rescan_and_rewind(sandbox):
     assert "扮演角色：李辰" in c.get(route).json()["frozen_system_prompt"]
     c.post(f"{route}/rewind", json={"target_turn_index": 0}).raise_for_status()
     card = c.get(route).json()
-    assert card["name"] == "陆河" and card["narrative_mode"] == "third_person_limited"
+    assert card["name"] == "陆河" and card["role_contract"]["narrative"]["mode"] == "third_person_limited"
     assert "聚焦主角：陆河" in card["frozen_system_prompt"]
 
 
@@ -177,7 +182,8 @@ def test_refactor_old_pov_is_history_not_an_assistant_example(sandbox):
     meta = draft(c)
     put(c, f"{BACK}/USER.md", "叙事视角：第三人称限知。\n已确认：玩家希望保留场景细节。")
     commit(c)
-    meta.update(narrative_mode="first_person", initial_greeting="我向你招手。")
+    meta["narrative"]["mode"] = "first_person"
+    meta["initial_greeting"] = "我向你招手。"
     put(c, "card.yaml", yaml.safe_dump(meta, allow_unicode=True))
     assert any("旧视角" in msg for msg in commit(c)["audit_warnings"])
     reply(driver, {"tier": "PASS"})
@@ -244,7 +250,7 @@ def reply(driver, data):
 
 def ensemble(c):
     meta = draft(c, greeting=None)
-    meta.update(name="雨巷诊所", narrative_mode="third_person_ensemble", state_config={"enabled": True})
+    meta.update(name="雨巷诊所", narrative={"mode": "third_person_ensemble"}, state_config={"enabled": True})
     meta["cast"].append(
         {"id": "lin", "role": "supporting", "name": "林灯", "aliases": ["林医生"], "worldbook": "lin.md"}
     )
@@ -402,7 +408,7 @@ def test_event_cannot_become_real_user_preference():
         origin="user",
         status="completed",
         user_content=[{"type": "text", "text": "我喜欢喝茶。"}],
-        role_snapshot=RoleSnapshot(contract=RoleContract.legacy("林灯", "first_person")),
+        role_snapshot=RoleSnapshot(contract=make_role_contract("林灯")),
         pre_turn_commit="a",
         post_back_commit="b",
         post_turn_commit="c",
@@ -443,7 +449,7 @@ def test_contradictory_holder_counts_never_enter_memory():
         turn_index=1,
         status="completed",
         assistant_content=[{"type": "text", "text": bad}],
-        role_snapshot=RoleSnapshot(contract=RoleContract.legacy("林灯", "third_person_limited")),
+        role_snapshot=RoleSnapshot(contract=make_role_contract("林灯", mode="third_person_limited")),
         pre_turn_commit="a",
         post_back_commit="b",
         post_turn_commit="c",
@@ -469,8 +475,6 @@ def test_player_reference_is_not_actor_permission():
             "narrative": {"mode": "third_person_ensemble"},
             "cast": [{"id": "lin", "name": "林灯", "role": "supporting"}],
         },
-        "clinic",
-        new=True,
     )["role_contract"]
     assert prose_error("林灯看着顾远。", roles)
     assert prose_error("等你把绳举起，林灯才抬眼。", roles, user_text="看看绳子？")
@@ -505,7 +509,7 @@ def test_no_actor_nudge_or_heartbeat_writes_and_pov_correction(sandbox):
         t.name not in {"unlock_worldbook", "write_file", "edit_file"}
         for t in driver.recorded_contexts[-1].tools
     )
-    limited = RoleContract.legacy("陆河", "third_person_limited")
+    limited = make_role_contract("陆河", mode="third_person_limited")
     assert prose_error("“我在家。”陆河放下手机。", limited) is None
     assert prose_error("陆河：我在家。", limited) is None
     assert prose_error("我说：“在家。”", limited)

@@ -557,7 +557,7 @@ def _complete_identity(client: TestClient, headers: dict[str, str], name: str) -
             if path in paths or (key == "HEARTBEAT" and ws.startswith("Main")):
                 continue
             client.put(f"/api/v1/architect/files/{path}", headers=headers, json={"content": f"{name}的{key}档案。"}).raise_for_status()
-    meta = {"name": name, "narrative_mode": "third_person_limited", "player": {"name": "用户"},
+    meta = {"name": name, "narrative": {"mode": "third_person_limited"}, "player": {"name": "用户"},
             "cast": [{"id": "lead", "name": name, "role": "protagonist"}]}
     if client.draft["selected_greeting"]:
         meta["initial_greeting"] = client.draft["selected_greeting"]
@@ -1095,6 +1095,9 @@ def test_architect_refactor_lock_optimistic_conflict_and_state_merge(tmp_path: P
             {
                 "id": card_id,
                 "name": "老朋友艾琳",
+                "narrative": {"mode": "first_person"},
+                "cast": [{"id": "lead", "name": "艾琳", "role": "protagonist"}],
+                "player": {"name": "用户"},
                 "initial_greeting": "欢迎回来。",
                 "state_config": {"enabled": True},
             },
@@ -1103,10 +1106,18 @@ def test_architect_refactor_lock_optimistic_conflict_and_state_merge(tmp_path: P
         ),
         encoding="utf-8",
     )
-    (card_dir / "MainAgentWorkSpace" / "SOUL.md").write_text(
-        "# 艾琳\n旧版人设：银钟塔的安静守望者。",
-        encoding="utf-8",
-    )
+    for rel_path, content in {
+        "MainAgentWorkSpace/IDENTITY.md": "艾琳是银钟塔守望者。",
+        "MainAgentWorkSpace/SOUL.md": "# 艾琳\n旧版人设：银钟塔的安静守望者。",
+        "MainAgentWorkSpace/AGENTS.md": "第一人称限知演出，不代写玩家。",
+        "MainAgentWorkSpace/USER.md": "艾琳把玩家视为旅伴。",
+        "BackAgentWorkSpace/IDENTITY.md": "导演负责银钟塔故事。",
+        "BackAgentWorkSpace/SOUL.md": "克制观察。",
+        "BackAgentWorkSpace/AGENTS.md": "按四档介入。",
+        "BackAgentWorkSpace/HEARTBEAT.md": "无合适契机则跳过。",
+        "BackAgentWorkSpace/USER.md": "未确认用户偏好。",
+    }.items():
+        (card_dir / rel_path).write_text(content, encoding="utf-8")
     (card_dir / "MainAgentWorkSpace" / "Memories" / "MEMORY.md").write_text(
         "# 长期记忆\n- 与主角已经认识三个月。",
         encoding="utf-8",
@@ -1601,7 +1612,7 @@ def test_st_parser_event_controller_disabled_endings_and_self_closing_tags(tmp_p
     assert "条件解锁关键剧情/结局：被事件控制器引用" in summary_prompt
     assert "主动向用户告白" in summary_prompt
 
-    # 4. card.yaml 严格拦截幻觉嵌套键，放行合法配置与 narrative_mode
+    # 4. card.yaml 严格拦截幻觉嵌套键和已移除的顶层 narrative_mode，放行 canonical narrative 配置
     with pytest.raises(DraftValidationError, match="不支持的字段"):
         validate_draft_content(
             "card.yaml",
@@ -1609,16 +1620,28 @@ def test_st_parser_event_controller_disabled_endings_and_self_closing_tags(tmp_p
                 {
                     "id": "test",
                     "name": "测试",
+                    "narrative": {"mode": "first_person"},
+                    "cast": [{"id": "lead", "name": "测试", "role": "protagonist"}],
+                    "player": {},
                     "trigger_config": {"mode": "fixed", "back_agent": {"trigger": "every_turn"}},
                 },
                 allow_unicode=True,
             ),
         )
 
-    with pytest.raises(DraftValidationError, match="narrative_mode"):
+    with pytest.raises(DraftValidationError, match="Input should be 'first_person'"):
         validate_draft_content(
             "card.yaml",
-            yaml.safe_dump({"id": "test", "name": "测试", "narrative_mode": "invalid_pov"}, allow_unicode=True),
+            yaml.safe_dump(
+                {
+                    "id": "test",
+                    "name": "测试",
+                    "narrative": {"mode": "invalid_pov"},
+                    "cast": [{"id": "test", "name": "测试", "role": "supporting"}],
+                    "player": {},
+                },
+                allow_unicode=True,
+            ),
         )
 
     validate_draft_content(
@@ -1627,7 +1650,9 @@ def test_st_parser_event_controller_disabled_endings_and_self_closing_tags(tmp_p
             {
                 "id": "test",
                 "name": "测试",
-                "narrative_mode": "third_person_limited",
+                "narrative": {"mode": "third_person_limited"},
+                "cast": [{"id": "test", "name": "测试", "role": "protagonist"}],
+                "player": {},
                 "trigger_config": {
                     "mode": "fixed",
                     "min_turns": 3,
@@ -1748,6 +1773,9 @@ def test_architect_hard_guards_and_audit(tmp_path: Path) -> None:
                 {
                     "id": "Card_Akane",
                     "name": "荒须朱音",
+                    "narrative": {"mode": "third_person_limited"},
+                    "cast": [{"id": "akane", "name": "荒须朱音", "role": "protagonist"}],
+                    "player": {"name": "用户"},
                     "trigger_config": {"mode": "random", "min_turns": 3, "max_turns": 6, "keywords": ["朱音", "心声"]},
                 },
                 allow_unicode=True,
@@ -1873,7 +1901,7 @@ def test_architect_state_schema_and_current_strict_guards(tmp_path: Path) -> Non
     drafts = [
         ArchitectDraftFileRecord(
             session_id=sess.id, rel_path="card.yaml",
-            draft_content="name: 林灯\nnarrative_mode: first_person\ncast: [{id: lin, name: 林灯, role: protagonist}]\nplayer: {}",
+            draft_content="name: 林灯\nnarrative: {mode: first_person}\ncast: [{id: lin, name: 林灯, role: protagonist}]\nplayer: {}",
         ),
         *(ArchitectDraftFileRecord(session_id=sess.id, rel_path=f"{ws}AgentWorkSpace/{key}.md", draft_content="林灯")
           for ws in ("Main", "Back") for key in ("IDENTITY", "AGENTS", "SOUL", "USER", "HEARTBEAT")

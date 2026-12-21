@@ -30,11 +30,12 @@ from app.llm.types import (
     TextBlock,
     Usage,
 )
-from app.narrative import RoleContract, RoleSnapshot
+from app.narrative import RoleSnapshot
 from app.sandbox.vfs import AgentRole, CardVFS
 from app.transport.ws_manager import WSManager
 from app.workers.compactor import ContextCompactor, strip_internal_tags
 from app.workers.memory_extractor import TRANSCRIPT_GUARD, MemoryExtractor
+from tests.factories import make_role_contract
 
 
 class _RecordedCall:
@@ -203,7 +204,7 @@ async def _setup_env(
 
 
 def _snapshot() -> RoleSnapshot:
-    return RoleSnapshot(contract=RoleContract.legacy("艾琳", "first_person"))
+    return RoleSnapshot(contract=make_role_contract("艾琳"))
 
 
 def _fact(fact: str, evidence: str, visibility: str = "public", subject: str = "player") -> dict[str, Any]:
@@ -228,7 +229,7 @@ async def test_memory_extractor_dual_perspective_spoiler_isolation_and_cache_neu
     settings, db, repo, registry, runtime, _, _ = await _setup_env(tmp_path, driver)
 
     try:
-        card = await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
+        card = await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", role_contract=make_role_contract("艾琳")))
         vfs = runtime.get_card_vfs("Card_001")
         frozen_before, card = await ensure_frozen_system_prompt(
             repo=repo,
@@ -308,6 +309,14 @@ async def test_memory_extractor_dual_perspective_spoiler_isolation_and_cache_neu
         assert card_after is not None
         assert card_after.frozen_system_prompt == frozen_before
         assert card_after.frozen_prompt_version == version_before
+
+        # 同轮重复提取（如队列重试）复用已校验事实：不再调模型，也不增加重复日志。
+        lines_before = (back_daily.count("- [T"), main_daily.count("- [T"))
+        retry = await extractor.extract_for_turn("Card_001", turn.id)
+        assert len(driver.calls) == 2
+        assert not retry["committed"]
+        assert (await vfs.read_file(AgentRole.BACK, res["director_path"])).count("- [T") == lines_before[0]
+        assert (await vfs.read_file(AgentRole.MAIN, res["actor_path"])).count("- [T") == lines_before[1]
     finally:
         await db.close()
 
@@ -322,7 +331,7 @@ async def test_memory_extractor_none_noop_incomplete_and_back_slot_fallback(tmp_
     )
 
     try:
-        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
+        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", role_contract=make_role_contract("艾琳")))
         head_before = await runtime.get_git_tracker("Card_001").head_commit()
         extractor = MemoryExtractor(settings, repo, registry, runtime)
 
@@ -386,7 +395,7 @@ async def test_memory_extractor_aborts_write_on_concurrent_rewind_generation_dri
     runtime_holder["rt"] = runtime
 
     try:
-        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
+        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", role_contract=make_role_contract("艾琳")))
         head_before = await runtime.get_git_tracker("Card_001").head_commit()
         turn = await repo.create_turn(
             TurnRecord(
@@ -433,6 +442,7 @@ async def test_compactor_threshold_calculation_90_percent_and_max_tokens_cap(tmp
             CardRecord(
                 id="Card_001",
                 name="艾琳",
+                role_contract=make_role_contract("艾琳"),
                 compact_ratio=0.90,
                 compact_max_tokens=None,
                 frozen_system_prompt="汉" * 500,  # 500 tokens
@@ -504,6 +514,7 @@ async def test_compactor_folds_60_percent_strips_internal_tags_and_rebuilds_froz
             CardRecord(
                 id="Card_001",
                 name="艾琳",
+                role_contract=make_role_contract("艾琳"),
                 compact_ratio=0.90,
                 compact_max_tokens=300,
             )
@@ -624,7 +635,7 @@ async def test_compactor_aborts_commit_if_rewound_during_llm_call(tmp_path: Path
     runtime_holder["rt"] = runtime
 
     try:
-        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
+        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", role_contract=make_role_contract("艾琳")))
         for idx in (1, 2, 3):
             await repo.create_turn(
                 TurnRecord(
@@ -687,6 +698,7 @@ async def test_compactor_structured_variants_extracted_facts_global_inherit_and_
             CardRecord(
                 id="Card_001",
                 name="艾琳",
+                role_contract=make_role_contract("艾琳"),
                 compact_ratio=None,
                 compact_max_tokens=None,
             )
@@ -775,7 +787,7 @@ async def test_compactor_expansion_guard_retries_once_then_rejects(tmp_path: Pat
     )
 
     try:
-        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
+        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", role_contract=make_role_contract("艾琳")))
         for idx in (1, 2, 3):
             await repo.create_turn(
                 TurnRecord(

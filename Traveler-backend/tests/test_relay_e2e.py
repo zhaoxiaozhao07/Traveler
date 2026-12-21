@@ -72,6 +72,7 @@ from app.transport.noise_nk import (
     validate_x25519_public_key_b64,
 )
 from app.transport.relay_adapter import DEFAULT_RELAY_MAX_FRAME_BYTES
+from tests.factories import ensure_role_identity, role_yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RELAY_GO_DIR = REPO_ROOT / "Traveler-relay"
@@ -409,7 +410,8 @@ def _seed_workspace_card(workspace: Path, card_id: str = "Card_E2E", name: str =
     (card_dir / "MainAgentWorkSpace" / "Worldbook").mkdir(parents=True, exist_ok=True)
     (card_dir / "MainAgentWorkSpace" / "Memories" / "daily").mkdir(parents=True, exist_ok=True)
     (card_dir / "BackAgentWorkSpace" / "Memories" / "daily").mkdir(parents=True, exist_ok=True)
-    (card_dir / "card.yaml").write_text(f"id: {card_id}\nname: {name}\n", encoding="utf-8")
+    (card_dir / "card.yaml").write_text(role_yaml(name, card_id=card_id), encoding="utf-8")
+    ensure_role_identity(card_dir, name)
     (card_dir / "MainAgentWorkSpace" / "SOUL.md").write_text(
         "温柔沉静的银钟塔守望者，擅长在雨夜记录故事。",
         encoding="utf-8",

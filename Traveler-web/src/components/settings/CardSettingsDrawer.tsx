@@ -342,7 +342,7 @@ function StateTrackingSection({
         <h3 className="text-sm font-semibold text-[var(--text-primary)]">叙事视角与角色</h3>
         <div className="flex flex-wrap gap-1.5" aria-label="旁白人称">
           {modes.map(([id, label]) => {
-            const active = (card.narrative_mode ?? 'first_person') === id;
+            const active = contract?.narrative.mode === id;
             return (
               <button key={id} type="button" aria-pressed={active}
                 disabled={active || changeMode.isPending} onClick={() => changeMode.mutate(id)}

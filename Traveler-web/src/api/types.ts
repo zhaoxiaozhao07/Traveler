@@ -220,8 +220,7 @@ export interface RoleContract {
 
 export interface CardRecord {
   id: string;
-  narrative_mode?: NarrativeMode;
-  role_contract?: RoleContract | null;
+  role_contract: RoleContract;
   name: string;
   avatar_media_id: string | null;
   trigger_config: TriggerConfig;

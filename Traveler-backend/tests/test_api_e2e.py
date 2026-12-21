@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -31,6 +32,7 @@ from app.llm.types import (
     Usage,
 )
 from app.main import create_app
+from tests.factories import ensure_role_identity, role_yaml
 
 
 class _ScriptedFakeDriver(BaseDriver):
@@ -116,7 +118,8 @@ def test_full_daemon_rest_and_websocket_e2e(tmp_path: Path) -> None:
     (card_dir / "MainAgentWorkSpace" / "Worldbook").mkdir(parents=True)
     (card_dir / "MainAgentWorkSpace" / "Memories" / "daily").mkdir(parents=True)
     (card_dir / "BackAgentWorkSpace" / "Memories" / "daily").mkdir(parents=True)
-    (card_dir / "card.yaml").write_text("id: Card_001\nname: 艾琳\n", encoding="utf-8")
+    (card_dir / "card.yaml").write_text(role_yaml("艾琳", card_id="Card_001"), encoding="utf-8")
+    ensure_role_identity(card_dir, "艾琳")
     (card_dir / "MainAgentWorkSpace" / "SOUL.md").write_text("温柔且敏锐的银钟塔守望者。", encoding="utf-8")
     (card_dir / "MainAgentWorkSpace" / "Worldbook" / "tower.md").write_text(
         "# 银钟塔\n雨夜里银钟塔会发出悠远的共鸣。",
@@ -341,7 +344,11 @@ def test_rest_security_contracts_delete_conflict_read_and_pagination(tmp_path: P
     ):
         cdir = settings.cards_dir / cid
         (cdir / "MainAgentWorkSpace" / "Worldbook").mkdir(parents=True)
-        (cdir / "card.yaml").write_text(f"id: {cid}\nname: {name}\n{extra_yaml}", encoding="utf-8")
+        (cdir / "card.yaml").write_text(
+            role_yaml(name, card_id=cid, extra=yaml.safe_load(extra_yaml) if extra_yaml else None),
+            encoding="utf-8",
+        )
+        ensure_role_identity(cdir, name)
         (cdir / "MainAgentWorkSpace" / "SOUL.md").write_text("初始灵魂设定。", encoding="utf-8")
 
     fake_driver = _ScriptedFakeDriver()

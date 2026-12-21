@@ -454,9 +454,7 @@ export function ChatView({ card }: ChatViewProps) {
 
       <Composer
         cardId={card.id}
-        cardName={card.role_contract
-          ? card.role_contract.cast.find((m) => m.id === card.role_contract?.narrative.viewpoint_character_id)?.name
-          : card.name}
+        cardName={card.role_contract.cast.find((m) => m.id === card.role_contract.narrative.viewpoint_character_id)?.name ?? card.name}
         isStreaming={isStreaming || isSubmitting || isRegenerating}
         isBusy={isRewinding}
         onSubmit={handleSubmit}

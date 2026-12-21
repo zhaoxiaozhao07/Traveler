@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from typing import Any
@@ -33,6 +34,8 @@ from app.db.models import (
     TurnRecord,
     now_ts,
 )
+
+logger = logging.getLogger(__name__)
 
 # 提取连续中英文/数字词段，避免标点符号触发 FTS5 语法错误
 _QUERY_TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]+", re.UNICODE)
@@ -464,17 +467,13 @@ class Repository:
             if "last_dream_at" in keys and row["last_dream_at"] is not None
             else 0
         )
-        raw_nm = str(row["narrative_mode"]).strip() if "narrative_mode" in keys and row["narrative_mode"] else "first_person"
-        narrative_mode = (
-            raw_nm
-            if raw_nm in ("first_person", "third_person_limited", "third_person_ensemble")
-            else "first_person"
-        )
+        contract_raw = _json_loads(row["role_contract_json"], None)
+        if not isinstance(contract_raw, dict):
+            raise ValueError(f"角色卡 {row['id']} 缺少 narrative/cast/player 契约，请重建后扫描")
         return CardRecord(
             id=row["id"],
             name=row["name"],
-            narrative_mode=narrative_mode,  # type: ignore[arg-type]
-            role_contract=_json_loads(row["role_contract_json"], None),
+            role_contract=contract_raw,
             avatar_media_id=row["avatar_media_id"],
             trigger_config=TriggerConfig.model_validate(_json_loads(row["trigger_config_json"], {})),
             heartbeat_config=HeartbeatConfig.model_validate(_json_loads(row["heartbeat_config_json"], {})),
@@ -497,14 +496,25 @@ class Repository:
         )
 
     async def list_cards(self) -> list[CardRecord]:
-        """列出所有角色卡。"""
+        """列出有效的结构化角色卡；旧格式数据库记录不参与运行，需重建后重扫。"""
         rows = await self.db.fetchall("SELECT * FROM cards ORDER BY updated_at DESC, id ASC")
-        return [self._row_to_card(r) for r in rows]
+        cards: list[CardRecord] = []
+        for row in rows:
+            try:
+                cards.append(self._row_to_card(row))
+            except ValueError as exc:
+                logger.warning("忽略没有有效角色契约的数据库记录 %s: %s", row["id"], exc)
+        return cards
 
     async def get_card(self, card_id: str) -> CardRecord | None:
-        """按 ID 获取单张角色卡。"""
+        """按 ID 获取单张结构化角色卡；不推断旧卡主角。"""
         row = await self.db.fetchone("SELECT * FROM cards WHERE id = ?", (card_id,))
-        return self._row_to_card(row) if row else None
+        if not row:
+            return None
+        try:
+            return self._row_to_card(row)
+        except ValueError:
+            return None
 
     async def upsert_card(self, card: CardRecord) -> CardRecord:
         """创建或更新角色卡主记录。"""
@@ -513,16 +523,15 @@ class Repository:
         await self.db.execute_write(
             """
             INSERT INTO cards (
-                id, name, narrative_mode, role_contract_json, avatar_media_id, trigger_config_json, heartbeat_config_json,
+                id, name, role_contract_json, avatar_media_id, trigger_config_json, heartbeat_config_json,
                 dream_config_json, state_config_json, compact_ratio, compact_max_tokens, retain_director_notes,
                 turns_since_back, next_back_threshold, unread_proactive_count,
                 ui_unread_proactive_count, last_user_activity_at, last_dream_at,
                 frozen_system_prompt, frozen_prompt_version,
                 prefix_dirty, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
-                narrative_mode = excluded.narrative_mode,
                 role_contract_json = excluded.role_contract_json,
                 avatar_media_id = excluded.avatar_media_id,
                 trigger_config_json = excluded.trigger_config_json,
@@ -546,8 +555,7 @@ class Repository:
             (
                 updated.id,
                 updated.name,
-                updated.narrative_mode,
-                updated.role_contract.model_dump_json() if updated.role_contract else None,
+                updated.role_contract.model_dump_json(),
                 updated.avatar_media_id,
                 _json_dumps(updated.trigger_config.model_dump()),
                 _json_dumps(updated.heartbeat_config.model_dump()),
@@ -578,7 +586,6 @@ class Repository:
 
         column_map: dict[str, str] = {
             "name": "name",
-            "narrative_mode": "narrative_mode",
             "role_contract": "role_contract_json",
             "avatar_media_id": "avatar_media_id",
             "trigger_config": "trigger_config_json",

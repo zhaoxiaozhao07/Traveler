@@ -341,13 +341,8 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise DraftValidationError("card.yaml 顶层必须为 YAML 映射对象（键值对）")
 
-    if parsed.get("narrative_mode") is not None:
-        nm = str(parsed["narrative_mode"]).strip()
-        if nm not in _ALLOWED_NARRATIVE_MODES:
-            raise DraftValidationError(
-                f"card.yaml narrative_mode 取值非法: {parsed['narrative_mode']!r}；"
-                f"仅允许: {', '.join(sorted(_ALLOWED_NARRATIVE_MODES))}"
-            )
+    if "narrative_mode" in parsed:
+        raise DraftValidationError("card.yaml 顶层 narrative_mode 已移除，请改用 narrative.mode")
 
     if parsed.get("initial_greeting") is not None and not isinstance(parsed["initial_greeting"], str):
         raise DraftValidationError("card.yaml initial_greeting 必须是文本或 null")
@@ -358,13 +353,11 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
                 "card.yaml 的 initial_greeting 中残留未净化的 {{user}}/{{char}} 占位符或 ST 宏标签，请先净化后再写入。"
             )
 
-    card_name_str = str(parsed.get("name") or "").strip()
     try:
-        contract = role_fields(parsed, "待命名")["role_contract"]
+        contract = role_fields(parsed)["role_contract"]
     except ValueError as exc:
         raise DraftValidationError(f"card.yaml 角色契约无效：{exc}") from exc
-    if contract:
-        card_name_str = contract.focus.name if contract.focus else ""
+    card_name_str = contract.focus.name if contract.focus else ""
 
     if parsed.get("trigger_config") is not None:
         if not isinstance(parsed["trigger_config"], dict):
@@ -539,7 +532,6 @@ def validate_draft_content(
     *,
     existing_schema_content: str | None = None,
     protected_secret_titles: list[str] | None = None,
-    unchanged_legacy: bool = False,
 ) -> None:
     """前置内容自检红线（构建师工具写入与用户 PUT 编辑共用）。
 
@@ -590,9 +582,9 @@ def validate_draft_content(
                     "请彻底移除相关描述（包括“在条件达成前不得表演”之类的反面提示），将其独占保留在 BackAgentWorkSpace。"
                 )
 
-        if not unchanged_legacy and (filename.upper() in ("USER.MD", "MEMORY.MD") or rel_path in (
+        if filename.upper() in ("USER.MD", "MEMORY.MD") or rel_path in (
             "MainAgentWorkSpace/IDENTITY.md", "MainAgentWorkSpace/SOUL.md", "MainAgentWorkSpace/AGENTS.md",
-        )):
+        ):
             if issue := profile_error(content):
                 raise DraftValidationError(f"{rel_path}: {issue}")
 
@@ -754,7 +746,6 @@ def audit_draft_workspace(
                 f.draft_content,
                 existing_schema_content=(schema_text if f.rel_path == "State/current.json" else None),
                 protected_secret_titles=protected_titles,
-                unchanged_legacy=bool(session.target_card_id and f.base_content == f.draft_content and f.source_type == "existing"),
             )
         except (DraftValidationError, VFSThreatDetectedError) as exc:
             errors.append(f"内容不合规 {f.rel_path}: {exc}")
@@ -819,10 +810,9 @@ def audit_draft_workspace(
         "BackAgentWorkSpace/HEARTBEAT.md",
         "BackAgentWorkSpace/USER.md",
     )
-    new_card = not session.target_card_id and session.mode != "refactor"
     missing_core = [p for p in recommended_core if p not in by_path or not by_path[p].draft_content.strip()]
     if missing_core:
-        (errors if new_card else warnings).append(f"缺失或空白的标准核心文件：{', '.join(missing_core)}")
+        errors.append(f"缺失或空白的标准核心文件：{', '.join(missing_core)}")
     for draft in drafts:
         if draft.rel_path in recommended_core and draft.base_content and (draft.is_deleted or not draft.draft_content.strip()):
             errors.append(f"不能删除或清空核心文件：{draft.rel_path}")
@@ -834,8 +824,7 @@ def audit_draft_workspace(
         try:
             meta = _validate_card_yaml_content(yaml_rec.draft_content)
             rule = by_path.get("MainAgentWorkSpace/AGENTS.md")
-            fields = role_fields(meta, str(session.raw_source.get("card_name") or ""),
-                                 rules=rule.draft_content if rule else "", new=new_card)
+            fields = role_fields(meta, rules=rule.draft_content if rule else "")
             roles = fields["role_contract"]
             if roles:
                 err = prose_error(sel_g or meta.get("initial_greeting") or "", roles, user_text='')

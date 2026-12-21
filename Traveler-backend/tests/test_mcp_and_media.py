@@ -17,6 +17,7 @@ from app.db.repositories import Repository
 from app.sandbox.mcp_hub import MCPCallResult, MCPHub, MCPServerConfig
 from app.transport.ws_manager import WSManager
 from app.workers.media_worker import MAX_MEDIA_IMAGE_BYTES, MediaWorker
+from tests.factories import make_role_contract
 
 # 1x1 透明合法 PNG 二进制（用于测试真实 ImageContent 落盘）
 MINI_PNG_BYTES = (
@@ -106,7 +107,7 @@ async def test_mcp_hub_stdio_reload_and_media_worker_backfill(tmp_path: Path) ->
     ch = _MemChannel()
     await ws_manager.register(ch)
 
-    await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
+    await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", role_contract=make_role_contract("艾琳")))
     turn = await repo.create_turn(
         TurnRecord(
             card_id="Card_001",
@@ -246,7 +247,7 @@ async def test_media_worker_blocks_lfi_file_path_ssrf_and_oversize(tmp_path: Pat
     try:
         repo = Repository(db)
         ws_manager = WSManager()
-        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
+        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", role_contract=make_role_contract("艾琳")))
 
         # 模拟远程返回超过 20MB Content-Length 的响应（使用公网测试 IP 避免真实 DNS）
         def _oversize_handler(request: httpx.Request) -> httpx.Response:
@@ -310,7 +311,7 @@ async def test_media_worker_syncs_turn_media_ref_status_and_error(tmp_path: Path
         ws_manager = WSManager()
         ch = _MemChannel()
         await ws_manager.register(ch)
-        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
+        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", role_contract=make_role_contract("艾琳")))
 
         # 场景 1：成功落盘 -> 回写 media_ref.status == "ready"
         turn_ok = await repo.create_turn(

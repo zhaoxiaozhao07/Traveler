@@ -24,6 +24,7 @@ from app.engine.context_assembler import (
 from app.llm.types import ImageBlock
 from app.sandbox.vfs import AgentRole, CardVFS
 from app.state.schema import StateSchema, build_initial_state_current, save_card_state_current
+from tests.factories import make_role_contract
 
 
 async def test_frozen_prefix_cache_stability_and_xml_assembly(tmp_path: Path) -> None:
@@ -51,7 +52,7 @@ async def test_frozen_prefix_cache_stability_and_xml_assembly(tmp_path: Path) ->
         "# 银钟塔终极秘密\n不可剧透给演员：主角其实是时间观测员。",
     )
 
-    card = await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", retain_director_notes=True))
+    card = await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", role_contract=make_role_contract("艾琳"), retain_director_notes=True))
 
     # 首次装配自动冻结 Frozen System Prompt
     assembled1 = await assemble_main_context(
@@ -181,6 +182,42 @@ async def test_worldbook_recall_token_budget_and_xml_omission(tmp_path: Path) ->
     await db.close()
 
 
+async def test_recall_shares_budget_between_multiple_named_long_worldbooks(tmp_path: Path) -> None:
+    """多个被点名的长人物档案公平共享召回预算，首个条目不能独占并挤掉其他人。"""
+    db = Database(tmp_path / "app.db")
+    await db.connect()
+    try:
+        repo = Repository(db)
+        for rel_path, title, keywords, content in (
+            ("Worldbook/lin_deng.md", "林灯", "林灯", "甲" * 2000),
+            ("Worldbook/lu_he.md", "陆河", "陆河", "乙" * 2000),
+            ("Worldbook/gu_yuan.md", "顾远", "顾远", "丙" * 2000),
+        ):
+            await repo.upsert_fts_doc(
+                card_id="Card_Group", scope="main_worldbook", rel_path=rel_path,
+                title=title, keywords=keywords, content=content,
+            )
+        roles = make_role_contract(
+            "雨巷诊所", mode="third_person_ensemble", player_name="访客",
+            cast=[
+                {"id": "lin", "name": "林灯", "role": "supporting", "worldbook": "lin_deng.md"},
+                {"id": "lu", "name": "陆河", "role": "supporting", "worldbook": "lu_he.md"},
+                {"id": "gu", "name": "顾远", "role": "supporting", "worldbook": "gu_yuan.md"},
+            ],
+        )
+        recalled = await recall_main_worldbook(
+            repo=repo, card_id="Card_Group", query_text="我问林灯，陆河和顾远在哪里？",
+            max_tokens=600, roles=roles,
+        )
+        assert extract_recalled_paths_from_snapshot(recalled) == {
+            "Worldbook/lin_deng.md", "Worldbook/lu_he.md", "Worldbook/gu_yuan.md",
+        }
+        assert "甲" in recalled and "乙" in recalled and "丙" in recalled
+        assert estimate_tokens(recalled) <= 600
+    finally:
+        await db.close()
+
+
 async def test_media_ref_isolation_ignores_rel_path_and_cross_card(tmp_path: Path) -> None:
     """验证 media_ref 严格按 DB 校验 card_id 与 ready 状态，忽略客户端伪造的 rel_path。"""
     db = Database(tmp_path / "app.db")
@@ -200,8 +237,8 @@ async def test_media_ref_isolation_ignores_rel_path_and_cross_card(tmp_path: Pat
         (media_dir / "Card_002" / "202605" / "m_other.png").write_bytes(png_bytes)
         (media_dir / "Card_001" / "202605" / "secret_untracked.png").write_bytes(png_bytes)
 
-        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳"))
-        await repo.upsert_card(CardRecord(id="Card_002", name="琳娜"))
+        await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", role_contract=make_role_contract("艾琳")))
+        await repo.upsert_card(CardRecord(id="Card_002", name="琳娜", role_contract=make_role_contract("琳娜")))
         await repo.create_media_asset(
             MediaAssetRecord(
                 id="m_ok",
@@ -362,7 +399,7 @@ async def test_proactive_empty_input_xml_spoof_escape_and_token_estimation(tmp_p
         card_dir = tmp_path / "CharacterCards" / "Card_001"
         vfs = CardVFS(card_dir=card_dir, global_skills_dir=global_skills, card_id="Card_001", repo=repo)
         await vfs.ensure_card_workspace_scaffold("艾琳")
-        card = await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", retain_director_notes=False))
+        card = await repo.upsert_card(CardRecord(id="Card_001", name="艾琳", role_contract=make_role_contract("艾琳"), retain_director_notes=False))
 
         proactive_turn = TurnRecord(
             card_id="Card_001",
@@ -534,7 +571,7 @@ async def test_state_aware_differential_worldbook_recall_lifecycle(tmp_path: Pat
         assert "神秘黑衣人" not in anchors
         assert "初秋晴朗" not in anchors
 
-        card = await repo.upsert_card(CardRecord(id="Card_Group", name="江海群像", retain_director_notes=True))
+        card = await repo.upsert_card(CardRecord(id="Card_Group", name="江海群像", role_contract=make_role_contract("江海群像", mode="third_person_ensemble"), retain_director_notes=True))
 
         # 写入 Turn 1 固定开场白（无 tool_trace / 无 world_recall）
         await repo.create_turn(
@@ -667,7 +704,7 @@ async def test_narrative_mode_anchor_and_image_tool_protocol(tmp_path: Path) -> 
         global_skills_dir=global_skills,
         date_str="2026-12-20",
         card_name="荒须朱音",
-        narrative_mode="third_person_limited",
+        roles=make_role_contract("荒须朱音", mode="third_person_limited"),
         has_image_tools=True,
     )
     assert "聚焦主角：荒须朱音" in main_prompt
@@ -681,7 +718,7 @@ async def test_narrative_mode_anchor_and_image_tool_protocol(tmp_path: Path) -> 
         global_skills_dir=global_skills,
         date_str="2026-12-20",
         card_name="莱拉",
-        narrative_mode="first_person",
+        roles=make_role_contract("莱拉"),
         has_image_tools=False,
     )
     assert "扮演角色：莱拉" in main_prompt_no_img
@@ -695,7 +732,7 @@ async def test_narrative_mode_anchor_and_image_tool_protocol(tmp_path: Path) -> 
         mode="director",
         date_str="2026-12-20",
         card_name="荒须朱音",
-        narrative_mode="third_person_limited",
+        roles=make_role_contract("荒须朱音", mode="third_person_limited"),
     )
     assert "核心主角：荒须朱音" in back_prompt
     assert "third_person_limited" in back_prompt
