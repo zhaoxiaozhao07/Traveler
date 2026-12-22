@@ -340,6 +340,7 @@ class StateAgentExecutor:
             cache_retention="none",
             json_schema=STATE_PATCH_JSON_SCHEMA,
             json_schema_name="state_patches",
+            prompt_agent="state",
             abort_event=abort_event,
             timeout=eff_timeout,
             max_retries=0,

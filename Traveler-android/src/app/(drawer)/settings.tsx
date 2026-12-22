@@ -41,6 +41,7 @@ import {
   Monitor,
   Moon,
   Palette,
+  Pin,
   Plus,
   Radio,
   RefreshCw,
@@ -79,6 +80,7 @@ import {
 import { ConfirmDialog, LoadingSpinner, toast } from '@/components/common';
 import {
   API_TYPE_META,
+  AgentPinnedPromptsPanel,
   JSON_OUTPUT_BADGE_META,
   ModelBatchPickerSheet,
   ModelEditorSheet,
@@ -129,6 +131,12 @@ const GLOBAL_TABS: ReadonlyArray<{
     label: '默认模型槽位',
     testID: 'settings-tab-slots',
     icon: Cpu,
+  },
+  {
+    id: 'prompts',
+    label: '置顶提示词',
+    testID: 'settings-tab-prompts',
+    icon: Pin,
   },
   {
     id: 'runtime',
@@ -2035,6 +2043,7 @@ export default function GlobalSettingsScreen() {
 
   const initialTab: GlobalSettingsTab =
     params.tab === 'slots' ||
+    params.tab === 'prompts' ||
     params.tab === 'runtime' ||
     params.tab === 'appearance'
       ? params.tab
@@ -2042,6 +2051,7 @@ export default function GlobalSettingsScreen() {
 
   const [activeTab, setActiveTab] = useState<GlobalSettingsTab>(initialTab);
   const [slotsDirty, setSlotsDirty] = useState(false);
+  const [promptsDirty, setPromptsDirty] = useState(false);
   const [runtimeDirty, setRuntimeDirty] = useState(false);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<
     { type: 'back' } | { type: 'tab'; tab: GlobalSettingsTab } | null
@@ -2049,12 +2059,14 @@ export default function GlobalSettingsScreen() {
 
   const hasUnsaved =
     (activeTab === 'slots' && slotsDirty) ||
+    (activeTab === 'prompts' && promptsDirty) ||
     (activeTab === 'runtime' && runtimeDirty);
 
   useEffect(() => {
     if (
       params.tab === 'providers' ||
       params.tab === 'slots' ||
+      params.tab === 'prompts' ||
       params.tab === 'runtime' ||
       params.tab === 'appearance'
     ) {
@@ -2213,6 +2225,10 @@ export default function GlobalSettingsScreen() {
           </ScrollView>
         ) : null}
 
+        {activeTab === 'prompts' ? (
+          <AgentPinnedPromptsPanel onDirtyChange={setPromptsDirty} />
+        ) : null}
+
         {activeTab === 'runtime' ? (
           <RuntimeSettingsTab onDirtyChange={setRuntimeDirty} />
         ) : null}
@@ -2232,6 +2248,7 @@ export default function GlobalSettingsScreen() {
           const action = pendingLeaveAction;
           setPendingLeaveAction(null);
           setSlotsDirty(false);
+          setPromptsDirty(false);
           setRuntimeDirty(false);
           if (action?.type === 'tab') {
             setActiveTab(action.tab);

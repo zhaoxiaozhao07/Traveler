@@ -2011,6 +2011,7 @@ class ArchitectService:
                     opts = StreamOptions(
                         temperature=resolved.temperature,
                         thinking_level=resolved.thinking_level,
+                        prompt_agent="architect",
                         abort_event=abort_event,
                         timeout=180.0,
                     )

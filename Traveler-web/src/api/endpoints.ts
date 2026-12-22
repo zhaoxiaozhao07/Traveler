@@ -1,6 +1,8 @@
 import { apiFetchBlob, apiRequest, buildQueryString } from '@/api/client';
 import type {
   AbortTurnResponse,
+  AgentPinnedPromptsPatchRequest,
+  AgentPinnedPromptsResponse,
   ArchitectAbortResponse,
   ArchitectChatRequest,
   ArchitectChatResponse,
@@ -96,6 +98,7 @@ export const queryKeys = {
     providerId ? (['models', providerId] as const) : (['models'] as const),
   modelSlots: (scopeId: string) => ['model-slots', scopeId] as const,
   runtimeSettings: ['settings', 'runtime'] as const,
+  agentPrompts: ['settings', 'agent-prompts'] as const,
   relayStatus: ['relay', 'status'] as const,
   relayPairingOfferPrefix: ['relay', 'pairing-offer'] as const,
   relayPairingOffer: (params: RelayPairingOfferParams) =>
@@ -433,6 +436,21 @@ export function patchRuntimeSettings(
   body: RuntimeSettingsPatchRequest,
 ): Promise<RuntimeSettings> {
   return apiRequest<RuntimeSettings>('/api/v1/settings/runtime', {
+    method: 'PATCH',
+    body,
+  });
+}
+
+export function getAgentPinnedPrompts(): Promise<AgentPinnedPromptsResponse> {
+  return apiRequest<AgentPinnedPromptsResponse>('/api/v1/settings/agent-prompts', {
+    method: 'GET',
+  });
+}
+
+export function patchAgentPinnedPrompts(
+  body: AgentPinnedPromptsPatchRequest,
+): Promise<AgentPinnedPromptsResponse> {
+  return apiRequest<AgentPinnedPromptsResponse>('/api/v1/settings/agent-prompts', {
     method: 'PATCH',
     body,
   });

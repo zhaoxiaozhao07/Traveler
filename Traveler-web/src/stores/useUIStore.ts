@@ -10,7 +10,12 @@ export type ActiveView =
   | 'scheduler'
   | 'capabilities'
   | 'architect';
-export type GlobalSettingsTab = 'providers' | 'slots' | 'runtime' | 'appearance';
+export type GlobalSettingsTab =
+  | 'providers'
+  | 'slots'
+  | 'prompts'
+  | 'runtime'
+  | 'appearance';
 export type WorkspaceDrawerTab = 'state' | 'files';
 export type CardSettingsTab = 'slots' | 'state' | 'trigger' | 'heartbeat' | 'dream';
 

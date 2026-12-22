@@ -25,6 +25,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from app.llm.providers import BaseDriver, create_default_drivers
 from app.llm.types import (
+    ALL_SLOT_NAMES,
     ApiType,
     AssistantMessage,
     JsonOutputMode,
@@ -44,6 +45,32 @@ from app.llm.types import (
 from app.llm.utils import get_default_ssl_context, parse_json_with_repair
 
 GLOBAL_SCOPE_ID = "__global__"
+AGENT_PINNED_SYSTEM_PROMPTS_SETTING_KEY = "agent_pinned_system_prompts"
+
+
+def normalize_pinned_system_prompts(raw: Mapping[str, Any] | None) -> dict[SlotName, str]:
+    """规范化各 Agent 置顶系统提示词映射，确保始终包含全部 7 个标准 Agent 键。"""
+    normalized: dict[SlotName, str] = {slot: "" for slot in ALL_SLOT_NAMES}
+    if not isinstance(raw, Mapping):
+        return normalized
+    for slot in ALL_SLOT_NAMES:
+        val = raw.get(slot)
+        if not isinstance(val, str):
+            continue
+        cleaned = val.replace("\r\n", "\n").replace("\r", "\n")
+        if cleaned.strip():
+            normalized[slot] = cleaned
+    return normalized
+
+
+def prepend_pinned_system_prompt(pinned: str | None, base_prompt: str) -> str:
+    """将置顶系统提示词永久前置到原 system_prompt 顶部，并以空行分隔。"""
+    if not pinned or not pinned.strip():
+        return base_prompt
+    cleaned_pinned = pinned.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    if not base_prompt:
+        return cleaned_pinned
+    return f"{cleaned_pinned}\n\n{base_prompt}"
 
 
 class LLMRegistryError(Exception):
@@ -297,6 +324,24 @@ class LLMRegistry:
         self._providers: dict[str, ProviderConfig] = {}
         self._models: dict[str, ModelConfig] = {}
         self._slots: dict[tuple[str, SlotName], ModelSlotConfig] = {}
+        self._pinned_system_prompts: dict[SlotName, str] = normalize_pinned_system_prompts(None)
+
+    def set_pinned_system_prompts(self, prompts: Mapping[str, Any] | None) -> dict[SlotName, str]:
+        """原子替换内存中的各 Agent 置顶系统提示词，返回规范化后的副本。"""
+        self._pinned_system_prompts = normalize_pinned_system_prompts(prompts)
+        return dict(self._pinned_system_prompts)
+
+    def get_pinned_system_prompts(self) -> dict[SlotName, str]:
+        """返回全部 7 个 Agent 的置顶系统提示词副本。"""
+        return dict(self._pinned_system_prompts)
+
+    def get_pinned_system_prompt(self, agent: SlotName) -> str:
+        """获取指定 Agent 的置顶系统提示词（未配置返回空字符串）。"""
+        return self._pinned_system_prompts.get(agent, "")
+
+    def apply_pinned_system_prompt(self, agent: SlotName, base_prompt: str) -> str:
+        """将指定 Agent 的置顶系统提示词前置到原 system_prompt 顶部。"""
+        return prepend_pinned_system_prompt(self.get_pinned_system_prompt(agent), base_prompt)
 
     def register_driver(self, api_type: ApiType, driver: BaseDriver) -> None:
         """注册或替换指定协议类型的底层驱动（常用于测试注入 Fake Driver）。"""
@@ -407,6 +452,38 @@ class LLMRegistry:
                 slot_rows = [dict(zip(s_cols, row, strict=False)) for row in await cur.fetchall()]
 
         self.reload_from_records(provider_rows, model_rows, slot_rows)
+
+        # 同步加载持久化在 app_settings 中的各 Agent 置顶系统提示词（兼容无 app_settings 表的精简测试库）
+        pinned_sql = "SELECT value_json FROM app_settings WHERE key = ?"
+        pinned_raw: Any = None
+        try:
+            if hasattr(db_or_conn, "fetchone") and callable(db_or_conn.fetchone):
+                pinned_row = await db_or_conn.fetchone(
+                    pinned_sql,
+                    (AGENT_PINNED_SYSTEM_PROMPTS_SETTING_KEY,),
+                )
+                if pinned_row is not None:
+                    pinned_raw = pinned_row["value_json"]
+            elif hasattr(db_or_conn, "execute") and callable(db_or_conn.execute):
+                async with db_or_conn.execute(
+                    pinned_sql,
+                    (AGENT_PINNED_SYSTEM_PROMPTS_SETTING_KEY,),
+                ) as cur:
+                    row = await cur.fetchone()
+                    if row is not None:
+                        pinned_raw = row[0]
+        except Exception as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+        if isinstance(pinned_raw, str):
+            try:
+                parsed_pinned = json.loads(pinned_raw)
+                if isinstance(parsed_pinned, Mapping):
+                    self.set_pinned_system_prompts(parsed_pinned)
+            except json.JSONDecodeError:
+                pass
+        elif isinstance(pinned_raw, Mapping):
+            self.set_pinned_system_prompts(pinned_raw)
 
     async def reload(self) -> None:
         """调用已注册的异步 config_loader 回调热刷新内存配置。"""
@@ -814,11 +891,20 @@ class LLMRegistry:
             )
             return
 
+        effective_context = context
+        if opts.prompt_agent is not None:
+            effective_prompt = self.apply_pinned_system_prompt(
+                opts.prompt_agent,
+                context.system_prompt,
+            )
+            if effective_prompt != context.system_prompt:
+                effective_context = context.model_copy(update={"system_prompt": effective_prompt})
+
         client = self._get_or_create_client()
         async for event in driver.stream(
             runtime_provider,
             model,
-            context,
+            effective_context,
             opts,
             client=client,
         ):
@@ -885,6 +971,7 @@ class LLMRegistry:
                     if base_opts.thinking_level is not None
                     else resolved.thinking_level
                 ),
+                "prompt_agent": base_opts.prompt_agent or slot_name,
             }
         )
         async for event in self.stream(

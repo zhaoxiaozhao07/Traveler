@@ -80,12 +80,14 @@ from app.engine.trigger import (
     sample_next_threshold,
 )
 from app.llm.registry import (
+    AGENT_PINNED_SYSTEM_PROMPTS_SETTING_KEY,
     ApiKeyResolutionError,
     LLMRegistryError,
     SlotResolutionError,
     encrypt_api_key,
+    normalize_pinned_system_prompts,
 )
-from app.llm.types import ProviderConfig
+from app.llm.types import ALL_SLOT_NAMES, ProviderConfig
 from app.narrative import RoleContract
 from app.sandbox.mcp_hub import MCPServerConfig
 from app.sandbox.skill_loader import (
@@ -174,6 +176,13 @@ class RuntimeSettingsPatchRequest(BaseModel):
 
     default_dream_cron: str | None = None
     default_compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
+
+
+class AgentPinnedPromptsPatchRequest(BaseModel):
+    """更新各 Agent 置顶系统提示词的请求体。"""
+
+    prompts: dict[SlotName, str] | None = None
+    apply_to_all: str | None = None
 
 
 class FileWriteRequest(BaseModel):
@@ -1961,6 +1970,52 @@ def build_api_router() -> APIRouter:
             await rt.repo.set_app_setting("default_compact_ratio", float(raw_ratio))
 
         return await get_runtime_settings(request)
+
+    @router.get("/settings/agent-prompts")
+    async def get_agent_pinned_prompts(request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        saved = await rt.repo.get_app_setting(AGENT_PINNED_SYSTEM_PROMPTS_SETTING_KEY)
+        normalized = rt.llm_registry.set_pinned_system_prompts(
+            saved if isinstance(saved, dict) else None
+        )
+        return {"prompts": normalized}
+
+    @router.patch("/settings/agent-prompts")
+    async def patch_agent_pinned_prompts(
+        body: AgentPinnedPromptsPatchRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        saved = await rt.repo.get_app_setting(AGENT_PINNED_SYSTEM_PROMPTS_SETTING_KEY)
+        merged: dict[str, Any] = dict(
+            normalize_pinned_system_prompts(saved if isinstance(saved, dict) else None)
+        )
+        updates = body.model_dump(exclude_unset=True)
+
+        max_prompt_chars = 50000
+        if "apply_to_all" in updates and updates["apply_to_all"] is not None:
+            raw_all = updates["apply_to_all"]
+            if len(raw_all) > max_prompt_chars:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"置顶系统提示词长度不能超过 {max_prompt_chars} 字符",
+                )
+            for slot in ALL_SLOT_NAMES:
+                merged[slot] = raw_all
+
+        if "prompts" in updates and updates["prompts"] is not None:
+            for slot, text in updates["prompts"].items():
+                if len(text) > max_prompt_chars:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Agent {slot!r} 置顶系统提示词长度不能超过 {max_prompt_chars} 字符",
+                    )
+                merged[slot] = text
+
+        normalized = normalize_pinned_system_prompts(merged)
+        await rt.repo.set_app_setting(AGENT_PINNED_SYSTEM_PROMPTS_SETTING_KEY, normalized)
+        rt.llm_registry.set_pinned_system_prompts(normalized)
+        return {"prompts": normalized}
 
     def _scan_skills_payload(
         rt: Any,

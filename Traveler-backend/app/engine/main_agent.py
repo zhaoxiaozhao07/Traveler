@@ -832,6 +832,7 @@ class MainAgentExecutor:
             opts = StreamOptions(
                 abort_event=abort_event,
                 session_id=card.id,
+                prompt_agent="main",
             )
 
             step_thinking_chunks: dict[int, list[str]] = {}

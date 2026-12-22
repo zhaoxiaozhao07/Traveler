@@ -25,6 +25,7 @@ import {
   Monitor,
   Moon,
   Palette,
+  Pin,
   Plus,
   RefreshCw,
   Save,
@@ -75,6 +76,7 @@ import {
 } from '@/api/types';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
+import { AgentPinnedPromptsTab } from '@/components/settings/AgentPinnedPromptsTab';
 import { ModelSlotSelector } from '@/components/settings/ModelSlotSelector';
 import { RelayPairingCard } from '@/components/settings/RelayPairingCard';
 import {
@@ -116,6 +118,13 @@ const NAV_TABS: ReadonlyArray<{
     shortLabel: '默认槽位',
     description: '管理全局 7 个角色分工的默认模型',
     icon: Cpu,
+  },
+  {
+    id: 'prompts',
+    label: '置顶提示词',
+    shortLabel: '置顶提示词',
+    description: '为各 Agent 配置永久置顶的系统提示词',
+    icon: Pin,
   },
   {
     id: 'runtime',
@@ -3945,8 +3954,9 @@ export function GlobalSettingsModal() {
   const openGlobalSettings = useUIStore((s) => s.openGlobalSettings);
   const closeGlobalSettings = useUIStore((s) => s.closeGlobalSettings);
 
-  // 跟踪运行策略 Tab 是否有未保存草稿，用于切换 Tab 或关闭弹窗时二次确认
+  // 跟踪运行策略 / 置顶提示词 Tab 是否有未保存草稿，用于切换 Tab 或关闭弹窗时二次确认
   const [runtimeDirty, setRuntimeDirty] = useState(false);
+  const [promptsDirty, setPromptsDirty] = useState(false);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<
     { type: 'close' } | { type: 'tab'; tab: GlobalSettingsTab } | null
   >(null);
@@ -3954,12 +3964,17 @@ export function GlobalSettingsModal() {
   useEffect(() => {
     if (!open) {
       setRuntimeDirty(false);
+      setPromptsDirty(false);
       setPendingLeaveAction(null);
     }
   }, [open]);
 
+  const hasCurrentTabDirty =
+    (activeTab === 'runtime' && runtimeDirty) ||
+    (activeTab === 'prompts' && promptsDirty);
+
   const requestClose = () => {
-    if (activeTab === 'runtime' && runtimeDirty) {
+    if (hasCurrentTabDirty) {
       setPendingLeaveAction({ type: 'close' });
       return;
     }
@@ -3970,7 +3985,7 @@ export function GlobalSettingsModal() {
     if (nextTab === activeTab) {
       return;
     }
-    if (activeTab === 'runtime' && runtimeDirty) {
+    if (hasCurrentTabDirty) {
       setPendingLeaveAction({ type: 'tab', tab: nextTab });
       return;
     }
@@ -3981,6 +3996,7 @@ export function GlobalSettingsModal() {
     const action = pendingLeaveAction;
     setPendingLeaveAction(null);
     setRuntimeDirty(false);
+    setPromptsDirty(false);
     if (!action) {
       return;
     }
@@ -4110,6 +4126,10 @@ export function GlobalSettingsModal() {
                   </div>
                 )}
 
+                {activeTab === 'prompts' && (
+                  <AgentPinnedPromptsTab onDirtyChange={setPromptsDirty} />
+                )}
+
                 {activeTab === 'runtime' && (
                   <RuntimeSettingsTab onDirtyChange={setRuntimeDirty} />
                 )}
@@ -4124,7 +4144,9 @@ export function GlobalSettingsModal() {
                 <span className="text-[11px] text-[var(--text-secondary)]">
                   {activeTab === 'runtime' && runtimeDirty
                     ? '运行策略有未保存更改，请记得点击保存。'
-                    : '配置变更将即时同步至本地运行池。'}
+                    : activeTab === 'prompts' && promptsDirty
+                      ? '置顶提示词有未保存更改，请记得点击保存。'
+                      : '配置变更将即时同步至本地运行池。'}
                 </span>
                 <button
                   type="button"
@@ -4148,8 +4170,16 @@ export function GlobalSettingsModal() {
           }
         }}
         variant="danger"
-        title="放弃未保存的运行策略修改？"
-        description="当前「运行策略」标签页存在尚未保存的草稿，离开后这些修改将丢失。"
+        title={
+          activeTab === 'prompts'
+            ? '放弃未保存的置顶提示词修改？'
+            : '放弃未保存的运行策略修改？'
+        }
+        description={
+          activeTab === 'prompts'
+            ? '当前「置顶提示词」标签页存在尚未保存的草稿，离开后这些修改将丢失。'
+            : '当前「运行策略」标签页存在尚未保存的草稿，离开后这些修改将丢失。'
+        }
         confirmText="放弃修改并离开"
         cancelText="继续编辑"
         onConfirm={handleConfirmDiscardDraft}

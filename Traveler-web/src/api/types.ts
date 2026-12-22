@@ -702,6 +702,15 @@ export interface RuntimeSettingsPatchRequest {
   default_compact_ratio?: number;
 }
 
+export interface AgentPinnedPromptsResponse {
+  prompts: Record<SlotName, string>;
+}
+
+export interface AgentPinnedPromptsPatchRequest {
+  prompts?: Partial<Record<SlotName, string>>;
+  apply_to_all?: string;
+}
+
 // =============================================================================
 // 远程中转（Relay）与移动端扫码配对契约
 // =============================================================================

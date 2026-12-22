@@ -905,6 +905,7 @@ class BackAgentExecutor:
         card: CardRecord,
         vfs: CardVFS,
         slot_name: SlotName,
+        prompt_agent: SlotName | None = None,
         system_prompt: str,
         initial_user_prompt: str,
         json_schema: dict[str, Any],
@@ -919,6 +920,7 @@ class BackAgentExecutor:
         """
         # 入口先显式解析槽位，确保槽位缺失时立刻抛出清晰的 SlotResolutionError
         resolved = self.llm_registry.resolve_slot(card.id, slot_name)
+        effective_prompt_agent: SlotName = prompt_agent or slot_name
         model_used = resolved.model.id
 
         tool_defs, mcp_map = self._collect_tools(card_dir=vfs.card_dir)
@@ -944,6 +946,7 @@ class BackAgentExecutor:
             opts = StreamOptions(
                 abort_event=abort_event,
                 session_id=f"{card.id}:{session_suffix}",
+                prompt_agent=effective_prompt_agent,
                 json_schema=(
                     json_schema
                     if (
@@ -1027,6 +1030,7 @@ class BackAgentExecutor:
         final_opts = StreamOptions(
             json_schema=json_schema,
             json_schema_name=json_schema_name,
+            prompt_agent=effective_prompt_agent,
             abort_event=abort_event,
             session_id=f"{card.id}:{session_suffix}",
         )
@@ -1108,6 +1112,7 @@ class BackAgentExecutor:
                 card=card,
                 vfs=vfs,
                 slot_name="back",
+                prompt_agent="back",
                 system_prompt=system_prompt,
                 initial_user_prompt=user_prompt,
                 json_schema=BACK_DECISION_JSON_SCHEMA,
@@ -1234,6 +1239,7 @@ class BackAgentExecutor:
                     card=card,
                     vfs=vfs,
                     slot_name=slot_name,
+                    prompt_agent="heartbeat",
                     system_prompt=system_prompt,
                     initial_user_prompt=user_prompt,
                     json_schema=HEARTBEAT_DECISION_JSON_SCHEMA,

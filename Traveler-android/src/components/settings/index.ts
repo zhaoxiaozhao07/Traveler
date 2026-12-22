@@ -40,6 +40,11 @@ export {
 export { RelayServerCard } from './RelayServerCard';
 
 export {
+  AgentPinnedPromptsPanel,
+  type AgentPinnedPromptsPanelProps,
+} from './AgentPinnedPromptsPanel';
+
+export {
   McpServerEditorSheet,
   type McpServerEditorSheetProps,
 } from './McpServerEditorSheet';

@@ -165,6 +165,7 @@ class MemoryExtractor:
             cache_retention="none",
             json_schema=FACT_SCHEMA,
             json_schema_name="turn_facts",
+            prompt_agent="memory",
         )
         reply = await self.llm_registry.complete_for_slot(card_id, slot_name, ctx, opts)
         if reply.stop_reason in ("error", "aborted"):

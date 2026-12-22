@@ -18,6 +18,15 @@ ApiType = Literal[
     "google-genai",
 ]
 SlotName = Literal["main", "back", "memory", "compact", "heartbeat", "state", "architect"]
+ALL_SLOT_NAMES: tuple[SlotName, ...] = (
+    "main",
+    "back",
+    "memory",
+    "compact",
+    "heartbeat",
+    "state",
+    "architect",
+)
 STANDARD_THINKING_LEVELS: tuple[str, ...] = (
     "off",
     "minimal",
@@ -383,6 +392,7 @@ class StreamOptions(BaseModel):
     json_output_mode_override: JsonOutputMode | None = None
     tool_choice: str | dict[str, Any] | None = None
     reasoning_summary: str | None = None
+    prompt_agent: SlotName | None = None
     abort_event: asyncio.Event | None = None
     timeout: float = 120.0
     max_retries: int = 2

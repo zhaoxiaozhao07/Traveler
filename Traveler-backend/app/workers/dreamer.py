@@ -518,7 +518,7 @@ class MemoryDreamer:
         reply = await self.llm_registry.complete_for_slot(
             card_id, slot_name, LLMContext(system_prompt=system, messages=[UserMessage(content=prompt)], tools=[]),
             StreamOptions(temperature=0.1, cache_retention='none', json_schema=DreamSelection.model_json_schema(),
-                          json_schema_name='dream_selection'),
+                          json_schema_name='dream_selection', prompt_agent='memory'),
         )
         if reply.stop_reason != 'stop':
             raise RuntimeError(
