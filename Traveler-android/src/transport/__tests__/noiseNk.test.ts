@@ -41,10 +41,10 @@ interface NoiseVector {
   handshake_hash?: string;
 }
 
-function loadPaseoVectors(): NoiseVector[] {
+function loadNoiseVectors(): NoiseVector[] {
   const fixturePath = path.resolve(
     __dirname,
-    '../../../../Traveler-backend/references/paseo/packages/relay/src/noise/fixtures/nk-25519-chachapoly-sha256.json',
+    './fixtures/nk-25519-chachapoly-sha256.json',
   );
   const raw = JSON.parse(fs.readFileSync(fixturePath, 'utf-8')) as {
     vectors: NoiseVector[];
@@ -53,8 +53,8 @@ function loadPaseoVectors(): NoiseVector[] {
 }
 
 describe('Noise_NK_25519_ChaChaPoly_SHA256 协议向量与安全校验', () => {
-  it('100% 字节级通过 paseo 官方 Noise_NK 测试向量', () => {
-    const vectors = loadPaseoVectors();
+  it('100% 字节级通过标准 Noise_NK 测试向量', () => {
+    const vectors = loadNoiseVectors();
     expect(vectors.length).toBeGreaterThanOrEqual(2);
 
     for (const vec of vectors) {

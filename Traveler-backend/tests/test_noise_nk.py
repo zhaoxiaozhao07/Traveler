@@ -41,17 +41,7 @@ from app.transport.noise_nk import (
     x25519_public_from_private,
 )
 
-FIXTURE_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "references"
-    / "paseo"
-    / "packages"
-    / "relay"
-    / "src"
-    / "noise"
-    / "fixtures"
-    / "nk-25519-chachapoly-sha256.json"
-)
+FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "nk-25519-chachapoly-sha256.json"
 
 
 def _frame_of(length: int) -> bytes:
