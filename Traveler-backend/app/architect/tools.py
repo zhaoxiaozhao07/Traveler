@@ -137,6 +137,105 @@ _SINGLE_CJK_CHAR_RE = re.compile(r"^[\u4e00-\u9fff]$")
 _FORBIDDEN_TRIGGER_META_KEYWORDS: frozenset[str] = frozenset(
     {"心声", "好感度", "压力值", "状态栏", "系统提示", "director_note", "current_state"}
 )
+# 跨文件 State 字段引用审计的常见状态键后缀与系统标识符白名单
+_STATE_KEY_SUFFIX_RE = re.compile(
+    r"_(?:stage|stance|level|score|value|state|pressure|proximity|note|mood|affect|"
+    r"health|trust|affinity|count|flag|status|points|meter|gauge|progress|phase|ratio)$"
+)
+_BACKTICK_SNAKE_REF_RE = re.compile(r"`([a-z][a-z0-9_]{2,})`(?!\s*\()(?:\s*(>=|<=|==|>|<|=))?")
+_SYSTEM_IDENTIFIER_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "first_person",
+        "third_person_limited",
+        "third_person_ensemble",
+        "second_person",
+        "viewpoint_character_id",
+        "player_reference",
+        "allow_player_control",
+        "allow_npc_inner_thoughts",
+        "unlock_worldbook",
+        "read_file",
+        "list_dir",
+        "read_skill",
+        "search_docs",
+        "visible_to_main",
+        "max_delta_per_turn",
+        "update_rule",
+        "owner_id",
+        "last_turn_index",
+        "last_patches",
+        "director_note",
+        "current_state",
+        "world_recall",
+        "user_input",
+        "initial_greeting",
+        "state_config",
+        "trigger_config",
+        "heartbeat_config",
+        "dream_config",
+        "min_turns",
+        "max_turns",
+        "min_idle_min",
+        "max_idle_min",
+        "max_unread",
+        "quiet_start",
+        "quiet_end",
+        "allow_image",
+        "cron_expr",
+        "source_type",
+        "ai_supplemented",
+        "merged_delete",
+        "keep_back_only",
+        "unlock_to_main",
+        "discard_garbage",
+        "state_shift",
+        "review_status",
+        "selected_index",
+        "raw_text",
+        "cleaned_text",
+        "strip_notes",
+    }
+)
+# 导演规则中解封目标 .md 文件名匹配
+_UNLOCK_CALL_MD_RE = re.compile(r"unlock_worldbook\s*\(\s*['\"`]?([^'\"`)\n]+\.md)['\"`]?\s*\)", re.IGNORECASE)
+_UNLOCK_LINE_MD_RE = re.compile(r"`([^`\n]+\.md)`")
+# State update_rule 中的枚举取值列表解析（如 "取值：A / B / C"）
+_ENUM_RULE_RE = re.compile(r"(?:取值|可选值|枚举值|状态值|档位)[：:]\s*([^\n。；;]+)")
+# 前台 player.identity 高危幕后剧透词
+_PLAYER_IDENTITY_SPOILER_RE = re.compile(
+    r"(魂穿|穿越者|穿越而来|前世|遇害|被害人|真凶|连环杀手|幕后黑手|隐藏结局)"
+)
+# 前台文件第四面墙剧透词（排除高原/平原/还原/原主义等无关常规词）
+_MAIN_FOURTH_WALL_SPOILER_RE = re.compile(r"(?<![还平高草荒雪中北南东西])原主(?![义题角要因料理权])")
+# 导演误把暗线小剧场放进 VIBE/note 或误写直接改 State 的模式
+_VIBE_SPOILER_MISUSE_RE = re.compile(r"(?:机密档案|小剧场|暗线|凶手视角).{0,24}(?:随\s*`?VIBE`?|用\s*`?VIBE`?|通过\s*`?VIBE`?|由你输出)")
+_DIRECTOR_STATE_MUTATE_RE = re.compile(r"(?:须|需|请|应)?(?:同步|直接)?(?:更新|修改)\s*`?State`?")
+_PROHIBITION_PREFIX_RE = re.compile(r"(严禁|禁止|不得|不许|不能|切勿|不要|不改|不碰|绝不|无权|不直接)")
+
+
+def _extract_enum_options_from_rule(rule: str) -> list[str]:
+    """从 State 字段的 update_rule 中提取显式枚举取值列表（至少 2 项才视为枚举）。"""
+    match = _ENUM_RULE_RE.search(rule or "")
+    if not match:
+        return []
+    raw_segment = match.group(1).strip()
+    if not raw_segment:
+        return []
+    if "/" in raw_segment:
+        parts = raw_segment.split("/")
+    elif "|" in raw_segment:
+        parts = raw_segment.split("|")
+    elif "、" in raw_segment:
+        parts = raw_segment.split("、")
+    else:
+        return []
+    cleaned: list[str] = []
+    for part in parts:
+        token = part.strip().strip("「」『』\"'‘’`")
+        if not token or len(token) > 28 or "，" in token or "," in token:
+            return []
+        cleaned.append(token)
+    return cleaned if 2 <= len(cleaned) <= 12 else []
 
 
 def extract_protected_ending_titles(raw_source: dict[str, Any] | None) -> list[str]:
@@ -940,6 +1039,168 @@ def audit_draft_workspace(
                     )
         except Exception:
             pass
+
+    # --- 增强确定性跨文件交叉审计（防剧透、防幽灵字段、防枚举漂移、防机制错位） ---
+    parsed_schema_obj: StateSchema | None = None
+    parsed_current_obj: StateCurrent | None = None
+    if schema_text:
+        try:
+            parsed_schema_obj = StateSchema.model_validate(json.loads(schema_text))
+        except Exception:
+            parsed_schema_obj = None
+    current_rec = by_path.get("State/current.json")
+    if current_rec is not None and parsed_schema_obj is not None:
+        try:
+            parsed_current_obj = StateCurrent.model_validate(json.loads(current_rec.draft_content))
+        except Exception:
+            parsed_current_obj = None
+
+    # 1. State 枚举字段 default 与 current.json 初值自洽校验
+    if parsed_schema_obj is not None:
+        for fld in parsed_schema_obj.fields:
+            if fld.type != "text" or not fld.update_rule:
+                continue
+            enum_opts = _extract_enum_options_from_rule(fld.update_rule)
+            if not enum_opts:
+                continue
+            default_val = str(fld.default or "").strip()
+            if default_val and default_val not in enum_opts:
+                warnings.append(
+                    f"State/schema.json 字段 {fld.key!r} 的 default ({default_val!r}) "
+                    f"不在其 update_rule 列出的枚举取值 {enum_opts} 内，建议去掉多余括号备注对齐纯枚举值。"
+                )
+            if parsed_current_obj is not None and fld.key in parsed_current_obj.values:
+                curr_val = str(parsed_current_obj.values[fld.key] or "").strip()
+                if curr_val and curr_val not in enum_opts and curr_val != default_val:
+                    warnings.append(
+                        f"State/current.json 字段 {fld.key!r} 的初值 ({curr_val!r}) "
+                        f"不在其 update_rule 列出的枚举取值 {enum_opts} 内，建议对齐纯枚举值。"
+                    )
+
+    # 2. 跨文件 State 字段引用校验（抓出 Back/AGENTS.md 或 Back 世界书引用了不存在的字段名）
+    if parsed_schema_obj is not None and parsed_schema_obj.fields:
+        valid_state_keys = {fld.key for fld in parsed_schema_obj.fields}
+        state_ref_targets = [
+            f
+            for f in active
+            if f.rel_path == "BackAgentWorkSpace/AGENTS.md"
+            or f.rel_path.startswith(_BACK_WORLDBOOK_PREFIX)
+        ]
+        for rec in state_ref_targets:
+            unknown_refs: list[str] = []
+            for m in _BACKTICK_SNAKE_REF_RE.finditer(rec.draft_content):
+                ident = m.group(1)
+                has_cmp = m.group(2) is not None
+                if ident in valid_state_keys or ident in _SYSTEM_IDENTIFIER_ALLOWLIST:
+                    continue
+                if "_" not in ident:
+                    continue
+                if has_cmp or _STATE_KEY_SUFFIX_RE.search(ident):
+                    if ident not in unknown_refs:
+                        unknown_refs.append(ident)
+            if unknown_refs:
+                warnings.append(
+                    f"{rec.rel_path} 引用了 State/schema.json 中不存在的状态字段："
+                    f"{', '.join(unknown_refs)}；请统一修正为 schema 中已定义的 key。"
+                )
+
+    # 3. BackAgentWorkSpace/AGENTS.md 解封目标 .md 文件存在性校验
+    back_agents_rec = by_path.get("BackAgentWorkSpace/AGENTS.md")
+    if back_agents_rec is not None:
+        active_back_wb_names = {
+            f.rel_path[len(_BACK_WORLDBOOK_PREFIX) :].lower() for f in back_wbs
+        }
+        active_all_wb_names = active_back_wb_names | main_wb_slugs
+        referenced_unlocks: list[str] = []
+        for line in back_agents_rec.draft_content.splitlines():
+            for m in _UNLOCK_CALL_MD_RE.finditer(line):
+                referenced_unlocks.append(m.group(1).strip())
+            if "unlock" in line.lower() or "解封" in line:
+                for m in _UNLOCK_LINE_MD_RE.finditer(line):
+                    referenced_unlocks.append(m.group(1).strip())
+        checked_unlocks: set[str] = set()
+        for raw_target in referenced_unlocks:
+            normalized_target = raw_target.replace("\\", "/").rsplit("/", 1)[-1].strip()
+            if (
+                not normalized_target
+                or "<" in normalized_target
+                or ">" in normalized_target
+                or normalized_target.lower() in {"slug.md", "example.md", "xxx.md"}
+            ):
+                continue
+            low = normalized_target.lower()
+            if low in checked_unlocks:
+                continue
+            checked_unlocks.add(low)
+            if low not in active_all_wb_names:
+                errors.append(
+                    f"BackAgentWorkSpace/AGENTS.md 引用的待解封世界书 {normalized_target!r} "
+                    "在当前活跃世界书中不存在（可能重命名后未同步），请修正文件名。"
+                )
+
+    # 4. 前台第四面墙剧透词检测（如前台世界书/档案误称“原主”）
+    for rec in active:
+        if rec.rel_path.startswith(_MAIN_WORLDBOOK_PREFIX) or rec.rel_path in (
+            "MainAgentWorkSpace/IDENTITY.md",
+            "MainAgentWorkSpace/USER.md",
+        ):
+            if _MAIN_FOURTH_WALL_SPOILER_RE.search(rec.draft_content):
+                warnings.append(
+                    f"{rec.rel_path} 出现了第四面墙剧透词「原主」；"
+                    "前台演员视角应使用角色本名而非「原主」，请替换为自然称谓防破防剧透。"
+                )
+
+    # 5. card.yaml 前台 player.identity 防剧透检测 & 非 ASCII ID 建议
+    if yaml_rec is not None:
+        try:
+            parsed_yaml = yaml.safe_load(yaml_rec.draft_content)
+            if isinstance(parsed_yaml, dict):
+                raw_cid = str(parsed_yaml.get("id") or "").strip()
+                if raw_cid and not raw_cid.isascii():
+                    warnings.append(
+                        f"card.yaml 的 id ({raw_cid!r}) 包含非 ASCII 字符，建议使用简洁的英文/拼音标识"
+                        "（如 ShuangchengZhiying）以提升跨平台路径与 URL 兼容性。"
+                    )
+                player_obj = parsed_yaml.get("player")
+                if isinstance(player_obj, dict):
+                    p_identity = str(player_obj.get("identity") or "").strip()
+                    if p_identity and back_wbs and _PLAYER_IDENTITY_SPOILER_RE.search(p_identity):
+                        warnings.append(
+                            "card.yaml 的 player.identity 包含幕后/魂穿/悬案敏感词；"
+                            "该字段会随角色契约常驻进入 MainAgent System Prompt，"
+                            "请仅填写前台主角已知的公开身份，将幕后真相独占保留在 BackAgentWorkSpace。"
+                        )
+        except Exception:
+            pass
+
+    # 6. 导演机制错位检测（误把机密档案塞进 VIBE 给前台演员看、或误写导演直接改 State）
+    director_mechanism_targets = [
+        f
+        for f in active
+        if f.rel_path == "BackAgentWorkSpace/AGENTS.md"
+        or f.rel_path.startswith(_BACK_WORLDBOOK_PREFIX)
+    ]
+    for rec in director_mechanism_targets:
+        has_vibe_misuse = False
+        has_state_mutate_misuse = False
+        for line in rec.draft_content.splitlines():
+            if _PROHIBITION_PREFIX_RE.search(line):
+                continue
+            if _VIBE_SPOILER_MISUSE_RE.search(line):
+                has_vibe_misuse = True
+            if _DIRECTOR_STATE_MUTATE_RE.search(line):
+                has_state_mutate_misuse = True
+        if has_vibe_misuse:
+            warnings.append(
+                f"{rec.rel_path} 疑似指示导演通过 VIBE/note 输出暗线小剧场或凶手视角；"
+                "请注意导演 note 会直接发给前台演员 MainAgent（玩家正常界面看不到），"
+                "上帝视角暗线播报应改为 State/schema.json 字段（hidden=false, visible_to_main=false）。"
+            )
+        if has_state_mutate_misuse:
+            warnings.append(
+                f"{rec.rel_path} 疑似要求导演直接更新/修改 State；"
+                "BackAgent 无权修改 State/ 文件，请改为由独立 StateAgent 根据正文结果自动结算。"
+            )
 
     return {"errors": errors, "warnings": warnings}
 
@@ -1835,10 +2096,27 @@ class ArchitectToolExecutor:
                     else "前端/残余无效词条已剔除"
                 )
                 note = reason or default_reason
-                for target_rel, target_rec in (
+                targets: list[tuple[str, ArchitectDraftFileRecord | None]] = [
                     (actual_back_rel, back_rec),
                     (actual_main_rel, main_rec),
+                ]
+                # 保护性防误删：执行 merged_delete 清理旧 Back 原件时，若 Main 侧已存在独立重写/定制的活跃副本，
+                # 严禁静默连带删掉 Main 副本，只删 Back 并在提示中说明（需要删除 Main 请显式调用 delete_draft_file）。
+                if (
+                    action == "merged_delete"
+                    and back_rec is not None
+                    and main_rec is not None
+                    and not main_rec.is_deleted
+                    and main_rec.draft_content.strip()
+                    and main_rec.draft_content.strip() != back_rec.draft_content.strip()
                 ):
+                    targets = [(actual_back_rel, back_rec)]
+                    errors.append(
+                        f"已删除 {actual_back_rel}，但保留了独立编写的 {actual_main_rel}（内容与 Back 原件不同，防误删）；"
+                        "若确实也要删除 Main 副本，请显式调用 delete_draft_file。"
+                    )
+
+                for target_rel, target_rec in targets:
                     if target_rec is None:
                         continue
                     if target_rec.is_locked:

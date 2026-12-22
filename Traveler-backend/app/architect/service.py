@@ -67,6 +67,7 @@ from app.llm.types import (
     Usage,
     UserMessage,
 )
+from app.llm.utils import parse_json_with_repair
 from app.narrative import role_fields
 from app.sandbox.skill_loader import sync_shared_symlinks
 from app.sandbox.vfs import AgentRole, VFSThreatDetectedError
@@ -89,6 +90,60 @@ MAX_ARCHITECT_TOOL_STEPS = 24
 MAX_REFACTOR_LOAD_BYTES = 2 * 1024 * 1024
 # 阶段 3 每次提供给模型的世界书目录摘要批大小
 WORLDBOOK_PROMPT_BATCH_SIZE = 40
+# 阶段 4 独立只读 Critic 审查超时（秒）与最多保留条数
+STAGE4_CRITIC_TIMEOUT_SECONDS = 60.0
+MAX_STAGE4_CRITIC_FINDINGS = 8
+
+STAGE4_CRITIC_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "findings": {
+            "type": "array",
+            "description": "仅列出高置信度、切实影响游玩的语义缺陷；若无重大问题请返回空数组",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "severity": {
+                        "type": "string",
+                        "enum": ["high", "medium"],
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "遗漏设定 | 前台剧透 | 矛盾脑补 | 机制错位 | 状态不一致",
+                    },
+                    "file": {
+                        "type": "string",
+                        "description": "涉及的目标草稿路径（如 MainAgentWorkSpace/SOUL.md 或 card.yaml）",
+                    },
+                    "issue": {
+                        "type": "string",
+                        "description": "简洁明确指出具体缺陷与原卡依据（不超过 120 字）",
+                    },
+                    "suggestion": {
+                        "type": "string",
+                        "description": "具体可执行的最小修改方案（不超过 100 字）",
+                    },
+                },
+                "required": ["severity", "category", "file", "issue", "suggestion"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["findings"],
+    "additionalProperties": False,
+}
+
+STAGE4_CRITIC_SYSTEM_PROMPT = (
+    "你是 Traveler 角色卡构建系统的独立只读质量审查官（Critic）。\n"
+    "你的任务是站在客观第三方视角，对照【原卡素材】逐项核查【当前草稿】，只揪出高置信度、切实影响游玩的真实缺陷（宁缺毋滥，没有硬伤就返回空数组）。\n"
+    "重点审查以下 5 个维度：\n"
+    "1. 【遗漏设定】：原卡 description / system_prompt / post_history_instructions / 核心世界书中明确强调的人物反应逻辑、节奏铁律（如反派逐一错峰登场、禁止同场混战、慢热边界）、关键关系约束或特殊机制，是否被构建师遗漏未写入对应文件？\n"
+    "2. 【前台剧透】：card.yaml（特别是 player.identity，它每轮都会常驻进入 MainAgent System Prompt！）、MainAgentWorkSpace 核心文件或 Main 侧世界书，是否提前泄露了主角不该知道的魂穿真相、前世死因、幕后凶手、未登场暗线人物或第四面墙词（如「原主」）？\n"
+    "3. 【矛盾脑补】：草稿是否自行编造了与原卡核心设定冲突的私房钱、道具、人物经历或人际关系？\n"
+    "4. 【机制错位】：Traveler 中 BackAgent 的 VIBE/NUDGE/STATE_SHIFT note 是发给前台演员 MainAgent 的演出指导（玩家正常界面看不到、反而演员会读到），且 BackAgent 无权直接修改 State/ 文件（由 StateAgent 自动结算）。检查草稿是否错误地指示导演把上帝视角小剧场/机密档案写进 VIBE note 给玩家看（正确做法是建为 State/schema.json 的 hidden=false, visible_to_main=false 字段），或错误要求导演直接修改 State。\n"
+    "5. 【状态不一致】：BackAgentWorkSpace/AGENTS.md 或世界书中引用的状态字段名、枚举值、阈值，是否与 State/schema.json 存在不一致或引用不存在字段？\n"
+    "严禁吹毛求疵，严禁对合理文学润色挑刺。仅输出符合 Schema 的严格 JSON 对象。"
+)
 
 _SAFE_CARD_ID_RE = re.compile(r"[^A-Za-z0-9_\u4e00-\u9fff-]+")
 _WINDOWS_RESERVED_CARD_IDS: frozenset[str] = frozenset(
@@ -1717,6 +1772,8 @@ class ArchitectService:
         self,
         session: ArchitectSessionRecord,
         drafts: list[ArchitectDraftFileRecord],
+        *,
+        critic_findings: list[dict[str, Any]] | None = None,
     ) -> str:
         """按当前 stage（1/2/3/4）与 mode 拼装精准的构建师系统提示词与完整上下文。"""
         base_rules = (
@@ -1732,15 +1789,22 @@ class ArchitectService:
             "2. **BackAgentWorkSpace（幕后导演区，仅以下 5 文件由 BackAgent 自动加载，严禁创建 DIRECTOR.md 等孤儿文件！）**：\n"
             "   - `BackAgentWorkSpace/IDENTITY.md`：**极简导演身份与权限边界**（3~10 行：明确你是幕后全局导演，负责节奏、氛围、配角调度与条件解封；不写正文、不碰 `State/`、不改 `Memories/daily/`）。\n"
             "   - `BackAgentWorkSpace/SOUL.md`：**导演美学、克制原则与深层戏剧结构**。写核心戏剧冲突、长线故事弧线、配角幕后暗线与真实动机、气氛物象灵感库、克制留白哲学。\n"
-            "   - `BackAgentWorkSpace/AGENTS.md`：**导演操作规程与条件解封铁律**。写四档微干预（`PASS` 无输出 / `VIBE<=120字` / `NUDGE<=150字` / `STATE_SHIFT<=200字`）触发时机、从玩家行为评估出手轻重的观察维度、原卡事件控制器的精确阈值与互斥优先级，以及明确的 `STATE_SHIFT` 解封动作（核实 `BackAgentWorkSpace/Worldbook/<slug>.md` 整篇可公开后，用 `unlock_worldbook(filename)` 申请解封同名副本，禁止直接写盘，再在 `note` 下发当轮即时引导）。\n"
+            "   - `BackAgentWorkSpace/AGENTS.md`：**导演操作规程与条件解封铁律**。写四档微干预（`PASS` 无输出 / `VIBE<=120字` / `NUDGE<=150字` / `STATE_SHIFT<=200字`）触发时机、从玩家行为评估出手轻重的观察维度、原卡节奏铁律（如日常与悬疑主次平衡、冲突源逐一错峰登场、冲突后留出治愈期）、原卡事件控制器的精确阈值与互斥优先级，以及明确的 `STATE_SHIFT` 解封动作（核实 `BackAgentWorkSpace/Worldbook/<slug>.md` 整篇可公开后，用 `unlock_worldbook(filename)` 申请解封同名副本，禁止直接写盘，再在 `note` 下发当轮即时引导）。\n"
+            "   - **【极重要·三视角真实信息流铁律】**：\n"
+            "     1) `BackAgent` 的 `VIBE / NUDGE / STATE_SHIFT` 的 `note` 是**发给前台演员 `MainAgent` 的内部演出指导**，玩家正常界面看不到、反而演员会直接读到！因此**严禁把原卡的上帝视角小剧场、机密档案或凶手暗巷镜头写进 `VIBE` / `note` 里企图给玩家看**（这会导致前台演员瞬间被剧透！）。\n"
+            "     2) 若原卡带有「上帝视角机密档案 / 暗线小剧场 / 幕后播报」类模块，正确做法是在 `State/schema.json` 中建对应 `text` 字段并设置 **`hidden: false, visible_to_main: false`**（玩家在状态面板可见，前台演员 `MainAgent` 完全不可见，由独立 `StateAgent` 自动结算更新）。\n"
+            "     3) `BackAgent` **无权直接修改 `State/` 文件**，严禁在 `BackAgentWorkSpace/AGENTS.md` 写“由导演同步更新 State”；导演只需在 `note` 中落地场景或人物入口，状态字段由独立 `StateAgent` 根据正文描写自动结算。\n"
+            "     4) `BackAgentWorkSpace/AGENTS.md` 与 `Worldbook/*.md` 中引用的每一个状态字段名必须真实存在于 `State/schema.json`，引用的每一个待解封 `.md` 文件名必须与实际 `BackAgentWorkSpace/Worldbook/` 文件名逐字一致。\n"
             "   - `BackAgentWorkSpace/HEARTBEAT.md`：**现实长时间空闲时的主动问候准则与情境灵感**（仅 Heartbeat 模式加载，绝不是每 N 轮触发的剧情事件库！写何时 `SKIP`、何时 `SEND`、不同时段/关系阶段给演员的情境引导灵感，以及防打扰边界）。\n"
-            "   - `BackAgentWorkSpace/USER.md`：**导演视角的已确认用户偏好与画像沉淀区**。分开列出本人明确提出的风格偏好与剧中玩家身份；没有证据时写“尚未确认”，不能由虚构角色性格推测真人喜好或禁忌。静态剧情观察标准请写入 `BackAgentWorkSpace/AGENTS.md`。\n"
+            "   - `BackAgentWorkSpace/USER.md`：**导演视角的已确认用户偏好与画像沉淀区**。分开列出本人明确提出的风格偏好与剧中玩家身份（如魂穿/前世真相独占写在此处）；没有证据时写“尚未确认”，不能由虚构角色性格推测真人喜好或禁忌。静态剧情观察标准请写入 `BackAgentWorkSpace/AGENTS.md`。\n"
             "   - `BackAgentWorkSpace/Worldbook/*.md`：**仅导演可见的幕后黑幕、配角底牌与条件解锁隐藏结局词条**。预写精准 `keywords`（含主角姓名与核心触发词）以保障后续 `STATE_SHIFT` 解封至 Main 后可被 FTS5 与状态锚点稳定召回！严禁残留 ST MVU 变量/宏垃圾与已归并的常驻重复词条。\n"
             "3. **State/schema.json 与 State/current.json（独立 StateAgent 状态引擎）**：\n"
-            "   - 每轮对话后由专职 StateAgent 按字段 `update_rule` 自动结算补丁；一级扁平 key，通过 `hidden` 与 `visible_to_main` 解耦玩家 UI / 演员 / 导演三视角。\n"
+            "   - 每轮对话后由专职 StateAgent 按字段 `update_rule` 自动结算补丁；一级扁平 key，通过 `hidden`（控制玩家 UI 是否可见）与 `visible_to_main`（控制前台演员是否可见）精准解耦玩家 UI / 演员 / 导演三视角（例如玩家可见但演员不可见的暗线档案：`hidden: false, visible_to_main: false`）。\n"
+            "   - **枚举初值严格一致铁律**：凡在 `update_rule` 中写明 `取值：A / B / C` 枚举列表的 `text` 字段，其 `default` 与 `State/current.json` 初值**必须严格等于枚举项之一**，严禁追加多余括号注释（如写了 `取值：未登场 / 敌对`，初值就只能写 `未登场`，不要写成 `未登场（尚未出现）`）。\n"
             "   - **忠于原卡单轨数值铁律**：若原卡已有完整变量体系（见 `mvu_state_specs` 与 `event_controllers`），必须忠实继承原卡核心数值量表、区间与初值，**严禁额外捏造与原卡结局阈值并行冲突的冗余核心数值量表**！确保 `State/schema.json` 所有字段的 `update_rule` 阈值与 `BackAgentWorkSpace/AGENTS.md` 100% 一致（并核对开场日期对应的真实星期，避免明显日历矛盾）。\n\n"
             "### 二、可执行角色契约（必须写进 card.yaml，不能只在聊天里列阵容）\n"
-            "name 是卡片标题，不能把群像、场景或卡名当成人名。只登记演员已知的主要人物，不把幕后身份或路人塞进 cast。"
+            "name 是卡片标题，id 优先使用简洁 ASCII 英文/拼音标识（如 `ShuangchengZhiying`）。不能把群像、场景或卡名当成人名。只登记演员已知的主要人物，不把幕后身份或路人塞进 cast。\n"
+            "**【极重要·`card.yaml` 常驻前台防剧透】**：`card.yaml` 的 `narrative / cast / player` 会被渲染并**每轮常驻注入 `MainAgent` System Prompt**！因此 `player.identity` **只能填写前台主角视角下已知的公开身份**，严禁把主角不知道的魂穿真相、前世死因、幕后身份写进 `player.identity`（那些独占写在 `BackAgentWorkSpace/USER.md` 与 `Back` 世界书）；同时前台核心文件与前台世界书一律称角色本名，**严禁出现第四面墙剧透词「原主」**！\n"
             "保持已确认 ID 稳定，改造前先读取原 card.yaml，未解锁的 USER.md 和 Memories 禁止改写。\n"
             "以下仅为结构示例，替换为本卡人物（未知玩家用 name: 用户），不要照抄：\n"
             "```yaml\nnarrative: {mode: third_person_limited, viewpoint_character_id: lead, player_reference: second_person, allow_player_control: false, allow_npc_inner_thoughts: false}\n"
@@ -1766,7 +1830,7 @@ class ArchitectService:
             "- 只能通过提供的 8 个虚拟草稿工具读写 SQLite 草稿区，严禁假设自己操作磁盘。\n"
             "- `card.yaml` 的 `trigger_config.keywords` **严禁填入主角自身姓名或系统元词**（防止每轮呼唤主角就强触发导演），仅填关键配角姓名与核心暗线/敏感伏笔触发词。\n"
             "- 严禁在任何文件写入前端 HTML/CSS 状态栏、酒馆正则脚本、HTML 注释（`<!-- ... -->`）、`ignore previous instructions` 或不可见控制符。\n"
-            "- AI 推演补充或改写内容标注 `source_type='ai_supplemented'` 并写明依据 summary；遇 `<user_manual_edits>` 先 `read_draft_file` 再修改，绝不覆盖用户手动编辑。\n"
+            "- AI 推演补充或改写内容标注 `source_type='ai_supplemented'` 并写明依据 summary；**严禁凭空编造与原卡核心设定矛盾的私房钱、道具或人物经历**；遇 `<user_manual_edits>` 先 `read_draft_file` 再修改，绝不覆盖用户手动编辑。\n"
             "- 全程使用简体中文，严禁在任何文档或回复中使用 emoji 表情。\n"
         )
 
@@ -1774,10 +1838,11 @@ class ArchitectService:
             1: (
                 "【当前阶段：阶段 1 - 蓝图诊断与写入规划】\n"
                 "请仔细分析下方的原始素材、MVU 状态规格、事件控制器与已有草稿，向用户输出清晰、结构化的诊断报告：\n"
-                "1. 原卡概览、**`narrative.mode` 视角判定（`first_person` / `third_person_limited` / `third_person_ensemble`）** 与 **角色阵容矩阵**；\n"
-                "2. 按 SSOT 职责划分的写入映射表：明确哪些精简进 `Main/{IDENTITY,SOUL,AGENTS,USER}.md`，哪些拆出至 `Main/Worldbook/`（如配角档案、详细衣柜、舞台地点），哪些独占留在 `Back/`（幕后暗线与隐藏结局，确保前台零剧透）；\n"
-                "3. 完整汇总 `mvu_state_specs` 与 `event_controllers`（及其引用的 `enabled=false` 隐藏结局词条），确认忠于原卡单轨数值与精确触发阈值；\n"
-                "4. 拟规划的 `State/schema.json` 字段草案（所有卡必含公共可见字段 `present_characters`）与世界书路由预案（已并入核心的常驻词条须标为 `merged_delete`）。\n"
+                "1. 原卡概览、**`narrative.mode` 视角判定（`first_person` / `third_person_limited` / `third_person_ensemble`）** 与 **角色阵容矩阵**（核查 `player.identity` 仅填前台公开身份）；\n"
+                "2. **原卡硬约束与特殊反应逐条映射表**：把原卡 `description` / `system_prompt` / `post_history_instructions` 中所有编号规则、核心反应逻辑、节奏铁律与状态栏/小剧场机制逐条列出并明确目标落位文件，确保阶段 2 零遗漏；\n"
+                "3. 按 SSOT 职责划分的写入映射表：明确哪些精简进 `Main/{IDENTITY,SOUL,AGENTS,USER}.md`，哪些拆出至 `Main/Worldbook/`（如配角档案、详细衣柜、舞台地点），哪些独占留在 `Back/`（幕后暗线与隐藏结局，确保前台零剧透）；\n"
+                "4. 完整汇总 `mvu_state_specs` 与 `event_controllers`（及其引用的 `enabled=false` 隐藏结局词条），确认忠于原卡单轨数值与精确触发阈值；\n"
+                "5. 拟规划的 `State/schema.json` 字段草案（所有卡必含公共可见字段 `present_characters`；如有上帝视角小剧场/机密档案则设为 `hidden: false, visible_to_main: false`）与世界书路由预案（已并入核心的常驻词条须标为 `merged_delete`）。\n"
                 "注意：阶段 1 以诊断与确认方案为主（优先用 `read_draft_file` 查阅常驻词条与配角条目），输出蓝图后询问用户确认再进入阶段 2。"
             ),
             2: (
@@ -1811,12 +1876,13 @@ class ArchitectService:
                 "全部处理完毕后汇报双端分层结果。"
             ),
             4: (
-                "【当前阶段：阶段 4 - 确定性合规审计与落盘准备】\n"
-                "请先仔细核查下方系统自动生成的「阶段 4 确定性合规审计结果」：\n"
+                "【当前阶段：阶段 4 - 确定性合规审计、独立语义复核与落盘准备】\n"
+                "请先仔细核查下方系统自动生成的「阶段 4 确定性合规审计结果」与「独立审查官（Critic）语义复核发现」：\n"
                 "1. **若存在任何 Hard Errors（阻断项），必须立即调用工具逐项修复直至 Errors 清零**；\n"
-                "2. **若存在 Warnings（建议优化项，如未归并的 `constant=true` 词条、空关键词隐藏词条、正文残留占位符、缺失核心文件等），优先一并修净**；\n"
-                "3. 人工复核重点核查：称谓统一（核心文件中“你”未混指玩家与 AI）、`State/schema.json` 与导演规则阈值一致、开场白人称连贯、前台零剧透、无孤儿文件；\n"
-                "4. 全部自检清零后，输出简洁清晰的落盘核查报告，确认就绪可提交落盘。"
+                "2. **若存在 Warnings（建议优化项，如未归并的 `constant=true` 词条、空关键词隐藏词条、幽灵状态字段引用、枚举初值不齐、前台剧透词「原主」、`player.identity` 剧透风险、导演机制错位等），必须逐项修净**；\n"
+                "3. **若下方列出了「独立审查官（Critic）语义复核发现」，请逐条用工具核对并修复确实存在的设定遗漏、防剧透问题、矛盾脑补或机制错位**；\n"
+                "4. 人工复核重点核查：称谓统一（核心文件中“你”未混指玩家与 AI）、`State/schema.json` 与导演规则阈值一致、开场白人称连贯、前台零剧透、无孤儿文件；\n"
+                "5. 全部自检清零后，输出简洁清晰的落盘核查报告，确认就绪可提交落盘。"
             ),
         }
 
@@ -1852,8 +1918,187 @@ class ArchitectService:
                 f"#### 阻断级错误（必须全部修复否则落盘将被拦截）\n{err_lines}\n\n"
                 f"#### 规范建议与告警项\n{warn_lines}"
             )
+            if critic_findings:
+                critic_lines = "\n".join(
+                    f"- [{str(item.get('severity', 'medium')).upper()} · {item.get('category', '语义复核')}] "
+                    f"{item.get('file', '')}: {item.get('issue', '')}（建议：{item.get('suggestion', '')}）"
+                    for item in critic_findings
+                )
+                sections.append(
+                    "=== 独立审查官（Critic）语义复核发现 ===\n"
+                    "以下由独立只读审查官对照原卡素材逐项比对得出，请逐条核实并修复确实存在的问题：\n"
+                    f"{critic_lines}"
+                )
 
         return "\n\n".join(sections)
+
+    @staticmethod
+    def _compute_drafts_fingerprint(drafts: list[ArchitectDraftFileRecord]) -> str:
+        """计算当前活跃草稿内容指纹，用于阶段 4 独立 Critic 复核去重缓存。"""
+        h = hashlib.sha256()
+        for f in sorted((d for d in drafts if not d.is_deleted), key=lambda x: x.rel_path):
+            h.update(f.rel_path.encode("utf-8", errors="ignore"))
+            h.update(b"\0")
+            h.update(f.draft_content.encode("utf-8", errors="ignore"))
+            h.update(b"\0")
+        return h.hexdigest()[:16]
+
+    @staticmethod
+    def _build_critic_review_payload(
+        session: ArchitectSessionRecord,
+        drafts: list[ArchitectDraftFileRecord],
+    ) -> str:
+        """拼装供独立 Critic 审查官比对的精简原卡素材 + 关键草稿正文。"""
+        active = [f for f in drafts if not f.is_deleted]
+        by_path = {f.rel_path: f.draft_content for f in active}
+        raw_source = session.raw_source if isinstance(session.raw_source, dict) else {}
+        fields = raw_source.get("fields") if isinstance(raw_source.get("fields"), dict) else {}
+
+        parts: list[str] = ["=== 原卡核心素材 ==="]
+        for key, limit in (
+            ("name", 200),
+            ("description", 2400),
+            ("personality", 600),
+            ("scenario", 1000),
+            ("system_prompt", 2200),
+            ("post_history_instructions", 1600),
+        ):
+            val = str(fields.get(key) or "").strip()
+            if val:
+                parts.append(f"【原卡 {key}】\n{val[:limit]}")
+
+        const_entries = raw_source.get("constant_entries")
+        if isinstance(const_entries, list) and const_entries:
+            const_lines = [
+                f"- {c.get('title')}: {str(c.get('preview') or '')[:260]}"
+                for c in const_entries[:8]
+                if isinstance(c, dict)
+            ]
+            if const_lines:
+                parts.append("【原卡常驻世界书摘要】\n" + "\n".join(const_lines))
+
+        parts.append("\n=== 当前关键草稿 ===")
+        review_files = (
+            ("card.yaml", 3500),
+            ("MainAgentWorkSpace/IDENTITY.md", 2200),
+            ("MainAgentWorkSpace/SOUL.md", 3200),
+            ("MainAgentWorkSpace/AGENTS.md", 2200),
+            ("MainAgentWorkSpace/USER.md", 1200),
+            ("BackAgentWorkSpace/IDENTITY.md", 600),
+            ("BackAgentWorkSpace/SOUL.md", 2000),
+            ("BackAgentWorkSpace/AGENTS.md", 3200),
+            ("State/schema.json", 4500),
+        )
+        for rel_path, limit in review_files:
+            content = by_path.get(rel_path)
+            if content:
+                parts.append(f"--- {rel_path} ---\n{content[:limit]}")
+
+        main_wbs = sorted(p for p in by_path if p.startswith("MainAgentWorkSpace/Worldbook/"))
+        back_wbs = sorted(p for p in by_path if p.startswith("BackAgentWorkSpace/Worldbook/"))
+        parts.append(
+            "--- 世界书双端清单 ---\n"
+            f"Main ({len(main_wbs)}): {', '.join(p.rsplit('/', 1)[-1] for p in main_wbs)}\n"
+            f"Back ({len(back_wbs)}): {', '.join(p.rsplit('/', 1)[-1] for p in back_wbs)}"
+        )
+        return "\n\n".join(parts)
+
+    async def _run_stage4_critic_review(
+        self,
+        *,
+        session: ArchitectSessionRecord,
+        drafts: list[ArchitectDraftFileRecord],
+        resolved: ResolvedSlot,
+        abort_event: asyncio.Event | None = None,
+    ) -> list[dict[str, Any]]:
+        """阶段 4 独立只读 Critic 语义复核（去历史锚定偏见，严格容错、按草稿指纹去重缓存）。"""
+        if session.mode == "from_scratch":
+            return []
+        raw_source = session.raw_source if isinstance(session.raw_source, dict) else {}
+        fields = raw_source.get("fields") if isinstance(raw_source.get("fields"), dict) else {}
+        has_source_material = any(
+            bool(str(fields.get(k) or "").strip())
+            for k in ("description", "system_prompt", "scenario", "post_history_instructions")
+        )
+        if not has_source_material:
+            return []
+
+        fingerprint = self._compute_drafts_fingerprint(drafts)
+        cached = session.blueprint.get("stage4_critic") if isinstance(session.blueprint, dict) else None
+        if (
+            isinstance(cached, dict)
+            and cached.get("fingerprint") == fingerprint
+            and isinstance(cached.get("findings"), list)
+        ):
+            return list(cached["findings"])
+
+        payload = self._build_critic_review_payload(session, drafts)
+        ctx = LLMContext(
+            system_prompt=STAGE4_CRITIC_SYSTEM_PROMPT,
+            messages=[UserMessage(content=payload)],
+            tools=[],
+        )
+        opts = StreamOptions(
+            temperature=0.2,
+            thinking_level=resolved.thinking_level,
+            cache_retention="none",
+            json_schema=STAGE4_CRITIC_JSON_SCHEMA,
+            json_schema_name="architect_stage4_critic",
+            prompt_agent="architect",
+            abort_event=abort_event,
+            timeout=STAGE4_CRITIC_TIMEOUT_SECONDS,
+            max_retries=0,
+        )
+        try:
+            reply = await asyncio.wait_for(
+                self.llm_registry.complete(resolved.provider, resolved.model, ctx, opts),
+                timeout=STAGE4_CRITIC_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            logger.warning("构建师阶段 4 独立 Critic 语义复核跳过（%s）", exc)
+            return []
+
+        if reply.stop_reason != "stop":
+            logger.warning("构建师阶段 4 独立 Critic 复核未正常完成: %s %s", reply.stop_reason, reply.error_message)
+            return []
+
+        raw_text = "\n".join(
+            b.text for b in reply.content if isinstance(b, TextBlock) and b.text
+        ).strip()
+        parsed = parse_json_with_repair(raw_text) if raw_text else None
+        raw_findings = parsed.get("findings") if isinstance(parsed, dict) else None
+        cleaned_findings: list[dict[str, Any]] = []
+        if isinstance(raw_findings, list):
+            for item in raw_findings[:MAX_STAGE4_CRITIC_FINDINGS]:
+                if not isinstance(item, dict):
+                    continue
+                issue = str(item.get("issue") or "").strip()
+                if not issue:
+                    continue
+                sev = str(item.get("severity") or "medium").strip().lower()
+                if sev not in ("high", "medium"):
+                    sev = "medium"
+                cleaned_findings.append(
+                    {
+                        "severity": sev,
+                        "category": str(item.get("category") or "语义复核").strip()[:30],
+                        "file": str(item.get("file") or "").strip()[:120],
+                        "issue": issue[:200],
+                        "suggestion": str(item.get("suggestion") or "").strip()[:180],
+                    }
+                )
+
+        # 缓存本指纹对应的复核结论到 session.blueprint，避免同一草稿重复发起 Critic 调用
+        next_bp = dict(session.blueprint or {})
+        next_bp["stage4_critic"] = {
+            "fingerprint": fingerprint,
+            "findings": cleaned_findings,
+        }
+        try:
+            await self.repo.update_architect_session_fields(session.id, blueprint=next_bp)
+        except Exception as exc:
+            logger.warning("缓存阶段 4 Critic 复核结果失败（已忽略）: %s", exc)
+        return cleaned_findings
 
     @staticmethod
     def _build_history_messages(session: ArchitectSessionRecord) -> list[Message]:
@@ -1980,7 +2225,6 @@ class ArchitectService:
                 session = updated_sess
 
             drafts = await self.repo.list_architect_draft_files(session.id)
-            system_prompt = self._build_system_prompt(session, drafts)
             tool_defs = build_architect_tool_defs()
 
             llm_messages: list[Message] = [*prior_messages, UserMessage(content=llm_user_text)]
@@ -1998,6 +2242,20 @@ class ArchitectService:
             self._active_chat_task = asyncio.current_task()
 
             try:
+                critic_findings: list[dict[str, Any]] = []
+                if int(session.stage) == 4 and not abort_event.is_set():
+                    critic_findings = await self._run_stage4_critic_review(
+                        session=session,
+                        drafts=drafts,
+                        resolved=resolved,
+                        abort_event=abort_event,
+                    )
+                system_prompt = self._build_system_prompt(
+                    session,
+                    drafts,
+                    critic_findings=critic_findings,
+                )
+
                 for step_idx in range(MAX_ARCHITECT_TOOL_STEPS):
                     if abort_event.is_set():
                         final_status = "aborted"
