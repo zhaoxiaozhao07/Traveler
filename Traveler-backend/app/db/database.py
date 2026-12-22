@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS models (
     max_output_tokens       INTEGER DEFAULT 8192,
     supports_vision         INTEGER DEFAULT 0,
     supports_reasoning      INTEGER DEFAULT 0,
-    default_thinking_level  TEXT DEFAULT 'off',
+    default_thinking_level  TEXT DEFAULT 'high',
     cache_retention         TEXT DEFAULT 'auto',
     json_output_mode        TEXT NOT NULL DEFAULT 'auto',
     input_price_per_m       REAL DEFAULT 0.0,

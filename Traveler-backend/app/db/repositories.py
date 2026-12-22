@@ -825,6 +825,14 @@ class Repository:
         )
         return [self._row_to_turn(r) for r in rows]
 
+    async def has_user_turn(self, card_id: str) -> bool:
+        """判断角色卡是否已有至少一轮用户主动发起的对话（不含开场白与系统主动消息）。"""
+        row = await self.db.fetchone(
+            "SELECT 1 FROM turns WHERE card_id = ? AND origin = 'user' LIMIT 1",
+            (card_id,),
+        )
+        return row is not None
+
     async def create_turn(self, turn: TurnRecord) -> TurnRecord:
         """写入一条新的对话轮次记录。"""
         await self.db.execute_write(

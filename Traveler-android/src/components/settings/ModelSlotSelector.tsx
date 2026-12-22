@@ -971,20 +971,48 @@ export function ModelSlotSelector({
                   </Text>
                 ) : null}
 
-                {/* 思考强度选择器 */}
-                <View style={{ marginTop: spacing.md }}>
+                {/* 思考强度选择器（支持预设快选与手动输入） */}
+                <View style={{ marginTop: spacing.md, gap: 8 }}>
                   <Text
                     style={[styles.fieldLabel, { color: colors.foregroundMuted }]}
                   >
                     思考强度（Thinking Level）
                   </Text>
+                  <TextInput
+                    testID={`slot-thinking-input-${slot}`}
+                    value={draft.thinkingLevel ?? ''}
+                    onChangeText={(text) =>
+                      handleSlotChange(slot, {
+                        thinkingLevel: text.trim() ? text : null,
+                      })
+                    }
+                    placeholder="留空跟随模型默认，或输入 high / 自定义值"
+                    placeholderTextColor={colors.foregroundMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={{
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.background,
+                      color: colors.foreground,
+                      borderRadius: radii.md,
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                      fontSize: 12.5,
+                      fontFamily: 'monospace',
+                    }}
+                  />
                   <ScrollView
                     horizontal
                     showsHorizontalScrollIndicator={false}
                     contentContainerStyle={styles.thinkingScroll}
                   >
                     {THINKING_LEVEL_OPTIONS.map((opt) => {
-                      const active = draft.thinkingLevel === opt.value;
+                      const active =
+                        opt.value === null
+                          ? !draft.thinkingLevel
+                          : draft.thinkingLevel?.trim().toLowerCase() ===
+                            opt.value;
                       return (
                         <Pressable
                           key={opt.value ?? '__default'}

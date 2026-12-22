@@ -1111,3 +1111,92 @@ async def test_scheduler_multicard_concurrency_atomic_retry_and_heartbeat_turn_i
     finally:
         await db.close()
 
+
+async def test_scheduler_heartbeat_inactive_for_unused_or_greeting_only_card(
+    tmp_path: Path,
+) -> None:
+    """验证新建角色卡（无对话或仅含开场白）不会激活主动消息，待用户首次发言后才激活。"""
+    driver = _FakeDriver(lambda ctx, opts, idx: "NONE")
+    settings, db, repo, registry, runtime, ws_manager, _ = await _setup_env(tmp_path, driver)
+    utc = UTC
+
+    try:
+        decider = _StubHeartbeatDecider(_StubHeartbeatDecision(action="SEND", note="问候"))
+        runner = _StubProactiveRunner(repo, runtime)
+        scheduler = IdleScheduler(
+            settings=settings,
+            repo=repo,
+            runtime=runtime,
+            memory_extractor=MemoryExtractor(settings, repo, registry, runtime),
+            compactor=ContextCompactor(settings, repo, registry, runtime, ws_manager),
+            dreamer=MemoryDreamer(settings, repo, registry, runtime, ws_manager),
+            media_worker=None,
+            ws_manager=ws_manager,
+            heartbeat_decider=decider,
+            proactive_runner=runner,
+            tz=utc,
+        )
+
+        daytime_ts = int(datetime(2026, 5, 1, 14, 0, 0, tzinfo=utc).timestamp())
+        hb_cfg = HeartbeatConfig(
+            enabled=True,
+            min_idle_min=30,
+            max_idle_min=60,
+            quiet_start="23:00",
+            quiet_end="08:00",
+            max_unread=2,
+        )
+        card = await repo.upsert_card(
+            CardRecord(
+                id="Card_Unused",
+                name="新卡",
+                role_contract=make_role_contract("新卡"),
+                heartbeat_config=hb_cfg,
+                last_user_activity_at=0,
+            )
+        )
+
+        # 1) 仅含开场白（origin="proactive"）且无用户主动发言 -> ensure_heartbeat_job 不创建任务
+        await repo.create_turn(
+            TurnRecord(
+                card_id=card.id,
+                turn_index=1,
+                origin="proactive",
+                user_content=[],
+                assistant_content=[{"type": "text", "text": "你好，我是初始开场白。"}],
+                pre_turn_commit="a" * 40,
+                post_back_commit="a" * 40,
+                post_turn_commit="a" * 40,
+                status="completed",
+            )
+        )
+        assert await scheduler.ensure_heartbeat_job(card, now_epoch=daytime_ts) is None
+        assert await repo.list_jobs(card_id=card.id, job_type="heartbeat", status="pending") == []
+
+        # 2) 即使库中残留历史 pending heartbeat 任务，运行门禁也会直接取消且不调用导演
+        legacy_job = await repo.create_job(
+            ScheduledJobRecord(
+                card_id=card.id,
+                job_type="heartbeat",
+                run_at=daytime_ts,
+                status="pending",
+            )
+        )
+        assert await scheduler.tick_once(now_epoch=daytime_ts) == 1
+        cancelled = await repo.get_job(legacy_job.id)
+        assert cancelled is not None and cancelled.status == "cancelled"
+        assert len(decider.calls) == 0
+        assert len(runner.calls) == 0
+
+        # 3) 用户首次主动发起对话后，主动消息策略正式激活并排期
+        await repo.record_user_activity(card.id, ts=daytime_ts)
+        activated_card = await repo.get_card(card.id)
+        assert activated_card is not None
+        hb_job = await scheduler.ensure_heartbeat_job(
+            activated_card, reset_existing=True, now_epoch=daytime_ts
+        )
+        assert hb_job is not None and hb_job.status == "pending"
+    finally:
+        await db.close()
+
+

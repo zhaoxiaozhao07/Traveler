@@ -833,22 +833,46 @@ export function ModelSlotSelector({
                     >
                       思考深度（Thinking Level）
                     </label>
-                    <select
+                    <input
                       id={`slot-thinking-${mode}-${scopeId}-${slot}`}
+                      type="text"
                       value={draft.thinkingLevel ?? ''}
-                      onChange={(e) =>
+                      placeholder="留空跟随模型默认，或输入 high / medium / 自定义值"
+                      onChange={(e) => {
+                        const raw = e.target.value;
                         handleSlotChange(slot, {
-                          thinkingLevel: (e.target.value || null) as ThinkingLevel | null,
-                        })
-                      }
-                      className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/20"
-                    >
-                      {THINKING_LEVEL_OPTIONS.map((opt) => (
-                        <option key={opt.value || 'default'} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
+                          thinkingLevel: raw.trim() ? raw : null,
+                        });
+                      }}
+                      className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/20"
+                    />
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {THINKING_LEVEL_OPTIONS.map((opt) => {
+                        const active =
+                          (draft.thinkingLevel ?? '').trim().toLowerCase() ===
+                          opt.value;
+                        return (
+                          <button
+                            key={opt.value || 'default'}
+                            type="button"
+                            onClick={() =>
+                              handleSlotChange(slot, {
+                                thinkingLevel: (opt.value || null) as ThinkingLevel | null,
+                              })
+                            }
+                            className={cn(
+                              'rounded-md border px-1.5 py-0.5 text-[10px] transition-colors',
+                              opt.value ? 'font-mono' : '',
+                              active
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                            )}
+                          >
+                            {opt.value || '跟随默认'}
+                          </button>
+                        );
+                      })}
+                    </div>
                     <p className="mt-1 text-[11px] text-[var(--text-secondary)]/80">
                       {selectedModel?.supports_reasoning
                         ? '支持推理模型可按场景微调思考预算。'

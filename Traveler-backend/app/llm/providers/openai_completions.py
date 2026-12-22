@@ -536,7 +536,10 @@ class OpenAICompletionsDriver(BaseDriver):
         raw_budget = (
             options.thinking_budget_tokens
             if options.thinking_budget_tokens is not None
-            else DEFAULT_THINKING_BUDGETS.get(thinking_level, 0)
+            else DEFAULT_THINKING_BUDGETS.get(
+                thinking_level,
+                DEFAULT_THINKING_BUDGETS["high"] if enabled else 0,
+            )
         )
         clamped_budget = _clamp_thinking_budget(raw_budget, max_tokens) if enabled else 0
 

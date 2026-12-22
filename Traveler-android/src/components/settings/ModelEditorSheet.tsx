@@ -123,7 +123,7 @@ export function ModelEditorSheet({
   const [supportsVision, setSupportsVision] = useState(false);
   const [supportsReasoning, setSupportsReasoning] = useState(false);
   const [defaultThinkingLevel, setDefaultThinkingLevel] =
-    useState<ThinkingLevel>('off');
+    useState<ThinkingLevel>('high');
   const [cacheRetention, setCacheRetention] = useState<CacheRetention>('auto');
   const [jsonOutputMode, setJsonOutputMode] = useState<JsonOutputMode>('auto');
   const [inputPriceText, setInputPriceText] = useState('0');
@@ -161,7 +161,7 @@ export function ModelEditorSheet({
       setMaxOutputText('8192');
       setSupportsVision(false);
       setSupportsReasoning(false);
-      setDefaultThinkingLevel('off');
+      setDefaultThinkingLevel('high');
       setCacheRetention('auto');
       setJsonOutputMode('auto');
       setInputPriceText('0');
@@ -236,6 +236,13 @@ export function ModelEditorSheet({
       nextErrors.outputPrice = '请输入有效的非负输出价格';
     }
 
+    const trimmedThinking = defaultThinkingLevel.trim();
+    if (!trimmedThinking) {
+      nextErrors.defaultThinkingLevel = '请输入默认思考档位';
+    } else if (trimmedThinking.length > 64) {
+      nextErrors.defaultThinkingLevel = '思考档位长度不得超过 64 个字符';
+    }
+
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
       toast.warn('请检查模型参数校验提示');
@@ -252,7 +259,7 @@ export function ModelEditorSheet({
           max_output_tokens: maxOut,
           supports_vision: supportsVision,
           supports_reasoning: supportsReasoning,
-          default_thinking_level: defaultThinkingLevel,
+          default_thinking_level: trimmedThinking,
           cache_retention: cacheRetention,
           json_output_mode: jsonOutputMode,
           input_price_per_m: inPrice,
@@ -269,7 +276,7 @@ export function ModelEditorSheet({
           max_output_tokens: maxOut,
           supports_vision: supportsVision,
           supports_reasoning: supportsReasoning,
-          default_thinking_level: defaultThinkingLevel,
+          default_thinking_level: trimmedThinking,
           cache_retention: cacheRetention,
           json_output_mode: jsonOutputMode,
           input_price_per_m: inPrice,
@@ -491,18 +498,26 @@ export function ModelEditorSheet({
           />
         </SurfaceCard>
 
-        {/* 默认思考强度 */}
-        <View style={styles.fieldGroup}>
-          <Text style={[styles.label, { color: colors.foreground }]}>
-            默认思考强度（default_thinking_level）
-          </Text>
+        {/* 默认思考档位（支持手动输入与预设快捷选择） */}
+        <View style={{ gap: 6 }}>
+          <FormField
+            label="默认思考档位（default_thinking_level）"
+            monospace
+            autoCapitalize="none"
+            autoCorrect={false}
+            value={defaultThinkingLevel}
+            onChangeText={setDefaultThinkingLevel}
+            placeholder="例如 high / medium / low / off 或自定义值"
+            error={errors.defaultThinkingLevel}
+          />
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={{ gap: 6 }}
           >
             {MODEL_THINKING_OPTIONS.map((opt) => {
-              const active = defaultThinkingLevel === opt.value;
+              const active =
+                defaultThinkingLevel.trim().toLowerCase() === opt.value;
               return (
                 <Pressable
                   key={opt.value}

@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 ApiType = Literal[
     "openai-completions",
@@ -18,7 +18,43 @@ ApiType = Literal[
     "google-genai",
 ]
 SlotName = Literal["main", "back", "memory", "compact", "heartbeat", "state", "architect"]
-ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+STANDARD_THINKING_LEVELS: tuple[str, ...] = (
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+
+
+def normalize_thinking_level(value: Any) -> str:
+    """校验并规范化思考档位（兼容标准预设档位及用户手动输入的自定义思考档位）。"""
+    if not isinstance(value, str):
+        raise ValueError("思考档位必须为非空字符串")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("思考档位不能为空")
+    if len(cleaned) > 64 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("思考档位长度不得超过 64 且不能包含控制字符")
+    lowered = cleaned.lower()
+    if lowered in STANDARD_THINKING_LEVELS:
+        return lowered
+    return cleaned
+
+
+def normalize_optional_thinking_level(value: Any) -> str | None:
+    """规范化可选思考档位：None 或纯空白串归约为 None（继承模型默认档位）。"""
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    return normalize_thinking_level(value)
+
+
+ThinkingLevel = Annotated[str, BeforeValidator(normalize_thinking_level)]
+OptionalThinkingLevel = Annotated[str | None, BeforeValidator(normalize_optional_thinking_level)]
 CacheRetention = Literal["none", "short", "long", "auto"]
 JsonOutputMode = Literal["auto", "json_schema", "json_object", "tool_forcing", "prompt"]
 StopReason = Literal["pending", "stop", "length", "tool_use", "error", "aborted"]
@@ -297,7 +333,7 @@ class ModelConfig(BaseModel):
     max_output_tokens: int = Field(default=8192, gt=0)
     supports_vision: bool = False
     supports_reasoning: bool = False
-    default_thinking_level: ThinkingLevel = "off"
+    default_thinking_level: ThinkingLevel = "high"
     cache_retention: CacheRetention = "auto"
     json_output_mode: JsonOutputMode = "auto"
     input_price_per_m: float = 0.0
@@ -313,7 +349,7 @@ class ModelSlotConfig(BaseModel):
     slot_name: SlotName
     model_id: str
     temperature: float = 0.8
-    thinking_level: ThinkingLevel | None = None  # None 时继承模型默认档位
+    thinking_level: OptionalThinkingLevel = None  # None 时继承模型默认档位
 
 
 class ResolvedSlot(BaseModel):
@@ -337,7 +373,7 @@ class StreamOptions(BaseModel):
 
     temperature: float | None = None
     max_tokens: int | None = None
-    thinking_level: ThinkingLevel | None = None
+    thinking_level: OptionalThinkingLevel = None
     thinking_budget_tokens: int | None = None
     cache_retention: CacheRetention | None = None
     session_id: str | None = None

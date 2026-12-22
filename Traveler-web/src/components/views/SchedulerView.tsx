@@ -571,7 +571,10 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
                                     ? nextHbJob.status === 'running'
                                       ? '执行中…'
                                       : formatCountdown(nextHbJob.run_at, nowSec)
-                                    : '未排期'}
+                                    : card.heartbeat_config.enabled &&
+                                        card.last_user_activity_at === 0
+                                      ? '待首次对话激活'
+                                      : '未排期'}
                                 </span>
                               </div>
                               {nextHbJob && (

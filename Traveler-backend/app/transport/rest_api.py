@@ -54,6 +54,7 @@ from app.db.models import (
     JsonOutputMode,
     ModelRecord,
     ModelSlotRecord,
+    OptionalThinkingLevel,
     ProviderRecord,
     SlotName,
     StateConfig,
@@ -226,7 +227,7 @@ class ModelCreateRequest(BaseModel):
     max_output_tokens: int = Field(default=8192, gt=0)
     supports_vision: bool = False
     supports_reasoning: bool = False
-    default_thinking_level: ThinkingLevel = "off"
+    default_thinking_level: ThinkingLevel = "high"
     cache_retention: CacheRetention = "auto"
     json_output_mode: JsonOutputMode = "auto"
     input_price_per_m: float = 0.0
@@ -265,7 +266,7 @@ class ModelSlotItemRequest(BaseModel):
     slot_name: SlotName
     model_id: str | None = Field(default=None, description="传 null 表示删除该作用域下该槽位覆写")
     temperature: float = 0.8
-    thinking_level: ThinkingLevel | None = None
+    thinking_level: OptionalThinkingLevel = None
 
 
 class ModelSlotsPutRequest(BaseModel):

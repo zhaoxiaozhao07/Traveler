@@ -207,11 +207,10 @@ export function ModelBatchPickerSheet({
         max_output_tokens: maxOutput,
         supports_vision: supportsVision,
         supports_reasoning: supportsReasoning,
-        default_thinking_level: supportsReasoning
-          ? item.default_thinking_level === 'off'
-            ? 'medium'
-            : item.default_thinking_level
-          : 'off',
+        default_thinking_level:
+          item.default_thinking_level && item.default_thinking_level !== 'off'
+            ? item.default_thinking_level
+            : 'high',
         cache_retention: 'auto',
         input_price_per_m: 0,
         output_price_per_m: 0,

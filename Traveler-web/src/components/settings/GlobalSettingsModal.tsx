@@ -1441,15 +1441,11 @@ const modelFormSchema = z.object({
     .min(128, '最大输出 Token 至少为 128'),
   supports_vision: z.boolean(),
   supports_reasoning: z.boolean(),
-  default_thinking_level: z.enum([
-    'off',
-    'minimal',
-    'low',
-    'medium',
-    'high',
-    'xhigh',
-    'max',
-  ]),
+  default_thinking_level: z
+    .string()
+    .trim()
+    .min(1, '请输入默认思考档位')
+    .max(64, '思考档位长度不得超过 64 个字符'),
   cache_retention: z.enum(['none', 'short', 'long', 'auto']),
   json_output_mode: z.enum([
     'auto',
@@ -1528,6 +1524,7 @@ function ModelEditorCard({
     handleSubmit,
     setValue,
     getValues,
+    watch,
     formState: { errors, isSubmitting },
   } = useForm<ModelFormValues>({
     resolver: zodResolver(modelFormSchema),
@@ -1554,13 +1551,15 @@ function ModelEditorCard({
           max_output_tokens: 8192,
           supports_vision: false,
           supports_reasoning: false,
-          default_thinking_level: 'off',
+          default_thinking_level: 'high',
           cache_retention: 'auto',
           json_output_mode: 'auto',
           input_price_per_m: 0,
           output_price_per_m: 0,
         },
   });
+
+  const currentThinkingLevel = watch('default_thinking_level');
 
   const handleProbeJson = async () => {
     const providerId = getValues('provider_id')?.trim();
@@ -1723,7 +1722,7 @@ function ModelEditorCard({
           <input
             type="number"
             min={1024}
-            step={1024}
+            step={1}
             {...register('context_window', { valueAsNumber: true })}
             className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
           />
@@ -1755,7 +1754,7 @@ function ModelEditorCard({
           <input
             type="number"
             min={128}
-            step={512}
+            step={1}
             {...register('max_output_tokens', { valueAsNumber: true })}
             className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
           />
@@ -1770,16 +1769,43 @@ function ModelEditorCard({
           <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
             默认思考档位
           </label>
-          <select
+          <input
+            type="text"
+            placeholder="例如 high / medium / low / off 或自定义值"
             {...register('default_thinking_level')}
-            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-          >
-            {MODEL_THINKING_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+          />
+          <div className="mt-1.5 flex flex-wrap gap-1">
+            {MODEL_THINKING_OPTIONS.map((opt) => {
+              const active =
+                (currentThinkingLevel ?? '').trim().toLowerCase() === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() =>
+                    setValue('default_thinking_level', opt.value, {
+                      shouldDirty: true,
+                      shouldValidate: true,
+                    })
+                  }
+                  className={cn(
+                    'rounded-md border px-1.5 py-0.5 font-mono text-[10px] transition-colors',
+                    active
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  {opt.value}
+                </button>
+              );
+            })}
+          </div>
+          {errors.default_thinking_level && (
+            <p className="mt-1 text-xs text-[var(--danger)]">
+              {errors.default_thinking_level.message}
+            </p>
+          )}
         </div>
 
         <div>
@@ -1841,7 +1867,7 @@ function ModelEditorCard({
           <input
             type="number"
             min={0}
-            step={0.01}
+            step="any"
             {...register('input_price_per_m', { valueAsNumber: true })}
             className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
           />
@@ -1859,7 +1885,7 @@ function ModelEditorCard({
           <input
             type="number"
             min={0}
-            step={0.01}
+            step="any"
             {...register('output_price_per_m', { valueAsNumber: true })}
             className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
           />

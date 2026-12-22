@@ -48,7 +48,7 @@ export const CARD_SLOT_NAMES: readonly SlotName[] = [
 
 export const GLOBAL_SCOPE_ID = '__global__';
 
-export type ThinkingLevel =
+export type StandardThinkingLevel =
   | 'off'
   | 'minimal'
   | 'low'
@@ -56,6 +56,9 @@ export type ThinkingLevel =
   | 'high'
   | 'xhigh'
   | 'max';
+
+/** 支持预设档位及用户手动输入的自定义思考档位 */
+export type ThinkingLevel = StandardThinkingLevel | (string & {});
 
 export type CacheRetention = 'none' | 'short' | 'long' | 'auto';
 export type JsonOutputMode =

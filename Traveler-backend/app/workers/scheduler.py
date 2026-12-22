@@ -517,6 +517,15 @@ class IdleScheduler:
             )
         )
 
+    async def _is_heartbeat_activated(self, card: CardRecord) -> bool:
+        """判定角色卡是否已由用户主动发起过对话；仅建卡/开场白未聊过时不激活主动消息策略。"""
+        if card.last_user_activity_at > 0:
+            return True
+        has_user_turn_fn = getattr(self.repo, "has_user_turn", None)
+        if callable(has_user_turn_fn):
+            return bool(await has_user_turn_fn(card.id))
+        return False
+
     async def ensure_heartbeat_job(
         self,
         card: CardRecord,
@@ -524,9 +533,9 @@ class IdleScheduler:
         reset_existing: bool = False,
         now_epoch: int | None = None,
     ) -> ScheduledJobRecord | None:
-        """根据角色卡 heartbeat_config 维护主动消息倒计时任务（关闭时取消旧 pending 任务）。"""
+        """根据角色卡 heartbeat_config 维护主动消息倒计时任务（未开启或用户从未发起对话时取消旧 pending 任务）。"""
         cfg = card.heartbeat_config
-        if not cfg.enabled:
+        if not cfg.enabled or not await self._is_heartbeat_activated(card):
             await self.repo.cancel_pending_jobs(card.id, job_types=["heartbeat"])
             return None
 
@@ -1210,7 +1219,7 @@ class IdleScheduler:
             return
 
         card = await self.repo.get_card(job.card_id)
-        if card is None or not card.heartbeat_config.enabled:
+        if card is None or not card.heartbeat_config.enabled or not await self._is_heartbeat_activated(card):
             await self.repo.finish_job(job.id, status="cancelled")
             return
 
@@ -1285,7 +1294,11 @@ class IdleScheduler:
         async with card_lock:
             locked_now = now if explicit_now else now_ts()
             latest_card = await self.repo.get_card(card.id)
-            if latest_card is None or not latest_card.heartbeat_config.enabled:
+            if (
+                latest_card is None
+                or not latest_card.heartbeat_config.enabled
+                or not await self._is_heartbeat_activated(latest_card)
+            ):
                 await self.repo.finish_job(job.id, status="cancelled")
                 return
 

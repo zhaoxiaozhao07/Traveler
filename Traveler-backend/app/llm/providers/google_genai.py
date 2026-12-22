@@ -182,7 +182,7 @@ def _map_google_thinking_level(level: ThinkingLevel, model_name: str = "") -> st
     - xhigh 与 max 统一裁剪到合法上限 HIGH，避免下发 XHIGH 触发 400。
     """
     is_g3_pro = _is_gemini_3_pro(model_name)
-    mapping: dict[ThinkingLevel, str] = {
+    mapping: dict[str, str] = {
         "off": "LOW" if is_g3_pro else "MINIMAL",
         "minimal": "LOW" if is_g3_pro else "MINIMAL",
         "low": "LOW",
@@ -191,7 +191,7 @@ def _map_google_thinking_level(level: ThinkingLevel, model_name: str = "") -> st
         "xhigh": "HIGH",
         "max": "HIGH",
     }
-    return mapping[level]
+    return mapping.get(level, level.upper())
 
 
 def _map_google_finish_reason(raw: str | None) -> StopReason:

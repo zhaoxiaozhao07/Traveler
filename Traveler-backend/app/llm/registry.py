@@ -267,7 +267,7 @@ def _infer_model_metadata(
         "suggested_max_output_tokens": max_output_tokens,
         "supports_vision": supports_vision,
         "supports_reasoning": supports_reasoning,
-        "default_thinking_level": "medium" if supports_reasoning else "off",
+        "default_thinking_level": "high",
     }
 
 

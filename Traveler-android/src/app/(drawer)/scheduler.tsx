@@ -687,7 +687,10 @@ export default function SchedulerScreen() {
                               ? nextHb.status === 'running'
                                 ? '执行中...'
                                 : `${formatCountdown(nextHb.run_at, nowSec)} (${formatTimestamp(nextHb.run_at, 'datetime')})`
-                              : '未排期'}
+                              : card.heartbeat_config.enabled &&
+                                  card.last_user_activity_at === 0
+                                ? '待首次对话激活'
+                                : '未排期'}
                           </Text>
                         </View>
 

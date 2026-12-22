@@ -11,6 +11,8 @@ from typing import Any, Literal
 from croniter import croniter
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.llm.types import OptionalThinkingLevel as OptionalThinkingLevel
+from app.llm.types import ThinkingLevel as ThinkingLevel
 from app.narrative import NarrativeMode as NarrativeMode
 from app.narrative import RoleContract, RoleSnapshot
 
@@ -23,7 +25,6 @@ ApiType = Literal[
     "google-genai",
 ]
 SlotName = Literal["main", "back", "memory", "compact", "heartbeat", "state", "architect"]
-ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 CacheRetention = Literal["none", "short", "long", "auto"]
 JsonOutputMode = Literal["auto", "json_schema", "json_object", "tool_forcing", "prompt"]
 TurnOrigin = Literal["user", "proactive"]
@@ -173,7 +174,7 @@ class ModelRecord(BaseModel):
     max_output_tokens: int = Field(default=8192, gt=0)
     supports_vision: bool = False
     supports_reasoning: bool = False
-    default_thinking_level: ThinkingLevel = "off"
+    default_thinking_level: ThinkingLevel = "high"
     cache_retention: CacheRetention = "auto"
     json_output_mode: JsonOutputMode = "auto"
     input_price_per_m: float = 0.0
@@ -187,7 +188,7 @@ class ModelSlotRecord(BaseModel):
     slot_name: SlotName
     model_id: str
     temperature: float = 0.8
-    thinking_level: ThinkingLevel | None = None
+    thinking_level: OptionalThinkingLevel = None
     updated_at: int = Field(default_factory=now_ts)
 
 

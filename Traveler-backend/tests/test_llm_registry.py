@@ -616,3 +616,37 @@ def test_registry_cross_model_switch_and_iter_decrypted_api_keys() -> None:
     # iter_decrypted_api_keys 保序去重、跳过不可解密项与空白项
     decrypted_keys = registry.iter_decrypted_api_keys()
     assert decrypted_keys == ["sk-or-secret-key", "sk-env-secret-key"]
+
+
+def test_default_thinking_level_high_and_custom_manual_level() -> None:
+    """验证模型默认思考档位为 high，且支持手动输入自定义档位并在各驱动中安全透传。"""
+    from app.llm.providers.google_genai import _map_google_thinking_level
+
+    m_default = ModelConfig(
+        id="p1/default-m",
+        provider_id="p1",
+        model_name="default-m",
+        supports_reasoning=True,
+    )
+    assert m_default.default_thinking_level == "high"
+
+    m_custom = ModelConfig(
+        id="p1/custom-m",
+        provider_id="p1",
+        model_name="custom-m",
+        supports_reasoning=True,
+        default_thinking_level="  custom_effort  ",
+    )
+    assert m_custom.default_thinking_level == "custom_effort"
+
+    slot_empty = ModelSlotConfig(
+        scope_id="__global__",
+        slot_name="main",
+        model_id="p1/custom-m",
+        thinking_level="   ",
+    )
+    assert slot_empty.thinking_level is None
+
+    assert _map_google_thinking_level("custom_effort", "gemini-3-pro") == "CUSTOM_EFFORT"
+    assert _map_google_thinking_level("HIGH", "gemini-3-pro") == "HIGH"
+

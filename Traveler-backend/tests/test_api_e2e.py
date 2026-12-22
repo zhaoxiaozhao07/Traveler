@@ -609,7 +609,24 @@ def test_rest_security_contracts_delete_conflict_read_and_pagination(tmp_path: P
         assert p_trig.status_code == 200
         assert p_trig.json()["next_back_threshold"] == 7
 
-        # heartbeat_config 局部更新并验证 reset_existing=True 立刻按新空闲区间重建 pending heartbeat 任务
+        # heartbeat_config 局部更新：用户从未发起过对话时，即使 enabled=True 也不应激活主动消息排期
+        p_hb_unused = client.patch(
+            "/api/v1/cards/Card_Alpha/config",
+            headers=headers,
+            json={"heartbeat_config": {"enabled": True, "min_idle_min": 120, "max_idle_min": 120}},
+        )
+        assert p_hb_unused.status_code == 200
+        assert p_hb_unused.json()["heartbeat_config"]["enabled"] is True
+        assert (
+            client.get(
+                "/api/v1/jobs?card_id=Card_Alpha&job_type=heartbeat&status=pending",
+                headers=headers,
+            ).json()
+            == []
+        )
+
+        # 用户首次发起对话（记录用户活跃）后，再验证 reset_existing=True 按新空闲区间重建 pending heartbeat 任务
+        client.portal.call(rt.repo.record_user_activity, "Card_Alpha")
         p_hb1 = client.patch(
             "/api/v1/cards/Card_Alpha/config",
             headers=headers,
@@ -638,6 +655,22 @@ def test_rest_security_contracts_delete_conflict_read_and_pagination(tmp_path: P
         assert len(hb_jobs_2) == 1
         assert hb_jobs_2[0]["id"] != first_hb_id
         assert hb_jobs_2[0]["run_at"] < first_run_at
+
+        # 模型注册默认思考档位为 high，且支持手动输入自定义思考档位
+        m_default_resp = client.post(
+            "/api/v1/models",
+            headers=headers,
+            json={"provider_id": "p_active", "model_name": "m-default-high", "context_window": 1000000, "max_output_tokens": 128000},
+        )
+        assert m_default_resp.status_code == 201
+        assert m_default_resp.json()["default_thinking_level"] == "high"
+        m_custom_resp = client.patch(
+            "/api/v1/models/p_active/m-default-high",
+            headers=headers,
+            json={"default_thinking_level": "ultra-custom"},
+        )
+        assert m_custom_resp.status_code == 200
+        assert m_custom_resp.json()["default_thinking_level"] == "ultra-custom"
 
         # compact_ratio 单卡自定义 -> 再显式传 null 恢复继承全局默认（0.82）
         assert (

@@ -1689,12 +1689,14 @@ class TurnOrchestrator:
         if card is None:
             raise CardNotFoundError(f"角色卡不存在: {cid}")
 
-        await self.repo.record_user_activity(cid)
-
         async with self.get_card_lock(cid):
             last_turn = await self.repo.get_latest_turn(cid)
             if last_turn is None:
                 raise TurnNotFoundError(f"角色卡 {cid} 尚无对话轮次，无法重生成")
+
+            # 仅在卡片已有用户主动对话（或重生成的是用户轮次）时刷新活跃时间，避免重生成开场白误激活心跳
+            if last_turn.origin == "user" or card.last_user_activity_at > 0:
+                await self.repo.record_user_activity(cid)
 
             vfs = self.get_card_vfs(cid)
             git_tracker = await self._ensure_card_git_ready(cid)
