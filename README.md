@@ -50,14 +50,14 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/web-chat.png" alt="Web 端主对话界面（浅色）" />
+      <img src="assets/web-chat.png" alt="Web 端主对话界面（浅色）" />
       <br />
       <strong>沉浸式主对话与 MCP 场景插画（浅色主题）</strong>
       <br />
       <sub>单行横滑状态条、角色头像与楼层卡片、思考过程折叠以及异步生成的场景插画与参数面板</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/web-workspace-dark.png" alt="Web 端导演视角与状态面板（深色）" />
+      <img src="assets/web-workspace-dark.png" alt="Web 端导演视角与状态面板（深色）" />
       <br />
       <strong>导演视角、状态变动明细与隐藏指标（深色主题）</strong>
       <br />
@@ -66,14 +66,14 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/web-architect.png" alt="Web 端角色卡构建师工作台" />
+      <img src="assets/web-architect.png" alt="Web 端角色卡构建师工作台" />
       <br />
       <strong>角色卡构建师工作台</strong>
       <br />
       <sub>四阶段虚拟草稿沙盒：支持导入酒馆卡（PNG / JSON / CharX）、从零共创与无损 Diff 改造</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/web-scheduler.png" alt="Web 端任务与心跳调度中心" />
+      <img src="assets/web-scheduler.png" alt="Web 端任务与心跳调度中心" />
       <br />
       <strong>任务与心跳后台调度中心</strong>
       <br />
@@ -87,28 +87,28 @@
 <table>
   <tr>
     <td width="25%" align="center">
-      <img src="docs/screenshots/android-chat.png" alt="Android 端主对话页" width="215" />
+      <img src="assets/android-chat.png" alt="Android 端主对话页" width="215" />
       <br />
       <strong>主对话与状态胶囊</strong>
       <br />
       <sub>流畅原生交互、状态条、思考过程与快捷模型切换</sub>
     </td>
     <td width="25%" align="center">
-      <img src="docs/screenshots/android-drawer.png" alt="Android 端左侧导航抽屉" width="215" />
+      <img src="assets/android-drawer.png" alt="Android 端左侧导航抽屉" width="215" />
       <br />
       <strong>多角色导航抽屉</strong>
       <br />
       <sub>角色卡检索、媒体库 / 心跳 / 能力中心快捷入口</sub>
     </td>
     <td width="25%" align="center">
-      <img src="docs/screenshots/android-workspace-dark.png" alt="Android 端深色角色工作区" width="215" />
+      <img src="assets/android-workspace-dark.png" alt="Android 端深色角色工作区" width="215" />
       <br />
       <strong>深色工作区与导演视角</strong>
       <br />
       <sub>完整结构化状态面板、更新规则与文件树切换</sub>
     </td>
     <td width="25%" align="center">
-      <img src="docs/screenshots/android-connect.png" alt="Android 端连接与加密中转配对页" width="215" />
+      <img src="assets/android-connect.png" alt="Android 端连接与加密中转配对页" width="215" />
       <br />
       <strong>扫码配对与加密中转</strong>
       <br />
@@ -116,27 +116,6 @@
     </td>
   </tr>
 </table>
-
----
-
-## 仓库结构与技术栈
-
-```text
-Traveler/
-├── Traveler-backend/           # Python 3.12 + FastAPI + SQLite WAL/FTS5 + uv + MCP 后端守护进程
-├── Traveler-web/               # React 19 + TypeScript 5 + Vite 6 + Tailwind CSS v4 Web 前端
-├── Traveler-relay/             # Go 1.23+ 单二进制零信任 WebSocket 中转节点（Noise_NK 隧道）
-├── Traveler-android/           # Expo SDK 53 + React Native 0.79 + TypeScript 原生安卓客户端
-└── docs/                       # 架构规格书、各端开发手册与实景截图资源
-```
-
-### 核心设计文档
-
-- 后端工程规格书：[docs/多工作区多agent-rp-智能体后端工程规格书.md](docs/多工作区多agent-rp-智能体后端工程规格书.md)
-- 状态引擎与角色卡构建师计划书：[docs/traveler-状态引擎与角色卡构建师全栈开发计划书.md](docs/traveler-状态引擎与角色卡构建师全栈开发计划书.md)
-- Web 前端开发手册：[docs/traveler-web-前端开发手册.md](docs/traveler-web-前端开发手册.md)
-- Relay 中转服务与传输层开发手册：[docs/traveler-relay-中转服务与传输层开发手册.md](docs/traveler-relay-中转服务与传输层开发手册.md)
-- Android 移动端开发手册：[docs/traveler-android-移动端开发手册.md](docs/traveler-android-移动端开发手册.md)
 
 ---
 
@@ -219,3 +198,29 @@ Set-Location ..\Traveler-android
 npm run typecheck
 npm run test
 ```
+
+---
+
+## 参考项目
+
+Traveler 在架构设计与协议实现过程中参考并致谢以下优秀开源项目（本仓库不包含上述项目源码）：
+
+- [pi (`pi-ai`)](https://github.com/earendil-works/pi) — 多供应商多协议 LLM 适配、流式事件与跨供应商 Handoff 设计
+- [hermes-agent](https://github.com/NousResearch/hermes-agent) — 常驻守护并发控制、文件记忆组织与安全脚本沙箱实践
+- [magic-context](https://github.com/cortexkit/magic-context) — 上下文装配、记忆提取、阈值压缩与离线整理思路
+- [Agent Skills](https://github.com/agentskills/agentskills) — `SKILL.md` 分层技能发现与校验规范
+- [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) — Model Context Protocol 外部工具接入生态
+- [Paseo](https://github.com/getpaseo/paseo) & [paseo-relay](https://github.com/getpaseo/paseo-relay) — 零信任 Noise_NK 端到端加密中转隧道与跨端同步架构
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
+
+---
+
+## 社区链接
+
+- [Linux Do](https://linux.do/)
+

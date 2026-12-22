@@ -5,7 +5,7 @@
 以及 M3 影子 Worker（MemoryExtractor / ContextCompactor / MemoryDreamer / Heartbeat）。
 
 运行示例（PowerShell）：
-    $env:RP_TEST_BASE_URL="http://ingsys.net:8099/v1"
+    $env:RP_TEST_BASE_URL="https://api.openai.com/v1"
     $env:RP_TEST_API_KEY="sk-..."
     $env:RP_TEST_MODEL_COMPLETIONS="DeepSeek-V4.1-Flash"
     $env:RP_TEST_MODEL_RESPONSES="DeepSeek-Flash"

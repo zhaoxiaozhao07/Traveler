@@ -38,6 +38,9 @@ references/
 Traveler-android/signing/signing.properties
 Traveler-android/signing/keystore-generation-info.*
 
+# Docs (本地设计文档、研究笔记与实测报告不纳入 Git 管理)
+docs/
+
 # OS / IDE
 .DS_Store
 Thumbs.db

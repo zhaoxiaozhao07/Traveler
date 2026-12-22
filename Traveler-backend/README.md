@@ -2,8 +2,6 @@
 
 基于 Python 3.12+ / FastAPI / SQLite WAL+FTS5 / `uv` / MCP 构建的单用户、多工作区、双 Agent（导演 `BackAgent` + 演员 `MainAgent`）常驻型 RP 智能体后端服务。
 
-完整设计规格见 [多工作区多agent-rp-智能体后端工程规格书.md](../docs/多工作区多agent-rp-智能体后端工程规格书.md)，项目管理台账与参考源码调研见 [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md)。
-
 ## 目录概览
 
 ```text
@@ -17,9 +15,7 @@
 │   ├── sandbox/                    # VFS 路径监狱、Agent Skills L1/L2/L3、uv 脚本沙箱与 MCPHub
 │   ├── workers/                    # MemoryExtractor、Compactor、Dreamer、MediaWorker 与 IdleScheduler
 │   └── transport/                  # REST API (/api/v1)、WebSocket (/ws) 与预留 RelayAdapter 抽象
-├── tests/                          # 全量离线单元测试、集成测试与可选真实模型联调测试
-├── docs/                           # 项目管理计划与 7 个参考开源仓库的源码调研笔记
-└── references/                     # 统一存放的全部参考开源仓库（已由 .gitignore 忽略）
+└── tests/                          # 全量离线单元测试、集成测试与可选真实模型联调测试
 ```
 
 ## 快速开始

@@ -1,0 +1,274 @@
+name: Build Android APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "构建类型（release 需已配置签名 Secrets）"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - release
+          - debug
+      architectures:
+        description: "目标 ABI 架构（真机推荐 arm64-v8a）"
+        required: true
+        default: "arm64-v8a"
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a,arm64-v8a
+          - arm64-v8a,x86_64
+      run_checks:
+        description: "构建前运行 TypeScript 类型检查与单元测试"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+jobs:
+  build-android:
+    name: Build Traveler Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve build configuration
+        id: config
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            BUILD_TYPE="${{ inputs.build_type }}"
+            ARCHITECTURES="${{ inputs.architectures }}"
+            RUN_CHECKS="${{ inputs.run_checks }}"
+          else
+            BUILD_TYPE="release"
+            ARCHITECTURES="arm64-v8a"
+            RUN_CHECKS="true"
+          fi
+
+          APP_VERSION=$(node -p "require('./Traveler-android/app.json').expo.version || '1.0.0'")
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            APK_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            APK_VERSION="${APP_VERSION}"
+          fi
+          ARCH_TAG="${ARCHITECTURES//,/-}"
+
+          echo "build_type=${BUILD_TYPE}" >> "$GITHUB_OUTPUT"
+          echo "architectures=${ARCHITECTURES}" >> "$GITHUB_OUTPUT"
+          echo "run_checks=${RUN_CHECKS}" >> "$GITHUB_OUTPUT"
+          echo "apk_version=${APK_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "arch_tag=${ARCH_TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=Traveler-v${APK_VERSION}-${ARCH_TAG}-${BUILD_TYPE}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Validate Release signing secrets
+        if: steps.config.outputs.build_type == 'release'
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          missing=()
+          [[ -z "${KEYSTORE_BASE64}" ]] && missing+=("KEYSTORE_BASE64")
+          [[ -z "${STORE_PASSWORD}" ]] && missing+=("STORE_PASSWORD")
+          [[ -z "${KEY_ALIAS}" ]] && missing+=("KEY_ALIAS")
+          [[ -z "${KEY_PASSWORD}" ]] && missing+=("KEY_PASSWORD")
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::缺少以下 Release 签名 Secrets，已中止构建以避免静默回退为 debug 签名: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: Traveler-android/package-lock.json
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Android SDK 35 & NDK 27.0.12077973
+        shell: bash
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "${SDKMANAGER}" ]]; then
+            echo "::error::未找到 sdkmanager: ${SDKMANAGER}"
+            exit 1
+          fi
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.12077973"
+
+      - name: Install Node dependencies
+        working-directory: Traveler-android
+        run: npm ci
+
+      - name: Run typecheck and unit tests
+        if: steps.config.outputs.run_checks == 'true'
+        working-directory: Traveler-android
+        run: |
+          npm run typecheck
+          npm run test
+
+      - name: Expo prebuild Android
+        working-directory: Traveler-android
+        env:
+          CI: "1"
+          TRAVELER_USE_CN_MAVEN_MIRROR: "0"
+          TRAVELER_ANDROID_ARCHITECTURES: ${{ steps.config.outputs.architectures }}
+          TRAVELER_ANDROID_NDK_VERSION: "27.0.12077973"
+          TRAVELER_DISABLE_GRADLE_JDK_DOWNLOAD: "1"
+        run: |
+          npx expo prebuild --platform android --clean --non-interactive
+          chmod +x android/gradlew
+
+      - name: Decode Release keystore
+        if: steps.config.outputs.build_type == 'release'
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          KEYSTORE_PATH="${RUNNER_TEMP}/traveler-release.keystore"
+          printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_PATH}"
+          chmod 600 "${KEYSTORE_PATH}"
+          if [[ ! -s "${KEYSTORE_PATH}" ]]; then
+            echo "::error::解码后的 keystore 文件为空，请检查 KEYSTORE_BASE64 配置"
+            exit 1
+          fi
+
+      - name: Build Android APK
+        working-directory: Traveler-android/android
+        env:
+          CI: "1"
+          TRAVELER_RELEASE_STORE_FILE: ${{ runner.temp }}/traveler-release.keystore
+          TRAVELER_RELEASE_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          TRAVELER_RELEASE_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          TRAVELER_RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [[ "${{ steps.config.outputs.build_type }}" == "release" ]]; then
+            GRADLE_TASK="assembleRelease"
+          else
+            GRADLE_TASK="assembleDebug"
+          fi
+
+          ./gradlew "${GRADLE_TASK}" \
+            --console=plain \
+            --no-daemon \
+            -PreactNativeArchitectures="${{ steps.config.outputs.architectures }}"
+
+      - name: Prepare output APK and verify signature
+        id: package
+        shell: bash
+        run: |
+          BUILD_TYPE="${{ steps.config.outputs.build_type }}"
+          APK_NAME="${{ steps.config.outputs.apk_name }}"
+          if [[ "${BUILD_TYPE}" == "release" ]]; then
+            RAW_APK="Traveler-android/android/app/build/outputs/apk/release/app-release.apk"
+          else
+            RAW_APK="Traveler-android/android/app/build/outputs/apk/debug/app-debug.apk"
+          fi
+
+          if [[ ! -f "${RAW_APK}" ]]; then
+            echo "::error::未找到构建产物: ${RAW_APK}"
+            exit 1
+          fi
+
+          OUT_DIR="${RUNNER_TEMP}/traveler-dist"
+          mkdir -p "${OUT_DIR}"
+          OUT_APK="${OUT_DIR}/${APK_NAME}"
+          cp "${RAW_APK}" "${OUT_APK}"
+
+          if [[ "${BUILD_TYPE}" == "release" ]]; then
+            APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+            CERT_INFO=$("${APKSIGNER}" verify --print-certs "${OUT_APK}")
+            echo "${CERT_INFO}"
+            if echo "${CERT_INFO}" | grep -q "CN=Android Debug"; then
+              echo "::error::检测到 Release APK 使用了 Android Debug 证书签名，请检查签名 Secrets"
+              exit 1
+            fi
+          fi
+
+          (cd "${OUT_DIR}" && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          APK_SIZE=$(du -h "${OUT_APK}" | cut -f1)
+          APK_SHA256=$(cut -d' ' -f1 "${OUT_APK}.sha256")
+
+          echo "out_dir=${OUT_DIR}" >> "$GITHUB_OUTPUT"
+          echo "out_apk=${OUT_APK}" >> "$GITHUB_OUTPUT"
+          echo "out_sha256=${OUT_APK}.sha256" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Traveler Android 构建完成"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| :--- | :--- |"
+            echo "| 构建类型 | \`${BUILD_TYPE}\` |"
+            echo "| 目标架构 | \`${{ steps.config.outputs.architectures }}\` |"
+            echo "| 产物文件 | \`${APK_NAME}\` |"
+            echo "| 文件体积 | \`${APK_SIZE}\` |"
+            echo "| SHA-256 | \`${APK_SHA256}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup decoded keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/traveler-release.keystore"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.config.outputs.apk_name }}
+          path: |
+            ${{ steps.package.outputs.out_apk }}
+            ${{ steps.package.outputs.out_sha256 }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v') && steps.config.outputs.build_type == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.TOKEN || github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          OUT_APK="${{ steps.package.outputs.out_apk }}"
+          OUT_SHA="${{ steps.package.outputs.out_sha256 }}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${OUT_APK}" "${OUT_SHA}" --clobber
+          else
+            EXTRA_ARGS=()
+            if [[ "${TAG}" == *-* ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" "${OUT_APK}" "${OUT_SHA}" \
+              --title "Traveler Android ${TAG}" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
