@@ -237,7 +237,14 @@ _MVU_FORMAT_MACRO_RE = re.compile(
     r"(\{\{\s*format_message_variable::|<status_current_variables\b|</status_current_variables>)",
     re.IGNORECASE,
 )
-_GREETING_PLACEHOLDER_RE = re.compile(r"\{\{\s*(?:user|char)\s*\}\}", re.IGNORECASE)
+_GREETING_PLACEHOLDER_RE = re.compile(
+    r"(?:\{\{\s*(?:user|char)\s*\}\}|<\s*(?:user|char)\s*>)",
+    re.IGNORECASE,
+)
+_USER_PLACEHOLDER_RE = re.compile(
+    r"(?:\{\{\s*user\s*\}\}|<\s*user\s*>)",
+    re.IGNORECASE,
+)
 _SELF_CLOSING_STATUS_TAGS: frozenset[str] = frozenset(
     {
         "status",
@@ -903,6 +910,7 @@ def _strip_status_divs(text: str) -> tuple[str, int]:
 def clean_greeting_text(
     raw_text: str,
     wrapper_tags: list[str] | None = None,
+    player_name: str | None = None,
 ) -> tuple[str, bool, list[str]]:
     """对单条开场白执行去壳留正文的确定性预清洗，剥离美化外壳与旧状态栏并保留叙事正文。"""
     original = raw_text or ""
@@ -1034,10 +1042,17 @@ def clean_greeting_text(
             text = re.sub(r"\n{3,}", "\n\n", fallback_plain)
             notes.append("触发正文保护回退，已保留纯文本叙事内容")
 
+    cleaned_player = (player_name or "").strip()
+    if cleaned_player:
+        replaced, rep_cnt = _USER_PLACEHOLDER_RE.subn(cleaned_player, text)
+        if rep_cnt:
+            text = replaced
+            notes.append(f"已将 {rep_cnt} 处 {{{{user}}}}/<user> 占位符替换为「{cleaned_player}」")
+
     was_cleaned = text != original.replace("\r\n", "\n").replace("\r", "\n").strip()
     placeholder_hits = _GREETING_PLACEHOLDER_RE.findall(text)
     if placeholder_hits:
-        notes.append(f"含 {len(placeholder_hits)} 处 {{user}}/{{char}} 占位符（须在阶段 2 统一净化）")
+        notes.append(f"含 {len(placeholder_hits)} 处 {{user}}/{{char}} 或 <user>/<char> 占位符（须在阶段 2 统一净化）")
     return text, was_cleaned, notes
 
 
@@ -1256,6 +1271,7 @@ def _parse_normalized_card_dict(
     avatar_temp_path: str | None,
     embedded_assets: dict[str, Any] | None = None,
     filename: str = "",
+    player_name: str | None = None,
 ) -> ParsedSTCard:
     """将已解码的角色卡或独立世界书 JSON 字典完整解析为 ParsedSTCard。"""
     # 判定规格形态（v3 / v2 / v1 / worldbook_only）
@@ -1517,7 +1533,7 @@ def _parse_normalized_card_dict(
     def _append_greeting(label: str, raw_g: str) -> None:
         nonlocal idx_counter
         cleaned_g, was_cleaned, strip_notes = clean_greeting_text(
-            raw_g, wrapper_tags=detected_wrapper_tags
+            raw_g, wrapper_tags=detected_wrapper_tags, player_name=player_name,
         )
         greetings.append(
             {
@@ -1855,6 +1871,7 @@ def parse_st_upload(
     *,
     filename: str = "",
     temp_dir: Path,
+    player_name: str | None = None,
 ) -> ParsedSTCard:
     """统一入口：识别并安全解析 PNG 角色卡、JSON（V1/V2/V3/独立世界书）或 .charx 压缩包。"""
     if not raw_bytes:
@@ -1879,6 +1896,7 @@ def parse_st_upload(
             source_format="png",
             avatar_temp_path=avatar_temp_path,
             filename=filename,
+            player_name=player_name,
         )
 
     # 2. .charx 压缩包
@@ -1890,6 +1908,7 @@ def parse_st_upload(
             avatar_temp_path=avatar_temp_path,
             embedded_assets=embedded_assets,
             filename=filename,
+            player_name=player_name,
         )
 
     # 3. JSON 文件（V1 / V2 / V3 角色卡或独立 Worldbook JSON）
@@ -1909,4 +1928,5 @@ def parse_st_upload(
         source_format="json",
         avatar_temp_path=None,
         filename=filename,
+        player_name=player_name,
     )

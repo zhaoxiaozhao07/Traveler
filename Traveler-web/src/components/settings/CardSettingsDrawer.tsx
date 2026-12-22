@@ -322,6 +322,27 @@ function StateTrackingSection({
     ['third_person_ensemble', '第三人称群像'],
   ] as const;
   const contract = card.role_contract;
+  const [playerNameInput, setPlayerNameInput] = useState(
+    card.player_name ?? contract?.player.name ?? '用户',
+  );
+  useEffect(() => {
+    setPlayerNameInput(card.player_name ?? contract?.player.name ?? '用户');
+  }, [card.id, card.player_name, contract?.player.name]);
+
+  const changePlayerName = useMutation({
+    mutationFn: (playerName: string) =>
+      patchCardConfig(card.id, { player_name: playerName }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cardState(updated.id) });
+      void queryClient.invalidateQueries({ queryKey: ['cards', updated.id, 'files'] });
+      toast.success(`已将玩家姓名（{{user}}）更新为「${updated.role_contract.player.name}」`);
+    },
+    onError: (e) =>
+      toast.error(e instanceof Error ? e.message : '更新玩家姓名失败'),
+  });
+
   const changeMode = useMutation({
     mutationFn: (mode: NarrativeMode) => patchCardConfig(card.id, { narrative_mode: mode }),
     onSuccess: (updated) => {
@@ -353,6 +374,47 @@ function StateTrackingSection({
               </button>
             );
           })}
+        </div>
+        <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor={`card-player-name-${card.id}`}
+              className="text-xs font-medium text-[var(--text-primary)]"
+            >
+              玩家姓名（{'{{user}}'}）
+            </label>
+            <span className="text-[11px] text-[var(--text-secondary)]">
+              同步更新 card.yaml、USER.md 与当前状态
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              id={`card-player-name-${card.id}`}
+              type="text"
+              value={playerNameInput}
+              onChange={(e) => setPlayerNameInput(e.target.value)}
+              placeholder="留空默认「用户」"
+              maxLength={64}
+              className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+            />
+            <button
+              type="button"
+              disabled={
+                changePlayerName.isPending ||
+                (playerNameInput.trim() || '用户') ===
+                  (card.player_name ?? contract?.player.name ?? '用户')
+              }
+              onClick={() =>
+                changePlayerName.mutate(playerNameInput.trim() || '用户')
+              }
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-45 dark:text-[#131314]"
+            >
+              {changePlayerName.isPending && (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              )}
+              <span>保存</span>
+            </button>
+          </div>
         </div>
         <div className="space-y-1 text-xs leading-relaxed text-[var(--text-secondary)]">
           {contract ? <>

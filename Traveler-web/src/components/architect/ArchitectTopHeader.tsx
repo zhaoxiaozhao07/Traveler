@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   Plus,
   Settings,
   Trash2,
+  UserRound,
 } from 'lucide-react';
 import {
   getModelSlots,
@@ -40,6 +41,7 @@ export interface ArchitectTopHeaderProps {
   isStreaming: boolean;
   onSelectStage: (stage: ArchitectStage) => void;
   onSelectModel: (modelId: string | null) => void;
+  onChangePlayerName: (playerName: string | null) => void;
   onUploadAvatar: (file: File) => void;
   onOpenLauncher: () => void;
   onRequestDiscard: () => void;
@@ -59,11 +61,25 @@ export function ArchitectTopHeader({
   isStreaming,
   onSelectStage,
   onSelectModel,
+  onChangePlayerName,
   onUploadAvatar,
   onOpenLauncher,
   onRequestDiscard,
 }: ArchitectTopHeaderProps) {
   const openGlobalSettings = useUIStore((s) => s.openGlobalSettings);
+  const [playerNameDraft, setPlayerNameDraft] = useState(session.player_name ?? '');
+
+  useEffect(() => {
+    setPlayerNameDraft(session.player_name ?? '');
+  }, [session.id, session.player_name]);
+
+  const commitPlayerName = () => {
+    const trimmed = playerNameDraft.trim();
+    const current = (session.player_name ?? '').trim();
+    if (trimmed !== current) {
+      onChangePlayerName(trimmed || null);
+    }
+  };
 
   const { data: providers = [] } = useQuery({
     queryKey: queryKeys.providers,
@@ -162,8 +178,35 @@ export function ArchitectTopHeader({
           </div>
         </div>
 
-        {/* 右侧：模型快切下拉 + 新建 + 放弃草稿 */}
+        {/* 右侧：{{user}} 玩家姓名 + 模型快切下拉 + 新建 + 放弃草稿 */}
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+          {/* {{user}} 玩家姓名快速编辑 */}
+          <div
+            title="角色卡中的 {{user}} 玩家姓名（回车或失焦自动同步至 card.yaml）"
+            className="flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-1 focus-within:border-[var(--accent)]"
+          >
+            <UserRound className="mr-1.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+            <span className="mr-1 hidden font-mono text-[10.5px] text-[var(--text-secondary)] sm:inline">
+              {'{{user}}'}
+            </span>
+            <input
+              type="text"
+              aria-label="构建师 {{user}} 玩家姓名"
+              value={playerNameDraft}
+              disabled={isUpdatingSession || isStreaming}
+              onChange={(e) => setPlayerNameDraft(e.target.value)}
+              onBlur={commitPlayerName}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.currentTarget.blur();
+                }
+              }}
+              placeholder="玩家姓名"
+              maxLength={64}
+              className="w-24 bg-transparent text-xs font-medium text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]/65 disabled:opacity-60 sm:w-28"
+            />
+          </div>
+
           {/* 构建师模型快切 */}
           <div className="flex items-center gap-1.5">
             <div

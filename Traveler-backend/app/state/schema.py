@@ -407,6 +407,14 @@ def load_card_state_current(card_dir: Path, schema: StateSchema) -> StateCurrent
     )
 
 
+def save_card_state_schema(card_dir: Path, schema: StateSchema) -> Path:
+    """以原子替换方式将状态模板写入 `State/schema.json`（保留显式有效字段）。"""
+    target = Path(card_dir) / STATE_DIR_NAME / STATE_SCHEMA_FILENAME
+    serialized = json.dumps(schema.model_dump(exclude_none=True), ensure_ascii=False, indent=2) + "\n"
+    _atomic_write_text_sync(target, serialized)
+    return target
+
+
 def save_card_state_current(card_dir: Path, current: StateCurrent) -> Path:
     """以原子替换方式将最新运行态写入 `State/current.json`，防止半截落盘损坏。"""
     target = Path(card_dir) / STATE_DIR_NAME / STATE_CURRENT_FILENAME

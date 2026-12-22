@@ -110,6 +110,11 @@ class Settings(BaseSettings):
         return self.resolved_workspace_dir / "CharacterCards"
 
     @property
+    def gallery_dir(self) -> Path:
+        """已上传酒馆原卡（PNG/JSON/.charx）画廊归档目录。"""
+        return self.resolved_workspace_dir / "gallery"
+
+    @property
     def mcp_config_path(self) -> Path:
         """外部 MCP Server 注册配置文件路径。"""
         return self.resolved_workspace_dir / "mcp_servers.json"
@@ -125,6 +130,7 @@ class Settings(BaseSettings):
         self.media_dir.mkdir(parents=True, exist_ok=True)
         self.global_skills_dir.mkdir(parents=True, exist_ok=True)
         self.cards_dir.mkdir(parents=True, exist_ok=True)
+        self.gallery_dir.mkdir(parents=True, exist_ok=True)
         if not self.mcp_config_path.exists():
             default_mcp = {"mcpServers": {}}
             self.mcp_config_path.write_text(

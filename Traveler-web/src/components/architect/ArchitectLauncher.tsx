@@ -73,6 +73,7 @@ export function ArchitectLauncher({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [ideaText, setIdeaText] = useState('');
+  const [playerName, setPlayerName] = useState('');
   const [selectedCardId, setSelectedCardId] = useState<string>(
     initialCardId ?? cards[0]?.id ?? '',
   );
@@ -117,6 +118,7 @@ export function ArchitectLauncher({
     if (isStarting) {
       return;
     }
+    const cleanedPlayerName = playerName.trim() || undefined;
     if (mode === 'import_st') {
       if (!selectedFile) {
         toast.warning('请先拖入或选择一个酒馆角色卡文件（.png / .json / .charx）');
@@ -125,6 +127,7 @@ export function ArchitectLauncher({
       onStart({
         mode: 'import_st',
         file: selectedFile,
+        player_name: cleanedPlayerName,
       });
       return;
     }
@@ -138,6 +141,7 @@ export function ArchitectLauncher({
       onStart({
         mode: 'from_scratch',
         initial_idea: trimmed,
+        player_name: cleanedPlayerName,
       });
       return;
     }
@@ -149,6 +153,7 @@ export function ArchitectLauncher({
     onStart({
       mode: 'refactor',
       card_id: selectedCardId,
+      player_name: cleanedPlayerName,
     });
   };
 
@@ -510,6 +515,31 @@ export function ArchitectLauncher({
               </div>
             </div>
           )}
+
+          {/* {{user}} 玩家姓名配置 */}
+          <div className="mt-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="architect-launcher-player-name"
+                className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]"
+              >
+                <UserRound className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>玩家姓名（替换 {'{{user}}'} / &lt;user&gt;）</span>
+              </label>
+              <span className="text-[11px] text-[var(--text-secondary)]">
+                选填 · 后续可在角色卡设置随时修改
+              </span>
+            </div>
+            <input
+              id="architect-launcher-player-name"
+              type="text"
+              value={playerName}
+              onChange={(e) => setPlayerName(e.target.value)}
+              placeholder="例如：沈清河（留空则沿用原卡设定或默认「用户」）"
+              maxLength={64}
+              className="mt-2 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none transition-colors placeholder:text-[var(--text-secondary)]/70 focus:border-[var(--accent)]"
+            />
+          </div>
 
           {/* 底部开启按钮 */}
           <div className="mt-5 flex items-center justify-end border-t border-[var(--border-subtle)] pt-4">

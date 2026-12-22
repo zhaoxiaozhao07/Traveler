@@ -11,6 +11,7 @@ import { transportManager } from '@/transport/TransportManager';
 
 export type ActiveView =
   | 'chat'
+  | 'cardGallery'
   | 'media'
   | 'scheduler'
   | 'capabilities'

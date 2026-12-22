@@ -13,6 +13,7 @@ import { TopBar } from '@/components/layout/TopBar';
 import { CardSettingsDrawer } from '@/components/settings/CardSettingsDrawer';
 import { GlobalSettingsModal } from '@/components/settings/GlobalSettingsModal';
 import { CapabilitiesView } from '@/components/views/CapabilitiesView';
+import { CardGalleryView } from '@/components/views/CardGalleryView';
 import { MediaGalleryView } from '@/components/views/MediaGalleryView';
 import { SchedulerView } from '@/components/views/SchedulerView';
 import { useSyncReconnect } from '@/hooks/useSyncReconnect';
@@ -148,6 +149,7 @@ export default function App() {
       >
         {activeView === 'chat' && <ChatView card={activeCard} />}
         {activeView === 'architect' && <ArchitectWorkbench cards={cards} />}
+        {activeView === 'cardGallery' && <CardGalleryView cards={cards} />}
         {activeView === 'media' && <MediaGalleryView cards={cards} />}
         {activeView === 'scheduler' && <SchedulerView cards={cards} />}
         {activeView === 'capabilities' && <CapabilitiesView cards={cards} />}

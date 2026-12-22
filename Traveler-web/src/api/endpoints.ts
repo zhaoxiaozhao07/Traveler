@@ -57,7 +57,10 @@ import type {
   RewindResponse,
   RuntimeSettings,
   RuntimeSettingsPatchRequest,
+  STCardGalleryItem,
+  STCardGalleryListResponse,
   ScheduledJobRecord,
+  SelectCardGreetingResponse,
   SkillRecord,
   SkillsRefreshResponse,
   SubmitTurnRequest,
@@ -98,6 +101,7 @@ export const queryKeys = {
   relayPairingOffer: (params: RelayPairingOfferParams) =>
     ['relay', 'pairing-offer', params] as const,
   media: (params?: MediaListQueryParams) => ['media', params ?? {}] as const,
+  galleryCards: ['gallery', 'cards'] as const,
   jobs: (params?: JobsListQueryParams) => ['jobs', params ?? {}] as const,
   skills: (params?: { card_id?: string; agent?: 'main' | 'back' }) =>
     ['skills', params ?? {}] as const,
@@ -124,6 +128,19 @@ export function getCard(cardId: string): Promise<CardRecord> {
   return apiRequest<CardRecord>(`/api/v1/cards/${encodeURIComponent(cardId)}`, {
     method: 'GET',
   });
+}
+
+export function selectCardGreeting(
+  cardId: string,
+  index: number,
+): Promise<SelectCardGreetingResponse> {
+  return apiRequest<SelectCardGreetingResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/greeting/select`,
+    {
+      method: 'POST',
+      body: { index },
+    },
+  );
 }
 
 export function patchCardConfig(
@@ -793,6 +810,9 @@ export function startArchitectSession(
     if (params.model_id) {
       form.append('model_id', params.model_id);
     }
+    if (params.player_name) {
+      form.append('player_name', params.player_name);
+    }
     if (params.initial_idea) {
       form.append('initial_idea', params.initial_idea);
     }
@@ -810,9 +830,55 @@ export function startArchitectSession(
       card_id: params.card_id ?? undefined,
       force: params.force ?? false,
       model_id: params.model_id ?? undefined,
+      player_name: params.player_name ?? undefined,
       initial_idea: params.initial_idea ?? undefined,
     },
   });
+}
+
+// =============================================================================
+// 酒馆角色卡画廊（/api/v1/gallery/cards）
+// =============================================================================
+
+export function listGalleryCards(params?: {
+  limit?: number;
+  offset?: number;
+}): Promise<STCardGalleryListResponse> {
+  const qs = buildQueryString({
+    limit: params?.limit ?? 100,
+    offset: params?.offset ?? 0,
+  });
+  return apiRequest<STCardGalleryListResponse>(`/api/v1/gallery/cards${qs}`, {
+    method: 'GET',
+  });
+}
+
+export function uploadGalleryCard(
+  file: File,
+  cardId?: string | null,
+): Promise<STCardGalleryItem> {
+  const form = new FormData();
+  form.append('file', file, file.name);
+  if (cardId) {
+    form.append('card_id', cardId);
+  }
+  return apiRequest<STCardGalleryItem>('/api/v1/gallery/cards/upload', {
+    method: 'POST',
+    body: form,
+  });
+}
+
+export function deleteGalleryCard(
+  itemId: string,
+): Promise<{ deleted: boolean; file_removed: boolean; id: string }> {
+  return apiRequest<{ deleted: boolean; file_removed: boolean; id: string }>(
+    `/api/v1/gallery/cards/${encodeURIComponent(itemId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function downloadGalleryCardBlob(itemId: string): Promise<Blob> {
+  return apiFetchBlob(`/api/v1/gallery/cards/${encodeURIComponent(itemId)}/download`);
 }
 
 /**

@@ -126,6 +126,7 @@ export function ArchitectLauncher({
   const [mode, setMode] = useState<ArchitectMode>(initialMode);
   const [pickedFile, setPickedFile] = useState<PickedCardFile | null>(null);
   const [roleName, setRoleName] = useState('');
+  const [playerName, setPlayerName] = useState('');
   const [ideaText, setIdeaText] = useState('');
   const [selectedCardId, setSelectedCardId] = useState<string>(
     initialCardId ?? cards[0]?.id ?? '',
@@ -227,6 +228,7 @@ export function ArchitectLauncher({
     if (isStarting) {
       return;
     }
+    const cleanedPlayerName = playerName.trim() || undefined;
     if (mode === 'import_st') {
       if (!pickedFile) {
         toast.warn('请先选择一个酒馆角色卡文件（.png / .json / .charx）');
@@ -245,6 +247,7 @@ export function ArchitectLauncher({
         mode: 'import_st',
         file: filePart,
         model_id: selectedModelId ?? undefined,
+        player_name: cleanedPlayerName,
       });
       return;
     }
@@ -263,6 +266,7 @@ export function ArchitectLauncher({
         mode: 'from_scratch',
         initial_idea: combinedIdea,
         model_id: selectedModelId ?? undefined,
+        player_name: cleanedPlayerName,
       });
       return;
     }
@@ -275,6 +279,7 @@ export function ArchitectLauncher({
       mode: 'refactor',
       card_id: selectedCardId,
       model_id: selectedModelId ?? undefined,
+      player_name: cleanedPlayerName,
     });
   };
 
@@ -812,6 +817,16 @@ export function ArchitectLauncher({
             </View>
           </>
         ) : null}
+
+        {/* {{user}} 玩家姓名设置 */}
+        <FormField
+          testID="architect-launcher-player-name-input"
+          label="玩家姓名（替换 {{user}} / <user>）"
+          hint="选填，将写入角色卡配置与核心文档，后续可在单卡设置随时修改"
+          value={playerName}
+          onChangeText={setPlayerName}
+          placeholder="例如：沈清河（留空默认「用户」）"
+        />
 
         {/* 底部主开启按钮 */}
         <PrimaryButton

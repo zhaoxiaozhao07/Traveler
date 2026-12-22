@@ -112,8 +112,11 @@ _MAIN_CORE_PATHS: frozenset[str] = frozenset(
         "MainAgentWorkSpace/USER.md",
     }
 )
-# 裸露的 {{user}} / {{char}} 模板占位符（豁免反引号包裹的代码说明）
-_BARE_PLACEHOLDER_RE = re.compile(r"(?<!`)\{\{\s*(?:user|char)\s*\}\}(?!`)", re.IGNORECASE)
+# 裸露的 {{user}} / {{char}} 或 <user> / <char> 模板占位符（豁免反引号包裹的代码说明）
+_BARE_PLACEHOLDER_RE = re.compile(
+    r"(?<!`)(?:\{\{\s*(?:user|char)\s*\}\}|<\s*(?:user|char)\s*>)(?!`)",
+    re.IGNORECASE,
+)
 # SillyTavern 运行时宏、状态变量标签与 EJS 脚本（无论是否反引号均不允许出现在净化后核心文件/演员世界书/开场白）
 _ST_MACRO_OR_EJS_RE = re.compile(
     r"(\{\{\s*(?:format_message_variable|getvar|setvar|addvar|incvar|decvar|getglobalvar|setglobalvar)::"
@@ -350,8 +353,30 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
         g_text = parsed["initial_greeting"]
         if _BARE_PLACEHOLDER_RE.search(g_text) or _ST_MACRO_OR_EJS_RE.search(g_text):
             raise DraftValidationError(
-                "card.yaml 的 initial_greeting 中残留未净化的 {{user}}/{{char}} 占位符或 ST 宏标签，请先净化后再写入。"
+                "card.yaml 的 initial_greeting 中残留未净化的 {{user}}/{{char}} 或 <user>/<char> 占位符或 ST 宏标签，请先净化后再写入。"
             )
+
+    if parsed.get("greetings") is not None:
+        raw_greetings = parsed["greetings"]
+        if not isinstance(raw_greetings, list):
+            raise DraftValidationError("card.yaml greetings 必须是开场白列表")
+        for g_idx, item in enumerate(raw_greetings):
+            if not isinstance(item, dict):
+                raise DraftValidationError(f"card.yaml greetings[{g_idx}] 必须是对象")
+            g_content = item.get("content")
+            if not isinstance(g_content, str) or not g_content.strip():
+                raise DraftValidationError(f"card.yaml greetings[{g_idx}].content 必须为非空文本")
+            if _BARE_PLACEHOLDER_RE.search(g_content) or _ST_MACRO_OR_EJS_RE.search(g_content):
+                raise DraftValidationError(
+                    f"card.yaml greetings[{g_idx}].content 残留未净化的占位符或 ST 宏，请先净化。"
+                )
+            if item.get("state_overrides") is not None and not isinstance(item["state_overrides"], dict):
+                raise DraftValidationError(f"card.yaml greetings[{g_idx}].state_overrides 必须是对象")
+
+    if parsed.get("selected_greeting_index") is not None:
+        sel_idx = parsed["selected_greeting_index"]
+        if not isinstance(sel_idx, int) or isinstance(sel_idx, bool) or sel_idx < 0:
+            raise DraftValidationError("card.yaml selected_greeting_index 必须是非负整数")
 
     try:
         contract = role_fields(parsed)["role_contract"]
@@ -484,9 +509,10 @@ async def greeting_fields_from_yaml(repo: Repository, session_id: str, text: str
 
 async def sync_draft_yaml(
     repo: Repository, session_id: str, *, selected: Any = ..., state_enabled: bool | None = None,
+    player_name: Any = ..., greetings: Any = ..., selected_greeting_index: Any = ...,
     manual: bool = False,
 ) -> bool:
-    """开场白面板/工具与状态开关共用一个 YAML 更新，避免读旧版本相互覆盖。"""
+    """开场白面板/工具、玩家姓名与状态开关共用一个 YAML 更新，避免读旧版本相互覆盖。"""
     rec = await repo.get_architect_draft_file(session_id, "card.yaml")
     if rec is None or rec.is_deleted:
         return False
@@ -498,6 +524,22 @@ async def sync_draft_yaml(
             meta["initial_greeting"] = selected
         else:
             meta.pop("initial_greeting", None)
+    if greetings is not ...:
+        if greetings:
+            meta["greetings"] = greetings
+        else:
+            meta.pop("greetings", None)
+    if selected_greeting_index is not ...:
+        if selected_greeting_index is not None:
+            meta["selected_greeting_index"] = int(selected_greeting_index)
+        else:
+            meta.pop("selected_greeting_index", None)
+    if player_name is not ...:
+        cleaned_pn = str(player_name or "").strip()
+        existing_player = dict(meta.get("player")) if isinstance(meta.get("player"), dict) else {"id": "player"}
+        existing_player.setdefault("id", "player")
+        existing_player["name"] = cleaned_pn or "用户"
+        meta["player"] = existing_player
     if state_enabled is not None:
         meta["state_config"] = {**(meta.get("state_config") or {}), "enabled": state_enabled}
     if meta == yaml.safe_load(rec.draft_content):

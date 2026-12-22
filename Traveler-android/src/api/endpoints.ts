@@ -64,7 +64,10 @@ import type {
   RewindResponse,
   RuntimeSettings,
   RuntimeSettingsPatchRequest,
+  STCardGalleryItem,
+  STCardGalleryListResponse,
   ScheduledJobRecord,
+  SelectCardGreetingResponse,
   SkillRecord,
   SkillUploadItem,
   SkillsRefreshResponse,
@@ -109,6 +112,7 @@ export const queryKeys = {
   relayPairingOffer: (params: RelayPairingOfferParams) =>
     ['relay', 'pairing-offer', params] as const,
   media: (params?: MediaListQueryParams) => ['media', params ?? {}] as const,
+  galleryCards: ['gallery', 'cards'] as const,
   jobs: (params?: JobsListQueryParams) => ['jobs', params ?? {}] as const,
   skills: (params?: { card_id?: string; agent?: 'main' | 'back' }) =>
     ['skills', params ?? {}] as const,
@@ -955,6 +959,9 @@ export function startArchitectSession(
     if (params.model_id) {
       fields.model_id = params.model_id;
     }
+    if (params.player_name) {
+      fields.player_name = params.player_name;
+    }
     if (params.initial_idea) {
       fields.initial_idea = params.initial_idea;
     }
@@ -989,10 +996,95 @@ export function startArchitectSession(
         card_id: params.card_id ?? undefined,
         force: params.force ?? false,
         model_id: params.model_id ?? undefined,
+        player_name: params.player_name ?? undefined,
         initial_idea: params.initial_idea ?? undefined,
       },
       signal: params.signal,
     },
+  );
+}
+
+export function selectCardGreeting(
+  cardId: string,
+  index: number,
+): Promise<SelectCardGreetingResponse> {
+  return transportManager.requestJson<SelectCardGreetingResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/greeting/select`,
+    {
+      method: 'POST',
+      body: { index },
+    },
+  );
+}
+
+export function listGalleryCards(params?: {
+  limit?: number;
+  offset?: number;
+}): Promise<STCardGalleryListResponse> {
+  return transportManager.requestJson<STCardGalleryListResponse>(
+    '/api/v1/gallery/cards',
+    {
+      method: 'GET',
+      query: {
+        limit: params?.limit ?? 100,
+        offset: params?.offset ?? 0,
+      },
+    },
+  );
+}
+
+export function uploadGalleryCard(
+  file: Omit<MultipartFilePart, 'fieldName'> & { fieldName?: string },
+  options?: {
+    cardId?: string | null;
+    onProgress?: (sentBytes: number, totalBytes: number) => void;
+    signal?: AbortSignal;
+  },
+): Promise<STCardGalleryItem> {
+  const fields: Record<string, string> = {};
+  if (options?.cardId) {
+    fields.card_id = options.cardId;
+  }
+  return transportManager.uploadMultipart<STCardGalleryItem>(
+    '/api/v1/gallery/cards/upload',
+    {
+      method: 'POST',
+      fields,
+      files: [
+        {
+          fieldName: file.fieldName ?? 'file',
+          fileUri: file.fileUri,
+          bytes: file.bytes,
+          fileName: file.fileName,
+          mimeType: file.mimeType || 'application/octet-stream',
+          sizeBytes: file.sizeBytes,
+        },
+      ],
+      onProgress: options?.onProgress,
+      signal: options?.signal,
+    },
+  );
+}
+
+export function deleteGalleryCard(
+  itemId: string,
+): Promise<{ deleted: boolean; file_removed: boolean; id: string }> {
+  return transportManager.requestJson<{
+    deleted: boolean;
+    file_removed: boolean;
+    id: string;
+  }>(`/api/v1/gallery/cards/${encodeURIComponent(itemId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function downloadGalleryCardToFile(
+  itemId: string,
+  destUri: string,
+) {
+  return transportManager.downloadToFile(
+    `/api/v1/gallery/cards/${encodeURIComponent(itemId)}/download`,
+    destUri,
   );
 }
 

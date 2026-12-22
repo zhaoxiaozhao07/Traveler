@@ -433,6 +433,19 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
     });
   };
 
+  const handleChangePlayerName = (playerName: string | null) => {
+    patchSessionMutation.mutate(
+      { player_name: playerName },
+      {
+        onSuccess: () => {
+          toast.success(
+            playerName ? `已将 {{user}} 玩家姓名设为「${playerName}」` : '已清空预设玩家姓名',
+          );
+        },
+      },
+    );
+  };
+
   const handlePatchGreetings = async (payload: {
     greetings?: ArchitectGreetingItem[];
     selected_greeting: string | null;
@@ -525,6 +538,7 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
             isStreaming={isBusyGenerating}
             onSelectStage={handleSelectStage}
             onSelectModel={handleSelectModel}
+            onChangePlayerName={handleChangePlayerName}
             onUploadAvatar={(file) => uploadAvatarMutation.mutate(file)}
             onOpenLauncher={() => setShowLauncher(true)}
             onRequestDiscard={() => setDiscardDialogOpen(true)}

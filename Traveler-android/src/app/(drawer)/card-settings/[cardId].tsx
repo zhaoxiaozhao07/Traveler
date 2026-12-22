@@ -315,6 +315,28 @@ function StateTrackingSection({
     ['third_person_ensemble', '第三人称群像'],
   ] as const;
   const contract = card.role_contract;
+  const [playerNameInput, setPlayerNameInput] = useState(
+    card.player_name ?? contract?.player.name ?? '用户',
+  );
+  useEffect(() => {
+    setPlayerNameInput(card.player_name ?? contract?.player.name ?? '用户');
+  }, [card.id, card.player_name, contract?.player.name]);
+
+  const changePlayerName = useMutation({
+    mutationFn: (playerName: string) =>
+      patchCardConfig(card.id, { player_name: playerName }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.cardStatePrefix(updated.id),
+      });
+      toast.success(`已将玩家姓名（{{user}}）更新为「${updated.role_contract.player.name}」`);
+    },
+    onError: (e) =>
+      toast.error(e instanceof Error ? e.message : '更新玩家姓名失败'),
+  });
+
   const changeMode = useMutation({
     mutationFn: (mode: NarrativeMode) => patchCardConfig(card.id, { narrative_mode: mode }),
     onSuccess: (updated) => {
@@ -350,6 +372,31 @@ function StateTrackingSection({
               </Pressable>
             );
           })}
+        </View>
+        <View style={{ gap: 8 }}>
+          <FormField
+            testID="card-settings-player-name-input"
+            label="玩家姓名（{{user}}）"
+            hint="保存后将同步更新 card.yaml、USER.md 与当前在场状态"
+            value={playerNameInput}
+            onChangeText={setPlayerNameInput}
+            placeholder="留空默认「用户」"
+          />
+          <PrimaryButton
+            testID="card-settings-player-name-save"
+            label="保存玩家姓名"
+            variant="secondary"
+            size="sm"
+            loading={changePlayerName.isPending}
+            disabled={
+              changePlayerName.isPending ||
+              (playerNameInput.trim() || '用户') ===
+                (card.player_name ?? contract?.player.name ?? '用户')
+            }
+            onPress={() =>
+              changePlayerName.mutate(playerNameInput.trim() || '用户')
+            }
+          />
         </View>
         {contract ? <>
           <Text style={{ color: colors.foreground }}>玩家 · {contract.player.name} {contract.player.identity}</Text>

@@ -28,6 +28,7 @@ from app.db.models import (
     ProviderRecord,
     ScheduledJobRecord,
     SlotName,
+    STCardGalleryRecord,
     StateConfig,
     SyncEventRecord,
     TriggerConfig,
@@ -969,6 +970,41 @@ class Repository:
         """删除单条对话轮次（用于 full_turn 重生成）。"""
         cursor = await self.db.execute_write("DELETE FROM turns WHERE id = ?", (turn_id,))
         return cursor.rowcount > 0
+
+    async def has_user_started_chat(self, card_id: str) -> bool:
+        """判断指定角色卡是否已由玩家发出过正式对话（用于控制首聊前多开局切换与未首聊门控）。"""
+        row = await self.db.fetchone(
+            """
+            SELECT 1 AS hit FROM turns
+            WHERE card_id = ? AND (origin = 'user' OR turn_index > 1)
+            LIMIT 1
+            """,
+            (card_id,),
+        )
+        return row is not None
+
+    async def update_turn_greeting_content(
+        self,
+        turn_id: str,
+        *,
+        assistant_content: list[dict[str, Any]],
+        role_snapshot: Any | None = None,
+    ) -> TurnRecord | None:
+        """在未首聊状态下切换开局时，原地更新第 1 轮开场白正文与角色快照。"""
+        snapshot_json = (
+            role_snapshot.model_dump_json()
+            if role_snapshot is not None and hasattr(role_snapshot, "model_dump_json")
+            else (_json_dumps(role_snapshot) if role_snapshot is not None else None)
+        )
+        await self.db.execute_write(
+            """
+            UPDATE turns
+            SET assistant_content = ?, role_snapshot_json = ?
+            WHERE id = ?
+            """,
+            (_json_dumps(assistant_content), snapshot_json, turn_id),
+        )
+        return await self.get_turn(turn_id)
 
     async def rewind_turns_and_compactions(self, card_id: str, target_turn_index: int) -> int:
         """原子回退到第 target_turn_index 轮：删除后续轮次与失效压缩，并解封受影响轮次。"""
@@ -1931,6 +1967,8 @@ class Repository:
             stage=clamped_stage,  # type: ignore[arg-type]
             status=row["status"],
             model_id=row["model_id"],
+            player_name=row["player_name"] if "player_name" in keys else None,
+            gallery_item_id=row["gallery_item_id"] if "gallery_item_id" in keys else None,
             raw_source=raw_source if isinstance(raw_source, dict) else {},
             avatar_temp_path=row["avatar_temp_path"],
             greetings=greetings if isinstance(greetings, list) else [],
@@ -1975,10 +2013,11 @@ class Repository:
             """
             INSERT INTO architect_sessions (
                 id, mode, target_card_id, base_commit_sha, stage, status,
-                model_id, raw_source_json, avatar_temp_path, greetings_json,
-                selected_greeting, messages_json, blueprint_json,
-                pending_manual_edits_json, has_dirty_changes, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                model_id, player_name, gallery_item_id, raw_source_json,
+                avatar_temp_path, greetings_json, selected_greeting,
+                messages_json, blueprint_json, pending_manual_edits_json,
+                has_dirty_changes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 revision = architect_sessions.revision + 1,
                 mode = excluded.mode,
@@ -1987,6 +2026,8 @@ class Repository:
                 stage = excluded.stage,
                 status = excluded.status,
                 model_id = excluded.model_id,
+                player_name = excluded.player_name,
+                gallery_item_id = excluded.gallery_item_id,
                 raw_source_json = excluded.raw_source_json,
                 avatar_temp_path = excluded.avatar_temp_path,
                 greetings_json = excluded.greetings_json,
@@ -2005,6 +2046,8 @@ class Repository:
                 int(updated.stage),
                 updated.status,
                 updated.model_id,
+                updated.player_name,
+                updated.gallery_item_id,
                 _json_dumps(updated.raw_source),
                 updated.avatar_temp_path,
                 _json_dumps(updated.greetings),
@@ -2040,6 +2083,8 @@ class Repository:
             "stage": "stage",
             "status": "status",
             "model_id": "model_id",
+            "player_name": "player_name",
+            "gallery_item_id": "gallery_item_id",
             "raw_source": "raw_source_json",
             "avatar_temp_path": "avatar_temp_path",
             "greetings": "greetings_json",
@@ -2158,5 +2203,142 @@ class Repository:
             WHERE session_id = ? AND rel_path = ?
             """,
             (session_id, rel_path),
+        )
+        return cursor.rowcount > 0
+
+    # =========================================================================
+    # 13. ST Card Gallery（上传的酒馆原始角色卡画廊归档）
+    # =========================================================================
+
+    @staticmethod
+    def _row_to_gallery_item(row: aiosqlite.Row) -> STCardGalleryRecord:
+        raw_tags = _json_loads(row["tags_json"], [])
+        raw_meta = _json_loads(row["metadata_json"], {})
+        return STCardGalleryRecord(
+            id=row["id"],
+            card_id=row["card_id"],
+            card_name=row["card_name"],
+            creator=row["creator"] or "",
+            character_version=row["character_version"] or "",
+            card_spec=row["card_spec"] or "",
+            source_format=row["source_format"],
+            original_filename=row["original_filename"],
+            stored_rel_path=row["stored_rel_path"],
+            mime_type=row["mime_type"],
+            file_size=int(row["file_size"] or 0),
+            sha256=row["sha256"] or "",
+            tags=[str(t) for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else [],
+            scenario=row["scenario"] or "",
+            creator_notes=row["creator_notes"] or "",
+            greetings_count=int(row["greetings_count"] or 0),
+            worldbook_count=int(row["worldbook_count"] or 0),
+            has_cover_image=bool(row["has_cover_image"]),
+            metadata=raw_meta if isinstance(raw_meta, dict) else {},
+            created_at=int(row["created_at"] or 0),
+            updated_at=int(row["updated_at"] or 0),
+        )
+
+    async def upsert_gallery_item(self, item: STCardGalleryRecord) -> STCardGalleryRecord:
+        """新增或更新一条酒馆原卡画廊归档记录。"""
+        ts = now_ts()
+        updated = item.model_copy(update={"updated_at": ts})
+        await self.db.execute_write(
+            """
+            INSERT INTO st_card_gallery (
+                id, card_id, card_name, creator, character_version, card_spec,
+                source_format, original_filename, stored_rel_path, mime_type,
+                file_size, sha256, tags_json, scenario, creator_notes,
+                greetings_count, worldbook_count, has_cover_image, metadata_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                card_id = excluded.card_id,
+                card_name = excluded.card_name,
+                creator = excluded.creator,
+                character_version = excluded.character_version,
+                card_spec = excluded.card_spec,
+                source_format = excluded.source_format,
+                original_filename = excluded.original_filename,
+                stored_rel_path = excluded.stored_rel_path,
+                mime_type = excluded.mime_type,
+                file_size = excluded.file_size,
+                sha256 = excluded.sha256,
+                tags_json = excluded.tags_json,
+                scenario = excluded.scenario,
+                creator_notes = excluded.creator_notes,
+                greetings_count = excluded.greetings_count,
+                worldbook_count = excluded.worldbook_count,
+                has_cover_image = excluded.has_cover_image,
+                metadata_json = excluded.metadata_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                updated.id,
+                updated.card_id,
+                updated.card_name,
+                updated.creator,
+                updated.character_version,
+                updated.card_spec,
+                updated.source_format,
+                updated.original_filename,
+                updated.stored_rel_path,
+                updated.mime_type,
+                int(updated.file_size),
+                updated.sha256,
+                _json_dumps(updated.tags),
+                updated.scenario,
+                updated.creator_notes,
+                int(updated.greetings_count),
+                int(updated.worldbook_count),
+                1 if updated.has_cover_image else 0,
+                _json_dumps(updated.metadata),
+                int(updated.created_at),
+                int(updated.updated_at),
+            ),
+        )
+        return updated
+
+    async def get_gallery_item(self, item_id: str) -> STCardGalleryRecord | None:
+        """按 ID 查询单条画廊归档记录。"""
+        row = await self.db.fetchone(
+            "SELECT * FROM st_card_gallery WHERE id = ?",
+            (item_id,),
+        )
+        return self._row_to_gallery_item(row) if row else None
+
+    async def get_gallery_item_by_sha256(self, sha256_hex: str) -> STCardGalleryRecord | None:
+        """按内容 SHA-256 查询是否已存在相同原卡归档（避免重复占盘）。"""
+        row = await self.db.fetchone(
+            "SELECT * FROM st_card_gallery WHERE sha256 = ? ORDER BY created_at DESC LIMIT 1",
+            (sha256_hex,),
+        )
+        return self._row_to_gallery_item(row) if row else None
+
+    async def list_gallery_items(self, *, limit: int = 200, offset: int = 0) -> list[STCardGalleryRecord]:
+        """按上传时间倒序列出酒馆原卡画廊记录。"""
+        rows = await self.db.fetchall(
+            "SELECT * FROM st_card_gallery ORDER BY updated_at DESC, created_at DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        )
+        return [self._row_to_gallery_item(r) for r in rows]
+
+    async def count_gallery_items(self) -> int:
+        """统计酒馆原卡画廊总数。"""
+        row = await self.db.fetchone("SELECT COUNT(*) AS cnt FROM st_card_gallery")
+        return int(row["cnt"]) if row else 0
+
+    async def link_gallery_item_to_card(self, item_id: str, card_id: str | None) -> STCardGalleryRecord | None:
+        """将画廊原卡条目与已落盘的 Traveler 角色卡 ID 关联。"""
+        await self.db.execute_write(
+            "UPDATE st_card_gallery SET card_id = ?, updated_at = ? WHERE id = ?",
+            (card_id, now_ts(), item_id),
+        )
+        return await self.get_gallery_item(item_id)
+
+    async def delete_gallery_item(self, item_id: str) -> bool:
+        """删除单条酒馆原卡画廊数据库记录。"""
+        cursor = await self.db.execute_write(
+            "DELETE FROM st_card_gallery WHERE id = ?",
+            (item_id,),
         )
         return cursor.rowcount > 0

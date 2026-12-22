@@ -10,8 +10,9 @@ import logging
 import re
 import socket
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import yaml
 from croniter import croniter
@@ -57,9 +58,11 @@ from app.db.models import (
     OptionalThinkingLevel,
     ProviderRecord,
     SlotName,
+    STCardGalleryRecord,
     StateConfig,
     ThinkingLevel,
     TriggerConfig,
+    TurnRecord,
     card_settings_from_yaml,
     now_ts,
 )
@@ -101,9 +104,12 @@ from app.sandbox.vfs import (
 )
 from app.state.schema import (
     StateSchema,
+    build_initial_state_current,
     filter_state_for_view,
     load_card_state_current,
     load_card_state_schema,
+    save_card_state_current,
+    save_card_state_schema,
     validate_owner_migration,
     validate_role_bindings,
 )
@@ -144,6 +150,7 @@ class CardConfigPatchRequest(BaseModel):
     """局部更新角色卡配置的请求体（支持嵌套配置局部合并与 compact_ratio=null 恢复继承）。"""
 
     name: str | None = None
+    player_name: str | None = None
     narrative_mode: Literal["first_person", "third_person_limited", "third_person_ensemble"] | None = None
     role_contract: RoleContract | None = None
     avatar_media_id: str | None = None
@@ -154,6 +161,12 @@ class CardConfigPatchRequest(BaseModel):
     compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     compact_max_tokens: int | None = Field(default=None, ge=1000)
     retain_director_notes: bool | None = None
+
+
+class SelectCardGreetingRequest(BaseModel):
+    """未首聊状态下切换多开局的请求体。"""
+
+    index: int = Field(ge=0)
 
 
 class RuntimeSettingsPatchRequest(BaseModel):
@@ -282,6 +295,7 @@ class ArchitectStartRequest(BaseModel):
     card_id: str | None = None
     force: bool = False
     model_id: str | None = None
+    player_name: str | None = None
     initial_idea: str | None = None
 
 
@@ -289,6 +303,7 @@ class ArchitectPatchRequest(BaseModel):
     """更新构建师会话属性的 JSON 请求体（支持显式传 null 清除模型或开场白）。"""
 
     model_id: str | None = None
+    player_name: str | None = None
     stage: int | None = Field(default=None, ge=1, le=4)
     selected_greeting: str | None = None
     selected_greeting_index: int | None = None
@@ -490,15 +505,143 @@ def _detect_allowed_image_mime(raw_bytes: bytes) -> str | None:
     return None
 
 
-def _serialize_card(card: CardRecord, default_compact_ratio: float) -> dict[str, Any]:
-    """序列化角色卡响应，确保附带 ui_unread_proactive_count、last_dream_at 与 effective_compact_ratio。"""
+def _read_card_greetings_meta(card_dir: Path) -> tuple[list[dict[str, Any]], int]:
+    """从磁盘 card.yaml 读取多开局列表与当前选中索引，兼容旧卡单一 initial_greeting。"""
+    yaml_path = card_dir / "card.yaml"
+    if not yaml_path.is_file():
+        return [], 0
+    try:
+        meta = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    except Exception:
+        return [], 0
+    if not isinstance(meta, dict):
+        return [], 0
+
+    items: list[dict[str, Any]] = []
+    raw_greetings = meta.get("greetings")
+    if isinstance(raw_greetings, list):
+        for idx, g in enumerate(raw_greetings):
+            if not isinstance(g, dict):
+                continue
+            content = str(g.get("content") or "").strip()
+            if not content:
+                continue
+            label = str(g.get("label") or "").strip() or (
+                "默认开场白" if idx == 0 else f"备用开场白 #{idx}"
+            )
+            ov = g.get("state_overrides")
+            items.append(
+                {
+                    "index": len(items),
+                    "label": label,
+                    "content": content,
+                    "state_overrides": ov if isinstance(ov, dict) else {},
+                }
+            )
+    if not items:
+        init_g = meta.get("initial_greeting")
+        if isinstance(init_g, str) and init_g.strip():
+            items.append(
+                {
+                    "index": 0,
+                    "label": "默认开场白",
+                    "content": init_g.strip(),
+                    "state_overrides": {},
+                }
+            )
+    sel_idx = meta.get("selected_greeting_index")
+    if not isinstance(sel_idx, int) or isinstance(sel_idx, bool) or not (0 <= sel_idx < len(items)):
+        sel_idx = 0
+        init_g = str(meta.get("initial_greeting") or "").strip()
+        if init_g:
+            for i, it in enumerate(items):
+                if it["content"] == init_g:
+                    sel_idx = i
+                    break
+    return items, sel_idx
+
+
+def _serialize_card(
+    card: CardRecord,
+    default_compact_ratio: float,
+    *,
+    greetings: list[dict[str, Any]] | None = None,
+    selected_greeting_index: int = 0,
+    can_switch_greeting: bool = False,
+) -> dict[str, Any]:
+    """序列化角色卡响应，确保附带 ui_unread_proactive_count、player_name、多开局与 effective_compact_ratio。"""
     data = card.model_dump()
     if card.compact_ratio is not None and 0.0 < float(card.compact_ratio) <= 1.0:
         effective_ratio = float(card.compact_ratio)
     else:
         effective_ratio = float(default_compact_ratio)
     data["effective_compact_ratio"] = effective_ratio
+    data["player_name"] = card.role_contract.player.name
+    data["greetings"] = greetings if greetings is not None else []
+    data["selected_greeting_index"] = int(selected_greeting_index)
+    data["can_switch_greeting"] = bool(can_switch_greeting)
     return data
+
+
+async def _serialize_card_rich(rt: Any, card: CardRecord, default_compact_ratio: float) -> dict[str, Any]:
+    """附带磁盘多开局清单与首聊切换状态的完整角色卡序列化。"""
+    card_dir = rt.settings.cards_dir / card.id
+    greetings, sel_idx = await asyncio.to_thread(_read_card_greetings_meta, card_dir)
+    can_switch = False
+    if len(greetings) > 1:
+        started = await rt.repo.has_user_started_chat(card.id)
+        can_switch = not started
+    return _serialize_card(
+        card,
+        default_compact_ratio,
+        greetings=greetings,
+        selected_greeting_index=sel_idx,
+        can_switch_greeting=can_switch,
+    )
+
+
+def _serialize_gallery_item(item: STCardGalleryRecord, *, include_metadata: bool = False) -> dict[str, Any]:
+    """序列化酒馆原卡画廊条目，附带封面图与原文件下载接口路径。"""
+    data = item.model_dump()
+    data["cover_url"] = f"/api/v1/gallery/cards/{item.id}/cover" if item.has_cover_image else None
+    data["download_url"] = f"/api/v1/gallery/cards/{item.id}/download"
+    if not include_metadata:
+        data.pop("metadata", None)
+    return data
+
+
+def _replace_player_name_in_tags(values: list[str], old_name: str, new_name: str) -> list[str]:
+    """将 tags 列表中的旧玩家姓名或「旧姓名：物品」前缀同步替换为新姓名。"""
+    if not old_name or old_name == new_name:
+        return values
+    out: list[str] = []
+    for item in values:
+        if item == old_name:
+            out.append(new_name)
+        elif item.startswith(f"{old_name}："):
+            out.append(f"{new_name}：{item[len(old_name) + 1:]}")
+        elif item.startswith(f"{old_name}:"):
+            out.append(f"{new_name}:{item[len(old_name) + 1:]}")
+        else:
+            out.append(item)
+    return out
+
+
+def _sync_user_md_player_name(text: str, old_name: str, new_name: str) -> str:
+    """在 MainAgentWorkSpace/USER.md 中同步更新「- 姓名：...」行，保留其余正文不动。"""
+    if not new_name:
+        return text
+    updated, count = re.subn(
+        r"(?m)^(\s*-\s*姓名[：:]\s*).*$",
+        rf"\g<1>{new_name}",
+        text,
+        count=1,
+    )
+    if count > 0:
+        return updated
+    if old_name and old_name not in {"用户", "玩家"} and old_name != new_name and old_name in text:
+        return text.replace(old_name, new_name)
+    return text
 
 
 def _serialize_turn_for_view(turn: Any, *, debug: bool = False) -> dict[str, Any]:
@@ -683,7 +826,7 @@ def build_api_router() -> APIRouter:
         rt = _get_runtime(request)
         cards = await rt.repo.list_cards()
         default_ratio = await rt.repo.get_default_compact_ratio()
-        return [_serialize_card(c, default_ratio) for c in cards]
+        return [await _serialize_card_rich(rt, c, default_ratio) for c in cards]
 
     @router.post("/cards/rescan")
     async def rescan_cards(request: Request) -> dict[str, Any]:
@@ -693,7 +836,10 @@ def build_api_router() -> APIRouter:
             await rt.scheduler.ensure_dream_job(card.id)
             await rt.scheduler.ensure_heartbeat_job(card)
         default_ratio = await rt.repo.get_default_compact_ratio()
-        return {"count": len(cards), "cards": [_serialize_card(c, default_ratio) for c in cards]}
+        return {
+            "count": len(cards),
+            "cards": [await _serialize_card_rich(rt, c, default_ratio) for c in cards],
+        }
 
     @router.get("/cards/{card_id}")
     async def get_card(card_id: str, request: Request) -> dict[str, Any]:
@@ -702,7 +848,122 @@ def build_api_router() -> APIRouter:
         if card is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
         default_ratio = await rt.repo.get_default_compact_ratio()
-        return _serialize_card(card, default_ratio)
+        return await _serialize_card_rich(rt, card, default_ratio)
+
+    @router.post("/cards/{card_id}/greeting/select")
+    async def select_card_greeting(
+        card_id: str,
+        body: SelectCardGreetingRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        existing = await rt.repo.get_card(card_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+
+        async with rt.orchestrator.get_card_lock(card_id):
+            if await rt.repo.has_user_started_chat(card_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail="对话已开始，仅可在首次聊天前切换开局",
+                )
+            vfs = rt.orchestrator.get_card_vfs(card_id)
+            greetings, _ = await asyncio.to_thread(_read_card_greetings_meta, vfs.card_dir)
+            if not greetings:
+                raise HTTPException(status_code=400, detail="当前角色卡未配置可切换的开场白")
+            if body.index >= len(greetings):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"开局索引越界：{body.index}（共 {len(greetings)} 个开局）",
+                )
+            chosen = greetings[body.index]
+            meta = yaml.safe_load(await vfs.read_file(AgentRole.ADMIN, "card.yaml"))
+            if not isinstance(meta, dict):
+                raise HTTPException(status_code=422, detail="card.yaml 必须为对象")
+            meta["selected_greeting_index"] = body.index
+            meta["initial_greeting"] = chosen["content"]
+            yaml_text = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
+            validate_draft_content("card.yaml", yaml_text)
+            await vfs.write_file(AgentRole.ADMIN, "card.yaml", yaml_text)
+
+            state_updated = False
+            schema = load_card_state_schema(vfs.card_dir)
+            if schema is not None:
+                init_state = build_initial_state_current(schema)
+                overrides = chosen.get("state_overrides") or {}
+                if isinstance(overrides, dict) and overrides:
+                    fields_by_key = {f.key: f for f in schema.fields}
+                    for k, v in overrides.items():
+                        if k in fields_by_key:
+                            init_state.values[k] = v
+                validate_role_bindings(schema, existing.role_contract, init_state)
+                await asyncio.to_thread(save_card_state_current, vfs.card_dir, init_state)
+                state_updated = True
+
+            commit_sha = await rt.orchestrator.get_git_tracker(card_id).commit_snapshot(
+                f"chore(card): 切换开局至 #{body.index} ({chosen['label']})",
+                allow_empty=True,
+            )
+
+            turns = await rt.repo.list_turns(card_id, limit=5)
+            first_turn = next((t for t in turns if t.turn_index == 1 and t.origin == "proactive"), None)
+            snapshot = await rt.orchestrator.initial_snapshot(existing)
+            assistant_blocks = [{"type": "text", "text": chosen["content"]}]
+            if first_turn is not None:
+                updated_turn = await rt.repo.update_turn_greeting_content(
+                    first_turn.id,
+                    assistant_content=assistant_blocks,
+                    role_snapshot=snapshot,
+                )
+            else:
+                updated_turn = await rt.repo.create_turn(
+                    TurnRecord(
+                        card_id=card_id,
+                        turn_index=1,
+                        origin="proactive",
+                        user_content=[],
+                        assistant_content=assistant_blocks,
+                        pre_turn_commit=commit_sha,
+                        post_back_commit=commit_sha,
+                        post_turn_commit=commit_sha,
+                        status="completed",
+                        role_snapshot=snapshot,
+                        state_patches=[],
+                    )
+                )
+
+        await rt.ws_manager.emit_sync_event(
+            rt.repo,
+            "card_updated",
+            {
+                "card_id": card_id,
+                "reason": "greeting_switched",
+                "selected_greeting_index": body.index,
+            },
+            card_id=card_id,
+        )
+        if updated_turn is not None:
+            await rt.ws_manager.emit_sync_event(
+                rt.repo,
+                "turn_updated",
+                {"card_id": card_id, "turn_id": updated_turn.id, "turn_index": 1},
+                card_id=card_id,
+            )
+        if state_updated:
+            await rt.ws_manager.emit_sync_event(
+                rt.repo,
+                "state_updated",
+                {"card_id": card_id, "reason": "greeting_switched"},
+                card_id=card_id,
+            )
+
+        default_ratio = await rt.repo.get_default_compact_ratio()
+        refreshed = await rt.repo.get_card(card_id)
+        return {
+            "card": await _serialize_card_rich(rt, refreshed or existing, default_ratio),
+            "turn": _serialize_turn_for_view(updated_turn) if updated_turn is not None else None,
+            "selected_greeting_index": body.index,
+        }
 
     @router.delete("/cards/{card_id}")
     async def delete_card(card_id: str, request: Request) -> dict[str, Any]:
@@ -811,10 +1072,12 @@ def build_api_router() -> APIRouter:
                 raise HTTPException(status_code=422, detail=f"state_config 配置非法: {exc}") from exc
             updates["state_config"] = merged_state
 
-        identity_change = {'role_contract', 'name', 'narrative_mode'} & fields_set
+        identity_change = {'role_contract', 'name', 'narrative_mode', 'player_name'} & fields_set
         if identity_change or CARD_SETTINGS.keys() & updates.keys():
             async with rt.orchestrator.get_card_lock(card_id):
                 vfs = rt.orchestrator.get_card_vfs(card_id)
+                old_player_name = existing.role_contract.player.name
+                new_player_name = old_player_name
                 try:
                     meta = yaml.safe_load(await vfs.read_file(AgentRole.ADMIN, "card.yaml"))
                     if not isinstance(meta, dict):
@@ -827,6 +1090,16 @@ def build_api_router() -> APIRouter:
                         if not body.role_contract or not body.role_contract.cast:
                             raise ValueError("角色契约和 cast 不能为空")
                         meta.update(body.role_contract.model_dump(exclude_none=True))
+                        new_player_name = body.role_contract.player.name
+                    if "player_name" in fields_set:
+                        cleaned_pn = (body.player_name or "").strip() or "用户"
+                        player_block = (
+                            dict(meta.get("player")) if isinstance(meta.get("player"), dict) else {"id": "player"}
+                        )
+                        player_block["id"] = "player"
+                        player_block["name"] = cleaned_pn
+                        meta["player"] = player_block
+                        new_player_name = cleaned_pn
                     if body.narrative_mode:
                         if body.role_contract and body.narrative_mode != body.role_contract.narrative.mode:
                             raise ValueError("narrative_mode 与 role_contract 冲突")
@@ -837,6 +1110,53 @@ def build_api_router() -> APIRouter:
                             meta["narrative"].pop("viewpoint_character_id", None)
                         else:
                             meta["narrative"]["allow_npc_inner_thoughts"] = False
+
+                    # 若玩家姓名发生变化，同步修正 State 与 greetings.state_overrides 中的旧姓名引用
+                    if new_player_name != old_player_name:
+                        if isinstance(meta.get("greetings"), list):
+                            for g_item in meta["greetings"]:
+                                if not isinstance(g_item, dict):
+                                    continue
+                                ov = g_item.get("state_overrides")
+                                if isinstance(ov, dict):
+                                    for ov_k in ("present_characters", "items"):
+                                        if isinstance(ov.get(ov_k), list):
+                                            ov[ov_k] = _replace_player_name_in_tags(
+                                                [str(x) for x in ov[ov_k]],
+                                                old_player_name,
+                                                new_player_name,
+                                            )
+                        schema = load_card_state_schema(vfs.card_dir)
+                        if schema is not None:
+                            schema_changed = False
+                            for f in schema.fields:
+                                if f.key in ("present_characters", "items") and isinstance(f.default, list):
+                                    replaced_def = _replace_player_name_in_tags(
+                                        [str(x) for x in f.default],
+                                        old_player_name,
+                                        new_player_name,
+                                    )
+                                    if replaced_def != f.default:
+                                        f.default = replaced_def
+                                        schema_changed = True
+                            if schema_changed:
+                                await asyncio.to_thread(save_card_state_schema, vfs.card_dir, schema)
+                            cur_state = load_card_state_current(vfs.card_dir, schema)
+                            cur_changed = False
+                            for sk in ("present_characters", "items"):
+                                raw_val = cur_state.values.get(sk)
+                                if isinstance(raw_val, list):
+                                    replaced_cur = _replace_player_name_in_tags(
+                                        [str(x) for x in raw_val],
+                                        old_player_name,
+                                        new_player_name,
+                                    )
+                                    if replaced_cur != raw_val:
+                                        cur_state.values[sk] = replaced_cur
+                                        cur_changed = True
+                            if cur_changed:
+                                await asyncio.to_thread(save_card_state_current, vfs.card_dir, cur_state)
+
                     content = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
                     validate_draft_content("card.yaml", content)
                     parsed = await rt.orchestrator.read_role_fields(card_id, meta)
@@ -844,6 +1164,14 @@ def build_api_router() -> APIRouter:
                 except (ValueError, yaml.YAMLError) as exc:
                     raise HTTPException(422, detail=f"角色设置冲突，请在构建师中同时修订：{exc}") from exc
                 await vfs.write_file(AgentRole.ADMIN, "card.yaml", content)
+                if new_player_name != old_player_name:
+                    try:
+                        user_md = await vfs.read_file(AgentRole.ADMIN, "MainAgentWorkSpace/USER.md")
+                        synced_md = _sync_user_md_player_name(user_md, old_player_name, new_player_name)
+                        if synced_md != user_md:
+                            await vfs.write_file(AgentRole.ADMIN, "MainAgentWorkSpace/USER.md", synced_md)
+                    except FileNotFoundError:
+                        pass
                 await rt.orchestrator.get_git_tracker(card_id).commit_snapshot("chore(card): 更新角色契约")
                 if identity_change:
                     rt.orchestrator.bump_card_generation(card_id)
@@ -868,7 +1196,7 @@ def build_api_router() -> APIRouter:
             card_id=card_id,
         )
         default_ratio = await rt.repo.get_default_compact_ratio()
-        return _serialize_card(updated, default_ratio)
+        return await _serialize_card_rich(rt, updated, default_ratio)
 
     @router.get("/cards/{card_id}/state")
     async def get_card_state(
@@ -2128,6 +2456,7 @@ def build_api_router() -> APIRouter:
                 card_id_val = str(form.get("card_id") or "").strip() or None
                 force_val = _parse_form_bool(form.get("force"), default=False)
                 model_id_val = str(form.get("model_id") or "").strip() or None
+                player_name_val = str(form.get("player_name") or "").strip() or None
                 idea_val = str(form.get("initial_idea") or "").strip() or None
 
                 upload_obj = form.get("file")
@@ -2146,6 +2475,7 @@ def build_api_router() -> APIRouter:
                     card_id=card_id_val,
                     force=force_val,
                     model_id=model_id_val,
+                    player_name=player_name_val,
                     initial_idea=idea_val,
                     file_bytes=file_bytes,
                     filename=filename,
@@ -2165,6 +2495,7 @@ def build_api_router() -> APIRouter:
                 card_id=body.card_id,
                 force=body.force,
                 model_id=body.model_id,
+                player_name=body.player_name,
                 initial_idea=body.initial_idea,
             )
         except HTTPException:
@@ -2183,6 +2514,9 @@ def build_api_router() -> APIRouter:
                 if "model_id" in form:
                     raw_mid = str(form.get("model_id") or "").strip()
                     kwargs["model_id"] = raw_mid or None
+                if "player_name" in form:
+                    raw_pn = str(form.get("player_name") or "").strip()
+                    kwargs["player_name"] = raw_pn or None
                 if "stage" in form and str(form.get("stage") or "").strip():
                     try:
                         kwargs["stage"] = int(str(form.get("stage")).strip())
@@ -2212,6 +2546,8 @@ def build_api_router() -> APIRouter:
             kwargs = {}
             if "model_id" in fields_set:
                 kwargs["model_id"] = body.model_id
+            if "player_name" in fields_set:
+                kwargs["player_name"] = body.player_name
             if "stage" in fields_set:
                 kwargs["stage"] = body.stage
             if "greetings" in fields_set:
@@ -2317,6 +2653,114 @@ def build_api_router() -> APIRouter:
             return await rt.architect_service.delete_session()
         except Exception as exc:
             raise _map_domain_error(exc) from exc
+
+    # --- 5.5 酒馆原始角色卡画廊（/api/v1/gallery/cards） ---
+
+    def _resolve_gallery_file(rt: Any, item: STCardGalleryRecord) -> Path:
+        gallery_root = rt.settings.gallery_dir.resolve()
+        target = (gallery_root / item.stored_rel_path).resolve()
+        try:
+            target.relative_to(gallery_root)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail="画廊文件路径非法") from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="画廊原卡文件已丢失")
+        return target
+
+    @router.get("/gallery/cards")
+    async def list_gallery_cards(
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        items = await rt.repo.list_gallery_items(limit=limit, offset=offset)
+        total = await rt.repo.count_gallery_items()
+        return {
+            "items": [_serialize_gallery_item(it, include_metadata=True) for it in items],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(items) < total,
+        }
+
+    @router.post("/gallery/cards/upload", status_code=201)
+    async def upload_gallery_card(
+        request: Request,
+        file: UploadFile = File(...),
+        card_id: str | None = Form(default=None),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        raw_bytes = await _read_upload_bounded(
+            file,
+            max_bytes=MAX_ST_UPLOAD_BYTES,
+            label="上传酒馆角色卡文件",
+        )
+        cleaned_card_id = (card_id or "").strip() or None
+        if cleaned_card_id is not None and await rt.repo.get_card(cleaned_card_id) is None:
+            raise HTTPException(status_code=404, detail=f"关联角色卡不存在: {cleaned_card_id}")
+        try:
+            item = await rt.architect_service.archive_st_card_to_gallery(
+                file_bytes=raw_bytes,
+                filename=str(getattr(file, "filename", "") or ""),
+                card_id=cleaned_card_id,
+            )
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+        return _serialize_gallery_item(item, include_metadata=True)
+
+    @router.get("/gallery/cards/{item_id}")
+    async def get_gallery_card(item_id: str, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        item = await rt.repo.get_gallery_item(item_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail=f"画廊角色卡不存在: {item_id}")
+        return _serialize_gallery_item(item, include_metadata=True)
+
+    @router.get("/gallery/cards/{item_id}/cover")
+    async def get_gallery_card_cover(item_id: str, request: Request) -> FileResponse:
+        rt = _get_runtime(request)
+        item = await rt.repo.get_gallery_item(item_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail=f"画廊角色卡不存在: {item_id}")
+        if not item.has_cover_image:
+            raise HTTPException(status_code=404, detail="该酒馆角色卡不包含封面图片")
+        target = _resolve_gallery_file(rt, item)
+        return FileResponse(path=target, media_type="image/png")
+
+    @router.get("/gallery/cards/{item_id}/download")
+    async def download_gallery_card(item_id: str, request: Request) -> FileResponse:
+        rt = _get_runtime(request)
+        item = await rt.repo.get_gallery_item(item_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail=f"画廊角色卡不存在: {item_id}")
+        target = _resolve_gallery_file(rt, item)
+        orig_name = (item.original_filename or f"{item.card_name}.{item.source_format}").replace("\r", "").replace("\n", "")
+        ascii_fallback = re.sub(r"[^A-Za-z0-9._-]", "_", orig_name) or f"card.{item.source_format}"
+        encoded = quote(orig_name, safe="")
+        headers = {
+            "Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}',
+        }
+        return FileResponse(path=target, media_type=item.mime_type, headers=headers)
+
+    @router.delete("/gallery/cards/{item_id}")
+    async def delete_gallery_card(item_id: str, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        item = await rt.repo.get_gallery_item(item_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail=f"画廊角色卡不存在: {item_id}")
+        gallery_root = rt.settings.gallery_dir.resolve()
+        target = (gallery_root / item.stored_rel_path).resolve()
+        file_removed = False
+        try:
+            target.relative_to(gallery_root)
+            if target.is_file():
+                target.unlink()
+                file_removed = True
+        except (ValueError, OSError):
+            pass
+        deleted = await rt.repo.delete_gallery_item(item_id)
+        return {"deleted": deleted, "file_removed": file_removed, "id": item_id}
 
     # --- 6. Relay 远程中转管理与移动端一键配对（/api/v1/relay） ---
 

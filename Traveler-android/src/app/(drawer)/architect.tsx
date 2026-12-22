@@ -13,6 +13,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -33,6 +34,7 @@ import {
   MoreVertical,
   Plus,
   Trash2,
+  UserRound,
 } from 'lucide-react-native';
 import {
   abortArchitectChat,
@@ -632,6 +634,32 @@ export default function ArchitectScreen() {
     handleSendMessage(getStageAdvancePrompt(nextStage), { stage: nextStage, autoTrigger: true });
   };
 
+  const [playerNameDraft, setPlayerNameDraft] = useState(session?.player_name ?? '');
+  useEffect(() => {
+    setPlayerNameDraft(session?.player_name ?? '');
+  }, [session?.id, session?.player_name]);
+
+  const handleCommitPlayerName = () => {
+    if (!session || patchSessionMutation.isPending || isBusyGenerating) {
+      return;
+    }
+    const trimmed = playerNameDraft.trim();
+    const current = (session.player_name ?? '').trim();
+    if (trimmed === current) {
+      return;
+    }
+    patchSessionMutation.mutate(
+      { player_name: trimmed || null },
+      {
+        onSuccess: () => {
+          toast.success(
+            trimmed ? `已将 {{user}} 玩家姓名设为「${trimmed}」` : '已清空预设玩家姓名',
+          );
+        },
+      },
+    );
+  };
+
   const handleSelectModel = (modelId: string | null) => {
     setModelPickerOpen(false);
     if (shouldShowLauncher) {
@@ -960,6 +988,47 @@ export default function ArchitectScreen() {
             disabled={patchSessionMutation.isPending || isBusyGenerating}
             onSelectStage={handleSelectStageOnly}
           />
+
+          {/* {{user}} 玩家姓名快捷条 */}
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: colors.borderSubtle,
+              backgroundColor: colors.sidebar,
+            }}
+          >
+            <UserRound size={14} color={colors.accent} />
+            <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>
+              {'{{user}}'} 姓名
+            </Text>
+            <TextInput
+              testID="architect-workbench-player-name-input"
+              value={playerNameDraft}
+              onChangeText={setPlayerNameDraft}
+              onEndEditing={handleCommitPlayerName}
+              onSubmitEditing={handleCommitPlayerName}
+              editable={!patchSessionMutation.isPending && !isBusyGenerating}
+              placeholder="留空默认「用户」"
+              placeholderTextColor={colors.foregroundExtraMuted}
+              returnKeyType="done"
+              style={{
+                flex: 1,
+                fontSize: 12.5,
+                color: colors.foreground,
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: radii.md,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: colors.border,
+                backgroundColor: colors.background,
+              }}
+            />
+          </View>
 
           {/* 竖屏双主视图分段切换器（构建对话 | 草稿审核 (N)） */}
           <View

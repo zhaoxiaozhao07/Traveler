@@ -4,6 +4,7 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   Activity,
   Blocks,
+  BookOpen,
   Image as ImageIcon,
   KeyRound,
   Loader2,
@@ -49,6 +50,7 @@ const SHORTCUT_ITEMS: Array<{
   label: string;
   icon: typeof ImageIcon;
 }> = [
+  { view: 'cardGallery', label: '角色卡画廊', icon: BookOpen },
   { view: 'media', label: '媒体库', icon: ImageIcon },
   { view: 'scheduler', label: '任务与心跳', icon: Activity },
   { view: 'capabilities', label: '能力中心', icon: Blocks },

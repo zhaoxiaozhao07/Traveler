@@ -19,6 +19,7 @@ import * as Haptics from 'expo-haptics';
 import {
   Activity,
   Blocks,
+  BookOpen,
   Image as ImageIcon,
   Moon,
   Plus,
@@ -52,7 +53,7 @@ import { useTheme, useThemeMode } from '@/theme';
 const APP_ICON = require('../../../assets/icon.png');
 
 const SHORTCUT_ITEMS: Array<{
-  route: 'media' | 'scheduler' | 'capabilities';
+  route: 'card-gallery' | 'media' | 'scheduler' | 'capabilities';
   view: Exclude<ActiveView, 'chat' | 'architect' | 'settings'>;
   label: string;
   shortDesc: string;
@@ -60,10 +61,18 @@ const SHORTCUT_ITEMS: Array<{
   icon: typeof ImageIcon;
 }> = [
   {
+    route: 'card-gallery',
+    view: 'cardGallery',
+    label: '角色卡画廊',
+    shortDesc: '酒馆原卡',
+    testID: 'drawer-shortcut-card-gallery',
+    icon: BookOpen,
+  },
+  {
     route: 'media',
     view: 'media',
     label: '媒体库',
-    shortDesc: '画廊',
+    shortDesc: '图片',
     testID: 'drawer-shortcut-media',
     icon: ImageIcon,
   },
@@ -224,7 +233,7 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
   }, [navigation, router, setActiveView, setArchitectEntryPreset]);
 
   const handleOpenShortcut = useCallback(
-    (route: 'media' | 'scheduler' | 'capabilities', view: ActiveView) => {
+    (route: 'card-gallery' | 'media' | 'scheduler' | 'capabilities', view: ActiveView) => {
       void Haptics.selectionAsync().catch(() => {});
       setActiveView(view);
       navigation.closeDrawer();
@@ -792,6 +801,7 @@ export default function DrawerLayout() {
         options={{ title: '单卡设置', swipeEnabled: false }}
       />
       <Drawer.Screen name="architect" options={{ title: '角色卡构建师' }} />
+      <Drawer.Screen name="card-gallery" options={{ title: '角色卡画廊' }} />
       <Drawer.Screen name="media" options={{ title: '媒体库' }} />
       <Drawer.Screen name="scheduler" options={{ title: '任务与心跳' }} />
       <Drawer.Screen name="capabilities" options={{ title: '能力中心' }} />

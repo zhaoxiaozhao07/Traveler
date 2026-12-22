@@ -339,6 +339,8 @@ class ArchitectSessionRecord(BaseModel):
     stage: ArchitectStage = 1
     status: ArchitectStatus = "drafting"
     model_id: str | None = None
+    player_name: str | None = None
+    gallery_item_id: str | None = None
     raw_source: dict[str, Any] = Field(default_factory=dict)
     avatar_temp_path: str | None = None
     greetings: list[dict[str, Any]] = Field(default_factory=list)
@@ -362,4 +364,30 @@ class ArchitectDraftFileRecord(BaseModel):
     is_locked: bool = False
     is_deleted: bool = False
     summary: str = ""
+    updated_at: int = Field(default_factory=now_ts)
+
+
+class STCardGalleryRecord(BaseModel):
+    """st_card_gallery 表记录模型（上传的原始酒馆角色卡画廊归档）。"""
+
+    id: str = Field(default_factory=new_uuid7)
+    card_id: str | None = None
+    card_name: str
+    creator: str = ""
+    character_version: str = ""
+    card_spec: str = ""
+    source_format: str = "png"
+    original_filename: str
+    stored_rel_path: str
+    mime_type: str = "image/png"
+    file_size: int = 0
+    sha256: str = ""
+    tags: list[str] = Field(default_factory=list)
+    scenario: str = ""
+    creator_notes: str = ""
+    greetings_count: int = 0
+    worldbook_count: int = 0
+    has_cover_image: bool = False
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: int = Field(default_factory=now_ts)
     updated_at: int = Field(default_factory=now_ts)

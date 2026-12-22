@@ -192,6 +192,8 @@ CREATE TABLE IF NOT EXISTS architect_sessions (
     stage                       INTEGER DEFAULT 1,
     status                      TEXT NOT NULL,
     model_id                    TEXT,
+    player_name                 TEXT,
+    gallery_item_id             TEXT,
     raw_source_json             TEXT,
     avatar_temp_path            TEXT,
     greetings_json              TEXT DEFAULT '[]',
@@ -217,6 +219,33 @@ CREATE TABLE IF NOT EXISTS architect_draft_files (
     updated_at          INTEGER NOT NULL,
     PRIMARY KEY (session_id, rel_path)
 );
+
+-- 14. 酒馆原始角色卡画廊归档表（保存上传的原卡文件与解析元信息，支持查看与下载）
+CREATE TABLE IF NOT EXISTS st_card_gallery (
+    id                  TEXT PRIMARY KEY,
+    card_id             TEXT REFERENCES cards(id) ON DELETE SET NULL,
+    card_name           TEXT NOT NULL,
+    creator             TEXT NOT NULL DEFAULT '',
+    character_version   TEXT NOT NULL DEFAULT '',
+    card_spec           TEXT NOT NULL DEFAULT '',
+    source_format       TEXT NOT NULL,
+    original_filename   TEXT NOT NULL,
+    stored_rel_path     TEXT NOT NULL,
+    mime_type           TEXT NOT NULL,
+    file_size           INTEGER NOT NULL,
+    sha256              TEXT NOT NULL,
+    tags_json           TEXT NOT NULL DEFAULT '[]',
+    scenario            TEXT NOT NULL DEFAULT '',
+    creator_notes       TEXT NOT NULL DEFAULT '',
+    greetings_count     INTEGER NOT NULL DEFAULT 0,
+    worldbook_count     INTEGER NOT NULL DEFAULT 0,
+    has_cover_image     INTEGER NOT NULL DEFAULT 0,
+    metadata_json       TEXT NOT NULL DEFAULT '{}',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_st_card_gallery_created ON st_card_gallery(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_st_card_gallery_sha256 ON st_card_gallery(sha256);
 """
 
 
@@ -341,6 +370,10 @@ class Database:
             await conn.execute(
                 "ALTER TABLE architect_sessions ADD COLUMN pending_manual_edits_json TEXT NOT NULL DEFAULT '[]'"
             )
+        if arch_cols and "player_name" not in arch_cols:
+            await conn.execute("ALTER TABLE architect_sessions ADD COLUMN player_name TEXT")
+        if arch_cols and "gallery_item_id" not in arch_cols:
+            await conn.execute("ALTER TABLE architect_sessions ADD COLUMN gallery_item_id TEXT")
 
     async def close(self) -> None:
         """关闭数据库连接。"""

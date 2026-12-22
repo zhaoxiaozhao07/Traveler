@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -13,8 +14,10 @@ from typing import Any
 
 import yaml
 
-from app.architect.st_parser import STParseError, parse_st_upload
+from app.architect.st_parser import ParsedSTCard, STParseError, parse_st_upload
 from app.architect.tools import (
+    _BARE_PLACEHOLDER_RE,
+    _ST_MACRO_OR_EJS_RE,
     ArchitectToolExecutor,
     DraftLockedError,
     DraftValidationError,
@@ -36,6 +39,7 @@ from app.db.models import (
     ArchitectReviewStatus,
     ArchitectSessionRecord,
     CardRecord,
+    STCardGalleryRecord,
     TurnRecord,
     card_settings_from_yaml,
     new_uuid7,
@@ -462,6 +466,8 @@ class ArchitectService:
             "stage": session.stage,
             "status": session.status,
             "model_id": session.model_id,
+            "player_name": session.player_name,
+            "gallery_item_id": session.gallery_item_id,
             "raw_source": session.raw_source,
             "has_avatar": has_avatar,
             "avatar_preview_url": avatar_url,
@@ -539,6 +545,177 @@ class ArchitectService:
         collected.sort(key=lambda pair: pair[0])
         return collected
 
+    @staticmethod
+    def _clean_player_name(raw: str | None) -> str | None:
+        """校验并规范化构建师中的 {{user}} 玩家姓名字段，留空返回 None。"""
+        cleaned = (raw or "").strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > 96:
+            raise ArchitectValidationError("玩家姓名长度不能超过 96 个字符")
+        if re.search(r"[\x00-\x1f<>{}]", cleaned):
+            raise ArchitectValidationError("玩家姓名不能包含控制符、尖括号或花括号")
+        if cleaned in {"我", "你", "您", "他", "她", "主角"}:
+            raise ArchitectValidationError("玩家姓名不能使用代词或「主角」，请填写具体称呼或留空")
+        return cleaned
+
+    @staticmethod
+    def _build_yaml_greetings_payload(
+        greetings: list[dict[str, Any]],
+        selected_greeting: str | None,
+        existing_yaml_greetings: Any = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """从会话开场白列表提取已净化且可用于首聊切换的多开局配置，保留已有 state_overrides。"""
+        existing_overrides_by_content: dict[str, dict[str, Any]] = {}
+        existing_overrides_by_label: dict[str, dict[str, Any]] = {}
+        if isinstance(existing_yaml_greetings, list):
+            for item in existing_yaml_greetings:
+                if not isinstance(item, dict):
+                    continue
+                ov = item.get("state_overrides")
+                if not isinstance(ov, dict) or not ov:
+                    continue
+                c = str(item.get("content") or "").strip()
+                l = str(item.get("label") or "").strip()
+                if c:
+                    existing_overrides_by_content[c] = ov
+                if l:
+                    existing_overrides_by_label[l] = ov
+
+        clean_items: list[dict[str, Any]] = []
+        seen_contents: set[str] = set()
+        for idx, g in enumerate(greetings):
+            if not isinstance(g, dict):
+                continue
+            content = str(g.get("cleaned_text") or g.get("content") or "").strip()
+            if not content or content in seen_contents:
+                continue
+            if _BARE_PLACEHOLDER_RE.search(content) or _ST_MACRO_OR_EJS_RE.search(content):
+                continue
+            seen_contents.add(content)
+            label = str(g.get("label") or "").strip() or ("主开场白" if idx == 0 else f"备用开场白 #{idx}")
+            entry: dict[str, Any] = {"label": label, "content": content}
+            ov = g.get("state_overrides")
+            if not isinstance(ov, dict) or not ov:
+                ov = existing_overrides_by_content.get(content) or existing_overrides_by_label.get(label)
+            if isinstance(ov, dict) and ov:
+                entry["state_overrides"] = ov
+            clean_items.append(entry)
+
+        sel_text = (selected_greeting or "").strip()
+        if sel_text and sel_text not in seen_contents:
+            if not (_BARE_PLACEHOLDER_RE.search(sel_text) or _ST_MACRO_OR_EJS_RE.search(sel_text)):
+                clean_items.insert(0, {"label": "默认开场白", "content": sel_text})
+
+        sel_idx = 0
+        if sel_text:
+            for i, entry in enumerate(clean_items):
+                if entry["content"] == sel_text:
+                    sel_idx = i
+                    break
+        return clean_items, sel_idx
+
+    async def archive_st_card_to_gallery(
+        self,
+        *,
+        file_bytes: bytes,
+        filename: str = "",
+        card_id: str | None = None,
+        parsed_st: ParsedSTCard | None = None,
+    ) -> STCardGalleryRecord:
+        """将上传的酒馆原始角色卡（PNG/JSON/.charx）持久化归档到画廊并返回记录。"""
+        if not file_bytes:
+            raise ArchitectValidationError("上传的角色卡文件内容为空")
+
+        sha256_hex = hashlib.sha256(file_bytes).hexdigest()
+        existing = await self.repo.get_gallery_item_by_sha256(sha256_hex)
+        gallery_root = self.settings.gallery_dir.resolve()
+        self.settings.ensure_workspace_layout()
+
+        if existing is not None:
+            existing_path = (gallery_root / existing.stored_rel_path).resolve()
+            try:
+                existing_path.relative_to(gallery_root)
+                file_ok = existing_path.is_file()
+            except ValueError:
+                file_ok = False
+            if file_ok:
+                if card_id and existing.card_id != card_id:
+                    linked = await self.repo.link_gallery_item_to_card(existing.id, card_id)
+                    if linked is not None:
+                        return linked
+                return existing
+
+        local_parsed = parsed_st
+        if local_parsed is None:
+            try:
+                with tempfile.TemporaryDirectory(prefix="gallery_parse_") as td:
+                    local_parsed = await asyncio.to_thread(
+                        parse_st_upload,
+                        file_bytes,
+                        filename=filename,
+                        temp_dir=Path(td),
+                    )
+            except STParseError as exc:
+                raise ArchitectValidationError(str(exc)) from exc
+
+        source_format = str(local_parsed.source_format or "json").lower()
+        ext_map = {
+            "png": (".png", "image/png"),
+            "charx": (".charx", "application/zip"),
+            "json": (".json", "application/json"),
+        }
+        ext, mime_type = ext_map.get(source_format, (".bin", "application/octet-stream"))
+        orig_name = (filename or "").strip() or f"{local_parsed.card_name}{ext}"
+        item_id = existing.id if existing is not None else new_uuid7()
+        rel_path = f"{item_id}{ext}"
+        target_path = (gallery_root / rel_path).resolve()
+        target_path.relative_to(gallery_root)
+        await asyncio.to_thread(_atomic_write_bytes, target_path, file_bytes)
+
+        fields = local_parsed.raw_source.get("fields") if isinstance(local_parsed.raw_source, dict) else {}
+        if not isinstance(fields, dict):
+            fields = {}
+        raw_tags = fields.get("tags")
+        tags = [str(t).strip() for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else []
+        greeting_previews = [
+            {
+                "index": int(g.get("index", i)),
+                "label": str(g.get("label") or f"开场白 #{i + 1}"),
+                "preview": str(g.get("cleaned_text") or g.get("raw_text") or "").strip()[:240],
+            }
+            for i, g in enumerate(local_parsed.greetings[:12])
+            if isinstance(g, dict)
+        ]
+        wb_titles = [wb.title for wb in local_parsed.worldbook_drafts[:60]]
+
+        record = STCardGalleryRecord(
+            id=item_id,
+            card_id=card_id or (existing.card_id if existing is not None else None),
+            card_name=local_parsed.card_name or Path(orig_name).stem or "未命名角色卡",
+            creator=str(fields.get("creator") or "").strip(),
+            character_version=str(fields.get("character_version") or "").strip(),
+            card_spec=str(local_parsed.raw_source.get("card_spec") or "").strip(),
+            source_format=source_format,
+            original_filename=orig_name,
+            stored_rel_path=rel_path,
+            mime_type=mime_type,
+            file_size=len(file_bytes),
+            sha256=sha256_hex,
+            tags=tags,
+            scenario=str(fields.get("scenario") or "").strip(),
+            creator_notes=str(fields.get("creator_notes") or "").strip()[:4000],
+            greetings_count=len(local_parsed.greetings),
+            worldbook_count=len(local_parsed.worldbook_drafts),
+            has_cover_image=(source_format == "png"),
+            metadata={
+                "greetings_preview": greeting_previews,
+                "worldbook_titles": wb_titles,
+            },
+            created_at=existing.created_at if existing is not None else now_ts(),
+        )
+        return await self.repo.upsert_gallery_item(record)
+
     async def start_session(
         self,
         *,
@@ -546,6 +723,7 @@ class ArchitectService:
         card_id: str | None = None,
         force: bool = False,
         model_id: str | None = None,
+        player_name: str | None = None,
         initial_idea: str | None = None,
         file_bytes: bytes | None = None,
         filename: str = "",
@@ -553,6 +731,8 @@ class ArchitectService:
         """开启新的构建师单活跃会话（支持 import_st / from_scratch / refactor 三种模式）。"""
         if mode not in ("import_st", "from_scratch", "refactor"):
             raise ArchitectValidationError(f"不支持的构建师模式: {mode!r}")
+
+        cleaned_player_name = self._clean_player_name(player_name)
 
         cleaned_model_id = (model_id or "").strip() or None
         if cleaned_model_id is not None:
@@ -573,6 +753,7 @@ class ArchitectService:
 
         # 2. 前置参数校验（校验失败时不破坏现有旧会话！）
         parsed_st = None
+        gallery_item: STCardGalleryRecord | None = None
         target_card: CardRecord | None = None
         refactor_files: list[tuple[str, str]] = []
         refactor_head: str | None = None
@@ -587,9 +768,15 @@ class ArchitectService:
                     file_bytes,
                     filename=filename,
                     temp_dir=self.temp_dir,
+                    player_name=cleaned_player_name,
                 )
             except STParseError as exc:
                 raise ArchitectValidationError(str(exc)) from exc
+            gallery_item = await self.archive_st_card_to_gallery(
+                file_bytes=file_bytes,
+                filename=filename,
+                parsed_st=parsed_st,
+            )
 
         elif mode == "refactor":
             raw_cid = (card_id or "").strip()
@@ -624,6 +811,9 @@ class ArchitectService:
         # 4. 按模式落库新会话与初始虚拟草稿
         if mode == "import_st":
             assert parsed_st is not None
+            bp_with_player = dict(parsed_st.blueprint)
+            if cleaned_player_name:
+                bp_with_player["player_name"] = cleaned_player_name
             session = ArchitectSessionRecord(
                 id=session_id,
                 mode="import_st",
@@ -632,12 +822,14 @@ class ArchitectService:
                 stage=1,
                 status="drafting",
                 model_id=cleaned_model_id,
+                player_name=cleaned_player_name,
+                gallery_item_id=gallery_item.id if gallery_item is not None else None,
                 raw_source=parsed_st.raw_source,
                 avatar_temp_path=parsed_st.avatar_temp_path,
                 greetings=parsed_st.greetings,
                 selected_greeting=parsed_st.selected_greeting,
                 messages=[],
-                blueprint=parsed_st.blueprint,
+                blueprint=bp_with_player,
                 pending_manual_edits=[],
                 has_dirty_changes=True,
             )
@@ -647,6 +839,7 @@ class ArchitectService:
             init_card_yaml_obj: dict[str, Any] = {
                 "id": _sanitize_card_id_candidate(parsed_st.card_name),
                 "name": parsed_st.card_name,
+                "player": {"id": "player", "name": cleaned_player_name or "用户"},
                 "state_config": {"enabled": True},
             }
             if parsed_st.selected_greeting:
@@ -691,6 +884,9 @@ class ArchitectService:
 
         elif mode == "from_scratch":
             idea_text = (initial_idea or "").strip()
+            scratch_bp: dict[str, Any] = {"initial_idea": idea_text, "state_enabled": True}
+            if cleaned_player_name:
+                scratch_bp["player_name"] = cleaned_player_name
             session = ArchitectSessionRecord(
                 id=session_id,
                 mode="from_scratch",
@@ -699,24 +895,54 @@ class ArchitectService:
                 stage=1,
                 status="drafting",
                 model_id=cleaned_model_id,
+                player_name=cleaned_player_name,
                 raw_source={"initial_idea": idea_text},
                 avatar_temp_path=None,
                 greetings=[],
                 selected_greeting=None,
                 messages=[],
-                blueprint={"initial_idea": idea_text, "state_enabled": True},
+                blueprint=scratch_bp,
                 pending_manual_edits=[],
-                has_dirty_changes=bool(idea_text),
+                has_dirty_changes=bool(idea_text or cleaned_player_name),
             )
             await self.repo.upsert_architect_session(session)
 
         else:
             # refactor 模式：跳过阶段 1，直接进入阶段 2，Memories/* 默认锁定保护
             assert target_card is not None
+            raw_greetings_yaml = refactor_card_meta.get("greetings")
             raw_greeting = refactor_card_meta.get("initial_greeting")
             greetings_list: list[dict[str, Any]] = []
             selected_greeting: str | None = None
-            if isinstance(raw_greeting, str) and raw_greeting.strip():
+            if isinstance(raw_greetings_yaml, list) and raw_greetings_yaml:
+                for g_idx, item in enumerate(raw_greetings_yaml):
+                    if not isinstance(item, dict):
+                        continue
+                    g_content = str(item.get("content") or "").strip()
+                    if not g_content:
+                        continue
+                    g_label = str(item.get("label") or "").strip() or (
+                        "主开场白" if g_idx == 0 else f"备用开场白 #{g_idx}"
+                    )
+                    entry_dict: dict[str, Any] = {
+                        "index": len(greetings_list),
+                        "label": g_label,
+                        "raw_text": g_content,
+                        "cleaned_text": g_content,
+                        "was_cleaned": False,
+                        "strip_notes": [],
+                    }
+                    if isinstance(item.get("state_overrides"), dict) and item["state_overrides"]:
+                        entry_dict["state_overrides"] = item["state_overrides"]
+                    greetings_list.append(entry_dict)
+                sel_idx_yaml = refactor_card_meta.get("selected_greeting_index")
+                if isinstance(sel_idx_yaml, int) and 0 <= sel_idx_yaml < len(greetings_list):
+                    selected_greeting = greetings_list[sel_idx_yaml]["cleaned_text"]
+                elif isinstance(raw_greeting, str) and raw_greeting.strip():
+                    selected_greeting = raw_greeting.strip()
+                elif greetings_list:
+                    selected_greeting = greetings_list[0]["cleaned_text"]
+            elif isinstance(raw_greeting, str) and raw_greeting.strip():
                 cleaned_g = raw_greeting.strip()
                 greetings_list.append(
                     {
@@ -730,6 +956,14 @@ class ArchitectService:
                 )
                 selected_greeting = cleaned_g
 
+            existing_player_name = (
+                cleaned_player_name
+                or (
+                    target_card.role_contract.player.name
+                    if target_card.role_contract.player.name and target_card.role_contract.player.name != "用户"
+                    else None
+                )
+            )
             locked_memories = [rel for rel, _ in refactor_files if _is_memory_path(rel)]
             session = ArchitectSessionRecord(
                 id=session_id,
@@ -739,6 +973,7 @@ class ArchitectService:
                 stage=2,
                 status="drafting",
                 model_id=cleaned_model_id,
+                player_name=existing_player_name,
                 raw_source={
                     "card_id": target_card.id,
                     "card_name": target_card.name,
@@ -754,6 +989,7 @@ class ArchitectService:
                     "card_name": target_card.name,
                     "state_enabled": target_card.state_config.enabled,
                     "base_commit_sha": refactor_head,
+                    **({"player_name": existing_player_name} if existing_player_name else {}),
                 },
                 pending_manual_edits=[],
                 has_dirty_changes=False,
@@ -783,6 +1019,7 @@ class ArchitectService:
         self,
         *,
         model_id: Any = ...,
+        player_name: Any = ...,
         stage: int | None = None,
         selected_greeting: Any = ...,
         selected_greeting_index: Any = ...,
@@ -873,18 +1110,37 @@ class ArchitectService:
             greetings_updated = True
             self._append_manual_edit_notice(manual_edits, "selected_greeting", "用户手动修改了默认开场白")
 
+        if player_name is not ...:
+            cleaned_pn = self._clean_player_name(None if player_name is None else str(player_name))
+            updates["player_name"] = cleaned_pn
+            bp = dict(updates.get("blueprint") or session.blueprint)
+            if cleaned_pn:
+                bp["player_name"] = cleaned_pn
+            else:
+                bp.pop("player_name", None)
+            updates["blueprint"] = bp
+            updates["has_dirty_changes"] = True
+            blueprint_updated = True
+            self._append_manual_edit_notice(
+                manual_edits,
+                "player_name",
+                f"用户将 {{{{user}}}} 玩家姓名设置为「{cleaned_pn or '用户'}」",
+            )
+
         if state_enabled is not None:
-            bp = dict(session.blueprint)
+            bp = dict(updates.get("blueprint") or session.blueprint)
             bp["state_enabled"] = bool(state_enabled)
             updates["blueprint"] = bp
             updates["has_dirty_changes"] = True
             blueprint_updated = True
 
-        if "selected_greeting" in updates or state_enabled is not None:
+        if "selected_greeting" in updates or state_enabled is not None or "player_name" in updates:
             try:
                 if await sync_draft_yaml(
                     self.repo, session.id, selected=updates.get("selected_greeting", ...),
-                    state_enabled=state_enabled, manual=True,
+                    state_enabled=state_enabled,
+                    player_name=updates.get("player_name", ...),
+                    manual=True,
                 ):
                     changed_paths.append("card.yaml")
             except DraftLockedError as exc:
@@ -1567,6 +1823,13 @@ class ArchitectService:
         sections: list[str] = [
             base_rules,
             stage_guides.get(int(session.stage), stage_guides[1]),
+            (
+                f"=== 用户预设 {{{{user}}}} 玩家姓名 ===\n"
+                f"用户指定本卡玩家姓名（替代原卡 {{{{user}}}}/<user>）为：「{session.player_name}」。\n"
+                f"请将此姓名写入 `card.yaml` 的 `player.name`，并在 `MainAgentWorkSpace/USER.md`、`MainAgentWorkSpace/IDENTITY.md`、`State/schema.json`（如 `present_characters`）及相关开场白/世界书文档中保持一致；所有开场白须保留至 `card.yaml` 的 `greetings` 列表以支持首聊多开局切换。"
+                if session.player_name
+                else "=== 用户预设 {{user}} 玩家姓名 ===\n用户未预设玩家姓名，如原卡未指定则 `card.yaml` 的 `player.name` 填写「用户」并留待玩家自行决定；如原卡存在多段开场白，请将净化后的全部有效开场白保留至 `card.yaml` 的 `greetings` 列表以支持首聊多开局切换。"
+            ),
             "=== 原始素材与会话背景 ===\n" + self._build_raw_source_summary(session),
             "=== 当前虚拟草稿区状态 ===\n" + self._build_draft_inventory_summary(drafts),
         ]
@@ -2156,6 +2419,20 @@ class ArchitectService:
             yaml_meta["initial_greeting"] = selected_greeting
         else:
             yaml_meta.pop("initial_greeting", None)
+        yaml_greetings, yaml_sel_idx = self._build_yaml_greetings_payload(
+            session.greetings,
+            selected_greeting,
+            existing_yaml_greetings=yaml_meta.get("greetings"),
+        )
+        if yaml_greetings:
+            yaml_meta["greetings"] = yaml_greetings
+            yaml_meta["selected_greeting_index"] = yaml_sel_idx
+        if session.player_name:
+            player_block = dict(yaml_meta.get("player")) if isinstance(yaml_meta.get("player"), dict) else {"id": "player"}
+            player_block.setdefault("id", "player")
+            if not str(player_block.get("name") or "").strip() or str(player_block.get("name")).strip() == "用户":
+                player_block["name"] = session.player_name
+            yaml_meta["player"] = player_block
 
         final_card_yaml_text = yaml.safe_dump(yaml_meta, allow_unicode=True, sort_keys=False)
 
@@ -2296,7 +2573,12 @@ class ArchitectService:
                 )
                 created_initial_greeting = True
 
-        # 7. 锁外注册调度器定时任务与广播 card_updated 同步事件
+        # 7. 锁外关联画廊条目、注册调度器定时任务与广播 card_updated 同步事件
+        if session.gallery_item_id:
+            try:
+                await self.repo.link_gallery_item_to_card(session.gallery_item_id, final_card_id)
+            except Exception as exc:
+                logger.warning("关联画廊条目 %s 至角色卡 %s 失败: %s", session.gallery_item_id, final_card_id, exc)
         if self.scheduler is not None:
             try:
                 await self.scheduler.ensure_dream_job(final_card_id)
@@ -2429,7 +2711,17 @@ class ArchitectService:
         target_greeting = (session.selected_greeting or "").strip() or None
         greeting_changed = target_greeting != existing_greeting_in_yaml
 
-        if state_enabled is not None or greeting_changed:
+        yaml_greetings, yaml_sel_idx = self._build_yaml_greetings_payload(
+            session.greetings,
+            target_greeting,
+            existing_yaml_greetings=loaded_yaml_check.get("greetings"),
+        )
+        greetings_list_changed = bool(yaml_greetings) and (
+            yaml_greetings != loaded_yaml_check.get("greetings")
+            or yaml_sel_idx != loaded_yaml_check.get("selected_greeting_index")
+        )
+
+        if state_enabled is not None or greeting_changed or greetings_list_changed:
             loaded_yaml = dict(loaded_yaml_check)
             if state_enabled is not None:
                 sc = dict(loaded_yaml.get('state_config') or {})
@@ -2440,6 +2732,9 @@ class ArchitectService:
                     loaded_yaml["initial_greeting"] = target_greeting
                 else:
                     loaded_yaml.pop("initial_greeting", None)
+            if greetings_list_changed:
+                loaded_yaml["greetings"] = yaml_greetings
+                loaded_yaml["selected_greeting_index"] = yaml_sel_idx
             if loaded_yaml != loaded_yaml_check:
                 card_yaml_override_text = yaml.safe_dump(loaded_yaml, allow_unicode=True, sort_keys=False)
 

@@ -221,10 +221,64 @@ export interface RoleContract {
   player: { id: 'player'; name: string; identity: string };
 }
 
+export interface CardGreetingOption {
+  index: number;
+  label: string;
+  content: string;
+  state_overrides?: Record<string, unknown>;
+}
+
+export interface SelectCardGreetingResponse {
+  card: CardRecord;
+  turn: TurnRecord | null;
+  selected_greeting_index: number;
+}
+
+export interface STCardGalleryItem {
+  id: string;
+  card_id: string | null;
+  card_name: string;
+  creator: string;
+  character_version: string;
+  card_spec: string;
+  source_format: string;
+  original_filename: string;
+  stored_rel_path: string;
+  mime_type: string;
+  file_size: number;
+  sha256: string;
+  tags: string[];
+  scenario: string;
+  creator_notes: string;
+  greetings_count: number;
+  worldbook_count: number;
+  has_cover_image: boolean;
+  cover_url: string | null;
+  download_url: string;
+  metadata?: {
+    greetings_preview?: Array<{ index: number; label: string; preview: string }>;
+    worldbook_titles?: string[];
+  };
+  created_at: number;
+  updated_at: number;
+}
+
+export interface STCardGalleryListResponse {
+  items: STCardGalleryItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
 export interface CardRecord {
   id: string;
   role_contract: RoleContract;
   name: string;
+  player_name?: string;
+  greetings?: CardGreetingOption[];
+  selected_greeting_index?: number;
+  can_switch_greeting?: boolean;
   avatar_media_id: string | null;
   trigger_config: TriggerConfig;
   heartbeat_config: HeartbeatConfig;
@@ -255,6 +309,7 @@ export interface CardRecord {
 
 export interface CardConfigPatchRequest {
   name?: string;
+  player_name?: string;
   narrative_mode?: NarrativeMode;
   role_contract?: RoleContract;
   avatar_media_id?: string | null;
@@ -1084,6 +1139,8 @@ export interface ArchitectSession extends DraftRef {
   stage: ArchitectStage;
   status: 'drafting' | 'committed';
   model_id: string | null;
+  player_name?: string | null;
+  gallery_item_id?: string | null;
   raw_source: Record<string, unknown>;
   has_avatar: boolean;
   avatar_preview_url: string | null;
@@ -1109,12 +1166,14 @@ export interface ArchitectStartSessionParams {
   card_id?: string | null;
   force?: boolean;
   model_id?: string | null;
+  player_name?: string | null;
   initial_idea?: string | null;
   file?: File | null;
 }
 
 export interface ArchitectPatchSessionRequest {
   model_id?: string | null;
+  player_name?: string | null;
   stage?: ArchitectStage;
   selected_greeting?: string | null;
   selected_greeting_index?: number | null;

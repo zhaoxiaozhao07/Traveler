@@ -19,6 +19,7 @@ export interface TopBarProps {
 }
 
 const VIEW_TITLES: Record<Exclude<ActiveView, 'chat'>, string> = {
+  cardGallery: '角色卡画廊',
   media: '媒体库',
   scheduler: '任务与心跳',
   capabilities: '能力中心',

@@ -7,11 +7,13 @@ import {
   useRef,
   useState,
 } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   AlertCircle,
   ArrowDown,
+  ChevronLeft,
+  ChevronRight,
   Loader2,
   MessageSquare,
   RefreshCw,
@@ -19,7 +21,8 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { listTurns, queryKeys } from '@/api/endpoints';
+import { listTurns, queryKeys, selectCardGreeting } from '@/api/endpoints';
+import { toast } from '@/components/common/Toast';
 import type {
   CardRecord,
   TurnRecord,
@@ -536,6 +539,47 @@ export function MessageList({
     mergedTurns.length > 0 ? mergedTurns[mergedTurns.length - 1].id : null;
   const effectiveBusy = isBusy || Boolean(activeLiveStream);
 
+  const greetingOptions = card.greetings ?? [];
+  const selectedGreetingIndex = card.selected_greeting_index ?? 0;
+  const hasUserTurn = mergedTurns.some(
+    (t) => t.origin === 'user' || t.turn_index > 1,
+  );
+  const canSwitchOpening =
+    Boolean(card.can_switch_greeting) &&
+    greetingOptions.length > 1 &&
+    !hasUserTurn &&
+    !shouldRenderTailOptimistic &&
+    !effectiveBusy;
+
+  const switchGreetingMutation = useMutation({
+    mutationFn: (index: number) => selectCardGreeting(card.id, index),
+    onSuccess: (res) => {
+      queryClient.setQueryData(queryKeys.card(card.id), res.card);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: ['cards', card.id, 'turns'] });
+      void queryClient.invalidateQueries({ queryKey: ['cards', card.id, 'state'] });
+      const chosen = res.card.greetings?.[res.selected_greeting_index];
+      if (chosen) {
+        toast.success(`已切换开局：${chosen.label}`);
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '切换开局失败');
+    },
+  });
+
+  const handleSelectGreetingIndex = (nextIdx: number) => {
+    if (
+      switchGreetingMutation.isPending ||
+      nextIdx === selectedGreetingIndex ||
+      nextIdx < 0 ||
+      nextIdx >= greetingOptions.length
+    ) {
+      return;
+    }
+    switchGreetingMutation.mutate(nextIdx);
+  };
+
   return (
     <div className={cn('relative flex min-h-0 flex-1 flex-col', className)}>
       <div
@@ -668,6 +712,75 @@ export function MessageList({
                   />
                 );
               })}
+
+              {/* 首次聊天前的多开局切换条 */}
+              {canSwitchOpening && (
+                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 shadow-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                      <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>首次对话前可自由切换开局</span>
+                      <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+                        ({selectedGreetingIndex + 1} / {greetingOptions.length})
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={switchGreetingMutation.isPending}
+                        onClick={() =>
+                          handleSelectGreetingIndex(
+                            (selectedGreetingIndex - 1 + greetingOptions.length) %
+                              greetingOptions.length,
+                          )
+                        }
+                        aria-label="上一个开局"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={switchGreetingMutation.isPending}
+                        onClick={() =>
+                          handleSelectGreetingIndex(
+                            (selectedGreetingIndex + 1) % greetingOptions.length,
+                          )
+                        }
+                        aria-label="下一个开局"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                      >
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {greetingOptions.map((opt) => {
+                      const active = opt.index === selectedGreetingIndex;
+                      return (
+                        <button
+                          key={opt.index}
+                          type="button"
+                          disabled={switchGreetingMutation.isPending}
+                          onClick={() => handleSelectGreetingIndex(opt.index)}
+                          className={cn(
+                            'inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-60',
+                            active
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                          )}
+                        >
+                          {switchGreetingMutation.isPending &&
+                            switchGreetingMutation.variables === opt.index && (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            )}
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* 尾部乐观用户消息 + 实时流式响应（尚未落库进入列表时） */}
               {(shouldRenderTailOptimistic || shouldRenderTailLiveAssistant) && (

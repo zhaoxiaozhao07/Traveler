@@ -16,14 +16,18 @@ import {
   type NativeSyntheticEvent,
 } from 'react-native';
 import { FlashList } from '@shopify/flash-list';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   ArrowDown,
+  ChevronLeft,
+  ChevronRight,
   MessageSquare,
   RefreshCw,
+  Sparkles,
 } from 'lucide-react-native';
-import { listTurns, queryKeys } from '@/api/endpoints';
+import { listTurns, queryKeys, selectCardGreeting } from '@/api/endpoints';
+import { toast } from '@/components/common';
 import type {
   CardRecord,
   TurnRecord,
@@ -623,9 +627,164 @@ export function MessageList({
     radii.pill,
   ]);
 
+  const greetingOptions = card.greetings ?? [];
+  const selectedGreetingIndex = card.selected_greeting_index ?? 0;
+  const hasUserTurn = mergedTurns.some(
+    (t) => t.origin === 'user' || t.turn_index > 1,
+  );
+  const canSwitchOpening =
+    Boolean(card.can_switch_greeting) &&
+    greetingOptions.length > 1 &&
+    !hasUserTurn &&
+    !shouldRenderTailOptimistic &&
+    !effectiveBusy;
+
+  const switchGreetingMutation = useMutation({
+    mutationFn: (index: number) => selectCardGreeting(card.id, index),
+    onSuccess: (res) => {
+      queryClient.setQueryData(queryKeys.card(card.id), res.card);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: ['cards', card.id, 'turns'] });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.cardStatePrefix(card.id),
+      });
+      const chosen = res.card.greetings?.[res.selected_greeting_index];
+      if (chosen) {
+        toast.success(`已切换开局：${chosen.label}`);
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '切换开局失败');
+    },
+  });
+
+  const handleSelectGreetingIndex = useCallback(
+    (nextIdx: number) => {
+      if (
+        switchGreetingMutation.isPending ||
+        nextIdx === selectedGreetingIndex ||
+        nextIdx < 0 ||
+        nextIdx >= greetingOptions.length
+      ) {
+        return;
+      }
+      switchGreetingMutation.mutate(nextIdx);
+    },
+    [greetingOptions.length, selectedGreetingIndex, switchGreetingMutation],
+  );
+
   const listFooter = useMemo(() => {
+    const switcher = canSwitchOpening ? (
+      <View
+        testID="chat-greeting-switcher"
+        style={{
+          marginHorizontal: 14,
+          marginTop: 8,
+          marginBottom: 14,
+          padding: 12,
+          borderRadius: radii.card,
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: colors.border,
+          backgroundColor: colors.card,
+          gap: 8,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <Sparkles size={14} color={colors.accent} />
+            <Text style={{ fontSize: 12, fontWeight: '600', color: colors.foreground }}>
+              首聊前切换开局 ({selectedGreetingIndex + 1}/{greetingOptions.length})
+            </Text>
+          </View>
+          <View style={{ flexDirection: 'row', gap: 6 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="上一个开局"
+              disabled={switchGreetingMutation.isPending}
+              onPress={() =>
+                handleSelectGreetingIndex(
+                  (selectedGreetingIndex - 1 + greetingOptions.length) %
+                    greetingOptions.length,
+                )
+              }
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: radii.md,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: colors.border,
+                alignItems: 'center',
+                justifyContent: 'center',
+                backgroundColor: colors.sidebar,
+              }}
+            >
+              <ChevronLeft size={14} color={colors.foreground} />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="下一个开局"
+              disabled={switchGreetingMutation.isPending}
+              onPress={() =>
+                handleSelectGreetingIndex(
+                  (selectedGreetingIndex + 1) % greetingOptions.length,
+                )
+              }
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: radii.md,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: colors.border,
+                alignItems: 'center',
+                justifyContent: 'center',
+                backgroundColor: colors.sidebar,
+              }}
+            >
+              <ChevronRight size={14} color={colors.foreground} />
+            </Pressable>
+          </View>
+        </View>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+          {greetingOptions.map((opt) => {
+            const active = opt.index === selectedGreetingIndex;
+            return (
+              <Pressable
+                key={opt.index}
+                disabled={switchGreetingMutation.isPending}
+                onPress={() => handleSelectGreetingIndex(opt.index)}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: radii.pill,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: active ? colors.accent : colors.border,
+                  backgroundColor: active ? colors.accentSoft : colors.sidebar,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: active ? '700' : '500',
+                    color: active ? colors.accent : colors.foreground,
+                  }}
+                >
+                  {opt.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+    ) : null;
+
     if (!shouldRenderTailOptimistic && !shouldRenderTailLiveAssistant) {
-      return <View style={{ height: 18 }} />;
+      return switcher ?? <View style={{ height: 18 }} />;
     }
     return (
       <View style={[styles.turnRow, { paddingBottom: 18 }]}>
@@ -650,10 +809,17 @@ export function MessageList({
       </View>
     );
   }, [
+    canSwitchOpening,
     card,
+    colors,
+    greetingOptions,
+    handleSelectGreetingIndex,
     optimisticMessage,
+    radii,
+    selectedGreetingIndex,
     shouldRenderTailLiveAssistant,
     shouldRenderTailOptimistic,
+    switchGreetingMutation.isPending,
     tailStreamForRender,
   ]);
 
