@@ -44,6 +44,7 @@ from app.db.models import (
     card_settings_from_yaml,
     new_uuid7,
     now_ts,
+    parse_optional_bool,
 )
 from app.db.repositories import Repository
 from app.engine.context_assembler import ensure_frozen_system_prompt
@@ -109,7 +110,7 @@ STAGE4_CRITIC_JSON_SCHEMA: dict[str, Any] = {
                     },
                     "category": {
                         "type": "string",
-                        "description": "遗漏设定 | 前台剧透 | 矛盾脑补 | 机制错位 | 状态不一致",
+                        "description": "遗漏设定 | 前台剧透 | 矛盾脑补 | 机制错位 | 状态不一致 | 游玩引导与防死锁",
                     },
                     "file": {
                         "type": "string",
@@ -136,12 +137,32 @@ STAGE4_CRITIC_JSON_SCHEMA: dict[str, Any] = {
 STAGE4_CRITIC_SYSTEM_PROMPT = (
     "你是 Traveler 角色卡构建系统的独立只读质量审查官（Critic）。\n"
     "你的任务是站在客观第三方视角，对照【原卡素材】逐项核查【当前草稿】，只揪出高置信度、切实影响游玩的真实缺陷（宁缺毋滥，没有硬伤就返回空数组）。\n"
-    "重点审查以下 5 个维度：\n"
+    "重点审查以下 6 个维度：\n"
     "1. 【遗漏设定】：原卡 description / system_prompt / post_history_instructions / 核心世界书中明确强调的人物反应逻辑、节奏铁律（如反派逐一错峰登场、禁止同场混战、慢热边界）、关键关系约束或特殊机制，是否被构建师遗漏未写入对应文件？\n"
     "2. 【前台剧透】：card.yaml（特别是 player.identity，它每轮都会常驻进入 MainAgent System Prompt！）、MainAgentWorkSpace 核心文件或 Main 侧世界书，是否提前泄露了主角不该知道的魂穿真相、前世死因、幕后凶手、未登场暗线人物或第四面墙词（如「原主」）？\n"
     "3. 【矛盾脑补】：草稿是否自行编造了与原卡核心设定冲突的私房钱、道具、人物经历或人际关系？\n"
     "4. 【机制错位】：Traveler 中 BackAgent 的 VIBE/NUDGE/STATE_SHIFT note 是发给前台演员 MainAgent 的演出指导（玩家正常界面看不到、反而演员会读到），且 BackAgent 无权直接修改 State/ 文件（由 StateAgent 自动结算）。检查草稿是否错误地指示导演把上帝视角小剧场/机密档案写进 VIBE note 给玩家看（正确做法是建为 State/schema.json 的 hidden=false, visible_to_main=false 字段），或错误要求导演直接修改 State。\n"
     "5. 【状态不一致】：BackAgentWorkSpace/AGENTS.md 或世界书中引用的状态字段名、枚举值、阈值，是否与 State/schema.json 存在不一致或引用不存在字段？\n"
+    "6. 【游玩引导与防死锁】：站在“玩家没有上帝视角、看不到幕后世界书和隐藏条件”的真实游玩立场审查：\n"
+    "   - BackAgentWorkSpace/AGENTS.md 是否过度消极（如写“能不出手就不出手 / 绝大多数轮次 PASS / 玩家不主动碰就不推”），导致纯靠玩家硬推剧情？\n"
+    "   - card.yaml 的 trigger_config 是否间隔过疏（如 min_turns>=6 或 max_turns>=10），或 keywords/regexes 全是玩家无上帝视角不可能在早期说出的后期剧透词、缺少正常日常转折触发词？\n"
+    "   - 条件事件与阶段跃迁是否存在闭环死锁（如所有暗线/事件都依赖二幕，却没有明确由导演或日常推进进入二幕的入口，或把唯一入口绑死在极窄巧合动作上）？\n"
+    "   - MainAgentWorkSpace/AGENTS.md 是否误写“宁短不拖 / 尽量简短”等压制篇幅的指令（短信/聊天体等短对话特色卡除外），导致对话越写越短？\n"
+    "严禁吹毛求疵，严禁对合理文学润色挑刺。仅输出符合 Schema 的严格 JSON 对象。"
+)
+
+STAGE4_CRITIC_SELF_CHECK_SYSTEM_PROMPT = (
+    "你是 Traveler 角色卡构建系统的独立只读质量审查官（Critic）。\n"
+    "当前会话为原创新建或二次改造角色卡（无外部酒馆原卡素材）。请站在客观第三方与真实游玩视角，审查【当前草稿】自身的结构自洽性，只揪出高置信度、切实影响游玩的真实缺陷（宁缺毋滥，没有硬伤就返回空数组）。\n"
+    "重点审查以下 4 个维度：\n"
+    "1. 【前台剧透】：card.yaml（特别是 player.identity，它每轮都会常驻进入 MainAgent System Prompt）、MainAgentWorkSpace 核心文件或 Main 侧世界书，是否提前泄露了主角不该知道的魂穿真相、前世死因、幕后凶手、未登场暗线人物或第四面墙词（如「原主」）？\n"
+    "2. 【机制错位】：Traveler 中 BackAgent 的 VIBE/NUDGE/STATE_SHIFT note 是发给前台演员 MainAgent 的演出指导（玩家正常界面看不到、反而演员会读到），且 BackAgent 无权直接修改 State/ 文件（由 StateAgent 自动结算）。检查草稿是否错误地指示导演把上帝视角小剧场/机密档案写进 VIBE note 给玩家看（正确做法是建为 State/schema.json 的 hidden=false, visible_to_main=false 字段），或错误要求导演直接修改 State，或 State/schema.json 的 update_rule 误写“由导演层推进”导致 StateAgent 不敢结算？\n"
+    "3. 【状态不一致】：BackAgentWorkSpace/AGENTS.md 或世界书中引用的状态字段名、枚举值、阈值，是否与 State/schema.json 存在不一致或引用不存在字段？\n"
+    "4. 【游玩引导与防死锁】：站在“玩家没有上帝视角、看不到幕后世界书和隐藏条件”的真实游玩立场审查：\n"
+    "   - BackAgentWorkSpace/AGENTS.md 是否过度消极（如写“能不出手就不出手 / 绝大多数轮次 PASS / 玩家不主动碰就不推”），导致纯靠玩家硬推剧情？\n"
+    "   - card.yaml 的 trigger_config 是否间隔过疏（如 min_turns>=6 或 max_turns>=10），或 keywords/regexes 全是玩家无上帝视角不可能在早期说出的后期剧透词、缺少正常日常转折触发词？\n"
+    "   - 条件事件与阶段跃迁是否存在闭环死锁（如所有暗线/事件都依赖二幕，却没有明确由导演或日常推进进入二幕的入口，或把唯一入口绑死在极窄巧合动作上）？\n"
+    "   - MainAgentWorkSpace/AGENTS.md 是否误写“宁短不拖 / 尽量简短”等压制篇幅的指令（短信/聊天体等短对话特色卡除外），导致对话越写越短？\n"
     "严禁吹毛求疵，严禁对合理文学润色挑刺。仅输出符合 Schema 的严格 JSON 对象。"
 )
 
@@ -1783,13 +1804,17 @@ class ArchitectService:
             "1. **MainAgentWorkSpace（前台演员区，以下 4 文件冻结进 MainAgent System Prompt 每轮常驻）**：\n"
             "   - `MainAgentWorkSpace/IDENTITY.md`：**主角基础身份档案（精简）**。写主角姓名、年龄、外貌特征、核心穿着习惯、公开身份、与玩家的基础关系、日常作息概览，以及主角亲历并构成其性格动机的个人过去。**禁止**塞进完整衣柜清单、配角完整档案或大段舞台百科（这些应放入 `MainAgentWorkSpace/Worldbook/` 按需召回）。\n"
             "   - `MainAgentWorkSpace/SOUL.md`：**主角灵魂、性格内核、语言风格与行为模式**。写性格构成、内在矛盾、三面性及过渡细节、典型语料口癖、拒绝与动摇的小动作。**绝对严禁**出现任何隐藏结局词条标题、状态数值阈值或系统结算/解封元信息（防止防剧透破防）。\n"
-            "   - `MainAgentWorkSpace/AGENTS.md`：**前台演出纪律**。视角只引用运行时角色契约，不另定人称。写同场配角外部观察边界（限知视角禁写配角心理，禁让不在场角色凭空瞬移）、主角个人秘密不主动坦白纪律、不代写玩家、篇幅节奏、禁输出数值与双花括号占位符，以及**工具协作说明**（允许按需自然调用系统授权的技能或 MCP 插画工具，严禁写出禁止调用工具的条款）。\n"
+            "   - `MainAgentWorkSpace/AGENTS.md`：**前台演出纪律**。视角只引用运行时角色契约，不另定人称。写同场配角外部观察边界（限知视角禁写配角心理，禁让不在场角色凭空瞬移）、主角个人秘密不主动坦白纪律、不代写玩家、禁输出数值与双花括号占位符，以及**工具协作说明**（允许按需自然调用系统授权的技能或 MCP 插画工具，严禁写出禁止调用工具的条款）。**篇幅与文笔纪律铁律**：除原卡明确属于短信/即时聊天等短消息体裁外，严禁写“宁短不拖 / 越短越好 / 尽量简短”等会引发模型输出越聊越短的压制性措辞！应明确写出充实自然的叙事标准（例如日常互动写足环境质感、细微动作、身体感受与对话潜台词，建议约 600–900 字；关键情绪或冲突场景充分展开至 900–1200 字，结尾停在具体动作或开放画面、不停在问句上）。\n"
             "   - `MainAgentWorkSpace/USER.md`：**主角主观视角下对用户/玩家的认知与印象**（动态记忆沉淀区，后续由 Dreamer 维护）。全篇必须以具体姓名或玩家作第三人称客观记录，写主角知道的玩家身份、印象和旧记忆，标题与正文不得用我、你、您，**严禁**写成第二人称给玩家看的玩法手册，**严禁**重复 `AGENTS.md` 的演出禁令。\n"
             "   - `MainAgentWorkSpace/Worldbook/*.md`：**已对演员解封的按需参考世界书（Traveler 仅支持 SQLite FTS5 按需召回，不存在 `constant: true` 自动常驻机制！）**。放独立配角表层档案、细分地点/舞台细节、详细衣柜清单；YAML Frontmatter 仅保留 `title` 与精准 `keywords`（剔除过泛单汉字词），正文绝不残留 `{{user}}` / `{{char}}`；凡已并入 `IDENTITY.md`/`SOUL.md` 的常驻人设必须在阶段 3 `merged_delete` 删除！\n"
             "2. **BackAgentWorkSpace（幕后导演区，仅以下 5 文件由 BackAgent 自动加载，严禁创建 DIRECTOR.md 等孤儿文件！）**：\n"
             "   - `BackAgentWorkSpace/IDENTITY.md`：**极简导演身份与权限边界**（3~10 行：明确你是幕后全局导演，负责节奏、氛围、配角调度与条件解封；不写正文、不碰 `State/`、不改 `Memories/daily/`）。\n"
             "   - `BackAgentWorkSpace/SOUL.md`：**导演美学、克制原则与深层戏剧结构**。写核心戏剧冲突、长线故事弧线、配角幕后暗线与真实动机、气氛物象灵感库、克制留白哲学。\n"
-            "   - `BackAgentWorkSpace/AGENTS.md`：**导演操作规程与条件解封铁律**。写四档微干预（`PASS` 无输出 / `VIBE<=120字` / `NUDGE<=150字` / `STATE_SHIFT<=200字`）触发时机、从玩家行为评估出手轻重的观察维度、原卡节奏铁律（如日常与悬疑主次平衡、冲突源逐一错峰登场、冲突后留出治愈期）、原卡事件控制器的精确阈值与互斥优先级，以及明确的 `STATE_SHIFT` 解封动作（核实 `BackAgentWorkSpace/Worldbook/<slug>.md` 整篇可公开后，用 `unlock_worldbook(filename)` 申请解封同名副本，禁止直接写盘，再在 `note` 下发当轮即时引导）。\n"
+            "   - `BackAgentWorkSpace/AGENTS.md`：**导演操作规程、防原地打转引导与条件解封铁律**。写四档微干预（`PASS` 无输出 / `VIBE<=120字` / `NUDGE<=150字` / `STATE_SHIFT<=200字`）触发时机、从玩家行为与停滞轮次评估出手轻重的观察维度、原卡节奏铁律（如日常与悬疑主次平衡、冲突源逐一错峰登场、冲突后留出治愈期）、原卡事件控制器的精确阈值与互斥优先级，以及明确的 `STATE_SHIFT` 解封动作（核实 `BackAgentWorkSpace/Worldbook/<slug>.md` 整篇可公开后，用 `unlock_worldbook(filename)` 申请解封同名副本，禁止直接写盘，再在 `note` 下发当轮即时引导）。\n"
+            "   - **【极重要·玩家无上帝视角与防死锁铁律】**：\n"
+            "     1) 玩家**没有上帝视角**——玩家看不到 `BackAgentWorkSpace`、隐藏状态与暗线触发条件，绝不会凭空说出后期剧透词或主动走到某个未曝光场景！因此**严禁**在 `BackAgentWorkSpace/AGENTS.md` 中写“绝大多数轮次属于 PASS / 能不出手就不出手 / 玩家在做小事就一律 PASS / 玩家不主动碰就绝不推”等导致导演瘫痪、剧情全靠玩家硬推的条款！\n"
+            "     2) 必须明确写出**反原地打转的主动递钩子规则**：当最近连续 3~5 轮都是平稳日常互动且无外部新变量，而场外已有待机压力源（经济/家庭/配角动向）或未触及的暗线线索时，导演**必须主动选用 `NUDGE` 或 `STATE_SHIFT`**，通过敲门、手机来电/短信、电视/广播半句新闻、邻里议论、熟人偶遇等世界内自然渠道，把外部钩子错峰递到玩家眼前（每次只抛一方，只写入口不代写玩家选择）。\n"
+            "     3) **反条件事件闭环死锁**：检查每一条 `STATE_SHIFT` 解封条件与阶段推进条件（如一幕→二幕），必须保证存在由正常日常互动或导演主动递钩子就能顺畅达成的推进路径，严禁把所有主线入口都锁死在极窄巧合动作或无人推动的中间阶段上。\n"
             "   - **【极重要·三视角真实信息流铁律】**：\n"
             "     1) `BackAgent` 的 `VIBE / NUDGE / STATE_SHIFT` 的 `note` 是**发给前台演员 `MainAgent` 的内部演出指导**，玩家正常界面看不到、反而演员会直接读到！因此**严禁把原卡的上帝视角小剧场、机密档案或凶手暗巷镜头写进 `VIBE` / `note` 里企图给玩家看**（这会导致前台演员瞬间被剧透！）。\n"
             "     2) 若原卡带有「上帝视角机密档案 / 暗线小剧场 / 幕后播报」类模块，正确做法是在 `State/schema.json` 中建对应 `text` 字段并设置 **`hidden: false, visible_to_main: false`**（玩家在状态面板可见，前台演员 `MainAgent` 完全不可见，由独立 `StateAgent` 自动结算更新）。\n"
@@ -1828,7 +1853,7 @@ class ArchitectService:
             "   - 主角本人未知的幕后黑幕、配角底牌、以及 `event_controllers` 管理的条件解锁隐藏结局 -> **独占写入 `BackAgentWorkSpace`**，前台 `MainAgentWorkSpace/` 任何核心文件**连隐藏结局标题都不允许出现**（工具层已开启硬拦截）。\n\n"
             "### 三、硬性安全与协作红线\n"
             "- 只能通过提供的 8 个虚拟草稿工具读写 SQLite 草稿区，严禁假设自己操作磁盘。\n"
-            "- `card.yaml` 的 `trigger_config.keywords` **严禁填入主角自身姓名或系统元词**（防止每轮呼唤主角就强触发导演），仅填关键配角姓名与核心暗线/敏感伏笔触发词。\n"
+            "- `card.yaml` 的 `trigger_config` 必须遵循**无上帝视角可唤醒原则**：默认间隔建议 `mode: random, min_turns: 3, max_turns: 5`（或 `fixed: 3~4`），严禁无故设成 `5~10` / `10~20` 导致导演长期沉睡；`keywords` **严禁填入主角自身姓名或系统元词**（防止每轮呼唤主角就强触发导演），但绝不能只填后期剧透词——除关键配角姓名与核心暗线词外，**必须补充贴合本卡题材的日常行动/转折触发词**（如出门、找工作、房租、没钱、手机、电视、新闻、邻居、敲门、安排、明天、过去、医院等，确保玩家无上帝视角正常游玩也能及时唤醒导演）。\n"
             "- 严禁在任何文件写入前端 HTML/CSS 状态栏、酒馆正则脚本、HTML 注释（`<!-- ... -->`）、`ignore previous instructions` 或不可见控制符。\n"
             "- AI 推演补充或改写内容标注 `source_type='ai_supplemented'` 并写明依据 summary；**严禁凭空编造与原卡核心设定矛盾的私房钱、道具或人物经历**；遇 `<user_manual_edits>` 先 `read_draft_file` 再修改，绝不覆盖用户手动编辑。\n"
             "- 全程使用简体中文，严禁在任何文档或回复中使用 emoji 表情。\n"
@@ -1857,7 +1882,7 @@ class ArchitectService:
                 "   - `BackAgentWorkSpace/IDENTITY.md`、`SOUL.md`、`AGENTS.md`（含精确事件阈值、互斥优先级与 `STATE_SHIFT` 解封路径操作说明）、`HEARTBEAT.md`（现实离线问候灵感）、`USER.md`（真实用户偏好沉淀区）；\n"
                 "   - 若原卡存在被事件控制器引用的 `enabled=false` 关键结局词条，用 `upsert_draft_file` 净化写入 `BackAgentWorkSpace/Worldbook/<slug>.md`，并**预先写入含主角名与核心触发词的 `keywords`** 以便未来解封至 Main 后可被 FTS5 稳定召回；\n"
                 "   - 若原卡存在大段衣柜或细分地点设定，可直接拆分为简洁干净的 `MainAgentWorkSpace/Worldbook/<slug>.md`（带精准 `keywords`）按需召回，减轻常驻前缀负担；\n"
-                "3. 完善 `card.yaml`：包含 `id`、`name`、`narrative`、`cast`、`player`、`initial_greeting`（无占位符且人称统一）、`state_config: {enabled: true}`、`trigger_config`（`mode` 只能是 `fixed` 或 `random`，另配置 `min_turns`、`max_turns`、`keywords`、`regexes`；**`keywords` 严禁包含主角姓名或系统元词**，只填配角名与关键暗线词）、`heartbeat_config`（`enabled`、`min_idle_min`、`max_idle_min`、`quiet_start`、`quiet_end`、`max_unread`、`allow_image`）与 `dream_config`（`enabled`、`cron_expr`）；\n"
+                "3. 完善 `card.yaml`：包含 `id`、`name`、`narrative`、`cast`、`player`、`initial_greeting`（无占位符且人称统一）、`state_config: {enabled: true}`、`trigger_config`（`mode` 只能是 `fixed` 或 `random`，推荐 `min_turns: 3, max_turns: 5` 避免导演过疏；另配置 `keywords`、`regexes`，**`keywords` 严禁包含主角姓名或系统元词**，且须同时覆盖配角名、暗线词与玩家无上帝视角下日常游玩就会自然说出的行动/转折词）、`heartbeat_config`（`enabled`、`min_idle_min`、`max_idle_min`、`quiet_start`、`quiet_end`、`max_unread`、`allow_image`）与 `dream_config`（`enabled`、`cron_expr`）；\n"
                 "4. 调用 `update_greetings` 净化候选开场白：彻底清除 `{{user}}`/`{{char}}` 与前端占位标签，**检查并统一开场白内部对玩家的人称指代（如全篇统一用“你”，禁止同段内“你/他”混用）**；\n"
                 "5. 忠实依据 `mvu_state_specs` 与 `event_controllers` 生成 `State/schema.json` 与 `State/current.json`（工具层会严格校验键白名单）：\n"
                 "   - `State/schema.json` 顶层**仅允许** `version`（整数 `1`）、`groups`（`[{\"id\":\"...\",\"label\":\"...\"}]` 语义分组数组）与 `fields` 数组；每个 field **仅允许** `key`, `owner_id`, `label`, `type`（`gauge`|`number`|`text`|`tags`）, `group`, `default`, `min`, `max`, `max_delta_per_turn`, `pinned`, `hidden`, `visible_to_main`, `update_rule`；**严禁**写 `schema_version`/`card_id`/`note`/`description`/`enum`（枚举值与字段说明统一写进 `update_rule`）；所有 `gauge`/`number` 字段务必填写正数 `max_delta_per_turn` 以激活单轮硬截断保护；将 2~4 个最核心公开字段设为 `pinned: true` 供顶部状态条显示；所有卡必含演员与玩家可见的公共 tags 字段 `present_characters`（仅登记已入场人物，使用 cast 或 player 中的姓名，不可隐藏或归属个人）；若有共享物品清单请用 tags 字段 `items`，每项格式 `持有人姓名：物品名（可选说明）`，须实际接收后才能转手；每个人物专属字段必须填写其唯一 `owner_id`（使用 cast.id 或 player，公共字段省略），同名量表要区分 key 与 owner_id；忠于原卡单轨数值不造冗余量表；\n"
@@ -1879,8 +1904,8 @@ class ArchitectService:
                 "【当前阶段：阶段 4 - 确定性合规审计、独立语义复核与落盘准备】\n"
                 "请先仔细核查下方系统自动生成的「阶段 4 确定性合规审计结果」与「独立审查官（Critic）语义复核发现」：\n"
                 "1. **若存在任何 Hard Errors（阻断项），必须立即调用工具逐项修复直至 Errors 清零**；\n"
-                "2. **若存在 Warnings（建议优化项，如未归并的 `constant=true` 词条、空关键词隐藏词条、幽灵状态字段引用、枚举初值不齐、前台剧透词「原主」、`player.identity` 剧透风险、导演机制错位等），必须逐项修净**；\n"
-                "3. **若下方列出了「独立审查官（Critic）语义复核发现」，请逐条用工具核对并修复确实存在的设定遗漏、防剧透问题、矛盾脑补或机制错位**；\n"
+                "2. **若存在 Warnings（建议优化项，如未归并的 `constant=true` 词条、空关键词隐藏词条、幽灵状态字段引用、枚举初值不齐、前台剧透词「原主」、`player.identity` 剧透风险、导演机制错位、导演触发过疏/过度 PASS、压短篇幅措辞等），必须逐项修净**；\n"
+                "3. **若下方列出了「独立审查官（Critic）语义复核发现」，请逐条用工具核对并修复确实存在的设定遗漏、防剧透问题、矛盾脑补、机制错位或游玩引导/死锁缺陷**；\n"
                 "4. 人工复核重点核查：称谓统一（核心文件中“你”未混指玩家与 AI）、`State/schema.json` 与导演规则阈值一致、开场白人称连贯、前台零剧透、无孤儿文件；\n"
                 "5. 全部自检清零后，输出简洁清晰的落盘核查报告，确认就绪可提交落盘。"
             ),
@@ -1954,32 +1979,90 @@ class ArchitectService:
         raw_source = session.raw_source if isinstance(session.raw_source, dict) else {}
         fields = raw_source.get("fields") if isinstance(raw_source.get("fields"), dict) else {}
 
-        parts: list[str] = ["=== 原卡核心素材 ==="]
-        for key, limit in (
-            ("name", 200),
-            ("description", 2400),
-            ("personality", 600),
-            ("scenario", 1000),
-            ("system_prompt", 2200),
-            ("post_history_instructions", 1600),
-        ):
-            val = str(fields.get(key) or "").strip()
-            if val:
-                parts.append(f"【原卡 {key}】\n{val[:limit]}")
+        parts: list[str] = []
+        has_source_fields = any(
+            bool(str(fields.get(k) or "").strip())
+            for k in ("name", "description", "personality", "scenario", "system_prompt", "post_history_instructions")
+        )
+        if has_source_fields:
+            parts.append("=== 原卡核心素材 ===")
+            for key, limit in (
+                ("name", 200),
+                ("description", 2400),
+                ("personality", 600),
+                ("scenario", 1000),
+                ("system_prompt", 2200),
+                ("post_history_instructions", 1600),
+            ):
+                val = str(fields.get(key) or "").strip()
+                if val:
+                    parts.append(f"【原卡 {key}】\n{val[:limit]}")
 
-        const_entries = raw_source.get("constant_entries")
-        if isinstance(const_entries, list) and const_entries:
-            const_lines = [
-                f"- {c.get('title')}: {str(c.get('preview') or '')[:260]}"
-                for c in const_entries[:8]
-                if isinstance(c, dict)
-            ]
-            if const_lines:
-                parts.append("【原卡常驻世界书摘要】\n" + "\n".join(const_lines))
+            const_entries = raw_source.get("constant_entries")
+            if isinstance(const_entries, list) and const_entries:
+                const_lines = [
+                    f"- {c.get('title')}: {str(c.get('preview') or '')[:260]}"
+                    for c in const_entries[:8]
+                    if isinstance(c, dict)
+                ]
+                if const_lines:
+                    parts.append("【原卡常驻世界书摘要】\n" + "\n".join(const_lines))
+        else:
+            bg_lines = [f"会话模式：{session.mode}"]
+            if session.target_card_id:
+                bg_lines.append(f"目标角色卡：{session.target_card_id}")
+            initial_idea = str(raw_source.get("initial_idea") or "").strip()
+            if initial_idea:
+                bg_lines.append(f"用户原始创作构想：{initial_idea[:1200]}")
+            parts.append("=== 会话背景 ===\n" + "\n".join(bg_lines))
 
         parts.append("\n=== 当前关键草稿 ===")
+        raw_card_yaml = by_path.get("card.yaml")
+        if raw_card_yaml:
+            # 将 trigger_config / state_config 等关键配置置顶并单独分段透传，避免超长 cast 或 greetings 截断配置
+            card_yaml_preview = raw_card_yaml[:3500]
+            trigger_config_section: str | None = None
+            try:
+                parsed_yaml = yaml.safe_load(raw_card_yaml)
+                if isinstance(parsed_yaml, dict):
+                    priority_keys = (
+                        "id",
+                        "name",
+                        "trigger_config",
+                        "state_config",
+                        "narrative",
+                        "player",
+                    )
+                    compact_yaml: dict[str, Any] = {}
+                    for k in priority_keys:
+                        if k in parsed_yaml:
+                            compact_yaml[k] = parsed_yaml[k]
+                    for k, v in parsed_yaml.items():
+                        if k not in compact_yaml:
+                            compact_yaml[k] = v
+
+                    if isinstance(compact_yaml.get("initial_greeting"), str) and len(compact_yaml["initial_greeting"]) > 500:
+                        compact_yaml["initial_greeting"] = compact_yaml["initial_greeting"][:500] + "...（已省略）"
+                    if isinstance(compact_yaml.get("greetings"), list):
+                        compact_yaml["greetings"] = [
+                            {"label": g.get("label", ""), "length": len(str(g.get("content", "")))}
+                            for g in compact_yaml["greetings"]
+                            if isinstance(g, dict)
+                        ]
+                    if "trigger_config" in parsed_yaml:
+                        trigger_config_section = yaml.safe_dump(
+                            {"trigger_config": parsed_yaml["trigger_config"]},
+                            allow_unicode=True,
+                            sort_keys=False,
+                        )[:1800]
+                    card_yaml_preview = yaml.safe_dump(compact_yaml, allow_unicode=True, sort_keys=False)[:4000]
+            except Exception as exc:
+                card_yaml_preview = f"【注意：card.yaml YAML 语法解析失败：{exc}】\n{raw_card_yaml[:3500]}"
+            parts.append(f"--- card.yaml ---\n{card_yaml_preview}")
+            if trigger_config_section:
+                parts.append(f"--- card.yaml (trigger_config 完整配置) ---\n{trigger_config_section}")
+
         review_files = (
-            ("card.yaml", 3500),
             ("MainAgentWorkSpace/IDENTITY.md", 2200),
             ("MainAgentWorkSpace/SOUL.md", 3200),
             ("MainAgentWorkSpace/AGENTS.md", 2200),
@@ -2011,17 +2094,23 @@ class ArchitectService:
         resolved: ResolvedSlot,
         abort_event: asyncio.Event | None = None,
     ) -> list[dict[str, Any]]:
-        """阶段 4 独立只读 Critic 语义复核（去历史锚定偏见，严格容错、按草稿指纹去重缓存）。"""
-        if session.mode == "from_scratch":
+        """阶段 4 独立只读 Critic 语义复核（覆盖 import_st/from_scratch/refactor 全模式，按指纹缓存）。"""
+        active_drafts = [d for d in drafts if not d.is_deleted]
+        core_review_paths = {
+            "card.yaml",
+            "MainAgentWorkSpace/AGENTS.md",
+            "BackAgentWorkSpace/AGENTS.md",
+            "State/schema.json",
+        }
+        if not any(d.rel_path in core_review_paths for d in active_drafts):
             return []
+
         raw_source = session.raw_source if isinstance(session.raw_source, dict) else {}
         fields = raw_source.get("fields") if isinstance(raw_source.get("fields"), dict) else {}
         has_source_material = any(
             bool(str(fields.get(k) or "").strip())
             for k in ("description", "system_prompt", "scenario", "post_history_instructions")
         )
-        if not has_source_material:
-            return []
 
         fingerprint = self._compute_drafts_fingerprint(drafts)
         cached = session.blueprint.get("stage4_critic") if isinstance(session.blueprint, dict) else None
@@ -2033,8 +2122,13 @@ class ArchitectService:
             return list(cached["findings"])
 
         payload = self._build_critic_review_payload(session, drafts)
+        critic_system_prompt = (
+            STAGE4_CRITIC_SYSTEM_PROMPT
+            if has_source_material
+            else STAGE4_CRITIC_SELF_CHECK_SYSTEM_PROMPT
+        )
         ctx = LLMContext(
-            system_prompt=STAGE4_CRITIC_SYSTEM_PROMPT,
+            system_prompt=critic_system_prompt,
             messages=[UserMessage(content=payload)],
             tools=[],
         )
@@ -2045,6 +2139,7 @@ class ArchitectService:
             json_schema=STAGE4_CRITIC_JSON_SCHEMA,
             json_schema_name="architect_stage4_critic",
             prompt_agent="architect",
+            apply_pinned_prompt=False,
             abort_event=abort_event,
             timeout=STAGE4_CRITIC_TIMEOUT_SECONDS,
             max_retries=0,
@@ -2777,15 +2872,21 @@ class ArchitectService:
 
             # 4. 先写入 cards 表，再将候选临时头像通过 MediaWorker 写入 media_assets 并绑定 avatar_media_id
             settings = card_settings_from_yaml(yaml_meta)
+            use_pinned = parse_optional_bool(yaml_meta.get("use_pinned_system_prompts"), default=True)
             card_rec = CardRecord(
                 id=final_card_id,
                 **role_fields(yaml_meta),
                 **settings,
+                use_pinned_system_prompts=use_pinned,
                 avatar_media_id=None,
                 turns_since_back=0,
                 next_back_threshold=sample_next_threshold(settings['trigger_config']),
             )
             saved_card = await self.repo.upsert_card(card_rec)
+            self.llm_registry.set_card_pinned_prompts_enabled(
+                saved_card.id,
+                saved_card.use_pinned_system_prompts,
+            )
 
             avatar_media_id = await self._attach_temp_avatar_to_card(
                 card_id=final_card_id,

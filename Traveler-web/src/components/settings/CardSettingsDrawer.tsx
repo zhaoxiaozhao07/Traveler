@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  getAgentPinnedPrompts,
   getCardState,
   getRuntimeSettings,
   patchCardConfig,
@@ -69,7 +70,7 @@ const SECTION_TABS: ReadonlyArray<{
   icon: typeof Cpu;
 }> = [
   { id: 'slots', label: '模型覆写', icon: Cpu },
-  { id: 'state', label: '状态追踪', icon: Activity },
+  { id: 'state', label: '叙事与状态', icon: Activity },
   { id: 'trigger', label: '导演触发', icon: Film },
   { id: 'heartbeat', label: '主动心跳', icon: HeartPulse },
   { id: 'dream', label: '做梦与压缩', icon: MoonStar },
@@ -274,10 +275,18 @@ function StateTrackingSection({
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
   const currentEnabled = card.state_config?.enabled ?? true;
   const [optimisticEnabled, setOptimisticEnabled] = useState<boolean>(currentEnabled);
+  const currentPinnedEnabled = card.use_pinned_system_prompts ?? true;
+  const [optimisticPinnedEnabled, setOptimisticPinnedEnabled] = useState<boolean>(
+    currentPinnedEnabled,
+  );
 
   useEffect(() => {
     setOptimisticEnabled(currentEnabled);
   }, [card.id, currentEnabled]);
+
+  useEffect(() => {
+    setOptimisticPinnedEnabled(currentPinnedEnabled);
+  }, [card.id, currentPinnedEnabled]);
 
   useEffect(() => {
     onDirtyChange?.(false);
@@ -288,6 +297,21 @@ function StateTrackingSection({
     queryFn: () => getCardState(card.id, directorDebugMode),
     staleTime: 10_000,
   });
+
+  const { data: globalPinnedPromptsData } = useQuery({
+    queryKey: queryKeys.agentPrompts,
+    queryFn: getAgentPinnedPrompts,
+    staleTime: 30_000,
+  });
+
+  const configuredGlobalPinnedCount = useMemo(() => {
+    const prompts = globalPinnedPromptsData?.prompts;
+    if (!prompts) {
+      return null;
+    }
+    const cardSlots = ['main', 'back', 'heartbeat', 'state', 'memory', 'compact'] as const;
+    return cardSlots.filter((slot) => (prompts[slot] ?? '').trim().length > 0).length;
+  }, [globalPinnedPromptsData]);
 
   const toggleMutation = useMutation({
     mutationFn: (enabled: boolean) =>
@@ -313,6 +337,32 @@ function StateTrackingSection({
     onError: (err) => {
       setOptimisticEnabled(currentEnabled);
       toast.error(err instanceof Error ? err.message : '更新状态追踪开关失败');
+    },
+  });
+
+  const togglePinnedPromptsMutation = useMutation({
+    mutationFn: (enabled: boolean) =>
+      patchCardConfig(card.id, { use_pinned_system_prompts: enabled }),
+    onMutate: (enabled) => {
+      setOptimisticPinnedEnabled(enabled);
+    },
+    onSuccess: (updatedCard, enabled) => {
+      queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
+        prev?.map((item) => (item.id === updatedCard.id ? updatedCard : item)),
+      );
+      queryClient.setQueryData(queryKeys.card(updatedCard.id), updatedCard);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(
+        enabled
+          ? '已开启全局置顶系统提示词，本卡对话与后台 Agent 将前置全局置顶提示词'
+          : '已关闭全局置顶系统提示词，本卡仅使用角色卡自身提示词',
+      );
+    },
+    onError: (err) => {
+      setOptimisticPinnedEnabled(currentPinnedEnabled);
+      toast.error(
+        err instanceof Error ? err.message : '更新全局置顶系统提示词开关失败',
+      );
     },
   });
 
@@ -428,6 +478,50 @@ function StateTrackingSection({
           <p>只切换旁白，不改变角色对白。修改阵容或开场白请使用「二次改造」。</p>
         </div>
       </section>
+      {/* 全局置顶系统提示词单卡开关 */}
+      <div className="flex items-start justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold text-[var(--text-primary)]">
+              全局置顶系统提示词
+            </span>
+            <span
+              className={cn(
+                'inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
+                optimisticPinnedEnabled && configuredGlobalPinnedCount !== 0
+                  ? 'bg-[var(--success-bg)] text-[var(--success)]'
+                  : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]',
+              )}
+            >
+              {!optimisticPinnedEnabled
+                ? '已关闭'
+                : configuredGlobalPinnedCount === 0
+                  ? '全局未配置'
+                  : '已开启'}
+            </span>
+          </div>
+          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+            开启后，本角色卡调用各 Agent（演员、导演、状态结算、记忆等）时会自动前置全局设置中的置顶系统提示词；关闭后，本卡仅使用角色卡自身设定与协议提示词，不受全局置顶提示词影响。切换后下一轮对话会重新计算一次前缀缓存。
+          </p>
+          {optimisticPinnedEnabled && configuredGlobalPinnedCount === 0 && (
+            <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+              当前全局设置中尚未填写卡内 Agent 置顶系统提示词，开启此开关暂不会附加额外文本。
+            </p>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-2 pt-0.5">
+          {togglePinnedPromptsMutation.isPending && (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+          )}
+          <DrawerSwitch
+            checked={optimisticPinnedEnabled}
+            disabled={togglePinnedPromptsMutation.isPending}
+            onCheckedChange={(checked) => togglePinnedPromptsMutation.mutate(checked)}
+            ariaLabel="启用全局置顶系统提示词"
+          />
+        </div>
+      </div>
+
       {/* 状态追踪（StateAgent）总开关 */}
       <div className="flex items-start justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
         <div className="min-w-0 space-y-1">

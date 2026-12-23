@@ -153,6 +153,7 @@ class MemoryExtractor:
         slot_name: SlotName,
         system_prompt: str,
         user_prompt: str,
+        apply_pinned_prompt: bool | None = None,
     ) -> str:
         """发起单次无长缓存写（cache_retention='none'）的隔离提取调用。"""
         ctx = LLMContext(
@@ -166,6 +167,7 @@ class MemoryExtractor:
             json_schema=FACT_SCHEMA,
             json_schema_name="turn_facts",
             prompt_agent="memory",
+            apply_pinned_prompt=apply_pinned_prompt,
         )
         reply = await self.llm_registry.complete_for_slot(card_id, slot_name, ctx, opts)
         if reply.stop_reason in ("error", "aborted"):
@@ -358,6 +360,7 @@ class MemoryExtractor:
                 slot_name=slot_name,
                 system_prompt=DIRECTOR_EXTRACTION_SYSTEM_PROMPT,
                 user_prompt=header + director_prompt,
+                apply_pinned_prompt=card.use_pinned_system_prompts,
             )
             director_facts = verified_facts(fact_items(director_raw), [turn], "director")
 
@@ -374,6 +377,7 @@ class MemoryExtractor:
                 slot_name=slot_name,
                 system_prompt=ACTOR_EXTRACTION_SYSTEM_PROMPT,
                 user_prompt=header + actor_prompt,
+                apply_pinned_prompt=card.use_pinned_system_prompts,
             )
             actor_facts = verified_facts(fact_items(actor_raw), [turn], "public")
         director_entry = "\n".join(f.markdown() for f in director_facts)

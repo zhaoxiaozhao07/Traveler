@@ -22,6 +22,7 @@ from app.db.models import (
     JobType,
     TurnRecord,
     card_settings_from_yaml,
+    parse_optional_bool,
 )
 from app.db.repositories import Repository
 from app.engine.back_agent import BackAgentExecutor
@@ -525,13 +526,14 @@ class TurnOrchestrator:
                 media_card_dir,
             )
 
-            # 6. 清理编排器内存对象缓存
+            # 6. 清理编排器与注册表内存对象缓存
             self._card_vfs_cache.pop(cid, None)
             self._git_trackers.pop(cid, None)
             self._abort_events.pop(cid, None)
             self._active_stage_tasks.pop(cid, None)
             self._active_turn_tasks.pop(cid, None)
             self._card_generations.pop(cid, None)
+            self.llm_registry.remove_card_pinned_prompts_flag(cid)
 
         self._card_locks.pop(cid, None)
 
@@ -744,7 +746,8 @@ class TurnOrchestrator:
                     if isinstance(meta.get("compact_max_tokens"), int) and meta["compact_max_tokens"] > 0:
                         compact_max_tokens = meta["compact_max_tokens"]
 
-                    retain_notes = bool(meta.get("retain_director_notes", True))
+                    retain_notes = parse_optional_bool(meta.get("retain_director_notes"), default=True)
+                    use_pinned = parse_optional_bool(meta.get("use_pinned_system_prompts"), default=True)
                     record = await self.repo.upsert_card(
                         CardRecord(
                             id=card_id,
@@ -752,6 +755,7 @@ class TurnOrchestrator:
                             compact_ratio=compact_ratio,
                             compact_max_tokens=compact_max_tokens,
                             retain_director_notes=retain_notes,
+                            use_pinned_system_prompts=use_pinned,
                             turns_since_back=0,
                         )
                     )
@@ -766,7 +770,11 @@ class TurnOrchestrator:
                         ))
                     record = await self.rebuild_card_frozen_prefix(card_id, lock_held=True, reason='rescan')
 
-                # 5. 全量重建该卡 FTS5 索引
+                # 5. 全量重建该卡 FTS5 索引并同步置顶提示词开关
+                self.llm_registry.set_card_pinned_prompts_enabled(
+                    record.id,
+                    record.use_pinned_system_prompts,
+                )
                 await vfs.rebuild_fts_index()
                 scanned.append(record)
 
@@ -922,6 +930,7 @@ class TurnOrchestrator:
                 roles=card.role_contract,
                 structured=True,
                 pending_offers=snapshot.pending_offers,
+                apply_pinned_prompt=card.use_pinned_system_prompts,
                 abort_event=abort_event,
             )
         except Exception as exc:

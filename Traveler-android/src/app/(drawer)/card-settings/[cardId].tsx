@@ -42,6 +42,7 @@ import {
   X,
 } from 'lucide-react-native';
 import {
+  getAgentPinnedPrompts,
   getCard,
   getCardState,
   getRuntimeSettings,
@@ -96,7 +97,7 @@ const CARD_TABS: ReadonlyArray<{
   { id: 'slots', label: '模型覆写', testID: 'card-settings-tab-slots', icon: Cpu },
   {
     id: 'state',
-    label: '状态追踪',
+    label: '叙事与状态',
     testID: 'card-settings-tab-state',
     icon: Activity,
   },
@@ -270,10 +271,16 @@ function StateTrackingSection({
 
   const serverEnabled = card.state_config?.enabled ?? true;
   const [enabled, setEnabled] = useState(serverEnabled);
+  const serverPinnedEnabled = card.use_pinned_system_prompts ?? true;
+  const [pinnedEnabled, setPinnedEnabled] = useState(serverPinnedEnabled);
 
   useEffect(() => {
     setEnabled(serverEnabled);
   }, [card.id, serverEnabled]);
+
+  useEffect(() => {
+    setPinnedEnabled(serverPinnedEnabled);
+  }, [card.id, serverPinnedEnabled]);
 
   useEffect(() => {
     onDirtyChange(false);
@@ -284,6 +291,21 @@ function StateTrackingSection({
     queryFn: () => getCardState(card.id, directorDebugMode),
     staleTime: 10_000,
   });
+
+  const { data: globalPinnedPromptsData } = useQuery({
+    queryKey: queryKeys.agentPrompts,
+    queryFn: getAgentPinnedPrompts,
+    staleTime: 30_000,
+  });
+
+  const configuredGlobalPinnedCount = useMemo(() => {
+    const prompts = globalPinnedPromptsData?.prompts;
+    if (!prompts) {
+      return null;
+    }
+    const cardSlots = ['main', 'back', 'heartbeat', 'state', 'memory', 'compact'] as const;
+    return cardSlots.filter((slot) => (prompts[slot] ?? '').trim().length > 0).length;
+  }, [globalPinnedPromptsData]);
 
   const toggleMutation = useMutation({
     mutationFn: (nextEnabled: boolean) =>
@@ -306,6 +328,32 @@ function StateTrackingSection({
     onError: (err) => {
       setEnabled(serverEnabled);
       toast.error(err instanceof Error ? err.message : '更新状态追踪开关失败');
+    },
+  });
+
+  const togglePinnedPromptsMutation = useMutation({
+    mutationFn: (nextEnabled: boolean) =>
+      patchCardConfig(card.id, { use_pinned_system_prompts: nextEnabled }),
+    onMutate: (nextEnabled) => {
+      setPinnedEnabled(nextEnabled);
+    },
+    onSuccess: (updated, nextEnabled) => {
+      queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
+        prev?.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(
+        nextEnabled
+          ? '已开启全局置顶系统提示词'
+          : '已关闭全局置顶系统提示词，本卡仅使用角色卡自身提示词',
+      );
+    },
+    onError: (err) => {
+      setPinnedEnabled(serverPinnedEnabled);
+      toast.error(
+        err instanceof Error ? err.message : '更新全局置顶系统提示词开关失败',
+      );
     },
   });
 
@@ -407,6 +455,36 @@ function StateTrackingSection({
           </Text>)}
         </> : <Text style={{ color: colors.foregroundMuted }}>旧版卡尚无人物阵容，可使用构建师补齐。</Text>}
         <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>只切换旁白，不改变角色对白。修改阵容或开场白请使用「二次改造」。</Text>
+      </SurfaceCard>
+      <SurfaceCard variant="card" padded={false} style={{ paddingHorizontal: 14 }}>
+        <SwitchRow
+          testID="card-pinned-prompts-enabled-switch"
+          title="启用全局置顶系统提示词"
+          description={
+            pinnedEnabled && configuredGlobalPinnedCount === 0
+              ? '当前全局未填写卡内 Agent 置顶提示词，暂不附加额外文本；切换后下一轮对话会重算一次前缀缓存'
+              : '开启后本卡调用各 Agent 时自动前置全局置顶提示词；关闭后仅使用角色卡自身提示词。切换后下一轮会重算一次前缀缓存'
+          }
+          badge={
+            <PillBadge
+              label={
+                !pinnedEnabled
+                  ? '已关闭'
+                  : configuredGlobalPinnedCount === 0
+                    ? '全局未配置'
+                    : '已开启'
+              }
+              tone={
+                pinnedEnabled && configuredGlobalPinnedCount !== 0
+                  ? 'online'
+                  : 'neutral'
+              }
+            />
+          }
+          value={pinnedEnabled}
+          disabled={togglePinnedPromptsMutation.isPending}
+          onValueChange={(next) => togglePinnedPromptsMutation.mutate(next)}
+        />
       </SurfaceCard>
       <SurfaceCard variant="card" padded={false} style={{ paddingHorizontal: 14 }}>
         <SwitchRow

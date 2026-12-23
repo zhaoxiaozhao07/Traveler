@@ -646,7 +646,97 @@ def test_default_thinking_level_high_and_custom_manual_level() -> None:
         thinking_level="   ",
     )
     assert slot_empty.thinking_level is None
-
     assert _map_google_thinking_level("custom_effort", "gemini-3-pro") == "CUSTOM_EFFORT"
     assert _map_google_thinking_level("HIGH", "gemini-3-pro") == "HIGH"
+
+
+async def test_per_card_pinned_system_prompts_toggle_and_db_reload(tmp_path: Path) -> None:
+    """验证角色卡级 use_pinned_system_prompts 开关：默认开启、关闭后跳过置顶前缀、从 DB 重载一致。"""
+    db = Database(tmp_path / "card_pinned_toggle.db")
+    await db.connect()
+    try:
+        await db.execute_write(
+            "INSERT INTO providers (id, display_name, api_type, base_url, api_key_enc, extra_headers, compat_json, enabled, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("p1", "P1", "openai-completions", "http://127.0.0.1:9999/v1", "plain:sk-test", "{}", "{}", 1, 1700000000),
+        )
+        await db.execute_write(
+            "INSERT INTO models (id, provider_id, model_name, context_window, max_output_tokens, supports_vision, supports_reasoning, default_thinking_level, cache_retention, input_price_per_m, output_price_per_m) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("p1/m1", "p1", "m1", 32768, 4096, 0, 0, "off", "none", 0.0, 0.0),
+        )
+        await db.execute_write(
+            "INSERT INTO model_slots (scope_id, slot_name, model_id, temperature, thinking_level, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("__global__", "main", "p1/m1", 0.7, None, 1700000000),
+        )
+        await db.execute_write(
+            "INSERT INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+            ("agent_pinned_system_prompts", '{"main": "PINNED_HEADER"}', 1700000000),
+        )
+        role_json = '{"narrative":{"mode":"first_person","viewpoint_character_id":"a","player_reference":"second_person","allow_player_control":false,"allow_npc_inner_thoughts":false},"cast":[{"id":"a","name":"阿宁","role":"protagonist","aliases":[]}],"player":{"id":"player","name":"用户","identity":"访客"}}'
+        for cid, flag in (("card_on", 1), ("card_off", 0)):
+            await db.execute_write(
+                "INSERT INTO cards (id, name, role_contract_json, trigger_config_json, heartbeat_config_json, use_pinned_system_prompts, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (cid, cid, role_json, "{}", "{}", flag, 1700000000, 1700000000),
+            )
+
+        fake_driver = _FakeDriver()
+        registry = LLMRegistry(drivers={"openai-completions": fake_driver})
+        await registry.reload_from_db(db)
+
+        assert registry.is_card_pinned_prompts_enabled("card_on") is True
+        assert registry.is_card_pinned_prompts_enabled("card_off") is False
+        assert registry.is_card_pinned_prompts_enabled("unknown_card") is True
+
+        ctx = LLMContext(system_prompt="CARD_BASE_PROMPT", messages=[UserMessage(content="hi")])
+        await registry.complete_for_slot("card_on", "main", ctx)
+        assert fake_driver.calls[-1]["context"].system_prompt == "PINNED_HEADER\n\nCARD_BASE_PROMPT"
+
+        await registry.complete_for_slot("card_off", "main", ctx)
+        assert fake_driver.calls[-1]["context"].system_prompt == "CARD_BASE_PROMPT"
+
+        # 运行时动态切换开关立即生效
+        registry.set_card_pinned_prompts_enabled("card_off", True)
+        await registry.complete_for_slot("card_off", "main", ctx)
+        assert fake_driver.calls[-1]["context"].system_prompt == "PINNED_HEADER\n\nCARD_BASE_PROMPT"
+
+        # 显式 StreamOptions.apply_pinned_prompt 优先覆写卡级缓存默认值
+        await registry.complete_for_slot(
+            "card_on",
+            "main",
+            ctx,
+            StreamOptions(apply_pinned_prompt=False),
+        )
+        assert fake_driver.calls[-1]["context"].system_prompt == "CARD_BASE_PROMPT"
+
+        registry.set_card_pinned_prompts_enabled("card_off", False)
+        await registry.complete_for_slot(
+            "card_off",
+            "main",
+            ctx,
+            StreamOptions(apply_pinned_prompt=True),
+        )
+        assert fake_driver.calls[-1]["context"].system_prompt == "PINNED_HEADER\n\nCARD_BASE_PROMPT"
+
+        # 删卡清理缓存后恢复默认 True，防止同名重建残留旧 False
+        registry.remove_card_pinned_prompts_flag("card_off")
+        assert registry.is_card_pinned_prompts_enabled("card_off") is True
+    finally:
+        await db.close()
+
+
+def test_parse_optional_bool_handles_yaml_string_values() -> None:
+    """验证 parse_optional_bool 不会将字符串 'false'/'0' 误判为 True。"""
+    from app.db.models import parse_optional_bool
+
+    assert parse_optional_bool(False, default=True) is False
+    assert parse_optional_bool(True, default=False) is True
+    assert parse_optional_bool("false", default=True) is False
+    assert parse_optional_bool("False", default=True) is False
+    assert parse_optional_bool("0", default=True) is False
+    assert parse_optional_bool("true", default=False) is True
+    assert parse_optional_bool(None, default=True) is True
+    assert parse_optional_bool("invalid", default=False) is False
 

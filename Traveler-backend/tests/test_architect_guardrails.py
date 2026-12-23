@@ -429,3 +429,155 @@ async def test_stage4_runs_independent_critic_and_caches_by_fingerprint(tmp_path
     finally:
         await registry.aclose()
         await db.close()
+
+
+def test_audit_catches_pacing_deadlock_and_short_prose_antipatterns() -> None:
+    """验证阶段 4 审计可自动检出导演触发过疏、过度消极 PASS 与压短演员篇幅等游玩引导反模式。"""
+    session, drafts = _make_base_session_and_clean_drafts()
+    for d in drafts:
+        if d.rel_path == "card.yaml":
+            d.draft_content += (
+                "trigger_config:\n"
+                "  mode: random\n"
+                "  min_turns: 6\n"
+                "  max_turns: 12\n"
+                "  keywords: [冷月]\n"
+            )
+        elif d.rel_path == "MainAgentWorkSpace/AGENTS.md":
+            d.draft_content += "\n- 篇幅按场景需要，宁短不拖。\n"
+        elif d.rel_path == "BackAgentWorkSpace/AGENTS.md":
+            d.draft_content += "\n## 节奏\n能不出手就不出手，绝大多数轮次属于 PASS。\n"
+
+    res = audit_draft_workspace(session, drafts)
+    warn_text = "\n".join(res["warnings"])
+    assert "trigger_config 间隔偏疏" in warn_text
+    assert "宁短不拖" in warn_text
+    assert "过度消极的导演限制" in warn_text
+
+    # 同时验证 Critic 复核 payload 不会因为超长 initial_greeting 或 25 人群像 cast 截掉末尾 trigger_config
+    huge_cast = "\n".join(
+        f"  - id: npc_{i}\n    name: 角色{i}\n    role: supporting\n    aliases: [别称A{i}, 别称B{i}, 别称C{i}]\n    worldbook: 角色：角色{i}.md"
+        for i in range(25)
+    )
+    for d in drafts:
+        if d.rel_path == "card.yaml":
+            d.draft_content = (
+                "id: LongCard\nname: 长开场群像卡\n"
+                f"cast:\n{huge_cast}\n"
+                f"initial_greeting: {'长开场白内容' * 900}\n"
+                "trigger_config:\n  mode: random\n  min_turns: 6\n  max_turns: 12\n  keywords: [房租, 新闻]\n"
+            )
+    payload = ArchitectService._build_critic_review_payload(session, drafts)
+    assert "--- card.yaml (trigger_config 完整配置) ---" in payload
+    assert "trigger_config:" in payload
+    assert "min_turns: 6" in payload
+    assert "max_turns: 12" in payload
+
+
+def test_audit_clause_prohibition_prefix_avoids_false_negatives_and_false_positives() -> None:
+    """验证分句级否定前缀检查：既不误报禁止条款，也不因前半句含否定词而漏报后半句反模式。"""
+    # 1. 同一分句内的明确禁令不应误报
+    session, drafts = _make_base_session_and_clean_drafts()
+    for d in drafts:
+        if d.rel_path == "MainAgentWorkSpace/AGENTS.md":
+            d.draft_content += "\n- 篇幅原则：严禁宁短不拖，不要尽量简短，避免草草收尾。\n"
+        elif d.rel_path == "BackAgentWorkSpace/AGENTS.md":
+            d.draft_content += "\n- 节奏原则：严禁能不出手就不出手，不得默认 PASS。\n"
+    clean_res = audit_draft_workspace(session, drafts)
+    assert clean_res["warnings"] == []
+
+    # 2. 前半句有否定词、后半句写反模式必须精准检出（防止整行前缀漏报）
+    session2, drafts2 = _make_base_session_and_clean_drafts()
+    for d in drafts2:
+        if d.rel_path == "MainAgentWorkSpace/AGENTS.md":
+            d.draft_content += "\n- 不要啰嗦堆砌，篇幅宁短不拖。\n"
+        elif d.rel_path == "BackAgentWorkSpace/AGENTS.md":
+            d.draft_content += (
+                "\n- 严禁替玩家做决定，能不出手就不出手。\n"
+                "- 不碰状态文件，机密档案每 4 轮随 `VIBE` 输出。\n"
+                "- 严禁剧透，解封后须同步更新 State 中的人物。\n"
+            )
+    hit_res = audit_draft_workspace(session2, drafts2)
+    warn_text = "\n".join(hit_res["warnings"])
+    assert "宁短不拖" in warn_text
+    assert "过度消极的导演限制" in warn_text
+    assert "VIBE/note" in warn_text
+    assert "BackAgent 无权修改 State" in warn_text
+
+
+@pytest.mark.asyncio
+async def test_stage4_critic_runs_on_from_scratch_and_refactor_without_pinned_prompt(tmp_path: Path) -> None:
+    """验证 from_scratch 与 refactor 模式进入 Stage 4 均触发自洽 Critic，且 Critic 不受全局 architect 置顶提示词污染。"""
+    cfg = Settings(workspace_dir=tmp_path, auth_token="", enable_scheduler=False)
+    cfg.ensure_workspace_layout()
+    db = Database(cfg.db_path)
+    await db.connect()
+    try:
+        repo = Repository(db)
+        driver = _CriticAndArchitectFakeDriver()
+        registry = LLMRegistry(drivers={"openai-completions": driver})
+        provider = ProviderConfig(
+            id="p1",
+            display_name="P1",
+            api_type="openai-completions",
+            base_url="https://example.com/v1",
+            api_key_enc="plain:sk-test",
+        )
+        model = ModelConfig(id="p1/arch", provider_id="p1", model_name="arch")
+        slot = ModelSlotConfig(scope_id=GLOBAL_SCOPE_ID, slot_name="architect", model_id=model.id)
+        registry.reload_from_records([provider], [model], [slot])
+        registry.set_pinned_system_prompts({"architect": "GLOBAL_PINNED_ARCHITECT_STYLE"})
+
+        ws_manager = WSManager()
+        mcp_hub = MCPHub(cfg.mcp_config_path)
+        script_runner = ScriptRunner()
+        media_worker = MediaWorker(settings=cfg, repo=repo, mcp_hub=mcp_hub, ws_manager=ws_manager)
+        orchestrator = TurnOrchestrator(
+            settings=cfg,
+            repo=repo,
+            llm_registry=registry,
+            mcp_hub=mcp_hub,
+            media_worker=media_worker,
+            ws_manager=ws_manager,
+            script_runner=script_runner,
+        )
+        arch = ArchitectService(
+            settings=cfg,
+            repo=repo,
+            llm_registry=registry,
+            orchestrator=orchestrator,
+            media_worker=media_worker,
+            ws_manager=ws_manager,
+            scheduler=None,
+        )
+
+        for mode, raw_src in (
+            ("from_scratch", {"initial_idea": "都市悬疑治愈双城卡"}),
+            ("refactor", {"base_commit_sha": "a" * 40, "loaded_file_count": 8}),
+        ):
+            driver.critic_calls.clear()
+            driver.architect_calls.clear()
+            _, drafts = _make_base_session_and_clean_drafts()
+            sess = ArchitectSessionRecord(
+                id=f"sess-{mode}",
+                mode=mode,  # type: ignore[arg-type]
+                target_card_id="ShuangchengTest" if mode == "refactor" else None,
+                stage=4,
+                status="drafting",
+                raw_source=raw_src,
+            )
+            await repo.upsert_architect_session(sess)
+            for d in drafts:
+                await repo.upsert_architect_draft_file(d.model_copy(update={"session_id": sess.id}))
+
+            await arch.chat(message="核查草稿", stage=4)
+            assert len(driver.critic_calls) == 1
+            assert "GLOBAL_PINNED_ARCHITECT_STYLE" not in driver.critic_calls[0].system_prompt
+            assert "游玩引导与防死锁" in driver.critic_calls[0].system_prompt
+            assert len(driver.architect_calls) == 1
+            assert driver.architect_calls[0].system_prompt.startswith("GLOBAL_PINNED_ARCHITECT_STYLE")
+            await repo.delete_all_architect_sessions()
+    finally:
+        await registry.aclose()
+        await db.close()
+

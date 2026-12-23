@@ -393,6 +393,7 @@ class StreamOptions(BaseModel):
     tool_choice: str | dict[str, Any] | None = None
     reasoning_summary: str | None = None
     prompt_agent: SlotName | None = None
+    apply_pinned_prompt: bool | None = None
     abort_event: asyncio.Event | None = None
     timeout: float = 120.0
     max_retries: int = 2

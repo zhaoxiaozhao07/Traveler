@@ -468,6 +468,11 @@ class Repository:
             if "last_dream_at" in keys and row["last_dream_at"] is not None
             else 0
         )
+        use_pinned_prompts = (
+            bool(row["use_pinned_system_prompts"])
+            if "use_pinned_system_prompts" in keys and row["use_pinned_system_prompts"] is not None
+            else True
+        )
         contract_raw = _json_loads(row["role_contract_json"], None)
         if not isinstance(contract_raw, dict):
             raise ValueError(f"角色卡 {row['id']} 缺少 narrative/cast/player 契约，请重建后扫描")
@@ -483,6 +488,7 @@ class Repository:
             compact_ratio=row["compact_ratio"],
             compact_max_tokens=row["compact_max_tokens"],
             retain_director_notes=bool(row["retain_director_notes"]),
+            use_pinned_system_prompts=use_pinned_prompts,
             turns_since_back=row["turns_since_back"],
             next_back_threshold=row["next_back_threshold"],
             unread_proactive_count=row["unread_proactive_count"],
@@ -526,11 +532,11 @@ class Repository:
             INSERT INTO cards (
                 id, name, role_contract_json, avatar_media_id, trigger_config_json, heartbeat_config_json,
                 dream_config_json, state_config_json, compact_ratio, compact_max_tokens, retain_director_notes,
-                turns_since_back, next_back_threshold, unread_proactive_count,
+                use_pinned_system_prompts, turns_since_back, next_back_threshold, unread_proactive_count,
                 ui_unread_proactive_count, last_user_activity_at, last_dream_at,
                 frozen_system_prompt, frozen_prompt_version,
                 prefix_dirty, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 role_contract_json = excluded.role_contract_json,
@@ -542,6 +548,7 @@ class Repository:
                 compact_ratio = excluded.compact_ratio,
                 compact_max_tokens = excluded.compact_max_tokens,
                 retain_director_notes = excluded.retain_director_notes,
+                use_pinned_system_prompts = excluded.use_pinned_system_prompts,
                 turns_since_back = excluded.turns_since_back,
                 next_back_threshold = excluded.next_back_threshold,
                 unread_proactive_count = excluded.unread_proactive_count,
@@ -565,6 +572,7 @@ class Repository:
                 updated.compact_ratio,
                 updated.compact_max_tokens,
                 1 if updated.retain_director_notes else 0,
+                1 if updated.use_pinned_system_prompts else 0,
                 updated.turns_since_back,
                 updated.next_back_threshold,
                 updated.unread_proactive_count,
@@ -596,6 +604,7 @@ class Repository:
             "compact_ratio": "compact_ratio",
             "compact_max_tokens": "compact_max_tokens",
             "retain_director_notes": "retain_director_notes",
+            "use_pinned_system_prompts": "use_pinned_system_prompts",
             "turns_since_back": "turns_since_back",
             "next_back_threshold": "next_back_threshold",
             "unread_proactive_count": "unread_proactive_count",
@@ -615,7 +624,7 @@ class Repository:
             if key in ("trigger_config", "heartbeat_config", "dream_config", "state_config", "role_contract"):
                 dumped = val.model_dump() if hasattr(val, "model_dump") else val
                 values.append(_json_dumps(dumped))
-            elif key in ("retain_director_notes", "prefix_dirty"):
+            elif key in ("retain_director_notes", "use_pinned_system_prompts", "prefix_dirty"):
                 values.append(1 if val else 0)
             else:
                 values.append(val)

@@ -206,6 +206,7 @@ class CardRecord(BaseModel):
     compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     compact_max_tokens: int | None = None
     retain_director_notes: bool = True
+    use_pinned_system_prompts: bool = True
     turns_since_back: int = 0
     next_back_threshold: int = 3
     unread_proactive_count: int = 0
@@ -225,6 +226,21 @@ CARD_SETTINGS = {
     'dream_config': DreamConfig,
     'state_config': StateConfig,
 }
+
+
+def parse_optional_bool(value: Any, *, default: bool = True) -> bool:
+    """严格解析 YAML/配置中的可选布尔值，避免 bool('false') 误判为 True。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off"):
+            return False
+    return default
 
 
 def card_settings_from_yaml(meta: dict[str, Any], previous: CardRecord | None = None) -> dict[str, Any]:

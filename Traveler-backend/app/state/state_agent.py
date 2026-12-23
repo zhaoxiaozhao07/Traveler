@@ -269,6 +269,7 @@ class StateAgentExecutor:
         roles: RoleContract | None = None,
         structured: bool = False,
         pending_offers: dict[str, str] | None = None,
+        apply_pinned_prompt: bool | None = None,
         abort_event: asyncio.Event | None = None,
         timeout_seconds: float | None = None,
     ) -> StateSettlementResult:
@@ -341,6 +342,7 @@ class StateAgentExecutor:
             json_schema=STATE_PATCH_JSON_SCHEMA,
             json_schema_name="state_patches",
             prompt_agent="state",
+            apply_pinned_prompt=apply_pinned_prompt,
             abort_event=abort_event,
             timeout=eff_timeout,
             max_retries=0,

@@ -738,3 +738,118 @@ async def test_narrative_mode_anchor_and_image_tool_protocol(tmp_path: Path) -> 
     assert "third_person_limited" in back_prompt
 
 
+async def test_director_pacing_line_and_worldbook_catalog_injection(tmp_path: Path) -> None:
+    """验证导演节奏统计边界文案与导演模式下的双端世界书目录清单注入。"""
+    from app.engine.back_agent import _format_director_pacing_line
+    from app.engine.context_assembler import build_back_system_prompt
+
+    def _mk_turn(
+        idx: int,
+        *,
+        origin: str = "user",
+        status: str = "completed",
+        tier: str | None = None,
+    ) -> TurnRecord:
+        return TurnRecord(
+            card_id="Card_Pace",
+            turn_index=idx,
+            origin=origin,  # type: ignore[arg-type]
+            user_content=[{"type": "text", "text": f"msg-{idx}"}] if origin == "user" else [],
+            assistant_content=[{"type": "text", "text": f"reply-{idx}"}],
+            director_tier=tier,  # type: ignore[arg-type]
+            pre_turn_commit="a" * 40,
+            post_back_commit="a" * 40,
+            post_turn_commit="a" * 40,
+            status=status,  # type: ignore[arg-type]
+        )
+
+    # 1. 首轮（仅有开场白 proactive，尚无完成的用户轮次）绝不可误写“已过 0 轮”
+    opening_only = _format_director_pacing_line([_mk_turn(1, origin="proactive")])
+    assert "尚无已完成的用户轮次" in opening_only
+    assert "已过 0 轮" not in opening_only
+
+    # 2. 多轮纯 PASS + 忽略 aborted 与 proactive
+    all_pass = _format_director_pacing_line([
+        _mk_turn(1, origin="proactive"),
+        _mk_turn(2, tier="PASS"),
+        _mk_turn(3, tier=None),
+        _mk_turn(4, status="aborted", tier="NUDGE"),
+        _mk_turn(5, tier="PASS"),
+    ])
+    assert "已完成用户轮次 3 轮" in all_pass
+    assert "尚未执行过有效导演介入（已累计 3 轮）" in all_pass
+    assert "尚未推送过外部事件（已累计 3 轮）" in all_pass
+
+    # 3. 最近有 VIBE 但窗口内无 NUDGE/STATE_SHIFT
+    with_vibe = _format_director_pacing_line([
+        _mk_turn(2, tier="PASS"),
+        _mk_turn(3, tier="VIBE"),
+        _mk_turn(4, tier=None),
+        _mk_turn(5, origin="proactive"),
+    ])
+    assert "已完成用户轮次 3 轮" in with_vibe
+    assert "距离上次有效导演介入（VIBE/NUDGE/STATE_SHIFT）已过 1 轮" in with_vibe
+    assert "尚未推送过外部事件（已累计 3 轮）" in with_vibe
+
+    # 4. 命中 NUDGE 后再过 2 轮普通对话
+    with_nudge = _format_director_pacing_line([
+        _mk_turn(2, tier="NUDGE"),
+        _mk_turn(3, tier=None),
+        _mk_turn(4, tier="VIBE"),
+    ])
+    assert "距离上次有效导演介入（VIBE/NUDGE/STATE_SHIFT）已过 0 轮" in with_nudge
+    assert "距离上次外部事件推送（NUDGE/STATE_SHIFT）已过 2 轮" in with_nudge
+
+    # 5. build_back_system_prompt 在 director 模式下注入双端世界书目录清单及解封状态，heartbeat 模式不注入
+    card_dir = tmp_path / "Card_Pace"
+    global_skills = tmp_path / "Skills"
+    global_skills.mkdir(parents=True)
+    vfs = CardVFS(card_dir=card_dir, global_skills_dir=global_skills, card_id="Card_Pace")
+    await vfs.ensure_card_workspace_scaffold("阮宁")
+    await vfs.write_file(
+        AgentRole.ADMIN,
+        "BackAgentWorkSpace/Worldbook/事件：电视新闻.md",
+        "---\ntitle: 申海悬案电视播报\nkeywords: [电视]\n---\n内容",
+    )
+    await vfs.write_file(
+        AgentRole.ADMIN,
+        "BackAgentWorkSpace/Worldbook/角色：黎曼.md",
+        "---\ntitle: 角色：黎曼\nkeywords: [黎曼]\n---\n内容",
+    )
+    await vfs.write_file(
+        AgentRole.ADMIN,
+        "MainAgentWorkSpace/Worldbook/角色：黎曼.md",
+        "---\ntitle: 角色：黎曼\nkeywords: [黎曼]\n---\n公开版",
+    )
+    await vfs.write_file(
+        AgentRole.ADMIN,
+        "MainAgentWorkSpace/Worldbook/地点：城中村.md",
+        "---\ntitle: 锦绣华庭城中村\nkeywords: [城中村]\n---\n公开版",
+    )
+
+    director_prompt = await build_back_system_prompt(
+        vfs=vfs,
+        card_dir=card_dir,
+        global_skills_dir=global_skills,
+        mode="director",
+        date_str="2026-12-23",
+        card_name="阮宁",
+        roles=make_role_contract("阮宁", mode="third_person_limited"),
+    )
+    assert "## 双端世界书目录清单" in director_prompt
+    assert "`事件：电视新闻.md` [未解封]｜标题：申海悬案电视播报" in director_prompt
+    assert "`角色：黎曼.md` [已解封至前台]" in director_prompt
+    assert "`地点：城中村.md`｜标题：锦绣华庭城中村" in director_prompt
+
+    hb_prompt = await build_back_system_prompt(
+        vfs=vfs,
+        card_dir=card_dir,
+        global_skills_dir=global_skills,
+        mode="heartbeat",
+        date_str="2026-12-23",
+        card_name="阮宁",
+        roles=make_role_contract("阮宁", mode="third_person_limited"),
+    )
+    assert "## 双端世界书目录清单" not in hb_prompt
+
+

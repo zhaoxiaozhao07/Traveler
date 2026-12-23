@@ -366,6 +366,7 @@ class ContextCompactor:
         card_id: str,
         slot_name: SlotName,
         user_prompt: str,
+        apply_pinned_prompt: bool | None = None,
     ) -> ParsedCompactionOutput:
         """发起单次压缩 LLM 调用（偶发返回空摘要时即时重试 1 次）。"""
         ctx = LLMContext(
@@ -379,6 +380,7 @@ class ContextCompactor:
             json_schema=COMPACT_OUTPUT_JSON_SCHEMA,
             json_schema_name="context_compaction",
             prompt_agent="compact",
+            apply_pinned_prompt=apply_pinned_prompt,
         )
         parsed_output = ParsedCompactionOutput(summary_text="")
         for attempt in range(2):
@@ -420,9 +422,13 @@ class ContextCompactor:
         compactions = await self.repo.list_compactions(card_id)
         active_turns = self._filter_settled_turns(await self.repo.list_active_turns(card_id))
         summary_budget = max(256, int(context_window * DEFAULT_SUMMARY_BUDGET_RATIO))
-        effective_main_system_prompt = self.llm_registry.apply_pinned_system_prompt(
-            "main",
-            card.frozen_system_prompt or "",
+        effective_main_system_prompt = (
+            self.llm_registry.apply_pinned_system_prompt(
+                "main",
+                card.frozen_system_prompt or "",
+            )
+            if card.use_pinned_system_prompts
+            else (card.frozen_system_prompt or "")
         )
         estimated = estimate_active_context_tokens(
             system_prompt=effective_main_system_prompt,
@@ -473,6 +479,7 @@ class ContextCompactor:
             card_id=card_id,
             slot_name=slot_name,
             user_prompt=base_user_prompt,
+            apply_pinned_prompt=card.use_pinned_system_prompts,
         )
         summary_tokens = estimate_tokens(parsed_output.summary_text)
 
@@ -498,6 +505,7 @@ class ContextCompactor:
                 card_id=card_id,
                 slot_name=slot_name,
                 user_prompt=stricter_prompt,
+                apply_pinned_prompt=card.use_pinned_system_prompts,
             )
             summary_tokens = estimate_tokens(parsed_output.summary_text)
             if summary_tokens >= expansion_limit:

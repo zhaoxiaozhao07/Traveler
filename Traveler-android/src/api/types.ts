@@ -295,6 +295,8 @@ export interface CardRecord {
   effective_compact_ratio?: number;
   compact_max_tokens: number | null;
   retain_director_notes: boolean;
+  /** 单卡是否启用全局 Agent 置顶系统提示词（默认 true） */
+  use_pinned_system_prompts?: boolean;
   turns_since_back: number;
   next_back_threshold: number;
   /** 后台心跳熔断未读计数（仅用户发言回复时清零） */
@@ -324,6 +326,7 @@ export interface CardConfigPatchRequest {
   compact_ratio?: number | null;
   compact_max_tokens?: number | null;
   retain_director_notes?: boolean;
+  use_pinned_system_prompts?: boolean;
 }
 
 export interface MarkCardReadResponse {

@@ -163,6 +163,7 @@ class CardConfigPatchRequest(BaseModel):
     compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     compact_max_tokens: int | None = Field(default=None, ge=1000)
     retain_director_notes: bool | None = None
+    use_pinned_system_prompts: bool | None = None
 
 
 class SelectCardGreetingRequest(BaseModel):
@@ -1047,6 +1048,11 @@ def build_api_router() -> APIRouter:
                 raise HTTPException(status_code=422, detail="retain_director_notes 必须为布尔值")
             updates["retain_director_notes"] = body.retain_director_notes
 
+        if "use_pinned_system_prompts" in fields_set:
+            if body.use_pinned_system_prompts is None:
+                raise HTTPException(status_code=422, detail="use_pinned_system_prompts 必须为布尔值")
+            updates["use_pinned_system_prompts"] = body.use_pinned_system_prompts
+
         if "trigger_config" in fields_set and body.trigger_config is not None:
             merged_trigger_raw = {**existing.trigger_config.model_dump(), **body.trigger_config}
             try:
@@ -1193,6 +1199,11 @@ def build_api_router() -> APIRouter:
         if updated is None:
             raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
 
+        if "use_pinned_system_prompts" in updates:
+            rt.llm_registry.set_card_pinned_prompts_enabled(
+                updated.id,
+                updated.use_pinned_system_prompts,
+            )
         if "heartbeat_config" in updates:
             await rt.scheduler.ensure_heartbeat_job(updated, reset_existing=True)
         if "dream_config" in updates:

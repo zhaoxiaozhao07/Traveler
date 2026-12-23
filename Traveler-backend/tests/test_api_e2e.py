@@ -206,10 +206,19 @@ def test_full_daemon_rest_and_websocket_e2e(tmp_path: Path) -> None:
         cfg_patch = client.patch(
             "/api/v1/cards/Card_001/config",
             headers=headers,
-            json={"compact_ratio": 0.85, "retain_director_notes": True},
+            json={"compact_ratio": 0.85, "retain_director_notes": True, "use_pinned_system_prompts": False},
         )
         assert cfg_patch.status_code == 200
         assert cfg_patch.json()["compact_ratio"] == 0.85
+        assert cfg_patch.json()["use_pinned_system_prompts"] is False
+
+        cfg_patch_restore = client.patch(
+            "/api/v1/cards/Card_001/config",
+            headers=headers,
+            json={"use_pinned_system_prompts": True},
+        )
+        assert cfg_patch_restore.status_code == 200
+        assert cfg_patch_restore.json()["use_pinned_system_prompts"] is True
 
         assert client.get("/api/v1/cards/Card_001/files/.git/config", headers=headers).status_code == 403
         put_file = client.put(

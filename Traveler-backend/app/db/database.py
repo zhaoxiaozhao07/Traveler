@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS cards (
     compact_ratio               REAL DEFAULT NULL,
     compact_max_tokens          INTEGER,
     retain_director_notes       INTEGER DEFAULT 1,
+    use_pinned_system_prompts   INTEGER NOT NULL DEFAULT 1,
     turns_since_back            INTEGER DEFAULT 0,
     next_back_threshold         INTEGER DEFAULT 3,
     unread_proactive_count      INTEGER DEFAULT 0,
@@ -315,6 +316,13 @@ class Database:
                 ALTER TABLE cards
                 ADD COLUMN state_config_json TEXT NOT NULL
                 DEFAULT '{"enabled": true}'
+                """
+            )
+        if "use_pinned_system_prompts" not in existing_cols:
+            await conn.execute(
+                """
+                ALTER TABLE cards
+                ADD COLUMN use_pinned_system_prompts INTEGER NOT NULL DEFAULT 1
                 """
             )
         if "role_contract_json" not in existing_cols:

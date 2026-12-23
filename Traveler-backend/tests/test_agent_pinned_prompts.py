@@ -232,3 +232,155 @@ def test_agent_pinned_prompts_rest_api_crud_and_apply_all(tmp_path: Path) -> Non
         data = resp.json()["prompts"]
         assert data["architect"] == ""
         assert data["main"] == "全局最高优先级法则"
+
+
+@pytest.mark.asyncio
+async def test_per_card_pinned_prompt_explicit_propagation_across_workers_and_delete_cleanup(
+    tmp_path: Path,
+) -> None:
+    """验证关闭单卡置顶开关后，即使未刷新 registry 缓存，各后台 Worker 仍显式跳过置顶，且删卡会清理缓存。"""
+    from app.db.models import CardRecord, TurnRecord
+    from app.engine.orchestrator import TurnOrchestrator
+    from app.narrative import RoleSnapshot
+    from app.sandbox.mcp_hub import MCPHub
+    from app.sandbox.script_runner import ScriptRunner
+    from app.state.schema import StateCurrent, StateField, StateSchema
+    from app.state.state_agent import StateAgentExecutor
+    from app.transport.ws_manager import WSManager
+    from app.workers.compactor import ContextCompactor
+    from app.workers.media_worker import MediaWorker
+    from app.workers.memory_extractor import MemoryExtractor
+    from tests.factories import make_role_contract
+
+    cfg = Settings(workspace_dir=tmp_path, auth_token="", enable_scheduler=False)
+    cfg.ensure_workspace_layout()
+    db = Database(cfg.db_path)
+    await db.connect()
+    try:
+        repo = Repository(db)
+        driver = _CaptureDriver()
+        registry = LLMRegistry(drivers={"openai-completions": driver})
+        provider = ProviderConfig(
+            id="p1",
+            display_name="P1",
+            api_type="openai-completions",
+            base_url="https://example.com/v1",
+            api_key_enc="plain:sk-test",
+        )
+        model = ModelConfig(id="p1/m1", provider_id="p1", model_name="m1", context_window=32768)
+        slots = [
+            ModelSlotConfig(scope_id=GLOBAL_SCOPE_ID, slot_name=slot, model_id=model.id)
+            for slot in ("main", "back", "state", "memory", "compact")
+        ]
+        registry.reload_from_records([provider], [model], slots)
+        big_pinned = "PINNED_NOISE_" * 200
+        registry.set_pinned_system_prompts(
+            {
+                "main": big_pinned,
+                "state": "PINNED_STATE_HEADER",
+                "memory": "PINNED_MEMORY_HEADER",
+                "compact": "PINNED_COMPACT_HEADER",
+            }
+        )
+
+        # 刻意不调用 registry.set_card_pinned_prompts_enabled("card_muted", False)，验证显式透传不依赖内存旁路缓存
+        assert registry.is_card_pinned_prompts_enabled("card_muted") is True
+        roles = make_role_contract("阿宁")
+        card = await repo.upsert_card(
+            CardRecord(
+                id="card_muted",
+                name="阿宁",
+                role_contract=roles,
+                use_pinned_system_prompts=False,
+                frozen_system_prompt="SHORT_FROZEN_PROMPT",
+            )
+        )
+        card_on = await repo.upsert_card(
+            CardRecord(
+                id="card_loud",
+                name="阿宁开启",
+                role_contract=roles,
+                use_pinned_system_prompts=True,
+                frozen_system_prompt="SHORT_FROZEN_PROMPT",
+            )
+        )
+
+        ws_manager = WSManager()
+        mcp_hub = MCPHub(cfg.mcp_config_path)
+        script_runner = ScriptRunner()
+        media_worker = MediaWorker(settings=cfg, repo=repo, mcp_hub=mcp_hub, ws_manager=ws_manager)
+        orchestrator = TurnOrchestrator(
+            settings=cfg,
+            repo=repo,
+            llm_registry=registry,
+            mcp_hub=mcp_hub,
+            media_worker=media_worker,
+            ws_manager=ws_manager,
+            script_runner=script_runner,
+        )
+
+        # 1. Compactor.should_compact 对关闭与开启的卡估算值应显著拉开差距
+        compactor = ContextCompactor(
+            settings=cfg,
+            repo=repo,
+            llm_registry=registry,
+            runtime=orchestrator,
+            ws_manager=ws_manager,
+        )
+        _, est_off, _ = await compactor.should_compact(card.id)
+        _, est_on, _ = await compactor.should_compact(card_on.id)
+        assert est_on - est_off >= 400
+
+        # 2. StateAgent 显式 apply_pinned_prompt=False 跳过 PINNED_STATE_HEADER
+        state_agent = StateAgentExecutor(llm_registry=registry)
+        schema = StateSchema(
+            fields=[
+                StateField(
+                    key="mood",
+                    label="心绪",
+                    type="text",
+                    default="平静",
+                    update_rule="记录当前心绪",
+                )
+            ]
+        )
+        await state_agent.settle_turn(
+            card_id=card.id,
+            schema=schema,
+            current=StateCurrent(values={"mood": "平静"}),
+            turn_index=1,
+            user_text="你好",
+            assistant_text="她点了点头。",
+            apply_pinned_prompt=card.use_pinned_system_prompts,
+        )
+        assert "PINNED_STATE_HEADER" not in driver.captured_prompts[-1]
+
+        # 3. MemoryExtractor 从 card.use_pinned_system_prompts 显式透传，跳过 PINNED_MEMORY_HEADER
+        turn = await repo.create_turn(
+            TurnRecord(
+                card_id=card.id,
+                turn_index=1,
+                origin="user",
+                user_content=[{"type": "text", "text": "早上好"}],
+                assistant_content=[{"type": "text", "text": "早安。"}],
+                pre_turn_commit="a" * 40,
+                post_back_commit="a" * 40,
+                post_turn_commit="a" * 40,
+                status="completed",
+                role_snapshot=RoleSnapshot(contract=roles, present_before=["用户", "阿宁"], present_after=["用户", "阿宁"], structured=True),
+            )
+        )
+        extractor = MemoryExtractor(settings=cfg, repo=repo, llm_registry=registry, runtime=orchestrator)
+        driver.captured_prompts.clear()
+        await extractor.extract_for_turn(card.id, turn.id)
+        assert len(driver.captured_prompts) == 2
+        assert all("PINNED_MEMORY_HEADER" not in p for p in driver.captured_prompts)
+
+        # 4. delete_card 必须清理 llm_registry 中该卡的开关缓存
+        registry.set_card_pinned_prompts_enabled(card.id, False)
+        assert registry.is_card_pinned_prompts_enabled(card.id) is False
+        await orchestrator.delete_card(card.id)
+        assert registry.is_card_pinned_prompts_enabled(card.id) is True
+    finally:
+        await registry.aclose()
+        await db.close()

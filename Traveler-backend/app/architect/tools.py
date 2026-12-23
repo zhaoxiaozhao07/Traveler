@@ -210,7 +210,31 @@ _MAIN_FOURTH_WALL_SPOILER_RE = re.compile(r"(?<![还平高草荒雪中北南东�
 # 导演误把暗线小剧场放进 VIBE/note 或误写直接改 State 的模式
 _VIBE_SPOILER_MISUSE_RE = re.compile(r"(?:机密档案|小剧场|暗线|凶手视角).{0,24}(?:随\s*`?VIBE`?|用\s*`?VIBE`?|通过\s*`?VIBE`?|由你输出)")
 _DIRECTOR_STATE_MUTATE_RE = re.compile(r"(?:须|需|请|应)?(?:同步|直接)?(?:更新|修改)\s*`?State`?")
-_PROHIBITION_PREFIX_RE = re.compile(r"(严禁|禁止|不得|不许|不能|切勿|不要|不改|不碰|绝不|无权|不直接)")
+_PROHIBITION_PREFIX_RE = re.compile(r"(严禁|禁止|不得|不许|不能|切勿|不要|不改|不碰|绝不|无权|不直接|无需|无须)")
+_TRAILING_NEGATION_RE = re.compile(r"(?:不|勿|免|无需|无须)\s*$")
+_CLAUSE_SPLIT_RE = re.compile(r"[，。；;：:！!？?\n]")
+# 压短前台演员篇幅的高风险措辞（易引发多轮输出塌缩变短）
+_MAIN_SHORT_PROSE_RE = re.compile(
+    r"(宁短不拖|越短越好|尽量简短|保持简短|简短回复|字数越少越好|点到为止|惜字如金|精简回复)"
+)
+# 导演规则过度消极 PASS / 过度依赖玩家上帝视角的高风险措辞
+_DIRECTOR_PASSIVE_LOCK_RE = re.compile(
+    r"(能不出手就不出手|绝大多数轮次.{0,8}PASS|玩家在做.{0,10}小事.{0,8}PASS|"
+    r"默认.{0,4}PASS|非必要不.{0,4}(?:出手|介入)|"
+    r"玩家不主动.{0,12}(?:不许|不要|绝不|禁止).{0,8}推)"
+)
+
+
+def _has_clause_prohibition_prefix(line: str, match_start: int) -> bool:
+    """仅检查当前分句内命中位置之前是否存在否定/禁止前缀，避免前半句禁令误豁免后半句反模式。"""
+    prefix = line[:match_start]
+    if not prefix:
+        return False
+    clause_prefix = _CLAUSE_SPLIT_RE.split(prefix)[-1]
+    return bool(
+        _PROHIBITION_PREFIX_RE.search(clause_prefix)
+        or _TRAILING_NEGATION_RE.search(clause_prefix)
+    )
 
 
 def _extract_enum_options_from_rule(rule: str) -> list[str]:
@@ -1184,12 +1208,14 @@ def audit_draft_workspace(
         has_vibe_misuse = False
         has_state_mutate_misuse = False
         for line in rec.draft_content.splitlines():
-            if _PROHIBITION_PREFIX_RE.search(line):
-                continue
-            if _VIBE_SPOILER_MISUSE_RE.search(line):
-                has_vibe_misuse = True
-            if _DIRECTOR_STATE_MUTATE_RE.search(line):
-                has_state_mutate_misuse = True
+            for vibe_m in _VIBE_SPOILER_MISUSE_RE.finditer(line):
+                if not _has_clause_prohibition_prefix(line, vibe_m.start()):
+                    has_vibe_misuse = True
+                    break
+            for state_m in _DIRECTOR_STATE_MUTATE_RE.finditer(line):
+                if not _has_clause_prohibition_prefix(line, state_m.start()):
+                    has_state_mutate_misuse = True
+                    break
         if has_vibe_misuse:
             warnings.append(
                 f"{rec.rel_path} 疑似指示导演通过 VIBE/note 输出暗线小剧场或凶手视角；"
@@ -1200,6 +1226,51 @@ def audit_draft_workspace(
             warnings.append(
                 f"{rec.rel_path} 疑似要求导演直接更新/修改 State；"
                 "BackAgent 无权修改 State/ 文件，请改为由独立 StateAgent 根据正文结果自动结算。"
+            )
+
+    # 7. 游玩引导与篇幅防塌缩审计（导演触发过疏、过度消极 PASS、演员压短篇幅）
+    if yaml_rec is not None:
+        try:
+            parsed_yaml = yaml.safe_load(yaml_rec.draft_content)
+            if isinstance(parsed_yaml, dict) and isinstance(parsed_yaml.get("trigger_config"), dict):
+                trig = parsed_yaml["trigger_config"]
+                trig_mode = str(trig.get("mode") or "fixed")
+                min_turns = int(trig.get("min_turns") or 3)
+                max_turns = int(trig.get("max_turns") or min_turns)
+                if min_turns >= 6 or (trig_mode == "random" and max_turns >= 10):
+                    warnings.append(
+                        f"card.yaml 的 trigger_config 间隔偏疏（mode={trig_mode}, min_turns={min_turns}, max_turns={max_turns}），"
+                        "玩家无上帝视角时容易连续十几轮无导演介入；建议收紧为 min_turns=3, max_turns=5（或 fixed=3~4）。"
+                    )
+        except Exception:
+            pass
+
+    main_agents_rec = by_path.get("MainAgentWorkSpace/AGENTS.md")
+    if main_agents_rec is not None:
+        short_hit: str | None = None
+        for line in main_agents_rec.draft_content.splitlines():
+            for m in _MAIN_SHORT_PROSE_RE.finditer(line):
+                if not _has_clause_prohibition_prefix(line, m.start()):
+                    short_hit = m.group(0)
+                    break
+            if short_hit is not None:
+                break
+        if short_hit is not None:
+            warnings.append(
+                f"MainAgentWorkSpace/AGENTS.md 包含压短回复的措辞「{short_hit}」，"
+                "在长对话中极易诱发模型正文越写越短；建议改为明确的场景质感、动作细节与充实篇幅指引（如日常 600–900 字；若原卡本就定位为短信/即时聊天等短消息体裁，可忽略本项）。"
+            )
+
+    if back_agents_rec is not None:
+        passive_hits: list[str] = []
+        for line in back_agents_rec.draft_content.splitlines():
+            for m in _DIRECTOR_PASSIVE_LOCK_RE.finditer(line):
+                if not _has_clause_prohibition_prefix(line, m.start()):
+                    passive_hits.append(m.group(0))
+        if passive_hits:
+            warnings.append(
+                f"BackAgentWorkSpace/AGENTS.md 包含过度消极的导演限制「{passive_hits[0]}」；"
+                "玩家没有上帝视角，建议改为：连续 3~5 轮平稳日常后主动通过 NUDGE 错峰抛出外部压力源或线索入口，把选择权留给玩家。"
             )
 
     return {"errors": errors, "warnings": warnings}

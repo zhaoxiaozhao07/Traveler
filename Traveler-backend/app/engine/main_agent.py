@@ -833,6 +833,7 @@ class MainAgentExecutor:
                 abort_event=abort_event,
                 session_id=card.id,
                 prompt_agent="main",
+                apply_pinned_prompt=card.use_pinned_system_prompts,
             )
 
             step_thinking_chunks: dict[int, list[str]] = {}

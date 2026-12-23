@@ -481,6 +481,7 @@ class MemoryDreamer:
     async def _select_verified_facts(
         self, *, plan: WorkspaceDreamPlan, card_id: str, roles: RoleContract,
         slot_name: SlotName, old_memory: str, old_user: str,
+        apply_pinned_prompt: bool | None = None,
     ) -> dict[str, Any] | None:
         """以编号而非 Markdown 作模型输出，杜绝长文复制造成的错名、错区与细微改写。"""
         visibility = 'public' if plan.workspace == 'MainAgentWorkSpace' else 'director'
@@ -518,7 +519,8 @@ class MemoryDreamer:
         reply = await self.llm_registry.complete_for_slot(
             card_id, slot_name, LLMContext(system_prompt=system, messages=[UserMessage(content=prompt)], tools=[]),
             StreamOptions(temperature=0.1, cache_retention='none', json_schema=DreamSelection.model_json_schema(),
-                          json_schema_name='dream_selection', prompt_agent='memory'),
+                          json_schema_name='dream_selection', prompt_agent='memory',
+                          apply_pinned_prompt=apply_pinned_prompt),
         )
         if reply.stop_reason != 'stop':
             raise RuntimeError(
@@ -544,6 +546,7 @@ class MemoryDreamer:
         manual: bool,
         last_dream_at: int = 0,
         roles: RoleContract,
+        apply_pinned_prompt: bool | None = None,
     ) -> WorkspaceDreamPlan:
         """对单个工作区（BackAgentWorkSpace 或 MainAgentWorkSpace）执行隔离整理与护栏校验。"""
         memory_path = f"{workspace}/Memories/MEMORY.md"
@@ -585,6 +588,7 @@ class MemoryDreamer:
         parsed = await self._select_verified_facts(
             plan=plan, card_id=card_id, roles=roles, slot_name=slot_name,
             old_memory=old_memory, old_user=old_user,
+            apply_pinned_prompt=apply_pinned_prompt,
         )
         if parsed is None:
             return plan
@@ -718,6 +722,7 @@ class MemoryDreamer:
             manual=manual,
             last_dream_at=card.last_dream_at,
             roles=card.role_contract,
+            apply_pinned_prompt=card.use_pinned_system_prompts,
         )
         main_plan = await self._consolidate_workspace(
             card_id=card_id,
@@ -726,6 +731,7 @@ class MemoryDreamer:
             manual=manual,
             last_dream_at=card.last_dream_at,
             roles=card.role_contract,
+            apply_pinned_prompt=card.use_pinned_system_prompts,
         )
 
         all_warnings = [*back_plan.warnings, *main_plan.warnings]

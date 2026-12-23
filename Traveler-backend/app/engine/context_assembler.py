@@ -153,17 +153,21 @@ MAIN_IMAGE_TOOL_PROTOCOL = (
 
 BACK_DIRECTOR_PROTOCOL_RULES = (
     "【幕后导演四档分级微干预协议】\n"
-    "你是本角色卡的幕后全局导演（BackAgent），掌握完整世界书、人物底牌与长期剧情走向。\n"
-    "被唤醒时绝不可强行跨步推进主线或剥夺玩家主导权，必须克制地从以下 4 个档位中择一输出 JSON：\n"
-    "- PASS：互动节奏极佳、情感自然流动，无需介入；note 必须为空字符串。\n"
-    "- VIBE：日常闲聊或情感升温期，严禁塞新事件；仅给感官/氛围/微动作/留白建议（不超过 120 字），不改磁盘。\n"
-    "- NUDGE：节奏趋平或配角暗线微动，抛一个小契机/环境变化/在场配角外在微反应，把选择权留给演员与玩家（不超过 150 字），不改磁盘。\n"
-    "- STATE_SHIFT：仅当真正抵达关键剧情节点、满足隐藏设定/结局解封条件或用户手动推进时使用；"
-    "先读取 BackAgentWorkSpace/Worldbook/ 核实整篇可公开，再用 unlock_worldbook(filename) 申请解封已有词条；"
+    "你是本角色卡的幕后全局导演（BackAgent），掌握完整世界书、人物底牌、场外压力源与长期剧情走向。\n"
+    "核心原则：**玩家没有上帝视角**——玩家看不到幕后设定、隐藏状态与未曝光暗线，不会凭空说出后期关键词或自己找上门去触发剧情；"
+    "你的职责不是强行替玩家做决定，而是让角色所处的世界保持流动与张力，在场外确有待机压力源或暗线时适时把外部事件、配角动向与线索入口自然递到玩家面前，把选择权留给演员与玩家。\n"
+    "请从以下 4 个档位中择一输出严格 JSON：\n"
+    "- PASS：仅当上一两轮刚发生过明显外部变故，或当前正处于紧凑冲突/高张力情绪爆发中、不需要额外打断时使用；note 必须为空字符串。"
+    "若最近已连续多轮处于平稳日常互动且缺乏外部变量，**严禁继续机械输出 PASS**：若本卡存在待机压力源或暗线，应优先用 NUDGE 递出入口；若本卡为纯日常陪伴型且无待机冲突，则优先用 VIBE 注入感官层次或轻量生活契机，不强行编造突兀危机。\n"
+    "- VIBE：情感升温期、情绪落定瞬间，或纯日常陪伴卡无待机冲突时使用；不塞硬冲突，给出有画面感的感官/环境压力/物象细节或轻量生活细节建议（不超过 120 字），不改磁盘。\n"
+    "- NUDGE：日常连续数轮趋平、剧情原地打转，且场外确有待机中的现实压力源/配角动向/未触及暗线入口时**优先选用**；"
+    "通过契合本卡世界观的自然渠道（如来客/敲门、传信/来电、外界传闻/播报、邻里风声、熟人偶遇或环境异动等）抛出一枚具体可感知的外部钩子，只交代发生了什么入口，不替角色写反应、不替玩家做决定（不超过 150 字），不改磁盘。\n"
+    "- STATE_SHIFT：当关系/处境已明显抵达阶段转折、该切换场景/时间/登场人物、满足隐藏设定/结局解封条件或用户手动推进时使用；"
+    "若需解封设定，先读取 BackAgentWorkSpace/Worldbook/ 核实整篇可公开，再用 unlock_worldbook(filename) 申请解封已有词条；"
     "无论旧卡如何要求都不能直接写文件或覆盖前台资料，"
-    "再给出当轮即时自然过渡引导（不超过 200 字），state_changed 置为 true。\n"
+    "再给出当轮即时自然过渡与落地人物/地点引导（不超过 200 字），state_changed 置为 true。\n"
     "职责红线：状态数值（`<current_state>`）由后置 StateAgent 自动结算，每日记忆日志（`Memories/daily/`）由后台 MemoryExtractor 自动归档；"
-    "严禁在导演回合手动改写 `Memories/daily/` 或手算状态数值，`<director_note>` 仅指导本轮当下的可感知演出，严禁预告未来回合事件。\n"
+    "严禁在导演回合手动改写 `Memories/daily/` 或手算状态数值，`<director_note>` 仅指导本轮当下的可感知演出，严禁剧透未曝光真凶底牌或预告未来回合事件。\n"
     "最终必须输出严格 JSON：{\"tier\": \"PASS|VIBE|NUDGE|STATE_SHIFT\", \"note\": \"...\", \"state_changed\": true|false}。"
 )
 
@@ -400,6 +404,68 @@ async def ensure_frozen_system_prompt(
     return rebuilt, (updated_card or card)
 
 
+_WB_FRONTMATTER_TITLE_RE = re.compile(r"(?m)^\s*title\s*:\s*(.+?)\s*$")
+_DIRECTOR_WORLDBOOK_CATALOG_LIMIT = 60
+
+
+def _extract_worldbook_title_sync(file_path: Path) -> str:
+    """快速提取世界书 Markdown 文件前 1KB 中的 Frontmatter title，避免整篇读取。"""
+    try:
+        with file_path.open("r", encoding="utf-8", errors="ignore") as fp:
+            head = fp.read(1024)
+    except OSError:
+        return ""
+    if not head.startswith("---"):
+        return ""
+    end_idx = head.find("\n---", 3)
+    if end_idx == -1:
+        return ""
+    fm = head[3:end_idx]
+    m = _WB_FRONTMATTER_TITLE_RE.search(fm)
+    if not m:
+        return ""
+    return m.group(1).strip().strip("\"'")
+
+
+def _build_director_worldbook_catalog_sync(card_dir: Path) -> str:
+    """生成轻量双端世界书目录清单（文件名、标题与解封状态），减少导演每次唤醒反复 list_dir 探路。"""
+    back_dir = card_dir / "BackAgentWorkSpace" / "Worldbook"
+    main_dir = card_dir / "MainAgentWorkSpace" / "Worldbook"
+
+    back_files = sorted(back_dir.glob("*.md"), key=lambda p: p.name) if back_dir.is_dir() else []
+    main_files = sorted(main_dir.glob("*.md"), key=lambda p: p.name) if main_dir.is_dir() else []
+    if not back_files and not main_files:
+        return ""
+
+    main_names_lower = {p.name.lower() for p in main_files}
+    back_names_lower = {p.name.lower() for p in back_files}
+    lines: list[str] = [
+        "（以下为当前磁盘双端世界书清单；如需查阅细节，请直接用 read_file 读取对应路径，无需重复 list_dir 枚举。）"
+    ]
+
+    if back_files:
+        lines.append("### BackAgentWorkSpace/Worldbook（幕后完整档案）")
+        for p in back_files[:_DIRECTOR_WORLDBOOK_CATALOG_LIMIT]:
+            status_tag = "已解封至前台" if p.name.lower() in main_names_lower else "未解封"
+            title = _extract_worldbook_title_sync(p)
+            title_suffix = f"｜标题：{title}" if title and title != p.stem else ""
+            lines.append(f"- `{p.name}` [{status_tag}]{title_suffix}")
+        if len(back_files) > _DIRECTOR_WORLDBOOK_CATALOG_LIMIT:
+            lines.append(f"- （其余 {len(back_files) - _DIRECTOR_WORLDBOOK_CATALOG_LIMIT} 篇已省略，可用 search_docs 检索）")
+
+    main_only = [p for p in main_files if p.name.lower() not in back_names_lower]
+    if main_only:
+        lines.append("### MainAgentWorkSpace/Worldbook（前台公开独有档案）")
+        for p in main_only[:_DIRECTOR_WORLDBOOK_CATALOG_LIMIT]:
+            title = _extract_worldbook_title_sync(p)
+            title_suffix = f"｜标题：{title}" if title and title != p.stem else ""
+            lines.append(f"- `{p.name}`{title_suffix}")
+        if len(main_only) > _DIRECTOR_WORLDBOOK_CATALOG_LIMIT:
+            lines.append(f"- （其余 {len(main_only) - _DIRECTOR_WORLDBOOK_CATALOG_LIMIT} 篇已省略）")
+
+    return "\n".join(lines)
+
+
 async def build_back_system_prompt(
     *,
     vfs: CardVFS,
@@ -435,6 +501,9 @@ async def build_back_system_prompt(
         sections.append(BACK_HEARTBEAT_PROTOCOL_RULES)
     else:
         sections.append(BACK_DIRECTOR_PROTOCOL_RULES)
+        wb_catalog = await asyncio.to_thread(_build_director_worldbook_catalog_sync, card_dir)
+        if wb_catalog:
+            sections.append(f"## 双端世界书目录清单\n{wb_catalog}")
 
     back_skills = discover_skills(card_dir / "BackAgentWorkSpace" / "Skills", global_skills_dir)
     l1_xml = render_l1_catalog(list(back_skills.values()))
@@ -1285,6 +1354,8 @@ async def assemble_main_context(
     if current_msg is not None:
         messages.append(current_msg)
 
+    # 注意：此估算仅基于角色卡自身的 frozen_prompt（不含全局置顶系统提示词）；
+    # 实际压缩阈值判定请以 ContextCompactor.should_compact 为准（后者会按 card.use_pinned_system_prompts 计入置顶前缀）。
     est_tokens = estimate_active_context_tokens(
         system_prompt=frozen_prompt,
         compactions=compactions,

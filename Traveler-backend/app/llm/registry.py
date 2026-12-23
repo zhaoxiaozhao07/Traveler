@@ -325,11 +325,31 @@ class LLMRegistry:
         self._models: dict[str, ModelConfig] = {}
         self._slots: dict[tuple[str, SlotName], ModelSlotConfig] = {}
         self._pinned_system_prompts: dict[SlotName, str] = normalize_pinned_system_prompts(None)
+        self._card_pinned_prompt_flags: dict[str, bool] = {}
 
     def set_pinned_system_prompts(self, prompts: Mapping[str, Any] | None) -> dict[SlotName, str]:
         """原子替换内存中的各 Agent 置顶系统提示词，返回规范化后的副本。"""
         self._pinned_system_prompts = normalize_pinned_system_prompts(prompts)
         return dict(self._pinned_system_prompts)
+
+    def set_card_pinned_prompts_enabled(self, card_id: str, enabled: bool) -> None:
+        """更新指定角色卡是否启用全局置顶系统提示词的运行态开关。"""
+        cid = (card_id or "").strip()
+        if cid:
+            self._card_pinned_prompt_flags[cid] = bool(enabled)
+
+    def remove_card_pinned_prompts_flag(self, card_id: str) -> None:
+        """移除已删除角色卡的置顶系统提示词运行态缓存，防止同名重建残留旧值。"""
+        cid = (card_id or "").strip()
+        if cid:
+            self._card_pinned_prompt_flags.pop(cid, None)
+
+    def is_card_pinned_prompts_enabled(self, card_id: str | None) -> bool:
+        """查询指定角色卡是否启用全局置顶系统提示词（未记录或全局作用域默认 True）。"""
+        cid = (card_id or "").strip()
+        if not cid or cid == GLOBAL_SCOPE_ID:
+            return True
+        return self._card_pinned_prompt_flags.get(cid, True)
 
     def get_pinned_system_prompts(self) -> dict[SlotName, str]:
         """返回全部 7 个 Agent 的置顶系统提示词副本。"""
@@ -484,6 +504,24 @@ class LLMRegistry:
                 pass
         elif isinstance(pinned_raw, Mapping):
             self.set_pinned_system_prompts(pinned_raw)
+
+        # 同步加载各角色卡的置顶系统提示词启用开关（兼容无 cards 表或旧列缺失的精简测试库）
+        card_flags_sql = "SELECT id, use_pinned_system_prompts FROM cards"
+        next_card_flags: dict[str, bool] = {}
+        try:
+            if hasattr(db_or_conn, "fetchall") and callable(db_or_conn.fetchall):
+                card_flag_rows = await db_or_conn.fetchall(card_flags_sql)
+                for row in card_flag_rows:
+                    next_card_flags[str(row["id"])] = bool(row["use_pinned_system_prompts"])
+            elif hasattr(db_or_conn, "execute") and callable(db_or_conn.execute):
+                async with db_or_conn.execute(card_flags_sql) as cur:
+                    for row in await cur.fetchall():
+                        next_card_flags[str(row[0])] = bool(row[1])
+            self._card_pinned_prompt_flags = next_card_flags
+        except Exception as exc:
+            lowered = str(exc).lower()
+            if "no such table" not in lowered and "no such column" not in lowered:
+                raise
 
     async def reload(self) -> None:
         """调用已注册的异步 config_loader 回调热刷新内存配置。"""
@@ -892,7 +930,7 @@ class LLMRegistry:
             return
 
         effective_context = context
-        if opts.prompt_agent is not None:
+        if opts.prompt_agent is not None and opts.apply_pinned_prompt is not False:
             effective_prompt = self.apply_pinned_system_prompt(
                 opts.prompt_agent,
                 context.system_prompt,
@@ -959,6 +997,11 @@ class LLMRegistry:
             return
 
         base_opts = options or StreamOptions()
+        effective_apply_pinned = (
+            base_opts.apply_pinned_prompt
+            if base_opts.apply_pinned_prompt is not None
+            else self.is_card_pinned_prompts_enabled(card_id)
+        )
         merged_opts = base_opts.model_copy(
             update={
                 "temperature": (
@@ -972,6 +1015,7 @@ class LLMRegistry:
                     else resolved.thinking_level
                 ),
                 "prompt_agent": base_opts.prompt_agent or slot_name,
+                "apply_pinned_prompt": effective_apply_pinned,
             }
         )
         async for event in self.stream(
