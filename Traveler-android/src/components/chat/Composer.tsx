@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Keyboard,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -9,7 +10,6 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { KeyboardStickyView } from 'react-native-keyboard-controller';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
@@ -427,14 +427,24 @@ export function Composer({
   const composerOuterBg = colors.background;
   const capsuleSurfaceBg = colors.card;
   const [isMultilineInput, setIsMultilineInput] = useState(false);
+  const [isKeyboardOpen, setIsKeyboardOpen] = useState(false);
+
+  // 监听软键盘显隐以动态收敛底部安全区留白（由外层 KeyboardAvoidingView 整体推动列表与输入栏）
+  useEffect(() => {
+    const showSub = Keyboard.addListener('keyboardDidShow', () => {
+      setIsKeyboardOpen(true);
+    });
+    const hideSub = Keyboard.addListener('keyboardDidHide', () => {
+      setIsKeyboardOpen(false);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   return (
-    <KeyboardStickyView
-      offset={{
-        closed: 0,
-        opened: Math.max(0, insets.bottom - 4),
-      }}
-    >
+    <View>
       <View
         style={[
           styles.outer,
@@ -443,7 +453,7 @@ export function Composer({
             borderTopColor: colors.border,
             paddingHorizontal: spacing.md,
             paddingTop: 8,
-            paddingBottom: insets.bottom + 8,
+            paddingBottom: isKeyboardOpen ? 8 : Math.max(insets.bottom, 8) + 4,
           },
         ]}
       >
@@ -815,7 +825,7 @@ export function Composer({
           </Pressable>
         </View>
       </BottomSheetModal>
-    </KeyboardStickyView>
+    </View>
   );
 }
 

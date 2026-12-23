@@ -18,6 +18,10 @@ export interface StateChangesCardProps {
   turnIndex?: number;
   /** 是否默认展开，默认折叠以保持对话阅读区清爽 */
   defaultExpanded?: boolean;
+  /** 可选受控展开态（用于列表持久化记忆，避免滚动回收丢失状态） */
+  expanded?: boolean;
+  /** 展开/收起切换回调 */
+  onExpandedChange?: (expanded: boolean) => void;
 }
 
 /** 超过该字符长度视为长文本类变动（如心声/长描述），自动切换为双行阅读排版 */
@@ -34,9 +38,21 @@ export const StateChangesCard = memo(function StateChangesCard({
   patches,
   turnIndex,
   defaultExpanded = false,
+  expanded: controlledExpanded,
+  onExpandedChange,
 }: StateChangesCardProps) {
   const { colors, isDark, radii } = useTheme();
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useState(defaultExpanded);
+  const expanded =
+    controlledExpanded !== undefined ? controlledExpanded : uncontrolledExpanded;
+
+  const handleToggle = () => {
+    const next = !expanded;
+    if (controlledExpanded === undefined) {
+      setUncontrolledExpanded(next);
+    }
+    onExpandedChange?.(next);
+  };
 
   if (patches.length === 0) {
     return null;
@@ -77,7 +93,7 @@ export const StateChangesCard = memo(function StateChangesCard({
             ? `本轮状态变动，共 ${patches.length} 项，点击收起`
             : `本轮状态变动，共 ${patches.length} 项，点击展开`
         }
-        onPress={() => setExpanded((prev) => !prev)}
+        onPress={handleToggle}
         style={({ pressed }) => [
           styles.header,
           {

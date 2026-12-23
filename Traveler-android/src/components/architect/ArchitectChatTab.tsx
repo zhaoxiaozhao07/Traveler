@@ -9,6 +9,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Keyboard,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -18,7 +19,7 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from 'react-native';
-import { KeyboardStickyView } from 'react-native-keyboard-controller';
+import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import * as Haptics from 'expo-haptics';
 import {
   AlertCircle,
@@ -331,6 +332,18 @@ export function ArchitectChatTab({
     showPendingUserBubble,
   ]);
 
+  // 软键盘弹出时若原本接近底部，自动滚到底部避免对话被输入框遮挡
+  useEffect(() => {
+    const sub = Keyboard.addListener('keyboardDidShow', () => {
+      if (autoScrollRef.current) {
+        setTimeout(() => scrollToBottom(true), 60);
+      }
+    });
+    return () => {
+      sub.remove();
+    };
+  }, []);
+
   const handleSubmit = async () => {
     const trimmed = inputText.trim();
     if (!trimmed || isGenerating) {
@@ -348,7 +361,10 @@ export function ArchitectChatTab({
   };
 
   return (
-    <View style={[styles.container, { backgroundColor: colors.background }]}>
+    <KeyboardAvoidingView
+      behavior="padding"
+      style={[styles.container, { backgroundColor: colors.background }]}
+    >
       {/* 对话滚动主体 */}
       <View style={styles.listWrapper}>
         <ScrollView
@@ -656,17 +672,16 @@ export function ArchitectChatTab({
         ) : null}
       </View>
 
-      {/* 底部贴合键盘快捷引导与输入区 */}
-      <KeyboardStickyView offset={{ closed: 0, opened: 0 }}>
-        <View
-          style={[
-            styles.composerOuter,
-            {
-              backgroundColor: colors.background,
-              borderTopColor: colors.border,
-            },
-          ]}
-        >
+      {/* 底部随键盘整体上移的快捷引导与输入区 */}
+      <View
+        style={[
+          styles.composerOuter,
+          {
+            backgroundColor: colors.background,
+            borderTopColor: colors.border,
+          },
+        ]}
+      >
           {/* 当前阶段快捷引导胶囊条 */}
           <ScrollView
             horizontal
@@ -779,8 +794,7 @@ export function ArchitectChatTab({
             )}
           </View>
         </View>
-      </KeyboardStickyView>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 

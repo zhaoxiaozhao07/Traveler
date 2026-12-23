@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Image, StyleSheet, View } from 'react-native';
+import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useNavigation, useRouter } from 'expo-router';
 import { DrawerActions } from '@react-navigation/native';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -555,30 +556,35 @@ export default function ChatScreen() {
             onOpenStateWorkspace={() => handleOpenWorkspace('state')}
           />
 
-          <MessageList
-            card={activeCard}
-            optimisticMessage={optimisticMessage}
-            isSubmitting={isSubmitting}
-            isRegenerating={isRegenerating}
-            regeneratingTurnId={regeneratingTurnId}
-            isBusy={isBusy}
-            rewindVersion={rewindVersion}
-            scrollTrigger={scrollTrigger}
-            onRegenerate={handleRegenerate}
-            onRewind={handleRewind}
-            onRewindAndEdit={handleRewindAndEdit}
-          />
+          <KeyboardAvoidingView
+            behavior="padding"
+            style={styles.chatBody}
+          >
+            <MessageList
+              card={activeCard}
+              optimisticMessage={optimisticMessage}
+              isSubmitting={isSubmitting}
+              isRegenerating={isRegenerating}
+              regeneratingTurnId={regeneratingTurnId}
+              isBusy={isBusy}
+              rewindVersion={rewindVersion}
+              scrollTrigger={scrollTrigger}
+              onRegenerate={handleRegenerate}
+              onRewind={handleRewind}
+              onRewindAndEdit={handleRewindAndEdit}
+            />
 
-          <Composer
-            cardId={activeCard.id}
-            cardName={activeCard.role_contract.cast.find((m) => m.id === activeCard.role_contract.narrative.viewpoint_character_id)?.name ?? activeCard.name}
-            isStreaming={isStreaming || isSubmitting || isRegenerating}
-            isBusy={isRewinding}
-            focusTrigger={composerFocusTrigger}
-            onSubmit={handleSubmit}
-            onAbort={handleAbort}
-            onOpenModelPicker={() => setModelPickerOpen(true)}
-          />
+            <Composer
+              cardId={activeCard.id}
+              cardName={activeCard.role_contract.cast.find((m) => m.id === activeCard.role_contract.narrative.viewpoint_character_id)?.name ?? activeCard.name}
+              isStreaming={isStreaming || isSubmitting || isRegenerating}
+              isBusy={isRewinding}
+              focusTrigger={composerFocusTrigger}
+              onSubmit={handleSubmit}
+              onAbort={handleAbort}
+              onOpenModelPicker={() => setModelPickerOpen(true)}
+            />
+          </KeyboardAvoidingView>
 
           {/* 快捷主模型切换抽屉 */}
           <ModelQuickPickerSheet
@@ -613,6 +619,9 @@ export default function ChatScreen() {
 
 const styles = StyleSheet.create({
   screen: {
+    flex: 1,
+  },
+  chatBody: {
     flex: 1,
   },
   emptyWrap: {

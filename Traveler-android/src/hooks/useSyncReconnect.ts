@@ -273,10 +273,15 @@ export function useSyncReconnect(
               ? event.payload.turn_id
               : null;
           if (cardId) {
-            streamActions.completeCardStream(cardId, turnId);
-            void queryClient.invalidateQueries({
-              queryKey: queryKeys.turns(cardId),
-            });
+            // 先等待持久化轮次查询刷新完毕再清除流式态，彻底消除流式收尾瞬间的空白闪烁与高度塌陷
+            void queryClient
+              .invalidateQueries({
+                queryKey: queryKeys.turns(cardId),
+                refetchType: 'active',
+              })
+              .finally(() => {
+                streamActions.completeCardStream(cardId, turnId);
+              });
             void queryClient.invalidateQueries({
               queryKey: queryKeys.card(cardId),
             });

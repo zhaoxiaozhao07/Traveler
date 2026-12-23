@@ -131,6 +131,9 @@ export interface AssistantTurnProps {
     isLatest: boolean,
     initialPanel?: TurnActionSheetInitialPanel,
   ) => void;
+  /** 本轮状态变动卡片受控展开态与切换回调 */
+  stateChangesExpanded?: boolean;
+  onStateChangesExpandedChange?: (turnId: string, expanded: boolean) => void;
 }
 
 /**
@@ -153,6 +156,8 @@ export const AssistantTurn = memo(function AssistantTurn({
   isBusy = false,
   onQuickRegenerate,
   onOpenActionSheet,
+  stateChangesExpanded,
+  onStateChangesExpandedChange,
 }: AssistantTurnProps) {
   const { colors, isDark, radii } = useTheme();
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
@@ -809,11 +814,17 @@ export const AssistantTurn = memo(function AssistantTurn({
           </View>
         ) : null}
 
-        {/* 6. 本轮状态变动结构化卡片（整齐左右对齐） */}
+        {/* 6. 本轮状态变动结构化卡片（整齐左右对齐，支持持久化展开态与底部展开跟进） */}
         {visibleStatePatches.length > 0 ? (
           <StateChangesCard
             patches={visibleStatePatches}
             turnIndex={turn?.turn_index}
+            expanded={stateChangesExpanded}
+            onExpandedChange={
+              turn && onStateChangesExpandedChange
+                ? (next) => onStateChangesExpandedChange(turn.id, next)
+                : undefined
+            }
           />
         ) : null}
 

@@ -8,6 +8,8 @@ import React, {
 } from 'react';
 import {
   ActivityIndicator,
+  FlatList,
+  Keyboard,
   Pressable,
   StyleSheet,
   Text,
@@ -15,7 +17,6 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from 'react-native';
-import { FlashList } from '@shopify/flash-list';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
@@ -103,6 +104,8 @@ interface TurnRowProps {
     initialPanel?: TurnActionSheetInitialPanel,
   ) => void;
   onRequestRewindAndEdit?: (turn: TurnRecord, originalText: string) => void;
+  stateChangesExpanded?: boolean;
+  onStateChangesExpandedChange?: (turnId: string, expanded: boolean) => void;
 }
 
 /**
@@ -119,6 +122,8 @@ const TurnRow = memo(function TurnRow({
   onQuickRegenerate,
   onOpenActionSheet,
   onRequestRewindAndEdit,
+  stateChangesExpanded,
+  onStateChangesExpandedChange,
 }: TurnRowProps) {
   const handleUserRewindAndEdit = useCallback(
     (originalText: string) => {
@@ -150,6 +155,8 @@ const TurnRow = memo(function TurnRow({
         isBusy={isBusy}
         onQuickRegenerate={onQuickRegenerate}
         onOpenActionSheet={onOpenActionSheet}
+        stateChangesExpanded={stateChangesExpanded}
+        onStateChangesExpandedChange={onStateChangesExpandedChange}
       />
     </View>
   );
@@ -180,7 +187,7 @@ export function MessageList({
   const stream = useStreamStore((s) => s.streamsByCard[card.id]);
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
 
-  const listRef = useRef<FlashList<TurnRecord> | null>(null);
+  const listRef = useRef<FlatList<TurnRecord> | null>(null);
 
   const {
     data: latestTurns = [],
@@ -200,6 +207,9 @@ export function MessageList({
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState<string | null>(null);
   const [isNearBottom, setIsNearBottom] = useState(true);
+  const [expandedStateTurnIds, setExpandedStateTurnIds] = useState<Set<string>>(
+    () => new Set(),
+  );
 
   // 单例操作抽屉与回退确认弹窗态
   const [actionSheetState, setActionSheetState] = useState<{
@@ -215,6 +225,11 @@ export function MessageList({
   const [isConfirmingRewind, setIsConfirmingRewind] = useState(false);
 
   const isNearBottomRef = useRef(true);
+  const userDraggedAwayRef = useRef(false);
+  const isUserDraggingRef = useRef(false);
+  const isActivelyGeneratingRef = useRef(false);
+  const wasGeneratingRef = useRef(false);
+  const lastStreamScrollAtRef = useRef(0);
   const initialScrolledCardRef = useRef<string | null>(null);
   const loadingOlderRef = useRef(false);
   const scrollMetricsRef = useRef({
@@ -235,12 +250,15 @@ export function MessageList({
     setHasMoreOlder(true);
     setIsLoadingOlder(false);
     setOlderError(null);
+    setExpandedStateTurnIds(new Set());
     setActionSheetState(null);
     setRewindTarget(null);
     setRewindEditTarget(null);
     setIsConfirmingRewind(false);
     loadingOlderRef.current = false;
     pendingPrependAnchorRef.current = null;
+    wasGeneratingRef.current = false;
+    userDraggedAwayRef.current = false;
   }, [card.id, rewindVersion]);
 
   // 切换导演调试视角时清理已加载分页与 debug 缓存防剧透残留
@@ -267,6 +285,7 @@ export function MessageList({
   useEffect(() => {
     initialScrolledCardRef.current = null;
     isNearBottomRef.current = true;
+    userDraggedAwayRef.current = false;
     setIsNearBottom(true);
   }, [card.id]);
 
@@ -306,24 +325,42 @@ export function MessageList({
 
   const scrollToBottom = useCallback((animated = true) => {
     try {
-      listRef.current?.scrollToEnd({ animated });
+      userDraggedAwayRef.current = false;
       isNearBottomRef.current = true;
       setIsNearBottom(true);
+      listRef.current?.scrollToEnd({ animated });
     } catch {
       // 列表尚未完成初次测量时静默忽略
     }
   }, []);
 
-  // 用户发送新消息时主动滚到底部
+  // 用户发送新消息或触发重生成时主动平滑滚到底部，展示最新输入与实时流式卡片
   useEffect(() => {
     if (scrollTrigger <= 0) {
       return;
     }
+    userDraggedAwayRef.current = false;
+    isNearBottomRef.current = true;
+    setIsNearBottom(true);
     const timer = setTimeout(() => {
       scrollToBottom(true);
     }, 60);
     return () => clearTimeout(timer);
   }, [scrollTrigger, scrollToBottom]);
+
+  // 软键盘弹出导致视口缩小时，若原本在底部则自动顺滑贴底，确保页面内容随输入框一起顶上去
+  useEffect(() => {
+    const sub = Keyboard.addListener('keyboardDidShow', () => {
+      if (isNearBottomRef.current && !userDraggedAwayRef.current) {
+        setTimeout(() => {
+          listRef.current?.scrollToEnd({ animated: true });
+        }, 60);
+      }
+    });
+    return () => {
+      sub.remove();
+    };
+  }, []);
 
   // 拉取更早一页历史记录
   const loadOlderTurns = useCallback(async () => {
@@ -390,6 +427,14 @@ export function MessageList({
     }
   }, [card.id, directorDebugMode, earliestTurnIndex, hasMoreOlder, isLoadingLatest]);
 
+  const handleScrollBeginDrag = useCallback(() => {
+    isUserDraggingRef.current = true;
+  }, []);
+
+  const handleScrollEndDrag = useCallback(() => {
+    isUserDraggingRef.current = false;
+  }, []);
+
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const { contentOffset, contentSize, layoutMeasurement } =
@@ -408,6 +453,13 @@ export function MessageList({
         setIsNearBottom(nextNearBottom);
       }
 
+      // 仅在用户主动拖拽远离底部时记录“已上翻”，避免内容高度变化误判为上翻
+      if (isUserDraggingRef.current && !nextNearBottom) {
+        userDraggedAwayRef.current = true;
+      } else if (nextNearBottom) {
+        userDraggedAwayRef.current = false;
+      }
+
       // 触顶自动加载更早历史
       if (
         contentOffset.y <= 72 &&
@@ -424,6 +476,7 @@ export function MessageList({
 
   const handleContentSizeChange = useCallback(
     (_width: number, height: number) => {
+      const prevHeight = scrollMetricsRef.current.contentHeight;
       scrollMetricsRef.current.contentHeight = height;
 
       // 1. 补拉更早历史后的位置锚点补偿，避免视口跳动
@@ -451,15 +504,36 @@ export function MessageList({
         return;
       }
 
-      // 3. 流式输出或新增消息期间仅当靠近底部 (<80dp) 时自动贴底
-      if (isNearBottomRef.current && initialScrolledCardRef.current === card.id) {
-        listRef.current?.scrollToEnd({ animated: false });
+      // 3. 严格仅在「流式生成 / 发送等待中」且用户未手动上翻时跟随滚到底部；
+      //    静态阅读时展开状态变动卡片/思考块/长文绝不抢夺滚动条！
+      if (
+        isActivelyGeneratingRef.current &&
+        !userDraggedAwayRef.current &&
+        initialScrolledCardRef.current === card.id &&
+        height > prevHeight
+      ) {
+        const now = Date.now();
+        if (now - lastStreamScrollAtRef.current >= 80) {
+          lastStreamScrollAtRef.current = now;
+          const layoutH = scrollMetricsRef.current.layoutHeight;
+          if (layoutH > 0 && height > layoutH) {
+            listRef.current?.scrollToOffset({
+              offset: Math.max(0, height - layoutH),
+              animated: false,
+            });
+          } else {
+            listRef.current?.scrollToEnd({ animated: false });
+          }
+        }
       }
     },
     [card.id, isLoadingLatest, scrollToBottom],
   );
 
   const activeLiveStream = stream?.isStreaming ? stream : undefined;
+  const isActivelyGenerating =
+    isSubmitting || isRegenerating || Boolean(activeLiveStream);
+  isActivelyGeneratingRef.current = isActivelyGenerating;
 
   const matchedTurnIdInList = useMemo<string | null>(() => {
     if (isRegenerating && regeneratingTurnId) {
@@ -498,7 +572,8 @@ export function MessageList({
   const shouldRenderTailLiveAssistant =
     matchedTurnIdInList === null &&
     !isRegenerating &&
-    (Boolean(activeLiveStream) || (isSubmitting && !isOptimisticFulfilled));
+    !isOptimisticFulfilled &&
+    (Boolean(activeLiveStream) || isSubmitting);
 
   const pendingPlaceholder = useMemo(
     () => createPendingStreamPlaceholder(card.id),
@@ -519,7 +594,85 @@ export function MessageList({
 
   const latestPersistedTurnId =
     mergedTurns.length > 0 ? mergedTurns[mergedTurns.length - 1].id : null;
+  const latestPersistedTurnStatus =
+    mergedTurns.length > 0 ? mergedTurns[mergedTurns.length - 1].status : null;
   const effectiveBusy = isBusy || Boolean(activeLiveStream);
+
+  // 生成生命周期追踪：流式生成完毕后，若用户未手动翻看历史，自动将最新一条消息从头定位到屏幕顶部方便完整阅读
+  useEffect(() => {
+    if (isActivelyGenerating) {
+      wasGeneratingRef.current = true;
+      return;
+    }
+    if (
+      wasGeneratingRef.current &&
+      !userDraggedAwayRef.current &&
+      mergedTurns.length > 0 &&
+      latestPersistedTurnStatus !== 'running'
+    ) {
+      wasGeneratingRef.current = false;
+      const targetIndex = mergedTurns.length - 1;
+      const timer = setTimeout(() => {
+        try {
+          listRef.current?.scrollToIndex({
+            index: targetIndex,
+            viewPosition: 0,
+            animated: true,
+          });
+        } catch {
+          listRef.current?.scrollToEnd({ animated: true });
+        }
+      }, 120);
+      return () => clearTimeout(timer);
+    }
+  }, [isActivelyGenerating, latestPersistedTurnStatus, mergedTurns.length]);
+
+  const handleStateChangesExpandedChange = useCallback(
+    (turnId: string, expanded: boolean) => {
+      setExpandedStateTurnIds((prev) => {
+        const next = new Set(prev);
+        if (expanded) {
+          next.add(turnId);
+        } else {
+          next.delete(turnId);
+        }
+        return next;
+      });
+      // 若用户展开的是最新一条轮次的状态变动卡片，平滑向下露出刚展开的明细，绝不弹回上面的用户消息
+      if (expanded && turnId === latestPersistedTurnId) {
+        setTimeout(() => {
+          listRef.current?.scrollToEnd({ animated: true });
+        }, 90);
+      }
+    },
+    [latestPersistedTurnId],
+  );
+
+  const handleScrollToIndexFailed = useCallback(
+    (info: {
+      index: number;
+      highestMeasuredFrameIndex: number;
+      averageItemLength: number;
+    }) => {
+      const approxOffset = Math.max(0, info.averageItemLength * info.index);
+      listRef.current?.scrollToOffset({
+        offset: approxOffset,
+        animated: false,
+      });
+      setTimeout(() => {
+        try {
+          listRef.current?.scrollToIndex({
+            index: info.index,
+            viewPosition: 0,
+            animated: true,
+          });
+        } catch {
+          listRef.current?.scrollToEnd({ animated: true });
+        }
+      }, 100);
+    },
+    [],
+  );
 
   const handleQuickRegenerate = useCallback(() => {
     void onRegenerate('main_only', null);
@@ -596,6 +749,8 @@ export function MessageList({
           onRequestRewindAndEdit={
             onRewindAndEdit ? handleRequestRewindAndEdit : undefined
           }
+          stateChangesExpanded={expandedStateTurnIds.has(turn.id)}
+          onStateChangesExpandedChange={handleStateChangesExpandedChange}
         />
       );
     },
@@ -603,9 +758,11 @@ export function MessageList({
       activeLiveStream,
       card,
       effectiveBusy,
+      expandedStateTurnIds,
       handleOpenActionSheet,
       handleQuickRegenerate,
       handleRequestRewindAndEdit,
+      handleStateChangesExpandedChange,
       latestPersistedTurnId,
       matchedTurnIdInList,
       onRewindAndEdit,
@@ -978,23 +1135,21 @@ export function MessageList({
           </View>
         </View>
       ) : (
-        <FlashList
+        <FlatList
           ref={listRef}
           data={mergedTurns}
           keyExtractor={(item) => item.id}
           renderItem={renderItem}
-          estimatedItemSize={190}
-          extraData={{
-            matchedTurnIdInList,
-            streamUpdatedAt: activeLiveStream?.updatedAt,
-            effectiveBusy,
-            directorDebugMode,
-            shouldRenderTailOptimistic,
-            shouldRenderTailLiveAssistant,
-          }}
+          removeClippedSubviews={false}
+          initialNumToRender={12}
+          maxToRenderPerBatch={8}
+          windowSize={9}
           ListHeaderComponent={listHeader}
           ListFooterComponent={listFooter}
           onScroll={handleScroll}
+          onScrollBeginDrag={handleScrollBeginDrag}
+          onScrollEndDrag={handleScrollEndDrag}
+          onScrollToIndexFailed={handleScrollToIndexFailed}
           scrollEventThrottle={16}
           onContentSizeChange={handleContentSizeChange}
           keyboardDismissMode="interactive"
