@@ -473,6 +473,12 @@ export const AssistantTurn = memo(function AssistantTurn({
   }, [isLatestTurn, isLiveStreaming, onOpenActionSheet, turn]);
 
   const isProactive = turn?.origin === 'proactive';
+  const isOpeningGreeting = Boolean(
+    isProactive && turn?.turn_index === 1 && !turn?.model_used_main,
+  );
+  const canQuickRegenerate = Boolean(
+    isLatestTurn && !isBusy && !isOpeningGreeting && onQuickRegenerate,
+  );
   const showActions = !isLiveStreaming && Boolean(turn) && turn?.status !== 'running';
   const shortModelUsed = useMemo(() => {
     const raw = turn?.model_used_main;
@@ -717,7 +723,7 @@ export const AssistantTurn = memo(function AssistantTurn({
                 生成已中断
               </Text>
             </View>
-            {isLatestTurn && !isBusy && onQuickRegenerate ? (
+            {canQuickRegenerate ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="重新生成"
@@ -776,7 +782,7 @@ export const AssistantTurn = memo(function AssistantTurn({
                 </Text>
               ) : null}
             </View>
-            {isLatestTurn && !isBusy && onQuickRegenerate ? (
+            {canQuickRegenerate ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="重试本轮"
@@ -854,33 +860,35 @@ export const AssistantTurn = memo(function AssistantTurn({
                     </Text>
                   </Pressable>
 
-                  <Pressable
-                    testID={`turn-regen-btn-${turn.turn_index}`}
-                    disabled={isBusy}
-                    onPress={onQuickRegenerate}
-                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-                    style={({ pressed }) => [
-                      styles.quickBtn,
-                      {
-                        borderRadius: radii.pill,
-                        backgroundColor: pressed
-                          ? colors.surfaceActive
-                          : actionBtnBg,
-                        opacity: isBusy ? 0.45 : 1,
-                      },
-                    ]}
-                  >
-                    <RotateCw size={13} color={colors.foregroundMuted} />
-                    <Text
-                      style={{
-                        fontSize: 12,
-                        fontWeight: '500',
-                        color: colors.foregroundMuted,
-                      }}
+                  {!isOpeningGreeting ? (
+                    <Pressable
+                      testID={`turn-regen-btn-${turn.turn_index}`}
+                      disabled={isBusy}
+                      onPress={onQuickRegenerate}
+                      hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                      style={({ pressed }) => [
+                        styles.quickBtn,
+                        {
+                          borderRadius: radii.pill,
+                          backgroundColor: pressed
+                            ? colors.surfaceActive
+                            : actionBtnBg,
+                          opacity: isBusy ? 0.45 : 1,
+                        },
+                      ]}
                     >
-                      重生成
-                    </Text>
-                  </Pressable>
+                      <RotateCw size={13} color={colors.foregroundMuted} />
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: '500',
+                          color: colors.foregroundMuted,
+                        }}
+                      >
+                        重生成
+                      </Text>
+                    </Pressable>
+                  ) : null}
                 </>
               ) : null}
 

@@ -1456,3 +1456,54 @@ async def test_heartbeat_phase_events_skill_dynamic_enum_and_same_provider_model
     finally:
         await db.close()
 
+
+async def test_regenerate_opening_greeting_is_forbidden(tmp_path: Path) -> None:
+    """验证开场白轮次（turn_index=1, origin='proactive', model_used_main=None）禁止重新生成。"""
+    from app.db.models import TurnRecord
+
+    async def _handler(
+        provider: ProviderConfig,
+        model: ModelConfig,
+        context: LLMContext,
+        options: StreamOptions,
+    ) -> AsyncIterator[StreamEvent]:
+        _ = (provider, model, context, options)
+        async for ev in _emit_simple_response("不应被调用"):
+            yield ev
+
+    _, db, repo, _, _, _, _, orchestrator, _ = await _setup_test_env(tmp_path, _handler)
+    try:
+        await orchestrator.rescan_cards()
+        git_tracker = await orchestrator._ensure_card_git_ready("Card_001")
+        head_sha = await git_tracker.head_commit() or ("a" * 40)
+        opening_text = "雨夜的钟声敲响，故事从这里拉开帷幕。"
+        opening = await repo.create_turn(
+            TurnRecord(
+                card_id="Card_001",
+                turn_index=1,
+                origin="proactive",
+                user_content=[],
+                assistant_content=[{"type": "text", "text": opening_text}],
+                pre_turn_commit=head_sha,
+                post_back_commit=head_sha,
+                post_turn_commit=head_sha,
+                status="completed",
+                model_used_main=None,
+            )
+        )
+
+        with pytest.raises(ValueError, match="开场白轮次不支持重新生成"):
+            await orchestrator.regenerate_last_turn("Card_001", mode="main_only")
+
+        with pytest.raises(ValueError, match="开场白轮次不支持重新生成"):
+            await orchestrator.regenerate_last_turn("Card_001", mode="full_turn")
+
+        # 确认开场白记录完好无损
+        after = await repo.get_turn(opening.id)
+        assert after is not None
+        assert after.status == "completed"
+        assert after.assistant_content == [{"type": "text", "text": opening_text}]
+    finally:
+        await db.close()
+
+

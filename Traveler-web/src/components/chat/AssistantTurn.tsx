@@ -794,9 +794,15 @@ export const AssistantTurn = memo(function AssistantTurn({
   }, [turn?.model_used_main]);
 
   const isProactive = turn?.origin === 'proactive';
+  const isOpeningGreeting = Boolean(
+    isProactive && turn?.turn_index === 1 && !turn?.model_used_main,
+  );
   const showActionBar = !isLiveStreaming && Boolean(turn) && turn?.status !== 'running';
   const canRegenerate = Boolean(
-    isLatestTurn && !isBusy && (onRegenerate || onRequestFullRegenerate),
+    isLatestTurn &&
+      !isBusy &&
+      !isOpeningGreeting &&
+      (onRegenerate || onRequestFullRegenerate),
   );
   const canRewind = Boolean(onRequestRewind || onRewind);
 

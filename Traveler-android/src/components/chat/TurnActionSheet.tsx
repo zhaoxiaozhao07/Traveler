@@ -256,7 +256,10 @@ export function TurnActionSheet({
     );
   }, [directorDebugMode, turn, worldRecallSnapshots.length]);
 
-  const canRegenerate = isLatestTurn && !isBusy;
+  const isOpeningGreeting = Boolean(
+    turn && turn.origin === 'proactive' && turn.turn_index === 1 && !turn.model_used_main,
+  );
+  const canRegenerate = isLatestTurn && !isBusy && !isOpeningGreeting;
 
   const handleCopyAll = async () => {
     const trimmed = fullText.trim();
