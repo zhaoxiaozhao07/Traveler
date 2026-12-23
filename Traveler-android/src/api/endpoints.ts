@@ -830,6 +830,33 @@ export function reconnectMcpServer(
   );
 }
 
+export function setMcpServerEnabled(
+  serverId: string,
+  enabled: boolean,
+): Promise<MCPServerMutationResponse> {
+  return transportManager.requestJson<MCPServerMutationResponse>(
+    `/api/v1/mcp/servers/${encodeURIComponent(serverId)}/enabled`,
+    {
+      method: 'PATCH',
+      body: { enabled },
+    },
+  );
+}
+
+export function setMcpToolEnabled(
+  serverId: string,
+  toolName: string,
+  enabled: boolean,
+): Promise<MCPServerMutationResponse> {
+  return transportManager.requestJson<MCPServerMutationResponse>(
+    `/api/v1/mcp/servers/${encodeURIComponent(serverId)}/tools/${encodeURIComponent(toolName)}`,
+    {
+      method: 'PATCH',
+      body: { enabled },
+    },
+  );
+}
+
 export function reloadMcpServers(): Promise<MCPServerRecord[]> {
   return transportManager.requestJson<MCPServerRecord[]>('/api/v1/mcp/reload', {
     method: 'POST',

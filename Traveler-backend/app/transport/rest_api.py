@@ -2298,6 +2298,47 @@ def build_api_router() -> APIRouter:
             "servers": rt.mcp_hub.list_servers(),
         }
 
+    @router.patch("/mcp/servers/{server_id}/enabled")
+    async def toggle_mcp_server_enabled(
+        server_id: str,
+        body: dict[str, Any],
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            raise HTTPException(status_code=400, detail="请求体必须提供布尔字段 enabled")
+        try:
+            server = await rt.mcp_hub.set_server_enabled(server_id, body["enabled"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "server": server,
+            "servers": rt.mcp_hub.list_servers(),
+        }
+
+    @router.patch("/mcp/servers/{server_id}/tools/{tool_name}")
+    async def toggle_mcp_tool_enabled(
+        server_id: str,
+        tool_name: str,
+        body: dict[str, Any],
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            raise HTTPException(status_code=400, detail="请求体必须提供布尔字段 enabled")
+        try:
+            server = await rt.mcp_hub.set_tool_enabled(server_id, tool_name, body["enabled"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "server": server,
+            "servers": rt.mcp_hub.list_servers(),
+        }
+
     @router.post("/mcp/reload")
     async def reload_mcp_servers(request: Request) -> list[dict[str, Any]]:
         rt = _get_runtime(request)

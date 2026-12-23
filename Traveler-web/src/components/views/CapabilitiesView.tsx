@@ -44,6 +44,8 @@ import {
   reconnectMcpServer,
   refreshSkills,
   reloadMcpServers,
+  setMcpServerEnabled,
+  setMcpToolEnabled,
   upsertMcpServer,
   type SkillUploadItem,
 } from '@/api/endpoints';
@@ -1237,6 +1239,8 @@ function McpServerEditorCard({
       sse_read_timeout: existingCfg?.sse_read_timeout ?? 300,
       expose_to: values.exposeTo,
       image_tools: imageToolsList,
+      disabled_tools:
+        existingCfg?.disabled_tools ?? editingServer?.disabled_tools ?? [],
       read_timeout_seconds: values.readTimeout,
     };
 
@@ -1760,6 +1764,8 @@ function McpServersSection() {
     null,
   );
   const [reconnectingId, setReconnectingId] = useState<string | null>(null);
+  const [togglingServerId, setTogglingServerId] = useState<string | null>(null);
+  const [togglingToolKey, setTogglingToolKey] = useState<string | null>(null);
   // 默认全部折叠，仅展示 MCP 名称与可用工具数量；点击卡片标题按需展开暴露详情
   const [expandedServerIds, setExpandedServerIds] = useState<Set<string>>(
     () => new Set(),
@@ -1772,7 +1778,14 @@ function McpServersSection() {
   } = useQuery({
     queryKey: queryKeys.mcpServers,
     queryFn: listMcpServers,
-    staleTime: 15_000,
+    staleTime: 10_000,
+    refetchInterval: (query) => {
+      const list = query.state.data ?? [];
+      const hasTransitioning = list.some(
+        (s) => s.status === 'connecting' || s.status === 'degraded',
+      );
+      return hasTransitioning ? 3_000 : false;
+    },
   });
 
   const reloadMutation = useMutation({
@@ -1821,8 +1834,10 @@ function McpServersSection() {
         toast.success(
           `「${serverId}」已重新连接（${res.server.tools.length} 个工具）`,
         );
-      } else if (res.server.enabled === false) {
-        toast.info(`「${serverId}」当前已停用，请在编辑中启用后连接`);
+      } else if (res.server.auto_disabled) {
+        toast.warning(
+          `「${serverId}」无法连接，连续重试失败后已自动禁用`,
+        );
       } else {
         toast.warning(
           `「${serverId}」重连未就绪：${res.server.last_error || res.server.status}`,
@@ -1835,8 +1850,76 @@ function McpServersSection() {
     }
   };
 
+  const handleToggleServerEnabled = async (
+    serverId: string,
+    nextEnabled: boolean,
+  ) => {
+    if (togglingServerId === serverId) {
+      return;
+    }
+    setTogglingServerId(serverId);
+    try {
+      const res = await setMcpServerEnabled(serverId, nextEnabled);
+      queryClient.setQueryData(queryKeys.mcpServers, res.servers);
+      if (!nextEnabled) {
+        toast.success(`已停用 MCP 服务「${serverId}」`);
+      } else if (res.server.status === 'connected') {
+        toast.success(
+          `已启用并连接 MCP「${serverId}」（${res.server.tools.length} 个工具）`,
+        );
+      } else if (res.server.auto_disabled) {
+        toast.warning(`「${serverId}」连续重试失败，已再次自动禁用`);
+      } else {
+        toast.warning(
+          `已尝试启用「${serverId}」，当前状态：${MCP_STATUS_META[res.server.status]?.label ?? res.server.status}`,
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '切换 MCP 启用状态失败');
+    } finally {
+      setTogglingServerId(null);
+    }
+  };
+
+  const handleToggleToolEnabled = async (
+    serverId: string,
+    rawToolName: string,
+    nextEnabled: boolean,
+  ) => {
+    const key = `${serverId}::${rawToolName}`;
+    if (togglingToolKey === key) {
+      return;
+    }
+    setTogglingToolKey(key);
+    try {
+      const res = await setMcpToolEnabled(serverId, rawToolName, nextEnabled);
+      queryClient.setQueryData(queryKeys.mcpServers, res.servers);
+      toast.success(
+        nextEnabled
+          ? `已启用工具「${rawToolName}」`
+          : `已停用工具「${rawToolName}」`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '切换工具启用状态失败');
+    } finally {
+      setTogglingToolKey(null);
+    }
+  };
+
   const connectedCount = useMemo(
     () => servers.filter((s) => s.status === 'connected').length,
+    [servers],
+  );
+  const enabledToolsCount = useMemo(
+    () =>
+      servers.reduce(
+        (acc, s) =>
+          acc +
+          (s.enabled === false
+            ? 0
+            : s.tools.filter((t) => t.enabled !== false).length),
+        0,
+      ),
     [servers],
   );
   const totalToolsCount = useMemo(
@@ -1886,11 +1969,11 @@ function McpServersSection() {
             / {servers.length}
           </span>
           <span className="text-[var(--text-secondary)]">
-            暴露工具{' '}
+            已启用工具{' '}
             <strong className="font-mono text-[var(--text-primary)]">
-              {totalToolsCount}
+              {enabledToolsCount}
             </strong>{' '}
-            个
+            / {totalToolsCount} 个
           </span>
         </div>
 
@@ -1988,8 +2071,22 @@ function McpServersSection() {
       ) : (
         <div className="space-y-4">
           {servers.map((server) => {
-            const statusMeta =
-              MCP_STATUS_META[server.status] ?? MCP_STATUS_META.stopped;
+            const isServerEnabled = server.enabled !== false;
+            const isAutoDisabled = Boolean(server.auto_disabled);
+            const statusMeta = !isServerEnabled
+              ? isAutoDisabled
+                ? {
+                    label: '重试失败已禁用',
+                    dotClass: 'bg-[var(--danger)]',
+                    badgeClass: 'bg-[var(--danger-bg)] text-[var(--danger)]',
+                  }
+                : {
+                    label: '已停用',
+                    dotClass: 'bg-[var(--text-secondary)]/60',
+                    badgeClass:
+                      'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]',
+                  }
+              : MCP_STATUS_META[server.status] ?? MCP_STATUS_META.stopped;
             const endpointSummary =
               server.transport === 'streamable_http'
                 ? server.config?.url
@@ -1999,15 +2096,25 @@ function McpServersSection() {
                     )
                   : null;
             const isReconnecting = reconnectingId === server.id;
+            const isTogglingServer = togglingServerId === server.id;
             const isExpanded = expandedServerIds.has(server.id);
+            const enabledInServer = server.tools.filter(
+              (t) => t.enabled !== false,
+            ).length;
             const imageToolCount = server.tools.filter((t) => t.is_image_tool).length;
 
             return (
               <div
                 key={server.id}
-                className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)]"
+                className={cn(
+                  'overflow-hidden rounded-2xl border bg-[var(--bg-card)] transition-opacity',
+                  isAutoDisabled
+                    ? 'border-[color-mix(in_srgb,var(--danger)_40%,var(--border-subtle))]'
+                    : 'border-[var(--border-subtle)]',
+                  !isServerEnabled && !isAutoDisabled && 'opacity-85',
+                )}
               >
-                {/* Server 精简头部：默认折叠展示名称、状态与可用工具数量，点击展开暴露详情 */}
+                {/* Server 精简头部：默认折叠展示名称、状态、启用开关与可用工具数量 */}
                 <div
                   className={cn(
                     'flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-surface)] px-4 py-3.5',
@@ -2050,7 +2157,9 @@ function McpServersSection() {
 
                     <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
                       <Cpu className="h-3 w-3" />
-                      {server.tools.length} 个工具可用
+                      {server.tools.length > 0 && enabledInServer < server.tools.length
+                        ? `${enabledInServer}/${server.tools.length} 个工具启用`
+                        : `${server.tools.length} 个工具可用`}
                       {imageToolCount > 0 ? `（含 ${imageToolCount} 生图）` : ''}
                     </span>
 
@@ -2068,23 +2177,78 @@ function McpServersSection() {
                     </span>
                   </button>
 
-                  {/* 单机操作：重连 / 编辑 / 删除 */}
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={isReconnecting}
-                      onClick={() => void handleReconnectOne(server.id)}
-                      title="重新连接此 MCP Server"
-                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                    >
-                      <RotateCw
+                  {/* 单机操作：启用开关 / 重连或重新启用 / 编辑 / 删除 */}
+                  <div className="flex shrink-0 items-center gap-2">
+                    <div className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-1">
+                      <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                        {isTogglingServer
+                          ? '切换中'
+                          : isServerEnabled
+                            ? '已启用'
+                            : '已停用'}
+                      </span>
+                      <Switch.Root
+                        checked={isServerEnabled}
+                        disabled={isTogglingServer || isReconnecting}
+                        onCheckedChange={(checked) =>
+                          void handleToggleServerEnabled(server.id, checked)
+                        }
+                        aria-label={`${isServerEnabled ? '停用' : '启用'} MCP 服务 ${server.id}`}
                         className={cn(
-                          'h-3.5 w-3.5',
-                          isReconnecting && 'animate-spin',
+                          'relative inline-flex h-4.5 w-8 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50',
+                          isServerEnabled
+                            ? 'bg-[var(--accent)]'
+                            : 'bg-[var(--border-subtle)]',
                         )}
-                      />
-                      重连
-                    </button>
+                      >
+                        <Switch.Thumb
+                          className={cn(
+                            'pointer-events-none block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform',
+                            isServerEnabled ? 'translate-x-3.5' : 'translate-x-0.5',
+                          )}
+                        />
+                      </Switch.Root>
+                    </div>
+
+                    {isServerEnabled ? (
+                      <button
+                        type="button"
+                        disabled={isReconnecting || isTogglingServer}
+                        onClick={() => void handleReconnectOne(server.id)}
+                        title="重新连接此 MCP Server"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      >
+                        <RotateCw
+                          className={cn(
+                            'h-3.5 w-3.5',
+                            isReconnecting && 'animate-spin',
+                          )}
+                        />
+                        重连
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isTogglingServer || isReconnecting}
+                        onClick={() =>
+                          void handleToggleServerEnabled(server.id, true)
+                        }
+                        title={
+                          isAutoDisabled
+                            ? '手动重新启用并重试连接此 MCP Server'
+                            : '重新启用并连接此 MCP Server'
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50 dark:text-[#131314]"
+                      >
+                        {isTogglingServer ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RotateCw className="h-3.5 w-3.5" />
+                        )}
+                        重新启用
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() =>
@@ -2106,18 +2270,33 @@ function McpServersSection() {
                   </div>
                 </div>
 
-                {/* 错误提示区（有错误时始终提示便于排障） */}
+                {/* 错误提示区（自动禁用时附带一键重新启用操作） */}
                 {server.last_error && (
                   <div
                     className={cn(
-                      'flex items-start gap-2 bg-[var(--danger-bg)]/55 px-4 py-2.5 text-xs text-[var(--danger)]',
+                      'flex flex-wrap items-start justify-between gap-2.5 bg-[var(--danger-bg)]/55 px-4 py-2.5 text-xs text-[var(--danger)]',
                       isExpanded && 'border-b border-[var(--border-subtle)]',
                     )}
                   >
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span className="break-words leading-relaxed">
-                      {server.last_error}
-                    </span>
+                    <div className="flex min-w-0 flex-1 items-start gap-2">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <span className="break-words leading-relaxed">
+                        {server.last_error}
+                      </span>
+                    </div>
+                    {isAutoDisabled && (
+                      <button
+                        type="button"
+                        disabled={isTogglingServer}
+                        onClick={() =>
+                          void handleToggleServerEnabled(server.id, true)
+                        }
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--danger)] shadow-2xs ring-1 ring-[var(--danger)]/30 transition-colors hover:bg-[var(--danger-bg)] disabled:opacity-50"
+                      >
+                        <RotateCw className="h-3 w-3" />
+                        手动再次启用
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -2164,47 +2343,100 @@ function McpServersSection() {
                       <div className="mb-2.5 flex items-center justify-between text-xs text-[var(--text-secondary)]">
                         <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
                           <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
-                          暴露工具（{server.tools.length}）
+                          暴露工具（已启用 {enabledInServer} / {server.tools.length}）
+                        </span>
+                        <span className="text-[11px] text-[var(--text-secondary)]">
+                          可按需单独启用或停用任意工具（立即生效）
                         </span>
                       </div>
 
                       {server.tools.length === 0 ? (
                         <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-3 py-4 text-center text-xs text-[var(--text-secondary)]">
-                          当前未发现可用工具
+                          {isServerEnabled
+                            ? '当前未发现可用工具'
+                            : '该 MCP 服务当前已停用，启用连接后可查看并管理下属工具'}
                         </div>
                       ) : (
                         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                          {server.tools.map((tool) => (
-                            <div
-                              key={tool.exposed_name}
-                              className={cn(
-                                'rounded-xl border bg-[var(--bg-surface)] p-3',
-                                tool.is_image_tool
-                                  ? 'border-[color-mix(in_srgb,var(--accent)_45%,var(--border-subtle))]'
-                                  : 'border-[var(--border-subtle)]',
-                              )}
-                            >
-                              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                <span className="break-all font-mono text-xs font-semibold text-[var(--text-primary)]">
-                                  {tool.exposed_name}
-                                </span>
-                                {tool.is_image_tool && (
-                                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
-                                    <ImageIcon className="h-3 w-3" />
-                                    生图工具
-                                  </span>
+                          {server.tools.map((tool) => {
+                            const isToolEnabled = tool.enabled !== false;
+                            const toolKey = `${server.id}::${tool.raw_name}`;
+                            const isTogglingTool = togglingToolKey === toolKey;
+
+                            return (
+                              <div
+                                key={tool.exposed_name}
+                                className={cn(
+                                  'rounded-xl border bg-[var(--bg-surface)] p-3 transition-opacity',
+                                  !isToolEnabled
+                                    ? 'border-dashed border-[var(--border-subtle)] opacity-65'
+                                    : tool.is_image_tool
+                                      ? 'border-[color-mix(in_srgb,var(--accent)_45%,var(--border-subtle))]'
+                                      : 'border-[var(--border-subtle)]',
                                 )}
-                              </div>
-                              {tool.raw_name !== tool.exposed_name && (
-                                <div className="mt-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                                  原始名称：{tool.raw_name}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                                    <span className="break-all font-mono text-xs font-semibold text-[var(--text-primary)]">
+                                      {tool.exposed_name}
+                                    </span>
+                                    {tool.is_image_tool && (
+                                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                                        <ImageIcon className="h-3 w-3" />
+                                        生图工具
+                                      </span>
+                                    )}
+                                    {!isToolEnabled && (
+                                      <span className="inline-flex shrink-0 items-center rounded-full bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                                        已停用
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <Switch.Root
+                                    checked={isToolEnabled}
+                                    disabled={isTogglingTool}
+                                    onCheckedChange={(checked) =>
+                                      void handleToggleToolEnabled(
+                                        server.id,
+                                        tool.raw_name,
+                                        checked,
+                                      )
+                                    }
+                                    aria-label={`${isToolEnabled ? '停用' : '启用'}工具 ${tool.raw_name}`}
+                                    title={
+                                      isToolEnabled
+                                        ? '点击停用此工具'
+                                        : '点击启用此工具'
+                                    }
+                                    className={cn(
+                                      'relative mt-0.5 inline-flex h-4.5 w-8 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50',
+                                      isToolEnabled
+                                        ? 'bg-[var(--accent)]'
+                                        : 'bg-[var(--border-subtle)]',
+                                    )}
+                                  >
+                                    <Switch.Thumb
+                                      className={cn(
+                                        'pointer-events-none block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform',
+                                        isToolEnabled
+                                          ? 'translate-x-3.5'
+                                          : 'translate-x-0.5',
+                                      )}
+                                    />
+                                  </Switch.Root>
                                 </div>
-                              )}
-                              <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                                {tool.description || '无工具描述'}
-                              </p>
-                            </div>
-                          ))}
+                                {tool.raw_name !== tool.exposed_name && (
+                                  <div className="mt-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                                    原始名称：{tool.raw_name}
+                                  </div>
+                                )}
+                                <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                                  {tool.description || '无工具描述'}
+                                </p>
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </div>

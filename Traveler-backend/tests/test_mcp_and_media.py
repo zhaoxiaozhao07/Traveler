@@ -462,3 +462,142 @@ async def test_mcp_hub_secret_redaction_and_preserve_on_save(tmp_path: Path) -> 
     finally:
         await hub.stop()
 
+
+async def test_mcp_hub_server_and_tool_enable_disable(tmp_path: Path) -> None:
+    """验证 MCP 服务级启用/停用与单工具级热启用/停用（过滤暴露与拦截调用并持久化）。"""
+    server_script = tmp_path / "demo_mcp_toggle.py"
+    _write_demo_mcp_server(server_script)
+    cfg_path = tmp_path / "mcp_servers.json"
+
+    hub = MCPHub(cfg_path)
+    try:
+        server = await hub.upsert_server(
+            "studio",
+            MCPServerConfig(
+                transport="stdio",
+                command=sys.executable,
+                args=[str(server_script)],
+                enabled=True,
+                expose_to=["main", "back"],
+                image_tools=["generate_image"],
+            ),
+            wait_ready_timeout=15.0,
+        )
+        assert server["status"] == "connected"
+        assert server["enabled"] is True
+        assert {t["raw_name"]: t["enabled"] for t in server["tools"]} == {
+            "echo_note": True,
+            "generate_image": True,
+        }
+
+        # 1. 热停用单个工具 echo_note（无需重启 MCP Server）
+        toggled_off = await hub.set_tool_enabled("studio", "echo_note", False)
+        assert toggled_off["status"] == "connected"
+        assert "echo_note" in toggled_off["disabled_tools"]
+        tool_flags = {t["raw_name"]: t["enabled"] for t in toggled_off["tools"]}
+        assert tool_flags["echo_note"] is False
+        assert tool_flags["generate_image"] is True
+
+        # list_tools_for_agent / get_exposed_tool / call_exposed_tool 均立即拦截已停用工具
+        exposed_names = {t.exposed_name for t in hub.list_tools_for_agent("main")}
+        assert "studio__echo_note" not in exposed_names
+        assert "studio__generate_image" in exposed_names
+        assert hub.get_exposed_tool("studio__echo_note") is None
+        blocked = await hub.call_exposed_tool("studio__echo_note", {"text": "blocked"})
+        assert blocked.is_error is True
+        assert "已停用" in blocked.text or "已被停用" in blocked.text
+
+        # 持久化到磁盘
+        disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert disk_cfg["mcpServers"]["studio"]["disabled_tools"] == ["echo_note"]
+
+        # 2. 重新热启用 echo_note
+        toggled_on = await hub.set_tool_enabled("studio", "echo_note", True)
+        assert "echo_note" not in toggled_on["disabled_tools"]
+        res = await hub.call_exposed_tool("studio__echo_note", {"text": "back"})
+        assert res.is_error is False
+        assert "ECHO: back" in res.text
+
+        # 3. 停用整个 MCP Server 并确认立刻断连与持久化
+        stopped = await hub.set_server_enabled("studio", False)
+        assert stopped["enabled"] is False
+        assert stopped["status"] == "stopped"
+        assert stopped["auto_disabled"] is False
+        assert hub.list_tools_for_agent("main") == []
+        blocked_srv = await hub.call_exposed_tool("studio__echo_note", {"text": "off"})
+        assert blocked_srv.is_error is True
+
+        # 4. 手动再次启用整个 MCP Server
+        restarted = await hub.set_server_enabled("studio", True, wait_ready_timeout=15.0)
+        assert restarted["enabled"] is True
+        assert restarted["status"] == "connected"
+        assert restarted["auto_disabled"] is False
+        res2 = await hub.call_exposed_tool("studio__echo_note", {"text": "again"})
+        assert res2.is_error is False
+        assert "ECHO: again" in res2.text
+    finally:
+        await hub.stop()
+
+
+async def test_mcp_hub_auto_disable_after_three_retries_and_manual_reenable(tmp_path: Path) -> None:
+    """验证无法连接的 MCP 服务重试 3 次失败后自动禁用且停止重试，修复后可手动再次启用。"""
+    import asyncio
+
+    broken_script = tmp_path / "flaky_mcp_server.py"
+    # 初始脚本立即以非零状态退出，模拟无法连接的故障 MCP 服务
+    broken_script.write_text("import sys\nsys.stderr.write('boom\\n')\nsys.exit(1)\n", encoding="utf-8")
+    cfg_path = tmp_path / "mcp_servers.json"
+
+    hub = MCPHub(
+        cfg_path,
+        max_connect_retries=3,
+        connect_backoff_steps=(0.05, 0.05, 0.05),
+    )
+    try:
+        await hub.upsert_server(
+            "flaky",
+            MCPServerConfig(
+                transport="stdio",
+                command=sys.executable,
+                args=[str(broken_script)],
+                enabled=True,
+                expose_to=["main"],
+            ),
+            wait_ready_timeout=5.0,
+        )
+
+        # 等待首次失败 + 3 次重试触发自动禁用
+        deadline = asyncio.get_running_loop().time() + 15.0
+        snapshot: dict[str, Any] = {}
+        while asyncio.get_running_loop().time() < deadline:
+            snapshot = hub.list_servers()[0]
+            if snapshot["auto_disabled"]:
+                break
+            await asyncio.sleep(0.1)
+
+        assert snapshot["auto_disabled"] is True
+        assert snapshot["enabled"] is False
+        assert snapshot["status"] == "failed"
+        assert snapshot["failed_attempts"] == 4  # 首次失败 + 3 次重试失败
+        assert "重试 3 次" in (snapshot["last_error"] or "")
+        # 确认后台 Actor 已清理，不再继续重试
+        assert "flaky" not in hub._actors
+
+        # 确认已持久化 enabled=False 到磁盘，重启后保持默认禁用
+        disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert disk_cfg["mcpServers"]["flaky"]["enabled"] is False
+
+        # 修复服务端脚本后，手动再次启用应成功建连并清除 auto_disabled
+        _write_demo_mcp_server(broken_script)
+        reenabled = await hub.set_server_enabled("flaky", True, wait_ready_timeout=15.0)
+        assert reenabled["enabled"] is True
+        assert reenabled["auto_disabled"] is False
+        assert reenabled["status"] == "connected"
+        assert reenabled["failed_attempts"] == 0
+        res = await hub.call_exposed_tool("flaky__echo_note", {"text": "recovered"})
+        assert res.is_error is False
+        assert "ECHO: recovered" in res.text
+    finally:
+        await hub.stop()
+
+

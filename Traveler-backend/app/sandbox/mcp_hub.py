@@ -36,6 +36,12 @@ DEFAULT_MAX_TOOL_RESULT_BYTES = 32 * 1024
 # 连续超时触发自动重连的默认阈值
 DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD = 3
 
+# 无法连接时最大连续重试次数（首次连接失败后再重试 3 次，均失败则自动禁用服务）
+DEFAULT_MAX_CONNECT_RETRIES = 3
+
+# 重试退避步长（秒）
+DEFAULT_CONNECT_BACKOFF_STEPS: tuple[float, ...] = (1.0, 2.0, 5.0)
+
 # stdio 子进程独立 errlog 环形缓冲上限（最多保留 200 行，单行截断 2048 字符）
 _STDIO_ERRLOG_MAX_LINES = 200
 _STDIO_ERRLOG_MAX_LINE_CHARS = 2048
@@ -243,9 +249,10 @@ class MCPServerConfig(BaseModel):
     timeout: float = 30.0
     sse_read_timeout: float = 300.0
 
-    # 权限与生图工具标记
+    # 权限、生图工具与单工具停用清单
     expose_to: list[str] = Field(default_factory=lambda: ["main", "back"])
     image_tools: list[str] = Field(default_factory=list)
+    disabled_tools: list[str] = Field(default_factory=list)
     read_timeout_seconds: float = 60.0
 
 
@@ -286,11 +293,16 @@ class _ServerConnectionActor:
         *,
         max_consecutive_timeouts: int = DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD,
         max_tool_result_bytes: int = DEFAULT_MAX_TOOL_RESULT_BYTES,
+        max_connect_retries: int = DEFAULT_MAX_CONNECT_RETRIES,
+        backoff_steps: tuple[float, ...] = DEFAULT_CONNECT_BACKOFF_STEPS,
+        on_auto_disable: Callable[["_ServerConnectionActor", str, int], Any] | None = None,
     ) -> None:
         self.server_id = server_id
         self.config = config
         self.status: Literal["stopped", "connecting", "connected", "degraded", "failed"] = "stopped"
         self.last_error: str | None = None
+        self.failed_attempts: int = 0
+        self.auto_disabled: bool = False
         self.tools: list[MCPExposedTool] = []
         self.recent_stderr: deque[str] = deque(maxlen=_STDIO_ERRLOG_MAX_LINES)
 
@@ -304,6 +316,9 @@ class _ServerConnectionActor:
         self._consecutive_timeouts = 0
         self._max_consecutive_timeouts = max(1, int(max_consecutive_timeouts))
         self._max_tool_result_bytes = max(256, int(max_tool_result_bytes))
+        self._max_connect_retries = max(0, int(max_connect_retries))
+        self._backoff_steps = backoff_steps or DEFAULT_CONNECT_BACKOFF_STEPS
+        self._on_auto_disable = on_auto_disable
 
     def start(self) -> None:
         """拉起该 Server 的专属 Owner Task。"""
@@ -401,9 +416,10 @@ class _ServerConnectionActor:
         return result
 
     async def _owner_loop(self) -> None:
-        """独占 AsyncExitStack 的连接保活、工具热刷新与指数退避重连循环。"""
-        backoff_steps = (1.0, 2.0, 5.0, 15.0)
-        attempt = 0
+        """独占 AsyncExitStack 的连接保活、工具热刷新与有界重试（连续重试满阈值自动禁用）。"""
+        backoff_steps = self._backoff_steps
+        retry_count = 0
+        auto_disabled_triggered = False
 
         while not self._stop_event.is_set():
             self.status = "connecting"
@@ -418,7 +434,9 @@ class _ServerConnectionActor:
                     self.status = "connected"
                     self.last_error = None
                     self._consecutive_timeouts = 0
-                    attempt = 0
+                    self.failed_attempts = 0
+                    self.auto_disabled = False
+                    retry_count = 0
                     self._initial_attempt_done.set()
 
                     # 保活循环：响应停机、故障重连或服务端 tools/list_changed 通知刷新
@@ -462,24 +480,63 @@ class _ServerConnectionActor:
             except Exception as exc:
                 self._client = None
                 detail = _format_exception_detail(exc)
+                self.failed_attempts += 1
                 self.last_error = detail
-                self.status = "failed" if attempt >= len(backoff_steps) else "degraded"
-                logger.warning("MCP Server %s 连接异常: %s", self.server_id, detail)
                 self._initial_attempt_done.set()
+
+                if self._stop_event.is_set():
+                    break
+
+                if retry_count >= self._max_connect_retries:
+                    auto_disabled_triggered = True
+                    self.auto_disabled = True
+                    self.status = "failed"
+                    reason = (
+                        f"无法连接，重试 {self._max_connect_retries} 次后均失败，已自动禁用"
+                        f"（可手动重新启用）。最后错误：{detail}"
+                    )
+                    self.last_error = reason
+                    logger.warning(
+                        "MCP Server '%s' %s",
+                        self.server_id,
+                        reason,
+                    )
+                    if self._on_auto_disable is not None:
+                        try:
+                            maybe_coro = self._on_auto_disable(self, reason, self.failed_attempts)
+                            if asyncio.iscoroutine(maybe_coro):
+                                await maybe_coro
+                        except Exception as cb_exc:
+                            logger.warning(
+                                "MCP Server '%s' 自动禁用回调执行异常: %s",
+                                self.server_id,
+                                cb_exc,
+                            )
+                    break
+
+                self.status = "degraded"
+                logger.warning(
+                    "MCP Server %s 连接异常（即将进行第 %d/%d 次重试）: %s",
+                    self.server_id,
+                    retry_count + 1,
+                    self._max_connect_retries,
+                    detail,
+                )
             finally:
                 self._client = None
 
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or auto_disabled_triggered:
                 break
 
-            delay = backoff_steps[min(attempt, len(backoff_steps) - 1)]
-            attempt += 1
+            delay = backoff_steps[min(retry_count, len(backoff_steps) - 1)]
+            retry_count += 1
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
             except TimeoutError:
                 continue
 
-        self.status = "stopped"
+        if not auto_disabled_triggered:
+            self.status = "stopped"
         self._initial_attempt_done.set()
 
     async def _enter_client(self, stack: AsyncExitStack) -> Client:
@@ -676,11 +733,62 @@ def _parse_call_tool_result(
 class MCPHub:
     """全局 MCP 常驻连接池与工具路由注册中心。"""
 
-    def __init__(self, config_path: Path) -> None:
+    def __init__(
+        self,
+        config_path: Path,
+        *,
+        max_connect_retries: int = DEFAULT_MAX_CONNECT_RETRIES,
+        connect_backoff_steps: tuple[float, ...] = DEFAULT_CONNECT_BACKOFF_STEPS,
+    ) -> None:
         self.config_path = config_path
         self._actors: dict[str, _ServerConnectionActor] = {}
         self._configs: dict[str, MCPServerConfig] = {}
+        self._auto_disabled: dict[str, str] = {}
+        self._failed_attempts: dict[str, int] = {}
+        self._max_connect_retries = max(0, int(max_connect_retries))
+        self._connect_backoff_steps = connect_backoff_steps or DEFAULT_CONNECT_BACKOFF_STEPS
         self._lock = asyncio.Lock()
+
+    def _build_actor(self, server_id: str, runtime_cfg: MCPServerConfig) -> _ServerConnectionActor:
+        """创建带连续重试自动禁用回调的单机连接 Actor。"""
+        return _ServerConnectionActor(
+            server_id,
+            runtime_cfg,
+            max_connect_retries=self._max_connect_retries,
+            backoff_steps=self._connect_backoff_steps,
+            on_auto_disable=self._handle_actor_auto_disable,
+        )
+
+    async def _handle_actor_auto_disable(
+        self,
+        actor: _ServerConnectionActor,
+        reason: str,
+        failed_attempts: int,
+    ) -> None:
+        """连续连接失败达到上限时，将该服务持久化设为禁用并释放 Actor，避免后台无限重试。"""
+        sid = actor.server_id
+        async with self._lock:
+            # 防止旧 Actor 的异步退出覆盖用户刚刚手动重新启用的新 Actor
+            if self._actors.get(sid) is not actor:
+                return
+            self._actors.pop(sid, None)
+            self._auto_disabled[sid] = reason
+            self._failed_attempts[sid] = failed_attempts
+
+            raw_configs = self._load_raw_configs()
+            existing = raw_configs.get(sid) or self._configs.get(sid)
+            if existing is not None:
+                disabled_cfg = existing.model_copy(update={"enabled": False})
+                raw_configs[sid] = disabled_cfg
+                try:
+                    self._save_raw_configs(raw_configs)
+                except Exception as save_exc:
+                    logger.error(
+                        "自动禁用 MCP Server '%s' 写回配置失败: %s",
+                        sid,
+                        save_exc,
+                    )
+                self._configs = dict(raw_configs)
 
     @staticmethod
     def _validate_server_id(server_id: str) -> str:
@@ -814,8 +922,10 @@ class MCPHub:
             for server_id, raw_cfg in raw_configs.items():
                 if not raw_cfg.enabled:
                     continue
+                self._auto_disabled.pop(server_id, None)
+                self._failed_attempts.pop(server_id, None)
                 runtime_cfg = self._resolve_runtime_config(raw_cfg)
-                actor = _ServerConnectionActor(server_id, runtime_cfg)
+                actor = self._build_actor(server_id, runtime_cfg)
                 actor.start()
                 self._actors[server_id] = actor
                 actors_to_wait.append(actor)
@@ -858,9 +968,18 @@ class MCPHub:
             raw_configs = self._load_raw_configs()
             existing_cfg = raw_configs.get(sid) or self._configs.get(sid)
             effective_cfg = self._preserve_redacted_secrets(config, existing_cfg)
+            # 去重规范化 disabled_tools
+            normalized_disabled = list(
+                dict.fromkeys(
+                    str(name).strip() for name in effective_cfg.disabled_tools if str(name).strip()
+                )
+            )
+            effective_cfg = effective_cfg.model_copy(update={"disabled_tools": normalized_disabled})
             raw_configs[sid] = effective_cfg
             self._save_raw_configs(raw_configs)
             self._configs = dict(raw_configs)
+            self._auto_disabled.pop(sid, None)
+            self._failed_attempts.pop(sid, None)
             old_actor = self._actors.pop(sid, None)
 
         if old_actor is not None:
@@ -868,11 +987,89 @@ class MCPHub:
 
         if effective_cfg.enabled:
             runtime_cfg = self._resolve_runtime_config(effective_cfg)
-            new_actor = _ServerConnectionActor(sid, runtime_cfg)
+            new_actor = self._build_actor(sid, runtime_cfg)
             async with self._lock:
                 self._actors[sid] = new_actor
             new_actor.start()
             await new_actor.wait_initial_ready(timeout=wait_ready_timeout)
+
+        return self._serialize_server(sid)
+
+    async def set_server_enabled(
+        self,
+        server_id: str,
+        enabled: bool,
+        *,
+        wait_ready_timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """快捷启用或停用指定 MCP Server（支持手动重新启用被自动禁用的服务）。"""
+        sid = self._validate_server_id(server_id)
+        old_actor: _ServerConnectionActor | None = None
+        target_cfg: MCPServerConfig | None = None
+
+        async with self._lock:
+            raw_configs = self._load_raw_configs()
+            cfg = raw_configs.get(sid) or self._configs.get(sid)
+            if cfg is None:
+                raise KeyError(f"MCP Server 不存在: {sid}")
+            updated_cfg = cfg.model_copy(update={"enabled": bool(enabled)})
+            raw_configs[sid] = updated_cfg
+            self._save_raw_configs(raw_configs)
+            self._configs = dict(raw_configs)
+            self._auto_disabled.pop(sid, None)
+            self._failed_attempts.pop(sid, None)
+            old_actor = self._actors.pop(sid, None)
+            target_cfg = updated_cfg
+
+        if old_actor is not None:
+            await old_actor.stop()
+
+        if target_cfg is not None and target_cfg.enabled:
+            runtime_cfg = self._resolve_runtime_config(target_cfg)
+            actor = self._build_actor(sid, runtime_cfg)
+            async with self._lock:
+                self._actors[sid] = actor
+            actor.start()
+            await actor.wait_initial_ready(timeout=wait_ready_timeout)
+
+        return self._serialize_server(sid)
+
+    async def set_tool_enabled(
+        self,
+        server_id: str,
+        raw_tool_name: str,
+        enabled: bool,
+    ) -> dict[str, Any]:
+        """热启用或停用指定 MCP Server 下的单个工具（无需重启/重连 MCP Server）。"""
+        sid = self._validate_server_id(server_id)
+        tool_name = (raw_tool_name or "").strip()
+        if not tool_name:
+            raise ValueError("MCP 工具名称不能为空")
+
+        async with self._lock:
+            raw_configs = self._load_raw_configs()
+            cfg = raw_configs.get(sid) or self._configs.get(sid)
+            if cfg is None:
+                raise KeyError(f"MCP Server 不存在: {sid}")
+
+            disabled_list = [
+                str(name).strip() for name in cfg.disabled_tools if str(name).strip()
+            ]
+            if enabled:
+                disabled_list = [name for name in disabled_list if name != tool_name]
+            elif tool_name not in disabled_list:
+                disabled_list.append(tool_name)
+
+            updated_cfg = cfg.model_copy(update={"disabled_tools": disabled_list})
+            raw_configs[sid] = updated_cfg
+            self._save_raw_configs(raw_configs)
+            self._configs = dict(raw_configs)
+
+            actor = self._actors.get(sid)
+            if actor is not None:
+                actor.config = actor.config.model_copy(
+                    update={"disabled_tools": list(disabled_list)}
+                )
 
         return self._serialize_server(sid)
 
@@ -889,6 +1086,8 @@ class MCPHub:
             raw_configs.pop(sid, None)
             self._save_raw_configs(raw_configs)
             self._configs = dict(raw_configs)
+            self._auto_disabled.pop(sid, None)
+            self._failed_attempts.pop(sid, None)
             old_actor = self._actors.pop(sid, None)
 
         if old_actor is not None:
@@ -901,26 +1100,31 @@ class MCPHub:
         *,
         wait_ready_timeout: float = 10.0,
     ) -> dict[str, Any]:
-        """单独重建并重新连接指定 MCP Server。"""
+        """单独重建并重新连接指定 MCP Server（若当前处于禁用/自动禁用态则一并恢复启用）。"""
         sid = self._validate_server_id(server_id)
         async with self._lock:
             raw_configs = self._load_raw_configs()
-            self._configs = dict(raw_configs)
             cfg = raw_configs.get(sid)
             if cfg is None:
                 raise KeyError(f"MCP Server 不存在: {sid}")
+            if not cfg.enabled:
+                cfg = cfg.model_copy(update={"enabled": True})
+                raw_configs[sid] = cfg
+                self._save_raw_configs(raw_configs)
+            self._configs = dict(raw_configs)
+            self._auto_disabled.pop(sid, None)
+            self._failed_attempts.pop(sid, None)
             old_actor = self._actors.pop(sid, None)
 
         if old_actor is not None:
             await old_actor.stop()
 
-        if cfg.enabled:
-            runtime_cfg = self._resolve_runtime_config(cfg)
-            actor = _ServerConnectionActor(sid, runtime_cfg)
-            async with self._lock:
-                self._actors[sid] = actor
-            actor.start()
-            await actor.wait_initial_ready(timeout=wait_ready_timeout)
+        runtime_cfg = self._resolve_runtime_config(cfg)
+        actor = self._build_actor(sid, runtime_cfg)
+        async with self._lock:
+            self._actors[sid] = actor
+        actor.start()
+        await actor.wait_initial_ready(timeout=wait_ready_timeout)
 
         return self._serialize_server(sid)
 
@@ -936,14 +1140,29 @@ class MCPHub:
             cfg.headers, _is_sensitive_header_entry
         )
         has_secret = env_has_secret or headers_has_secret
+        auto_disabled = server_id in self._auto_disabled or bool(actor and actor.auto_disabled)
+        disabled_tools_list = list(cfg.disabled_tools)
+        disabled_tools_set = set(disabled_tools_list)
+
+        if actor is not None:
+            status = actor.status
+            last_error = actor.last_error
+            failed_attempts = actor.failed_attempts
+        else:
+            status = "failed" if auto_disabled else "stopped"
+            last_error = self._auto_disabled.get(server_id)
+            failed_attempts = self._failed_attempts.get(server_id, 0)
 
         return {
             "id": server_id,
             "transport": cfg.transport,
             "enabled": cfg.enabled,
-            "status": actor.status if actor is not None else "stopped",
-            "last_error": actor.last_error if actor is not None else None,
+            "auto_disabled": auto_disabled,
+            "failed_attempts": failed_attempts,
+            "status": status,
+            "last_error": last_error,
             "expose_to": list(cfg.expose_to),
+            "disabled_tools": disabled_tools_list,
             "has_secret": has_secret,
             "config": {
                 "transport": cfg.transport,
@@ -959,6 +1178,7 @@ class MCPHub:
                 "sse_read_timeout": cfg.sse_read_timeout,
                 "expose_to": list(cfg.expose_to),
                 "image_tools": list(cfg.image_tools),
+                "disabled_tools": disabled_tools_list,
                 "read_timeout_seconds": cfg.read_timeout_seconds,
             },
             "tools": [
@@ -967,6 +1187,7 @@ class MCPHub:
                     "raw_name": t.raw_name,
                     "description": t.description,
                     "is_image_tool": t.is_image_tool,
+                    "enabled": t.raw_name not in disabled_tools_set,
                 }
                 for t in (actor.tools if actor is not None else [])
             ],
@@ -978,22 +1199,34 @@ class MCPHub:
         return [self._serialize_server(server_id) for server_id in all_ids]
 
     def list_tools_for_agent(self, agent_role: str) -> list[MCPExposedTool]:
-        """列出允许暴露给指定角色（如 'main' / 'back' / 'media_worker'）的全部 MCP 工具。"""
+        """列出允许暴露给指定角色（如 'main' / 'back' / 'media_worker'）的全部已启用 MCP 工具。"""
         tools: list[MCPExposedTool] = []
         for server_id in sorted(self._actors.keys()):
             actor = self._actors[server_id]
             if actor.status != "connected":
                 continue
+            cfg = self._configs.get(server_id) or actor.config
+            if not cfg.enabled:
+                continue
+            disabled_set = set(cfg.disabled_tools)
             for tool in actor.tools:
+                if tool.raw_name in disabled_set:
+                    continue
                 if agent_role in tool.expose_to:
                     tools.append(tool)
         return tools
 
     def get_exposed_tool(self, exposed_name: str) -> MCPExposedTool | None:
-        """按命名空间化工具名反查工具元信息。"""
-        for actor in self._actors.values():
+        """按命名空间化工具名反查工具元信息（跳过已停用服务或已停用工具）。"""
+        for server_id, actor in self._actors.items():
+            cfg = self._configs.get(server_id) or actor.config
+            if not cfg.enabled:
+                continue
+            disabled_set = set(cfg.disabled_tools)
             for tool in actor.tools:
                 if tool.exposed_name == exposed_name:
+                    if tool.raw_name in disabled_set:
+                        return None
                     return tool
         return None
 
@@ -1005,12 +1238,17 @@ class MCPHub:
         timeout: float | None = None,
         abort_event: asyncio.Event | None = None,
     ) -> MCPCallResult:
-        """按 <server_id>__<raw_name> 路由调用对应的常驻 MCP Server 工具，支持 abort_event 取消传播。"""
+        """按 <server_id>__<raw_name> 路由调用对应的常驻 MCP Server 工具，支持 abort_event 取消传播与停用拦截。"""
         if abort_event is not None and abort_event.is_set():
             raise asyncio.CancelledError(f"MCP 工具 '{exposed_name}' 调用已中止")
         if "__" not in exposed_name:
             return MCPCallResult(text=f"无效的 MCP 工具名称格式: {exposed_name}", is_error=True)
         server_id, raw_name = exposed_name.split("__", 1)
+        cfg = self._configs.get(server_id)
+        if cfg is not None and not cfg.enabled:
+            return MCPCallResult(text=f"MCP Server '{server_id}' 已被停用", is_error=True)
+        if cfg is not None and raw_name in set(cfg.disabled_tools):
+            return MCPCallResult(text=f"MCP 工具 '{exposed_name}' 已被停用", is_error=True)
         actor = self._actors.get(server_id)
         if actor is None:
             return MCPCallResult(text=f"未找到 MCP Server: {server_id}", is_error=True)

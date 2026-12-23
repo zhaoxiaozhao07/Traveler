@@ -937,6 +937,8 @@ export interface MCPServerToolSummary {
   raw_name: string;
   description: string;
   is_image_tool: boolean;
+  /** 单工具是否启用（默认 true；false 时对 Agent 隐藏并拦截调用） */
+  enabled?: boolean;
 }
 
 export interface MCPServerConfigPayload {
@@ -953,6 +955,7 @@ export interface MCPServerConfigPayload {
   sse_read_timeout?: number;
   expose_to: string[];
   image_tools?: string[];
+  disabled_tools?: string[];
   read_timeout_seconds?: number;
 }
 
@@ -960,9 +963,14 @@ export interface MCPServerRecord {
   id: string;
   transport: 'stdio' | 'streamable_http';
   enabled?: boolean;
+  /** 是否因连续连接失败（重试 3 次均失败）被系统自动禁用 */
+  auto_disabled?: boolean;
+  /** 当前累计连续连接失败次数 */
+  failed_attempts?: number;
   status: MCPServerStatus;
   last_error: string | null;
   expose_to: string[];
+  disabled_tools?: string[];
   config?: MCPServerConfigPayload;
   tools: MCPServerToolSummary[];
 }

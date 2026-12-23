@@ -290,6 +290,8 @@ export function McpServerEditorSheet({
       sse_read_timeout: existingCfg?.sse_read_timeout ?? 300,
       expose_to: exposeTo,
       image_tools: imageToolsList,
+      disabled_tools:
+        existingCfg?.disabled_tools ?? editingServer?.disabled_tools ?? [],
       read_timeout_seconds: timeoutNum,
     };
 

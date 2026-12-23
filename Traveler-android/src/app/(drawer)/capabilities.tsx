@@ -15,6 +15,7 @@ import {
   RefreshControl,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   View,
 } from 'react-native';
@@ -58,6 +59,8 @@ import {
   reconnectMcpServer,
   refreshSkills,
   reloadMcpServers,
+  setMcpServerEnabled,
+  setMcpToolEnabled,
 } from '@/api/endpoints';
 import type {
   CardRecord,
@@ -601,6 +604,8 @@ function McpTabContent() {
     null,
   );
   const [reconnectingId, setReconnectingId] = useState<string | null>(null);
+  const [togglingServerId, setTogglingServerId] = useState<string | null>(null);
+  const [togglingToolKey, setTogglingToolKey] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
 
   const {
@@ -612,7 +617,14 @@ function McpTabContent() {
   } = useQuery({
     queryKey: queryKeys.mcpServers,
     queryFn: listMcpServers,
-    staleTime: 15_000,
+    staleTime: 10_000,
+    refetchInterval: (query) => {
+      const list = query.state.data ?? [];
+      const hasTransitioning = list.some(
+        (s) => s.status === 'connecting' || s.status === 'degraded',
+      );
+      return hasTransitioning ? 3_000 : false;
+    },
   });
 
   const reloadMutation = useMutation({
@@ -661,8 +673,8 @@ function McpTabContent() {
         toast.success(
           `「${serverId}」已重新连接（${res.server.tools.length} 个工具）`,
         );
-      } else if (res.server.enabled === false) {
-        toast.info(`「${serverId}」当前已停用，请在编辑中启用后连接`);
+      } else if (res.server.auto_disabled) {
+        toast.warn(`「${serverId}」无法连接，连续重试失败后已自动禁用`);
       } else {
         toast.warn(
           `「${serverId}」重连未就绪：${res.server.last_error || res.server.status}`,
@@ -672,6 +684,64 @@ function McpTabContent() {
       toast.error(err instanceof Error ? err.message : '重连 MCP 服务失败');
     } finally {
       setReconnectingId(null);
+    }
+  };
+
+  const handleToggleServerEnabled = async (
+    serverId: string,
+    nextEnabled: boolean,
+  ) => {
+    if (togglingServerId === serverId) {
+      return;
+    }
+    void Haptics.selectionAsync().catch(() => {});
+    setTogglingServerId(serverId);
+    try {
+      const res = await setMcpServerEnabled(serverId, nextEnabled);
+      queryClient.setQueryData(queryKeys.mcpServers, res.servers);
+      if (!nextEnabled) {
+        toast.success(`已停用 MCP 服务「${serverId}」`);
+      } else if (res.server.status === 'connected') {
+        toast.success(
+          `已启用并连接 MCP「${serverId}」（${res.server.tools.length} 个工具）`,
+        );
+      } else if (res.server.auto_disabled) {
+        toast.warn(`「${serverId}」连续重试失败，已再次自动禁用`);
+      } else {
+        toast.warn(
+          `已尝试启用「${serverId}」，当前状态：${MCP_STATUS_META[res.server.status]?.label ?? res.server.status}`,
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '切换 MCP 启用状态失败');
+    } finally {
+      setTogglingServerId(null);
+    }
+  };
+
+  const handleToggleToolEnabled = async (
+    serverId: string,
+    rawToolName: string,
+    nextEnabled: boolean,
+  ) => {
+    const key = `${serverId}::${rawToolName}`;
+    if (togglingToolKey === key) {
+      return;
+    }
+    void Haptics.selectionAsync().catch(() => {});
+    setTogglingToolKey(key);
+    try {
+      const res = await setMcpToolEnabled(serverId, rawToolName, nextEnabled);
+      queryClient.setQueryData(queryKeys.mcpServers, res.servers);
+      toast.success(
+        nextEnabled
+          ? `已启用工具「${rawToolName}」`
+          : `已停用工具「${rawToolName}」`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '切换工具启用状态失败');
+    } finally {
+      setTogglingToolKey(null);
     }
   };
 
@@ -689,6 +759,18 @@ function McpTabContent() {
 
   const connectedCount = useMemo(
     () => servers.filter((s) => s.status === 'connected').length,
+    [servers],
+  );
+  const enabledTools = useMemo(
+    () =>
+      servers.reduce(
+        (acc, s) =>
+          acc +
+          (s.enabled === false
+            ? 0
+            : s.tools.filter((t) => t.enabled !== false).length),
+        0,
+      ),
     [servers],
   );
   const totalTools = useMemo(
@@ -724,7 +806,7 @@ function McpTabContent() {
               <Text style={{ fontWeight: '700', color: colors.statusDotOnline }}>
                 {connectedCount}
               </Text>
-              /{servers.length} · 工具 {totalTools}
+              /{servers.length} · 启用工具 {enabledTools}/{totalTools}
             </Text>
           </View>
 
@@ -778,10 +860,19 @@ function McpTabContent() {
         ) : (
           <View style={{ gap: 12 }}>
             {servers.map((server) => {
-              const statusMeta =
-                MCP_STATUS_META[server.status] ?? MCP_STATUS_META.stopped;
+              const isServerEnabled = server.enabled !== false;
+              const isAutoDisabled = Boolean(server.auto_disabled);
+              const statusMeta = !isServerEnabled
+                ? isAutoDisabled
+                  ? { label: '重试失败已禁用', tone: 'danger' as const }
+                  : { label: '已停用', tone: 'neutral' as const }
+                : MCP_STATUS_META[server.status] ?? MCP_STATUS_META.stopped;
               const isExpanded = expandedIds.has(server.id);
               const isReconnecting = reconnectingId === server.id;
+              const isTogglingServer = togglingServerId === server.id;
+              const enabledInServer = server.tools.filter(
+                (t) => t.enabled !== false,
+              ).length;
               const endpointSummary =
                 server.transport === 'streamable_http'
                   ? server.config?.url
@@ -843,7 +934,12 @@ function McpTabContent() {
                         }
                       />
                       <PillBadge
-                        label={`${server.tools.length} 个工具`}
+                        label={
+                          server.tools.length > 0 &&
+                          enabledInServer < server.tools.length
+                            ? `${enabledInServer}/${server.tools.length} 个工具启用`
+                            : `${server.tools.length} 个工具`
+                        }
                         tone="accent"
                         icon={<Cpu size={10} color={colors.accent} />}
                       />
@@ -857,7 +953,7 @@ function McpTabContent() {
                     </View>
                   </Pressable>
 
-                  {/* 错误诊断信息 */}
+                  {/* 错误诊断信息（含自动禁用一键再启用提示） */}
                   {server.last_error ? (
                     <View
                       style={[
@@ -882,7 +978,7 @@ function McpTabContent() {
                     </View>
                   ) : null}
 
-                  {/* 单节点操作条 */}
+                  {/* 单节点操作条：启用开关 + 重连/重新启用 + 展开 + 编辑/删除 */}
                   <View
                     style={[
                       styles.mcpActionBar,
@@ -895,34 +991,104 @@ function McpTabContent() {
                       },
                     ]}
                   >
-                    <Pressable
-                      disabled={isReconnecting}
-                      onPress={() => void handleReconnect(server.id)}
-                      style={[
-                        styles.mcpActionBtn,
-                        {
-                          backgroundColor: colors.background,
-                          borderColor: colors.border,
-                          borderRadius: radii.md,
-                          opacity: isReconnecting ? 0.55 : 1,
-                        },
-                      ]}
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 4,
+                      }}
                     >
-                      {isReconnecting ? (
-                        <ActivityIndicator size="small" color={colors.accent} />
-                      ) : (
-                        <RotateCw size={13} color={colors.accent} />
-                      )}
+                      <Switch
+                        testID={`mcp-toggle-${server.id}`}
+                        value={isServerEnabled}
+                        disabled={isTogglingServer || isReconnecting}
+                        onValueChange={(nextVal) =>
+                          void handleToggleServerEnabled(server.id, nextVal)
+                        }
+                        trackColor={{
+                          false: colors.border,
+                          true: colors.accent,
+                        }}
+                        thumbColor="#FFFFFF"
+                      />
                       <Text
                         style={{
-                          fontSize: 12,
+                          fontSize: 11.5,
                           fontWeight: '600',
-                          color: colors.foreground,
+                          color: isServerEnabled
+                            ? colors.foreground
+                            : colors.foregroundMuted,
                         }}
                       >
-                        重连
+                        {isTogglingServer
+                          ? '切换中'
+                          : isServerEnabled
+                            ? '启用'
+                            : '停用'}
                       </Text>
-                    </Pressable>
+                    </View>
+
+                    {isServerEnabled ? (
+                      <Pressable
+                        disabled={isReconnecting || isTogglingServer}
+                        onPress={() => void handleReconnect(server.id)}
+                        style={[
+                          styles.mcpActionBtn,
+                          {
+                            backgroundColor: colors.background,
+                            borderColor: colors.border,
+                            borderRadius: radii.md,
+                            opacity: isReconnecting ? 0.55 : 1,
+                          },
+                        ]}
+                      >
+                        {isReconnecting ? (
+                          <ActivityIndicator size="small" color={colors.accent} />
+                        ) : (
+                          <RotateCw size={13} color={colors.accent} />
+                        )}
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: '600',
+                            color: colors.foreground,
+                          }}
+                        >
+                          重连
+                        </Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable
+                        disabled={isTogglingServer || isReconnecting}
+                        onPress={() =>
+                          void handleToggleServerEnabled(server.id, true)
+                        }
+                        style={[
+                          styles.mcpActionBtn,
+                          {
+                            backgroundColor: colors.primary,
+                            borderColor: colors.primary,
+                            borderRadius: radii.md,
+                            opacity: isTogglingServer ? 0.6 : 1,
+                          },
+                        ]}
+                      >
+                        {isTogglingServer ? (
+                          <ActivityIndicator size="small" color={colors.primaryFg} />
+                        ) : (
+                          <RotateCw size={13} color={colors.primaryFg} />
+                        )}
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: '600',
+                            color: colors.primaryFg,
+                          }}
+                        >
+                          重新启用
+                        </Text>
+                      </Pressable>
+                    )}
 
                     <Pressable
                       onPress={() => toggleExpanded(server.id)}
@@ -986,7 +1152,7 @@ function McpTabContent() {
                     </View>
                   </View>
 
-                  {/* 展开详情与已发现工具列表 */}
+                  {/* 展开详情与已发现工具列表（支持单工具热启用/停用） */}
                   {isExpanded ? (
                     <View style={styles.toolsSection}>
                       {endpointSummary ? (
@@ -1023,71 +1189,111 @@ function McpTabContent() {
                             color: colors.foregroundMuted,
                           }}
                         >
-                          当前未发现可用工具
+                          {isServerEnabled
+                            ? '当前未发现可用工具'
+                            : '该服务当前已停用，启用后可查看并管理下属工具'}
                         </Text>
                       ) : (
                         <View style={{ gap: 8 }}>
-                          {server.tools.map((tool) => (
-                            <View
-                              key={tool.exposed_name}
-                              style={[
-                                styles.toolItemCard,
-                                {
-                                  backgroundColor: colors.background,
-                                  borderColor: tool.is_image_tool
-                                    ? colors.accent
-                                    : colors.borderSubtle,
-                                  borderRadius: radii.md,
-                                },
-                              ]}
-                            >
-                              <View style={styles.rowBetween}>
-                                <Text
-                                  style={{
-                                    flex: 1,
-                                    fontSize: 12.5,
-                                    fontFamily: 'monospace',
-                                    fontWeight: '600',
-                                    color: colors.foreground,
-                                  }}
-                                >
-                                  {tool.exposed_name}
-                                </Text>
-                                {tool.is_image_tool ? (
-                                  <PillBadge
-                                    label="生图工具"
-                                    tone="accent"
-                                    icon={
-                                      <ImageIcon
-                                        size={10}
-                                        color={colors.accent}
-                                      />
-                                    }
-                                  />
-                                ) : null}
-                              </View>
-                              {tool.raw_name !== tool.exposed_name ? (
-                                <Text
-                                  style={{
-                                    fontSize: 11,
-                                    fontFamily: 'monospace',
-                                    color: colors.foregroundExtraMuted,
-                                  }}
-                                >
-                                  原始名：{tool.raw_name}
-                                </Text>
-                              ) : null}
-                              <Text
-                                style={{
-                                  fontSize: 12,
-                                  lineHeight: 17,
-                                  color: colors.foregroundMuted,
-                                }}
+                          {server.tools.map((tool) => {
+                            const isToolEnabled = tool.enabled !== false;
+                            const toolKey = `${server.id}::${tool.raw_name}`;
+                            const isTogglingTool = togglingToolKey === toolKey;
+                            return (
+                              <View
+                                key={tool.exposed_name}
+                                style={[
+                                  styles.toolItemCard,
+                                  {
+                                    backgroundColor: colors.background,
+                                    borderColor: !isToolEnabled
+                                      ? colors.borderSubtle
+                                      : tool.is_image_tool
+                                        ? colors.accent
+                                        : colors.borderSubtle,
+                                    borderRadius: radii.md,
+                                    opacity: isToolEnabled ? 1 : 0.65,
+                                  },
+                                ]}
                               >
-                                {tool.description || '无工具描述'}
-                              </Text>
-                            </View>
-                          ))}
+                                <View style={styles.rowBetween}>
+                                  <View
+                                    style={{
+                                      flex: 1,
+                                      flexDirection: 'row',
+                                      flexWrap: 'wrap',
+                                      alignItems: 'center',
+                                      gap: 6,
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        fontSize: 12.5,
+                                        fontFamily: 'monospace',
+                                        fontWeight: '600',
+                                        color: colors.foreground,
+                                      }}
+                                    >
+                                      {tool.exposed_name}
+                                    </Text>
+                                    {tool.is_image_tool ? (
+                                      <PillBadge
+                                        label="生图工具"
+                                        tone="accent"
+                                        icon={
+                                          <ImageIcon
+                                            size={10}
+                                            color={colors.accent}
+                                          />
+                                        }
+                                      />
+                                    ) : null}
+                                    {!isToolEnabled ? (
+                                      <PillBadge label="已停用" tone="neutral" />
+                                    ) : null}
+                                  </View>
+
+                                  <Switch
+                                    testID={`mcp-tool-toggle-${tool.exposed_name}`}
+                                    value={isToolEnabled}
+                                    disabled={isTogglingTool}
+                                    onValueChange={(nextVal) =>
+                                      void handleToggleToolEnabled(
+                                        server.id,
+                                        tool.raw_name,
+                                        nextVal,
+                                      )
+                                    }
+                                    trackColor={{
+                                      false: colors.border,
+                                      true: colors.accent,
+                                    }}
+                                    thumbColor="#FFFFFF"
+                                  />
+                                </View>
+                                {tool.raw_name !== tool.exposed_name ? (
+                                  <Text
+                                    style={{
+                                      fontSize: 11,
+                                      fontFamily: 'monospace',
+                                      color: colors.foregroundExtraMuted,
+                                    }}
+                                  >
+                                    原始名：{tool.raw_name}
+                                  </Text>
+                                ) : null}
+                                <Text
+                                  style={{
+                                    fontSize: 12,
+                                    lineHeight: 17,
+                                    color: colors.foregroundMuted,
+                                  }}
+                                >
+                                  {tool.description || '无工具描述'}
+                                </Text>
+                              </View>
+                            );
+                          })}
                         </View>
                       )}
                     </View>
