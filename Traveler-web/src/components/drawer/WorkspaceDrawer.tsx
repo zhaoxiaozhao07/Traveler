@@ -22,6 +22,7 @@ import {
   Lock,
   RefreshCw,
   Save,
+  Search,
   Settings2,
   Shield,
   X,
@@ -206,6 +207,8 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
   >(null);
   // 手动全量刷新态
   const [refreshing, setRefreshing] = useState(false);
+  // 目录树文件名快速过滤词
+  const [fileSearch, setFileSearch] = useState('');
 
   // 打开文件请求序号，防止快速连点或防剧透关闭时产生异步竞态
   const openSeqRef = useRef(0);
@@ -383,6 +386,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
     setBaselineContent('');
     setSyncedFileKey(null);
     setPendingLeaveAction(null);
+    setFileSearch('');
     useUIStore.getState().setWorkspaceDirty(false);
   }, [card.id]);
 
@@ -686,7 +690,9 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
     };
   }, [handleSaveFile, isSelectedReadOnly, selectedEntry, viewMode]);
 
-  // 递归渲染目录树节点
+  // 递归渲染目录树节点（支持按关键词过滤文件名）
+  const normalizedFileSearch = fileSearch.trim().toLowerCase();
+
   const renderTreeNodes = (entries: CardFileEntry[], depth: number) => {
     return entries.map((entry) => {
       // 双重防剧透防线
@@ -695,6 +701,14 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
       }
 
       const isDir = entry.type === 'dir';
+      if (
+        !isDir &&
+        normalizedFileSearch &&
+        !entry.name.toLowerCase().includes(normalizedFileSearch) &&
+        !entry.path.toLowerCase().includes(normalizedFileSearch)
+      ) {
+        return null;
+      }
       const isExpanded = activeExpandedDirs.includes(entry.path);
       const dirState = dirStateMap[entry.path];
       const isDirLoading = Boolean(dirState?.isLoading);
@@ -1046,7 +1060,38 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
           onRetry={() => void stateQuery.refetch()}
         />
       ) : !selectedEntry ? (
-        <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))]">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {/* 文件快速过滤框 */}
+          <div className="shrink-0 border-b border-[var(--border-subtle)]/70 px-3 py-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-secondary)]" />
+              <input
+                type="text"
+                value={fileSearch}
+                onChange={(e) => setFileSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && fileSearch) {
+                    e.preventDefault();
+                    setFileSearch('');
+                  }
+                }}
+                placeholder="筛选已展开目录中的文件名…"
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] py-1 pl-8 pr-7 text-xs text-[var(--text-primary)] outline-none transition-colors placeholder:text-[var(--text-secondary)]/70 focus:border-[var(--accent)]"
+              />
+              {fileSearch && (
+                <button
+                  type="button"
+                  onClick={() => setFileSearch('')}
+                  aria-label="清空文件筛选"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))]">
           {rootErrorMessage ? (
             <div className="m-2 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/50 p-3 text-xs text-[var(--danger)]">
               <div className="font-medium">目录加载失败</div>
@@ -1071,6 +1116,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
               {renderTreeNodes(visibleRootEntries, 0)}
             </div>
           )}
+          </div>
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -1222,7 +1268,15 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                 </div>
               </div>
             ) : isMarkdownFile(selectedEntry.path) ? (
-              <div className="px-4 py-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+              <div
+                onDoubleClick={() => {
+                  if (!isSelectedReadOnly) {
+                    setViewMode('edit');
+                  }
+                }}
+                title={!isSelectedReadOnly ? '双击进入纯文本编辑模式' : undefined}
+                className="px-4 py-4 pb-[calc(1rem+env(safe-area-inset-bottom))]"
+              >
                 {displayedContent.trim() ? (
                   <MarkdownBlock
                     content={displayedContent}
@@ -1235,7 +1289,15 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                 )}
               </div>
             ) : (
-              <div className="p-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom))]">
+              <div
+                onDoubleClick={() => {
+                  if (!isSelectedReadOnly) {
+                    setViewMode('edit');
+                  }
+                }}
+                title={!isSelectedReadOnly ? '双击进入纯文本编辑模式' : undefined}
+                className="p-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom))]"
+              >
                 <div className="mb-2 flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
                   <span className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono">
                     {getFileFormatBadge(selectedEntry.path)}

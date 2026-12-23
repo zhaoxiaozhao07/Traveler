@@ -55,7 +55,7 @@ export interface ArchitectChatTabProps {
   session: ArchitectSession;
   isSending: boolean;
   isAborting: boolean;
-  onSendMessage: (message: string) => void;
+  onSendMessage: (message: string) => Promise<boolean> | boolean | void;
   onAbort: () => void;
   onToolNavigate: (target: ArchitectToolNavTarget) => void;
 }
@@ -331,7 +331,7 @@ export function ArchitectChatTab({
     showPendingUserBubble,
   ]);
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     const trimmed = inputText.trim();
     if (!trimmed || isGenerating) {
       return;
@@ -339,8 +339,12 @@ export function ArchitectChatTab({
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     autoScrollRef.current = true;
     clearError();
+    const prevDraft = inputText;
     setInputText('');
-    onSendMessage(trimmed);
+    const ok = await onSendMessage(trimmed);
+    if (ok === false) {
+      setInputText((current) => (current.trim() ? current : prevDraft));
+    }
   };
 
   return (
@@ -719,11 +723,10 @@ export function ArchitectChatTab({
               accessibilityLabel="向构建师发送消息"
               value={inputText}
               onChangeText={setInputText}
-              editable={!isGenerating}
               multiline
               placeholder={
                 isGenerating
-                  ? '构建师正在回复与更新草稿，可点右侧停止...'
+                  ? '构建师正在回复与更新草稿，可提前起草下一条反馈或点右侧停止...'
                   : '与构建师讨论设定、提出修改要求或推进阶段...'
               }
               placeholderTextColor={colors.foregroundExtraMuted}

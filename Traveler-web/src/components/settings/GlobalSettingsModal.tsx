@@ -3954,7 +3954,8 @@ export function GlobalSettingsModal() {
   const openGlobalSettings = useUIStore((s) => s.openGlobalSettings);
   const closeGlobalSettings = useUIStore((s) => s.closeGlobalSettings);
 
-  // 跟踪运行策略 / 置顶提示词 Tab 是否有未保存草稿，用于切换 Tab 或关闭弹窗时二次确认
+  // 跟踪模型槽位 / 运行策略 / 置顶提示词 Tab 是否有未保存草稿，用于切换 Tab 或关闭弹窗时二次确认
+  const [slotsDirty, setSlotsDirty] = useState(false);
   const [runtimeDirty, setRuntimeDirty] = useState(false);
   const [promptsDirty, setPromptsDirty] = useState(false);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<
@@ -3963,6 +3964,7 @@ export function GlobalSettingsModal() {
 
   useEffect(() => {
     if (!open) {
+      setSlotsDirty(false);
       setRuntimeDirty(false);
       setPromptsDirty(false);
       setPendingLeaveAction(null);
@@ -3970,6 +3972,7 @@ export function GlobalSettingsModal() {
   }, [open]);
 
   const hasCurrentTabDirty =
+    (activeTab === 'slots' && slotsDirty) ||
     (activeTab === 'runtime' && runtimeDirty) ||
     (activeTab === 'prompts' && promptsDirty);
 
@@ -3995,6 +3998,7 @@ export function GlobalSettingsModal() {
   const handleConfirmDiscardDraft = () => {
     const action = pendingLeaveAction;
     setPendingLeaveAction(null);
+    setSlotsDirty(false);
     setRuntimeDirty(false);
     setPromptsDirty(false);
     if (!action) {
@@ -4122,7 +4126,11 @@ export function GlobalSettingsModal() {
                         所有未进行单卡覆写的角色卡将自动继承此处的 7 个模型槽位配置。
                       </p>
                     </div>
-                    <ModelSlotSelector mode="global" scopeId={GLOBAL_SCOPE_ID} />
+                    <ModelSlotSelector
+                      mode="global"
+                      scopeId={GLOBAL_SCOPE_ID}
+                      onDirtyChange={setSlotsDirty}
+                    />
                   </div>
                 )}
 
@@ -4141,19 +4149,28 @@ export function GlobalSettingsModal() {
             {/* 弹窗底栏：补充安全区底部留白以适配移动端手势条 */}
             <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/70 pb-[env(safe-area-inset-bottom)]">
               <div className="flex items-center justify-between px-4 py-2.5 sm:px-6">
-                <span className="text-[11px] text-[var(--text-secondary)]">
-                  {activeTab === 'runtime' && runtimeDirty
-                    ? '运行策略有未保存更改，请记得点击保存。'
-                    : activeTab === 'prompts' && promptsDirty
-                      ? '置顶提示词有未保存更改，请记得点击保存。'
-                      : '配置变更将即时同步至本地运行池。'}
+                <span
+                  className={cn(
+                    'text-[11px]',
+                    hasCurrentTabDirty
+                      ? 'font-medium text-[var(--warning)]'
+                      : 'text-[var(--text-secondary)]',
+                  )}
+                >
+                  {activeTab === 'slots' && slotsDirty
+                    ? '默认模型槽位有未保存更改，请先点击上方「保存槽位配置」。'
+                    : activeTab === 'runtime' && runtimeDirty
+                      ? '运行策略有未保存更改，请记得点击保存。'
+                      : activeTab === 'prompts' && promptsDirty
+                        ? '置顶提示词有未保存更改，请记得点击保存。'
+                        : '配置变更将即时同步至本地运行池。'}
                 </span>
                 <button
                   type="button"
                   onClick={requestClose}
                   className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                 >
-                  完成
+                  关闭
                 </button>
               </div>
             </div>

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   Activity,
+  ArrowUpDown,
   Blocks,
   BookOpen,
   Image as ImageIcon,
@@ -36,7 +37,29 @@ import {
   getCardUiUnreadCount,
   useUIStore,
   type ActiveView,
+  type SidebarSortMode,
 } from '@/stores/useUIStore';
+
+const SORT_MODE_META: Record<
+  SidebarSortMode,
+  { label: string; next: SidebarSortMode; title: string }
+> = {
+  smart: {
+    label: '智能排序',
+    next: 'name',
+    title: '当前：未读/流式/草稿置顶（点击切换为按名称排序）',
+  },
+  name: {
+    label: '按名称',
+    next: 'default',
+    title: '当前：按角色名称排序（点击切换为默认顺序）',
+  },
+  default: {
+    label: '默认顺序',
+    next: 'smart',
+    title: '当前：服务端默认顺序（点击切换为未读/活跃置顶）',
+  },
+};
 
 export interface SidebarProps {
   cards: CardRecord[];
@@ -108,9 +131,12 @@ export function Sidebar({
   const activeCardId = useUIStore((s) => s.activeCardId);
   const resolvedTheme = useUIStore((s) => s.resolvedTheme);
   const unreadCounts = useUIStore((s) => s.unreadCounts);
+  const draftsByCard = useUIStore((s) => s.draftsByCard);
+  const sidebarSortMode = useUIStore((s) => s.sidebarSortMode);
   const workspaceDirty = useUIStore((s) => s.workspaceDirty);
   const setActiveView = useUIStore((s) => s.setActiveView);
   const selectCard = useUIStore((s) => s.selectCard);
+  const setSidebarSortMode = useUIStore((s) => s.setSidebarSortMode);
   const setWorkspaceDirty = useUIStore((s) => s.setWorkspaceDirty);
   const toggleSidebar = useUIStore((s) => s.toggleSidebar);
   const setMobileSidebarOpen = useUIStore((s) => s.setMobileSidebarOpen);
@@ -149,14 +175,42 @@ export function Sidebar({
 
   const filteredCards = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) {
-      return cards;
+    const matched = q
+      ? cards.filter(
+          (c) =>
+            c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q),
+        )
+      : [...cards];
+
+    if (sidebarSortMode === 'name') {
+      return [...matched].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
     }
-    return cards.filter(
-      (c) =>
-        c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q),
-    );
-  }, [cards, searchQuery]);
+
+    if (sidebarSortMode === 'smart') {
+      const score = (c: CardRecord): number => {
+        const streaming = Boolean(streamsByCard[c.id]?.isStreaming);
+        const unread =
+          c.id in unreadCounts ? unreadCounts[c.id] : getCardUiUnreadCount(c);
+        const hasDraft = Boolean(draftsByCard[c.id]?.text?.trim());
+        let s = 0;
+        if (streaming) s += 4;
+        if (unread > 0) s += 2;
+        if (hasDraft) s += 1;
+        return s;
+      };
+      return [...matched].sort((a, b) => {
+        const diff = score(b) - score(a);
+        if (diff !== 0) {
+          return diff;
+        }
+        return 0;
+      });
+    }
+
+    return matched;
+  }, [cards, searchQuery, sidebarSortMode, streamsByCard, unreadCounts, draftsByCard]);
+
+  const sortMeta = SORT_MODE_META[sidebarSortMode];
 
   const connMeta = getConnectionMeta(wsStatus);
 
@@ -325,7 +379,7 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* 可切换角色卡搜索输入框 */}
+      {/* 可切换角色卡搜索输入框（支持 Esc 关闭与 Enter 快速进入首个匹配） */}
       {searchOpen && (
         <div className="px-3 pb-2">
           <div className="relative">
@@ -334,7 +388,19 @@ export function Sidebar({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="筛选角色名称或标识…"
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setSearchQuery('');
+                  setSearchOpen(false);
+                } else if (e.key === 'Enter' && filteredCards.length > 0) {
+                  e.preventDefault();
+                  handleSelectCard(filteredCards[0]);
+                  setSearchQuery('');
+                  setSearchOpen(false);
+                }
+              }}
+              placeholder="筛选角色名称或标识…（Enter 直达）"
               autoFocus
               className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-8 pr-7 text-xs text-[var(--text-primary)] outline-none transition-colors placeholder:text-[var(--text-secondary)]/75 focus:border-[var(--accent)]"
             />
@@ -414,25 +480,37 @@ export function Sidebar({
         </button>
       </div>
 
-      <div className="flex items-center justify-between px-4 pb-1.5">
+      <div className="flex items-center justify-between gap-1 px-4 pb-1.5">
         <span className="text-[11px] font-medium tracking-wide text-[var(--text-secondary)]">
           角色卡 ({cards.length})
         </span>
-        <button
-          type="button"
-          onClick={() => rescanMutation.mutate()}
-          disabled={rescanMutation.isPending}
-          title="扫描新卡（POST /api/v1/cards/rescan）"
-          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-60"
-        >
-          <RefreshCw
-            className={cn(
-              'h-3 w-3',
-              rescanMutation.isPending && 'animate-spin',
-            )}
-          />
-          扫描新卡
-        </button>
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => setSidebarSortMode(sortMeta.next)}
+            title={sortMeta.title}
+            aria-label={sortMeta.title}
+            className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <ArrowUpDown className="h-3 w-3" />
+            <span>{sortMeta.label}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => rescanMutation.mutate()}
+            disabled={rescanMutation.isPending}
+            title="扫描新卡（POST /api/v1/cards/rescan）"
+            className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-60"
+          >
+            <RefreshCw
+              className={cn(
+                'h-3 w-3',
+                rescanMutation.isPending && 'animate-spin',
+              )}
+            />
+            扫描
+          </button>
+        </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-2">
@@ -515,10 +593,20 @@ export function Sidebar({
                       )}
                     </div>
 
-                    {/* 角色名称 */}
+                    {/* 角色名称与草稿标 */}
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-[13.5px] font-medium leading-tight">
-                        {card.name}
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[13.5px] font-medium leading-tight">
+                          {card.name}
+                        </span>
+                        {Boolean(draftsByCard[card.id]?.text?.trim()) && (
+                          <span
+                            title="存在未发送的输入草稿"
+                            className="shrink-0 rounded bg-[var(--warning-bg)] px-1 py-0.2 text-[10px] font-medium text-[var(--warning)]"
+                          >
+                            草稿
+                          </span>
+                        )}
                       </div>
                     </div>
 

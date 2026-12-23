@@ -100,6 +100,8 @@ export interface ComposerProps {
   isStreaming: boolean;
   /** 是否处于任意忙碌态（发送/重生成/回退中） */
   isBusy: boolean;
+  /** 外部触发聚焦输入框的递增版本号（如回退并编辑回填草稿后） */
+  focusTrigger?: number;
   /** 提交用户消息回调 */
   onSubmit: (payload: {
     content: UserContentBlock[];
@@ -113,7 +115,8 @@ export interface ComposerProps {
 /**
  * 仿 Gemini 底部悬浮大胶囊输入框：
  * - 支持按钮选图、粘贴板贴图、拖拽上传，实时预览并组装 media_ref + text；
- * - 内联「推进剧情」单轮开关、快捷 main 模型下拉覆写胶囊、发送/中断按钮；
+ * - 按角色卡自动保留/恢复文本草稿与单轮「推进剧情」开关，切换卡片不再丢失未发内容；
+ * - 未配置主对话模型时提供温和前置引导条，一键直达默认模型槽位；
  * - 严格按桌面/移动端规范与中文输入法组合态控制回车行为。
  */
 export function Composer({
@@ -121,15 +124,21 @@ export function Composer({
   cardName,
   isStreaming,
   isBusy,
+  focusTrigger = 0,
   onSubmit,
   onAbort,
   className,
 }: ComposerProps) {
   const queryClient = useQueryClient();
   const openGlobalSettings = useUIStore((s) => s.openGlobalSettings);
+  const storedDraft = useUIStore((s) => s.draftsByCard[cardId]);
+  const setCardDraft = useUIStore((s) => s.setCardDraft);
+  const clearCardDraft = useUIStore((s) => s.clearCardDraft);
 
-  const [text, setText] = useState('');
-  const [forceDirector, setForceDirector] = useState(false);
+  const [text, setText] = useState(() => storedDraft?.text ?? '');
+  const [forceDirector, setForceDirector] = useState(
+    () => storedDraft?.forceDirector ?? false,
+  );
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [isAborting, setIsAborting] = useState(false);
@@ -174,13 +183,13 @@ export function Composer({
     staleTime: 30_000,
   });
 
-  const { data: globalSlots = [] } = useQuery({
+  const { data: globalSlots = [], isSuccess: isGlobalSlotsLoaded } = useQuery({
     queryKey: queryKeys.modelSlots(GLOBAL_SCOPE_ID),
     queryFn: () => getModelSlots(GLOBAL_SCOPE_ID),
     staleTime: 30_000,
   });
 
-  const { data: cardSlots = [] } = useQuery({
+  const { data: cardSlots = [], isSuccess: isCardSlotsLoaded } = useQuery({
     queryKey: queryKeys.modelSlots(cardId),
     queryFn: () => getModelSlots(cardId),
     staleTime: 15_000,
@@ -269,7 +278,7 @@ export function Composer({
     },
   });
 
-  // 切换角色卡时清理局部附件与输入状态并释放 ObjectURL
+  // 切换角色卡时清理局部附件并恢复目标卡草稿与单轮开关（不再清空未发送的草稿）
   useEffect(() => {
     return () => {
       for (const att of attachmentsRef.current) {
@@ -285,11 +294,48 @@ export function Composer({
       }
       return [];
     });
-    setForceDirector(false);
-    setText('');
+    const nextDraft = useUIStore.getState().draftsByCard[cardId];
+    setText(nextDraft?.text ?? '');
+    setForceDirector(nextDraft?.forceDirector ?? false);
     setIsDragOver(false);
     dragCounterRef.current = 0;
   }, [cardId]);
+
+  // 外部写入草稿并触发聚焦（如用户气泡「回退并编辑」）时同步回填并把光标移至末尾
+  useEffect(() => {
+    if (focusTrigger <= 0) {
+      return;
+    }
+    const latestDraft = useUIStore.getState().draftsByCard[cardId];
+    if (latestDraft) {
+      setText(latestDraft.text);
+      setForceDirector(latestDraft.forceDirector);
+    }
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+  }, [cardId, focusTrigger]);
+
+  const handleTextChange = useCallback(
+    (nextValue: string) => {
+      setText(nextValue);
+      setCardDraft(cardId, { text: nextValue });
+    },
+    [cardId, setCardDraft],
+  );
+
+  const handleToggleForceDirector = useCallback(() => {
+    setForceDirector((prev) => {
+      const next = !prev;
+      setCardDraft(cardId, { forceDirector: next });
+      return next;
+    });
+  }, [cardId, setCardDraft]);
 
   // 自动调整 textarea 高度
   const adjustTextareaHeight = useCallback(() => {
@@ -528,10 +574,11 @@ export function Composer({
     const prevText = text;
     const prevAttachments = attachments;
 
-    // 乐观清空输入区并单轮复位「推进剧情」开关
+    // 乐观清空输入区与已保存草稿，并单轮复位「推进剧情」开关
     setText('');
     setForceDirector(false);
     setAttachments([]);
+    clearCardDraft(submitCardId);
 
     const accepted = await onSubmit({
       content: blocks,
@@ -547,7 +594,16 @@ export function Composer({
       setText(prevText);
       setForceDirector(currentForceDirector);
       setAttachments(prevAttachments);
+      setCardDraft(submitCardId, {
+        text: prevText,
+        forceDirector: currentForceDirector,
+      });
     } else {
+      // 即使已切到其他卡，也将失败文本写回原卡草稿，防止心血丢失
+      setCardDraft(submitCardId, {
+        text: prevText,
+        forceDirector: currentForceDirector,
+      });
       for (const att of prevAttachments) {
         URL.revokeObjectURL(att.previewUrl);
       }
@@ -555,12 +611,14 @@ export function Composer({
   }, [
     attachments,
     cardId,
+    clearCardDraft,
     forceDirector,
     hasUploadingAttachment,
     isBusy,
     isStreaming,
     onSubmit,
     readyAttachments,
+    setCardDraft,
     text,
   ]);
 
@@ -610,6 +668,9 @@ export function Composer({
     [canSubmit, handleSubmit],
   );
 
+  const showMissingModelHint =
+    isGlobalSlotsLoaded && isCardSlotsLoaded && !effectiveMainModelId;
+
   return (
     <div
       className={cn(
@@ -618,6 +679,25 @@ export function Composer({
       )}
     >
       <div className="mx-auto w-full max-w-[820px]">
+        {showMissingModelHint && (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[color-mix(in_srgb,var(--warning)_38%,var(--border-subtle))] bg-[var(--warning-bg)]/65 px-3.5 py-2 text-xs text-[var(--warning)]">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              尚未配置主对话模型（main 槽位），配置后即可开始对话
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                openGlobalSettings(models.length === 0 ? 'providers' : 'slots')
+              }
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] shadow-2xs ring-1 ring-[var(--border-subtle)] transition-colors hover:bg-[var(--bg-hover)]"
+            >
+              <Settings className="h-3 w-3 text-[var(--accent)]" />
+              前往配置
+            </button>
+          </div>
+        )}
+
         <div
           onDragEnter={handleDragEnter}
           onDragOver={handleDragOver}
@@ -711,7 +791,7 @@ export function Composer({
               rows={1}
               value={text}
               enterKeyHint={isDesktopEnterSend ? 'send' : 'enter'}
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => handleTextChange(e.target.value)}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
               onCompositionStart={() => {
@@ -749,7 +829,7 @@ export function Composer({
               {/* 「推进剧情」单轮切换开关 */}
               <button
                 type="button"
-                onClick={() => setForceDirector((prev) => !prev)}
+                onClick={handleToggleForceDirector}
                 disabled={isStreaming}
                 aria-pressed={forceDirector}
                 title="开启后本轮将强制唤醒幕后导演推进剧情（发送后自动复位）"

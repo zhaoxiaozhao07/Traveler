@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -30,9 +30,10 @@ export interface ArchitectLauncherProps {
   cards: CardRecord[];
   /** 若当前后台已有活跃草稿，允许用户随时一键返回继续编辑 */
   existingSession: ArchitectSession | null;
-  /** 可选预设模式与改造目标卡 */
+  /** 可选预设模式、改造目标卡与画廊预选导入文件 */
   initialMode?: ArchitectMode;
   initialCardId?: string;
+  initialFile?: File | null;
   isStarting: boolean;
   onStart: (params: ArchitectStartSessionParams) => void;
   onReturnToActiveSession?: () => void;
@@ -65,12 +66,13 @@ export function ArchitectLauncher({
   existingSession,
   initialMode = 'import_st',
   initialCardId,
+  initialFile = null,
   isStarting,
   onStart,
   onReturnToActiveSession,
 }: ArchitectLauncherProps) {
   const [mode, setMode] = useState<ArchitectMode>(initialMode);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(initialFile);
   const [isDragging, setIsDragging] = useState(false);
   const [ideaText, setIdeaText] = useState('');
   const [playerName, setPlayerName] = useState('');
@@ -79,6 +81,13 @@ export function ArchitectLauncher({
   );
   const [cardSearch, setCardSearch] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (initialFile) {
+      setMode('import_st');
+      setSelectedFile(initialFile);
+    }
+  }, [initialFile]);
 
   const filteredCards = useMemo(() => {
     const q = cardSearch.trim().toLowerCase();

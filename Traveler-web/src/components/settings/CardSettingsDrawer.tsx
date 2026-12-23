@@ -2076,7 +2076,9 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
     if (!card) {
       return;
     }
-    if (isSectionDirty) {
+    const uiState = useUIStore.getState();
+    const hasWorkspaceDirty = uiState.activeView === 'chat' && uiState.workspaceDirty;
+    if (isSectionDirty || hasWorkspaceDirty) {
       setPendingDiscard({ type: 'open_architect', cardId: card.id });
       return;
     }
@@ -2094,6 +2096,7 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
     if (action.type === 'switch_tab') {
       setActiveSection(action.target);
     } else if (action.type === 'open_architect') {
+      useUIStore.getState().setWorkspaceDirty(false);
       closeCardSettings();
       openArchitect({ mode: 'refactor', cardId: action.cardId });
     } else {

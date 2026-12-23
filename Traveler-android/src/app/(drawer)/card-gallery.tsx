@@ -35,6 +35,7 @@ import {
   Search,
   Trash2,
   Upload,
+  Wand2,
 } from 'lucide-react-native';
 import {
   deleteGalleryCard,
@@ -74,11 +75,14 @@ export default function CardGalleryScreen() {
   const router = useRouter();
   const queryClient = useQueryClient();
   const selectCard = useUIStore((s) => s.selectCard);
+  const setArchitectEntryPreset = useUIStore((s) => s.setArchitectEntryPreset);
+  const setActiveView = useUIStore((s) => s.setActiveView);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [detailItem, setDetailItem] = useState<STCardGalleryItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<STCardGalleryItem | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [importingId, setImportingId] = useState<string | null>(null);
 
   const { data: cards = [] } = useQuery({
     queryKey: queryKeys.cards,
@@ -231,6 +235,40 @@ export default function CardGalleryScreen() {
       toast.error(err instanceof Error ? err.message : '下载原卡失败');
     } finally {
       setDownloadingId(null);
+    }
+  };
+
+  const handleSendToArchitect = async (item: STCardGalleryItem) => {
+    if (importingId) {
+      return;
+    }
+    setImportingId(item.id);
+    try {
+      const safeExt = item.source_format || 'png';
+      const safeName = (
+        item.original_filename || `${item.card_name}.${safeExt}`
+      ).replace(/[\\/:*?"<>|]/g, '_');
+      const baseDir = FileSystem.cacheDirectory ?? FileSystem.documentDirectory ?? '';
+      const localUri = `${baseDir}architect_import_${item.id}_${safeName}`;
+      await downloadGalleryCardToFile(item.id, localUri);
+
+      setDetailItem(null);
+      setArchitectEntryPreset({
+        mode: 'import_st',
+        importFile: {
+          fileUri: localUri,
+          fileName: safeName,
+          mimeType: guessArchitectUploadMimeType(safeName, item.mime_type),
+          sizeBytes: item.file_size,
+        },
+      });
+      setActiveView('architect');
+      router.navigate('/(drawer)/architect' as Href);
+      toast.success(`已将「${item.card_name}」送入构建师导入`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '载入原卡至构建师失败');
+    } finally {
+      setImportingId(null);
     }
   };
 
@@ -445,7 +483,18 @@ export default function CardGalleryScreen() {
                 <View style={{ flexDirection: 'row', gap: 8 }}>
                   <View style={{ flex: 1 }}>
                     <PrimaryButton
-                      label="查看详情"
+                      label="导入建卡"
+                      variant="primary"
+                      size="sm"
+                      fullWidth
+                      loading={importingId === item.id}
+                      icon={<Wand2 size={14} color={colors.primaryFg} />}
+                      onPress={() => void handleSendToArchitect(item)}
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <PrimaryButton
+                      label="详情"
                       variant="secondary"
                       size="sm"
                       fullWidth
@@ -453,17 +502,26 @@ export default function CardGalleryScreen() {
                       onPress={() => setDetailItem(item)}
                     />
                   </View>
-                  <View style={{ flex: 1 }}>
-                    <PrimaryButton
-                      label="下载原卡"
-                      variant="primary"
-                      size="sm"
-                      fullWidth
-                      loading={downloadingId === item.id}
-                      icon={<Download size={14} color={colors.primaryFg} />}
-                      onPress={() => void handleDownload(item)}
-                    />
-                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="下载原始角色卡文件"
+                    disabled={downloadingId === item.id}
+                    onPress={() => void handleDownload(item)}
+                    style={[
+                      styles.deleteBtn,
+                      {
+                        borderColor: colors.border,
+                        borderRadius: radii.md,
+                        opacity: downloadingId === item.id ? 0.55 : 1,
+                      },
+                    ]}
+                  >
+                    {downloadingId === item.id ? (
+                      <ActivityIndicator size="small" color={colors.accent} />
+                    ) : (
+                      <Download size={15} color={colors.foreground} />
+                    )}
+                  </Pressable>
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="删除画廊归档"
@@ -564,14 +622,24 @@ export default function CardGalleryScreen() {
               </SurfaceCard>
             ) : null}
 
-            <PrimaryButton
-              label="下载原始角色卡文件"
-              variant="primary"
-              fullWidth
-              loading={downloadingId === detailItem.id}
-              icon={<Download size={16} color={colors.primaryFg} />}
-              onPress={() => void handleDownload(detailItem)}
-            />
+            <View style={{ gap: 8 }}>
+              <PrimaryButton
+                label="送入构建师导入建卡"
+                variant="primary"
+                fullWidth
+                loading={importingId === detailItem.id}
+                icon={<Wand2 size={16} color={colors.primaryFg} />}
+                onPress={() => void handleSendToArchitect(detailItem)}
+              />
+              <PrimaryButton
+                label="下载原始角色卡文件"
+                variant="secondary"
+                fullWidth
+                loading={downloadingId === detailItem.id}
+                icon={<Download size={16} color={colors.foreground} />}
+                onPress={() => void handleDownload(detailItem)}
+              />
+            </View>
           </ScrollView>
         ) : null}
       </BottomSheetModal>

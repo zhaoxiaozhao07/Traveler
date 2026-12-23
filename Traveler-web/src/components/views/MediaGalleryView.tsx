@@ -2,9 +2,12 @@ import { useMemo, useState } from 'react';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import {
   AlertCircle,
+  Check,
   Clock,
+  Copy,
   Image as ImageIcon,
   Loader2,
+  MessageSquare,
   RefreshCw,
   Sparkles,
   Upload,
@@ -17,9 +20,11 @@ import type {
   MediaStatus,
 } from '@/api/types';
 import { AuthImage } from '@/components/common/AuthImage';
+import { toast } from '@/components/common/Toast';
+import { copyToClipboard } from '@/lib/clipboard';
 import { cn, formatTimestamp } from '@/lib/utils';
 import { useStreamStore } from '@/stores/useStreamStore';
-import { useUIStore } from '@/stores/useUIStore';
+import { useUIStore, type LightboxImage } from '@/stores/useUIStore';
 
 export interface MediaGalleryViewProps {
   cards: CardRecord[];
@@ -93,9 +98,11 @@ function isAiGeneratedAsset(
 export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
   const [selectedCardId, setSelectedCardId] = useState<string>('');
   const [filterKind, setFilterKind] = useState<MediaFilterKind>('all');
+  const [copiedMediaId, setCopiedMediaId] = useState<string | null>(null);
 
   const mediaStatusMap = useStreamStore((s) => s.mediaStatusMap);
   const openLightbox = useUIStore((s) => s.openLightbox);
+  const selectCard = useUIStore((s) => s.selectCard);
 
   const queryParams = useMemo(() => {
     const source: MediaSourceFilter | undefined =
@@ -219,6 +226,42 @@ export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
         return !item.isAi && item.status === 'ready';
       });
   }, [assets, mediaStatusMap, filterKind]);
+
+  const readyLightboxBundle = useMemo(() => {
+    const items: LightboxImage[] = [];
+    const indexByMediaId = new Map<string, number>();
+    for (const item of displayedAssets) {
+      if (item.status !== 'ready') {
+        continue;
+      }
+      const cardName = cardNameMap.get(item.card_id) ?? item.card_id;
+      const typeLabel = item.isAi ? 'AI 生成' : '用户上传';
+      indexByMediaId.set(item.id, items.length);
+      items.push({
+        src: item.url,
+        alt: `${cardName} · ${typeLabel}`,
+        caption: item.prompt_used ?? undefined,
+        prompt: item.prompt_used ?? undefined,
+        cardId: cardNameMap.has(item.card_id) ? item.card_id : undefined,
+        mediaId: item.id,
+        filename: `${cardName}-${item.id.slice(0, 8)}${resolveDownloadExtension(item.mime_type, item.rel_path)}`,
+      });
+    }
+    return { items, indexByMediaId };
+  }, [displayedAssets, cardNameMap]);
+
+  const handleCopyPrompt = async (mediaId: string, prompt: string) => {
+    const ok = await copyToClipboard(prompt);
+    if (ok) {
+      setCopiedMediaId(mediaId);
+      toast.success('已复制生图提示词');
+      window.setTimeout(() => {
+        setCopiedMediaId((prev) => (prev === mediaId ? null : prev));
+      }, 1800);
+    } else {
+      toast.error('复制失败，请检查剪贴板权限');
+    }
+  };
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
@@ -368,15 +411,15 @@ export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
                           className="h-full w-full"
                           imgClassName="h-full w-full object-cover transition-transform duration-300 group-hover/img:scale-[1.02]"
                           zoomable
-                          onClick={() =>
-                            openLightbox({
-                              src: item.url,
-                              alt: `${cardName} · ${typeLabel}`,
-                              caption: item.prompt_used ?? undefined,
-                              mediaId: item.id,
-                              filename: `${cardName}-${item.id.slice(0, 8)}${resolveDownloadExtension(item.mime_type, item.rel_path)}`,
-                            })
-                          }
+                          onClick={() => {
+                            const idx = readyLightboxBundle.indexByMediaId.get(item.id) ?? 0;
+                            if (readyLightboxBundle.items.length > 0) {
+                              openLightbox({
+                                items: readyLightboxBundle.items,
+                                initialIndex: idx,
+                              });
+                            }
+                          }}
                         />
                       )}
 
@@ -405,12 +448,24 @@ export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
                     {/* 底部元信息 */}
                     <div className="flex flex-1 flex-col justify-between gap-2 p-3">
                       <div className="flex items-center justify-between gap-2">
-                        <span
-                          className="truncate rounded-md bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)]"
-                          title={cardName}
-                        >
-                          {cardName}
-                        </span>
+                        {cardNameMap.has(item.card_id) ? (
+                          <button
+                            type="button"
+                            onClick={() => selectCard(item.card_id)}
+                            title={`点击前往「${cardName}」对话`}
+                            className="inline-flex max-w-[60%] items-center gap-1 truncate rounded-md bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                          >
+                            <MessageSquare className="h-2.5 w-2.5 shrink-0 text-[var(--accent)]" />
+                            <span className="truncate">{cardName}</span>
+                          </button>
+                        ) : (
+                          <span
+                            className="truncate rounded-md bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)]"
+                            title={cardName}
+                          >
+                            {cardName}
+                          </span>
+                        )}
                         <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--text-secondary)]">
                           <Clock className="h-3 w-3" />
                           {formatTimestamp(item.created_at, 'datetime')}
@@ -418,12 +473,27 @@ export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
                       </div>
 
                       {item.prompt_used ? (
-                        <p
-                          title={item.prompt_used}
-                          className="line-clamp-2 text-[11px] leading-relaxed text-[var(--text-secondary)]"
-                        >
-                          {item.prompt_used}
-                        </p>
+                        <div className="flex items-start justify-between gap-1.5">
+                          <p
+                            title={item.prompt_used}
+                            className="line-clamp-2 flex-1 text-[11px] leading-relaxed text-[var(--text-secondary)]"
+                          >
+                            {item.prompt_used}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyPrompt(item.id, item.prompt_used!)}
+                            title="复制生图提示词"
+                            aria-label="复制生图提示词"
+                            className="mt-0.5 shrink-0 rounded-md p-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            {copiedMediaId === item.id ? (
+                              <Check className="h-3 w-3 text-[var(--success)]" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                          </button>
+                        </div>
                       ) : (
                         <p className="text-[11px] text-[var(--text-secondary)]/70">
                           {item.isAi ? '无附带提示词记录' : '对话上传图片附件'}

@@ -74,6 +74,7 @@ export function ChatView({ card }: ChatViewProps) {
     Record<string, number>
   >({});
   const [scrollTrigger, setScrollTrigger] = useState(0);
+  const [composerFocusTrigger, setComposerFocusTrigger] = useState(0);
 
   const activeCardIdRef = useRef<string | null>(cardId);
   activeCardIdRef.current = cardId;
@@ -414,6 +415,22 @@ export function ChatView({ card }: ChatViewProps) {
     [card, queryClient],
   );
 
+  // 5. 回退到指定轮次并把原用户输入回填到输入框继续编辑
+  const handleRewindAndEdit = useCallback(
+    async (targetTurnIndex: number, originalText: string) => {
+      if (!card) {
+        return;
+      }
+      const targetCardId = card.id;
+      await handleRewind(targetTurnIndex);
+      useUIStore.getState().setCardDraft(targetCardId, { text: originalText });
+      if (activeCardIdRef.current === targetCardId) {
+        setComposerFocusTrigger((n) => n + 1);
+      }
+    },
+    [card, handleRewind],
+  );
+
   if (!card) {
     return (
       <div className="flex h-full flex-col items-center justify-center px-6 text-center">
@@ -450,6 +467,7 @@ export function ChatView({ card }: ChatViewProps) {
         scrollTrigger={scrollTrigger}
         onRegenerate={handleRegenerate}
         onRewind={handleRewind}
+        onRewindAndEdit={handleRewindAndEdit}
       />
 
       <Composer
@@ -457,6 +475,7 @@ export function ChatView({ card }: ChatViewProps) {
         cardName={card.role_contract.cast.find((m) => m.id === card.role_contract.narrative.viewpoint_character_id)?.name ?? card.name}
         isStreaming={isStreaming || isSubmitting || isRegenerating}
         isBusy={isRewinding}
+        focusTrigger={composerFocusTrigger}
         onSubmit={handleSubmit}
         onAbort={handleAbort}
       />

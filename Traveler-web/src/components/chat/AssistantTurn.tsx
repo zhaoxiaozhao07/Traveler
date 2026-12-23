@@ -914,25 +914,49 @@ export const AssistantTurn = memo(function AssistantTurn({
           />
         ) : null}
 
-        {/* 中断 / 异常状态柔和标签 */}
+        {/* 中断 / 异常状态柔和标签（最新轮次支持一键重试） */}
         {!isLiveStreaming && turn?.status === 'aborted' && (
-          <div className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-1 text-xs text-[var(--text-secondary)]">
-            <OctagonX className="h-3.5 w-3.5 text-[var(--warning)]" />
-            <span>生成已中断</span>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-1 text-xs text-[var(--text-secondary)]">
+              <OctagonX className="h-3.5 w-3.5 text-[var(--warning)]" />
+              <span>生成已中断</span>
+            </div>
+            {canRegenerate && (
+              <button
+                type="button"
+                onClick={() => void onRegenerate?.('main_only')}
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--accent)]/35 bg-[var(--accent-soft)]/55 px-2.5 py-1 text-xs font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent-soft)]"
+              >
+                <RotateCw className="h-3 w-3" />
+                <span>重新生成</span>
+              </button>
+            )}
           </div>
         )}
 
         {!isLiveStreaming && turn?.status === 'error' && (
-          <div className="mt-3 flex items-start gap-2 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/45 px-3 py-2.5 text-xs text-[var(--danger)]">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <div className="min-w-0 space-y-0.5">
-              <div className="font-medium">本轮生成出现异常</div>
-              {parsedTurn.errorMessages.length > 0 && (
-                <p className="break-words leading-relaxed text-[var(--text-secondary)]">
-                  {parsedTurn.errorMessages.join('；')}
-                </p>
-              )}
+          <div className="mt-3 flex flex-wrap items-start justify-between gap-2.5 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/45 px-3 py-2.5 text-xs text-[var(--danger)]">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="min-w-0 space-y-0.5">
+                <div className="font-medium">本轮生成出现异常</div>
+                {parsedTurn.errorMessages.length > 0 && (
+                  <p className="break-words leading-relaxed text-[var(--text-secondary)]">
+                    {parsedTurn.errorMessages.join('；')}
+                  </p>
+                )}
+              </div>
             </div>
+            {canRegenerate && (
+              <button
+                type="button"
+                onClick={() => void onRegenerate?.('main_only')}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--danger)] shadow-2xs ring-1 ring-[var(--danger)]/30 transition-colors hover:bg-[var(--danger-bg)]"
+              >
+                <RotateCw className="h-3 w-3" />
+                <span>重试本轮</span>
+              </button>
+            )}
           </div>
         )}
 

@@ -82,7 +82,7 @@ import {
 } from '@/components/ui';
 import { formatTokenCount } from '@/lib/utils';
 import { useArchitectStreamStore } from '@/stores/useArchitectStreamStore';
-import { useUIStore } from '@/stores/useUIStore';
+import { useUIStore, type ArchitectPresetImportFile } from '@/stores/useUIStore';
 import { useTheme } from '@/theme';
 import {
   ArchitectAvatarSheet,
@@ -173,6 +173,7 @@ export default function ArchitectScreen() {
   const [launcherPreset, setLauncherPreset] = useState<{
     mode?: ArchitectMode;
     cardId?: string;
+    importFile?: ArchitectPresetImportFile | null;
   }>({});
   const [launcherModelId, setLauncherModelId] = useState<string | null>(null);
 
@@ -273,6 +274,9 @@ export default function ArchitectScreen() {
       }
       setLauncherPreset({ mode: 'refactor', cardId: preset.cardId });
       setShowLauncher(true);
+    } else if (preset.mode === 'import_st' && preset.importFile) {
+      setLauncherPreset({ mode: 'import_st', importFile: preset.importFile });
+      setShowLauncher(true);
     } else if (preset.mode) {
       setLauncherPreset({ mode: preset.mode, cardId: preset.cardId });
       setShowLauncher(true);
@@ -363,6 +367,7 @@ export default function ArchitectScreen() {
         queryKey: queryKeys.architectFilesPrefix,
       });
       setShowLauncher(false);
+      setLauncherPreset({});
       setDirtyConflictPending(null);
       setCommitConflict(null);
       setCommitSuccessResult(null);
@@ -601,20 +606,25 @@ export default function ArchitectScreen() {
   };
 
   const handleSendMessage = useCallback(
-    (
+    async (
       message: string,
       opts?: { stage?: ArchitectStage; autoTrigger?: boolean },
-    ) => {
+    ): Promise<boolean> => {
       if (!session) {
-        return;
+        return false;
       }
       beginLocalStream(session.id, message);
-      chatMutation.mutate({
-        message,
-        model_id: session.model_id,
-        stage: opts?.stage ?? session.stage,
-        auto_trigger: opts?.autoTrigger,
-      });
+      try {
+        await chatMutation.mutateAsync({
+          message,
+          model_id: session.model_id,
+          stage: opts?.stage ?? session.stage,
+          auto_trigger: opts?.autoTrigger,
+        });
+        return true;
+      } catch {
+        return false;
+      }
     },
     [beginLocalStream, chatMutation, session],
   );
@@ -970,6 +980,7 @@ export default function ArchitectScreen() {
             existingSession={session}
             initialMode={launcherPreset.mode ?? 'import_st'}
             initialCardId={launcherPreset.cardId}
+            initialFile={launcherPreset.importFile ?? null}
             selectedModelId={launcherModelId}
             isStarting={startMutation.isPending}
             uploadProgress={startUploadProgress}

@@ -699,22 +699,45 @@ export const AssistantTurn = memo(function AssistantTurn({
           </View>
         ) : null}
 
-        {/* 中断 / 异常标签 */}
+        {/* 中断 / 异常标签（最新轮次内置快捷重试按钮） */}
         {!isLiveStreaming && turn?.status === 'aborted' ? (
-          <View
-            style={[
-              styles.statusPill,
-              {
-                backgroundColor: colors.sidebar,
-                borderColor: colors.border,
-                borderRadius: radii.pill,
-              },
-            ]}
-          >
-            <OctagonX size={13} color={colors.directorWarn} />
-            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-              生成已中断
-            </Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+            <View
+              style={[
+                styles.statusPill,
+                {
+                  backgroundColor: colors.sidebar,
+                  borderColor: colors.border,
+                  borderRadius: radii.pill,
+                },
+              ]}
+            >
+              <OctagonX size={13} color={colors.directorWarn} />
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                生成已中断
+              </Text>
+            </View>
+            {isLatestTurn && !isBusy && onQuickRegenerate ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="重新生成"
+                onPress={onQuickRegenerate}
+                style={({ pressed }) => [
+                  styles.statusPill,
+                  {
+                    backgroundColor: pressed ? colors.accentSoft : colors.accentSoft,
+                    borderColor: colors.accent,
+                    borderRadius: radii.pill,
+                    opacity: pressed ? 0.8 : 1,
+                  },
+                ]}
+              >
+                <RotateCw size={12} color={colors.accent} />
+                <Text style={{ fontSize: 12, fontWeight: '600', color: colors.accent }}>
+                  重新生成
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         ) : null}
 
@@ -753,6 +776,30 @@ export const AssistantTurn = memo(function AssistantTurn({
                 </Text>
               ) : null}
             </View>
+            {isLatestTurn && !isBusy && onQuickRegenerate ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="重试本轮"
+                onPress={onQuickRegenerate}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: radii.sm,
+                  backgroundColor: colors.background,
+                  borderWidth: StyleSheet.hairlineWidth * 2,
+                  borderColor: colors.danger,
+                  opacity: pressed ? 0.78 : 1,
+                })}
+              >
+                <RotateCw size={12} color={colors.danger} />
+                <Text style={{ fontSize: 11.5, fontWeight: '700', color: colors.danger }}>
+                  重试
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         ) : null}
 

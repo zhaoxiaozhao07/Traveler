@@ -138,6 +138,7 @@ export default function ChatScreen() {
     Record<string, number>
   >({});
   const [scrollTrigger, setScrollTrigger] = useState(0);
+  const [composerFocusTrigger, setComposerFocusTrigger] = useState(0);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [rewindZeroConfirmOpen, setRewindZeroConfirmOpen] = useState(false);
 
@@ -498,6 +499,22 @@ export default function ChatScreen() {
     [activeCard, queryClient],
   );
 
+  // 回退至目标轮次并将本轮用户输入回填至输入框
+  const handleRewindAndEdit = useCallback(
+    async (targetTurnIndex: number, originalText: string) => {
+      if (!activeCard) {
+        return;
+      }
+      const targetCardId = activeCard.id;
+      await handleRewind(targetTurnIndex);
+      useUIStore.getState().setCardDraft(targetCardId, { text: originalText });
+      if (activeCardIdRef.current === targetCardId) {
+        setComposerFocusTrigger((n) => n + 1);
+      }
+    },
+    [activeCard, handleRewind],
+  );
+
   return (
     <View
       testID="chat-screen"
@@ -549,6 +566,7 @@ export default function ChatScreen() {
             scrollTrigger={scrollTrigger}
             onRegenerate={handleRegenerate}
             onRewind={handleRewind}
+            onRewindAndEdit={handleRewindAndEdit}
           />
 
           <Composer
@@ -556,6 +574,7 @@ export default function ChatScreen() {
             cardName={activeCard.role_contract.cast.find((m) => m.id === activeCard.role_contract.narrative.viewpoint_character_id)?.name ?? activeCard.name}
             isStreaming={isStreaming || isSubmitting || isRegenerating}
             isBusy={isRewinding}
+            focusTrigger={composerFocusTrigger}
             onSubmit={handleSubmit}
             onAbort={handleAbort}
             onOpenModelPicker={() => setModelPickerOpen(true)}

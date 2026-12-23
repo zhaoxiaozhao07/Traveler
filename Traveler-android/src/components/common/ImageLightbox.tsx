@@ -14,7 +14,17 @@ import * as Clipboard from 'expo-clipboard';
 import { Image } from 'expo-image';
 import * as MediaLibrary from 'expo-media-library';
 import * as FileSystem from 'expo-file-system';
-import { Check, Copy, Download, X, ZoomIn, ZoomOut } from 'lucide-react-native';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  MessageSquare,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react-native';
 import {
   Gesture,
   GestureDetector,
@@ -44,6 +54,13 @@ export interface ImageLightboxProps {
   title?: string;
   /** 可选图片元信息说明（如 AI 生图 Prompt） */
   caption?: string;
+  /** 多图序列中的当前序号（0-based）与总数 */
+  currentIndex?: number;
+  totalCount?: number;
+  onPrev?: () => void;
+  onNext?: () => void;
+  /** 可选跳转所属角色对话回调 */
+  onOpenCard?: () => void;
   onClose: () => void;
   testID?: string;
 }
@@ -114,6 +131,11 @@ export function ImageLightbox({
   loading = false,
   title,
   caption,
+  currentIndex = 0,
+  totalCount = 1,
+  onPrev,
+  onNext,
+  onOpenCard,
   onClose,
   testID,
 }: ImageLightboxProps) {
@@ -122,6 +144,7 @@ export function ImageLightbox({
   const { width, height } = useWindowDimensions();
   const [saving, setSaving] = useState(false);
   const [copiedCaption, setCopiedCaption] = useState(false);
+  const hasMultiple = totalCount > 1;
 
   const canvasHeight = height * 0.72;
   const scale = useSharedValue(1);
@@ -132,16 +155,23 @@ export function ImageLightbox({
   const savedTranslateY = useSharedValue(0);
 
   useEffect(() => {
-    if (!visible) {
-      scale.value = 1;
-      savedScale.value = 1;
-      translateX.value = 0;
-      translateY.value = 0;
-      savedTranslateX.value = 0;
-      savedTranslateY.value = 0;
-      setCopiedCaption(false);
-    }
-  }, [visible, scale, savedScale, translateX, translateY, savedTranslateX, savedTranslateY]);
+    scale.value = 1;
+    savedScale.value = 1;
+    translateX.value = 0;
+    translateY.value = 0;
+    savedTranslateX.value = 0;
+    savedTranslateY.value = 0;
+    setCopiedCaption(false);
+  }, [
+    visible,
+    currentIndex,
+    scale,
+    savedScale,
+    translateX,
+    translateY,
+    savedTranslateX,
+    savedTranslateY,
+  ]);
 
   const resetZoom = () => {
     scale.value = withTiming(1, { duration: 180 });
@@ -305,9 +335,24 @@ export function ImageLightbox({
                   {title}
                 </Text>
               ) : null}
+              {hasMultiple ? (
+                <Text style={styles.counterText}>
+                  {currentIndex + 1} / {totalCount}
+                </Text>
+              ) : null}
             </View>
 
             <View style={styles.topActions}>
+              {onOpenCard ? (
+                <Pressable
+                  onPress={onOpenCard}
+                  hitSlop={touchTarget.hitSlop}
+                  style={styles.iconBtn}
+                  accessibilityLabel="前往所属角色对话"
+                >
+                  <MessageSquare size={18} color="#FFFFFF" />
+                </Pressable>
+              ) : null}
               <Pressable
                 onPress={toggleQuickZoom}
                 disabled={!imageUri || loading}
@@ -352,8 +397,20 @@ export function ImageLightbox({
             </View>
           </View>
 
-          {/* 中央手势缩放画布 */}
+          {/* 中央手势缩放画布 + 多图左右切换钮 */}
           <View style={styles.canvas}>
+            {hasMultiple && onPrev ? (
+              <Pressable
+                testID="lightbox-prev-btn"
+                onPress={onPrev}
+                hitSlop={touchTarget.hitSlop}
+                style={[styles.navArrowBtn, styles.navArrowLeft]}
+                accessibilityLabel="上一张图片"
+              >
+                <ChevronLeft size={22} color="#FFFFFF" />
+              </Pressable>
+            ) : null}
+
             {loading || !imageUri ? (
               <View style={styles.loadingWrap}>
                 <ActivityIndicator size="large" color="#FFFFFF" />
@@ -381,6 +438,18 @@ export function ImageLightbox({
                 </Animated.View>
               </GestureDetector>
             )}
+
+            {hasMultiple && onNext ? (
+              <Pressable
+                testID="lightbox-next-btn"
+                onPress={onNext}
+                hitSlop={touchTarget.hitSlop}
+                style={[styles.navArrowBtn, styles.navArrowRight]}
+                accessibilityLabel="下一张图片"
+              >
+                <ChevronRight size={22} color="#FFFFFF" />
+              </Pressable>
+            ) : null}
           </View>
 
           {/* 底部元信息面板（生图 Prompt 等，支持选中与一键复制） */}
@@ -453,6 +522,31 @@ const styles = StyleSheet.create({
     color: '#F4F4F5',
     fontSize: 15.5,
     fontWeight: '600',
+  },
+  counterText: {
+    color: '#A1A1AA',
+    fontSize: 11.5,
+    fontWeight: '600',
+    marginTop: 2,
+    fontVariant: ['tabular-nums'],
+  },
+  navArrowBtn: {
+    position: 'absolute',
+    top: '50%',
+    marginTop: -22,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 12,
+  },
+  navArrowLeft: {
+    left: 12,
+  },
+  navArrowRight: {
+    right: 12,
   },
   topActions: {
     flexDirection: 'row',

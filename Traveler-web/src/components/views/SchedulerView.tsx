@@ -147,6 +147,7 @@ function extractErrorHistory(
 export function SchedulerView({ cards }: SchedulerViewProps) {
   const queryClient = useQueryClient();
   const openCardSettings = useUIStore((s) => s.openCardSettings);
+  const selectCard = useUIStore((s) => s.selectCard);
 
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [filterType, setFilterType] = useState<JobType | ''>('');
@@ -506,9 +507,14 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
                       key={card.id}
                       className="flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4"
                     >
-                      {/* 卡片头部 */}
+                      {/* 卡片头部（点击头像/名称直达角色对话） */}
                       <div className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)]/80 pb-3">
-                        <div className="flex min-w-0 items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => selectCard(card.id)}
+                          title={`点击前往「${card.name}」对话`}
+                          className="group/title flex min-w-0 items-center gap-2.5 rounded-xl text-left transition-colors hover:opacity-90 focus:outline-none"
+                        >
                           {card.avatar_media_id ? (
                             <AuthImage
                               mediaId={card.avatar_media_id}
@@ -522,14 +528,14 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
                             </div>
                           )}
                           <div className="min-w-0">
-                            <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                            <div className="truncate text-sm font-semibold text-[var(--text-primary)] group-hover/title:text-[var(--accent)]">
                               {card.name}
                             </div>
                             <div className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
                               {card.id}
                             </div>
                           </div>
-                        </div>
+                        </button>
 
                         <button
                           type="button"

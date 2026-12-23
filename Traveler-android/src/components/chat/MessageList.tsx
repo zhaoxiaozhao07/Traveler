@@ -74,6 +74,11 @@ export interface MessageListProps {
     hint?: string | null,
   ) => Promise<void>;
   onRewind: (turnIndex: number) => Promise<void>;
+  /** 回退到本轮之前并将用户原文回填至输入框重新编辑 */
+  onRewindAndEdit?: (
+    targetTurnIndex: number,
+    originalText: string,
+  ) => Promise<void>;
 }
 
 function createPendingStreamPlaceholder(cardId: string): CardStreamState {
@@ -97,6 +102,7 @@ interface TurnRowProps {
     isLatest: boolean,
     initialPanel?: TurnActionSheetInitialPanel,
   ) => void;
+  onRequestRewindAndEdit?: (turn: TurnRecord, originalText: string) => void;
 }
 
 /**
@@ -112,11 +118,26 @@ const TurnRow = memo(function TurnRow({
   isBusy,
   onQuickRegenerate,
   onOpenActionSheet,
+  onRequestRewindAndEdit,
 }: TurnRowProps) {
+  const handleUserRewindAndEdit = useCallback(
+    (originalText: string) => {
+      onRequestRewindAndEdit?.(turn, originalText);
+    },
+    [onRequestRewindAndEdit, turn],
+  );
+
   return (
     <View style={styles.turnRow}>
       {turn.origin !== 'proactive' && turn.user_content.length > 0 ? (
-        <UserBubble content={turn.user_content} createdAt={turn.created_at} />
+        <UserBubble
+          content={turn.user_content}
+          createdAt={turn.created_at}
+          isBusy={isBusy}
+          onRewindAndEdit={
+            onRequestRewindAndEdit ? handleUserRewindAndEdit : undefined
+          }
+        />
       ) : null}
 
       <AssistantTurn
@@ -151,6 +172,7 @@ export function MessageList({
   scrollTrigger,
   onRegenerate,
   onRewind,
+  onRewindAndEdit,
 }: MessageListProps) {
   const { colors, radii, spacing } = useTheme();
   const canvasBg = colors.background;
@@ -186,6 +208,10 @@ export function MessageList({
     initialPanel: TurnActionSheetInitialPanel;
   } | null>(null);
   const [rewindTarget, setRewindTarget] = useState<TurnRecord | null>(null);
+  const [rewindEditTarget, setRewindEditTarget] = useState<{
+    turn: TurnRecord;
+    originalText: string;
+  } | null>(null);
   const [isConfirmingRewind, setIsConfirmingRewind] = useState(false);
 
   const isNearBottomRef = useRef(true);
@@ -211,6 +237,7 @@ export function MessageList({
     setOlderError(null);
     setActionSheetState(null);
     setRewindTarget(null);
+    setRewindEditTarget(null);
     setIsConfirmingRewind(false);
     loadingOlderRef.current = false;
     pendingPrependAnchorRef.current = null;
@@ -522,6 +549,28 @@ export function MessageList({
     }
   }, [isConfirmingRewind, onRewind, rewindTarget]);
 
+  const handleRequestRewindAndEdit = useCallback(
+    (turn: TurnRecord, originalText: string) => {
+      setRewindEditTarget({ turn, originalText });
+    },
+    [],
+  );
+
+  const handleConfirmRewindAndEdit = useCallback(async () => {
+    if (!rewindEditTarget || !onRewindAndEdit || isConfirmingRewind) {
+      return;
+    }
+    const targetIndex = Math.max(0, rewindEditTarget.turn.turn_index - 1);
+    const originalText = rewindEditTarget.originalText;
+    setIsConfirmingRewind(true);
+    try {
+      await onRewindAndEdit(targetIndex, originalText);
+      setRewindEditTarget(null);
+    } finally {
+      setIsConfirmingRewind(false);
+    }
+  }, [isConfirmingRewind, onRewindAndEdit, rewindEditTarget]);
+
   const renderItem = useCallback(
     ({ item: turn }: { item: TurnRecord }) => {
       const isBound = matchedTurnIdInList === turn.id;
@@ -544,6 +593,9 @@ export function MessageList({
           isBusy={effectiveBusy}
           onQuickRegenerate={handleQuickRegenerate}
           onOpenActionSheet={handleOpenActionSheet}
+          onRequestRewindAndEdit={
+            onRewindAndEdit ? handleRequestRewindAndEdit : undefined
+          }
         />
       );
     },
@@ -553,8 +605,10 @@ export function MessageList({
       effectiveBusy,
       handleOpenActionSheet,
       handleQuickRegenerate,
+      handleRequestRewindAndEdit,
       latestPersistedTurnId,
       matchedTurnIdInList,
+      onRewindAndEdit,
       pendingPlaceholder,
       shouldRenderTailLiveAssistant,
       shouldRenderTailOptimistic,
@@ -986,6 +1040,27 @@ export function MessageList({
         onClose={() => setActionSheetState(null)}
         onRegenerate={onRegenerate}
         onRequestRewind={(target) => setRewindTarget(target)}
+      />
+
+      {/* 单例：回退并重新编辑用户消息确认弹窗 */}
+      <ConfirmDialog
+        testID="chat-rewind-edit-confirm-dialog"
+        visible={Boolean(rewindEditTarget)}
+        title={
+          rewindEditTarget
+            ? `回退并重新编辑第 ${rewindEditTarget.turn.turn_index} 轮？`
+            : '确认回退并编辑？'
+        }
+        description={
+          rewindEditTarget
+            ? `将回退至第 ${Math.max(0, rewindEditTarget.turn.turn_index - 1)} 轮结束时的快照（清除第 ${rewindEditTarget.turn.turn_index} 轮及之后的回复与记忆变更），并自动把该条消息填回输入框供你修改重发。`
+            : undefined
+        }
+        confirmLabel="回退并编辑"
+        destructive
+        loading={isConfirmingRewind}
+        onCancel={() => setRewindEditTarget(null)}
+        onConfirm={() => void handleConfirmRewindAndEdit()}
       />
 
       {/* 单例 Git 时空回退二次确认弹窗 */}

@@ -91,6 +91,13 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
 
   // 工作台 UI 状态
   const [showLauncher, setShowLauncher] = useState(false);
+  const [launcherPresetFile, setLauncherPresetFile] = useState<File | null>(null);
+  const [launcherPresetMode, setLauncherPresetMode] = useState<
+    'import_st' | 'from_scratch' | 'refactor'
+  >('import_st');
+  const [launcherPresetCardId, setLauncherPresetCardId] = useState<
+    string | undefined
+  >(undefined);
   const [splitPercent, setSplitPercent] = useState(DEFAULT_SPLIT_PERCENT);
   const [isResizing, setIsResizing] = useState(false);
   const [mobileTab, setMobileTab] = useState<'chat' | 'draft'>('chat');
@@ -151,6 +158,7 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
         queryKey: queryKeys.architectFilesPrefix,
       });
       setShowLauncher(false);
+      setLauncherPresetFile(null);
       setDirtyConflictPending(null);
       setCommitConflict(null);
       setResetStateValues(false);
@@ -321,7 +329,13 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
         card_id: preset.cardId,
         force: false,
       });
+    } else if (preset.mode === 'import_st' && preset.importFile) {
+      setLauncherPresetMode('import_st');
+      setLauncherPresetFile(preset.importFile);
+      setShowLauncher(true);
     } else if (preset.mode) {
+      setLauncherPresetMode(preset.mode);
+      setLauncherPresetCardId(preset.cardId);
       setShowLauncher(true);
     }
   }, [
@@ -421,16 +435,21 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
     );
   };
 
-  const handleSendMessage = (message: string) => {
+  const handleSendMessage = async (message: string): Promise<boolean> => {
     if (!session) {
-      return;
+      return false;
     }
     beginLocalStream(session.id, message);
-    chatMutation.mutate({
-      message,
-      model_id: session.model_id,
-      stage: session.stage,
-    });
+    try {
+      await chatMutation.mutateAsync({
+        message,
+        model_id: session.model_id,
+        stage: session.stage,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const handleChangePlayerName = (playerName: string | null) => {
@@ -518,8 +537,9 @@ export function ArchitectWorkbench({ cards }: ArchitectWorkbenchProps) {
         <ArchitectLauncher
           cards={cards}
           existingSession={session}
-          initialMode={architectEntryPreset?.mode ?? 'import_st'}
-          initialCardId={architectEntryPreset?.cardId}
+          initialMode={launcherPresetMode}
+          initialCardId={launcherPresetCardId}
+          initialFile={launcherPresetFile}
           isStarting={startMutation.isPending}
           onStart={(params) => startMutation.mutate(params)}
           onReturnToActiveSession={

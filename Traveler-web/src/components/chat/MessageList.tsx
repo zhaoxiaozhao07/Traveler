@@ -76,6 +76,11 @@ export interface MessageListProps {
   ) => Promise<void>;
   /** 回退回调 */
   onRewind: (turnIndex: number) => Promise<void>;
+  /** 回退到本轮之前并将用户原文回填至输入框重新编辑 */
+  onRewindAndEdit?: (
+    targetTurnIndex: number,
+    originalText: string,
+  ) => Promise<void>;
   className?: string;
 }
 
@@ -105,6 +110,7 @@ interface TurnRowProps {
   ) => Promise<void>;
   onRequestFullRegenerate: (turn: TurnRecord) => void;
   onRequestRewind: (turn: TurnRecord) => void;
+  onRequestRewindAndEdit?: (turn: TurnRecord, originalText: string) => void;
 }
 
 /**
@@ -122,12 +128,27 @@ const TurnRow = memo(function TurnRow({
   onRegenerate,
   onRequestFullRegenerate,
   onRequestRewind,
+  onRequestRewindAndEdit,
 }: TurnRowProps) {
+  const handleUserRewindAndEdit = useCallback(
+    (originalText: string) => {
+      onRequestRewindAndEdit?.(turn, originalText);
+    },
+    [onRequestRewindAndEdit, turn],
+  );
+
   return (
     <div data-turn-index={turn.turn_index} className="flex flex-col gap-3.5">
       {/* 主动消息（proactive）不展示用户气泡 */}
       {turn.origin !== 'proactive' && turn.user_content.length > 0 && (
-        <UserBubble content={turn.user_content} createdAt={turn.created_at} />
+        <UserBubble
+          content={turn.user_content}
+          createdAt={turn.created_at}
+          isBusy={isBusy}
+          onRewindAndEdit={
+            onRequestRewindAndEdit ? handleUserRewindAndEdit : undefined
+          }
+        />
       )}
 
       <AssistantTurn
@@ -164,6 +185,7 @@ export function MessageList({
   scrollTrigger,
   onRegenerate,
   onRewind,
+  onRewindAndEdit,
   className,
 }: MessageListProps) {
   const queryClient = useQueryClient();
@@ -194,6 +216,10 @@ export function MessageList({
   const [fullRegenTarget, setFullRegenTarget] = useState<TurnRecord | null>(null);
   const [directorHint, setDirectorHint] = useState('');
   const [rewindTarget, setRewindTarget] = useState<TurnRecord | null>(null);
+  const [rewindEditTarget, setRewindEditTarget] = useState<{
+    turn: TurnRecord;
+    originalText: string;
+  } | null>(null);
   const [isConfirmingRewind, setIsConfirmingRewind] = useState(false);
 
   const initialScrolledCardRef = useRef<string | null>(null);
@@ -211,6 +237,7 @@ export function MessageList({
     setFullRegenTarget(null);
     setDirectorHint('');
     setRewindTarget(null);
+    setRewindEditTarget(null);
     setIsConfirmingRewind(false);
     loadingOlderRef.current = false;
     pendingAnchorRef.current = null;
@@ -453,6 +480,13 @@ export function MessageList({
     setRewindTarget(turn);
   }, []);
 
+  const handleRequestRewindAndEdit = useCallback(
+    (turn: TurnRecord, originalText: string) => {
+      setRewindEditTarget({ turn, originalText });
+    },
+    [],
+  );
+
   const handleConfirmFullRegenerate = useCallback(async () => {
     const trimmedHint = directorHint.trim();
     setFullRegenTarget(null);
@@ -473,6 +507,21 @@ export function MessageList({
       setIsConfirmingRewind(false);
     }
   }, [onRewind, rewindTarget]);
+
+  const handleConfirmRewindAndEdit = useCallback(async () => {
+    if (!rewindEditTarget || !onRewindAndEdit) {
+      return;
+    }
+    const targetIndex = Math.max(0, rewindEditTarget.turn.turn_index - 1);
+    const originalText = rewindEditTarget.originalText;
+    setIsConfirmingRewind(true);
+    try {
+      await onRewindAndEdit(targetIndex, originalText);
+      setRewindEditTarget(null);
+    } finally {
+      setIsConfirmingRewind(false);
+    }
+  }, [onRewindAndEdit, rewindEditTarget]);
 
   // 判定活跃流式状态是否已绑定到列表中的某一条持久化轮次（避免重复渲染）
   const activeLiveStream = stream?.isStreaming ? stream : undefined;
@@ -709,6 +758,9 @@ export function MessageList({
                     onRegenerate={onRegenerate}
                     onRequestFullRegenerate={handleRequestFullRegenerate}
                     onRequestRewind={handleRequestRewind}
+                    onRequestRewindAndEdit={
+                      onRewindAndEdit ? handleRequestRewindAndEdit : undefined
+                    }
                   />
                 );
               })}
@@ -896,6 +948,31 @@ export function MessageList({
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
+
+      {/* 单例：回退并重新编辑用户消息确认弹窗 */}
+      <ConfirmDialog
+        open={Boolean(rewindEditTarget)}
+        onOpenChange={(open) => {
+          if (!open && !isConfirmingRewind) {
+            setRewindEditTarget(null);
+          }
+        }}
+        variant="danger"
+        title={
+          rewindEditTarget
+            ? `回退并重新编辑第 ${rewindEditTarget.turn.turn_index} 轮？`
+            : '确认回退并编辑？'
+        }
+        description={
+          rewindEditTarget
+            ? `将回退至第 ${Math.max(0, rewindEditTarget.turn.turn_index - 1)} 轮结束时的快照（清除第 ${rewindEditTarget.turn.turn_index} 轮及之后的回复与记忆变更），并自动把该条消息填回输入框供你修改重发。`
+            : undefined
+        }
+        confirmText="回退并编辑"
+        cancelText="取消"
+        loading={isConfirmingRewind}
+        onConfirm={handleConfirmRewindAndEdit}
+      />
 
       {/* 单例：回退到此轮二次确认弹窗 */}
       <ConfirmDialog

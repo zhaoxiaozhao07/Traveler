@@ -1,11 +1,13 @@
-import { memo, useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, ZoomIn } from 'lucide-react';
+import { memo, useCallback, useMemo, useState } from 'react';
+import { Check, ChevronDown, ChevronUp, Copy, PencilLine, ZoomIn } from 'lucide-react';
 import type {
   ImageContentBlock,
   MediaRefContentBlock,
   UserContentBlock,
 } from '@/api/types';
 import { AuthImage } from '@/components/common/AuthImage';
+import { toast } from '@/components/common/Toast';
+import { copyToClipboard } from '@/lib/clipboard';
 import { cn, formatTimestamp } from '@/lib/utils';
 import { useUIStore } from '@/stores/useUIStore';
 
@@ -19,22 +21,30 @@ export interface UserBubbleProps {
   createdAt?: number;
   /** 是否为尚未落库完成的乐观展示消息 */
   isOptimistic?: boolean;
+  /** 当前卡是否忙碌（忙碌时禁用回退编辑） */
+  isBusy?: boolean;
+  /** 回退到本轮之前并将原文回填输入框重新编辑 */
+  onRewindAndEdit?: (originalText: string) => void;
   className?: string;
 }
 
 /**
  * 用户消息气泡：
  * - 靠右胶囊气泡（--bg-user-bubble），渲染文字与图片并支持大图灯箱预览；
- * - 长文超过 12 行或 600 字符时默认自动折叠，提供「展开全文 / 收起」切换按钮。
+ * - 长文超过 12 行或 600 字符时默认自动折叠，提供「展开全文 / 收起」切换按钮；
+ * - 底部附带轻量操作栏，支持一键复制原文与「回退并编辑」。
  */
 export const UserBubble = memo(function UserBubble({
   content,
   createdAt,
   isOptimistic = false,
+  isBusy = false,
+  onRewindAndEdit,
   className,
 }: UserBubbleProps) {
   const openLightbox = useUIStore((s) => s.openLightbox);
   const [expanded, setExpanded] = useState(false);
+  const [copied, setCopied] = useState(false);
 
   const { text, mediaRefs, inlineImages } = useMemo(() => {
     const textParts: string[] = [];
@@ -71,6 +81,20 @@ export const UserBubble = memo(function UserBubble({
     return lineCount > COLLAPSE_MAX_LINES;
   }, [text]);
 
+  const handleCopyText = useCallback(async () => {
+    if (!text.trim()) {
+      return;
+    }
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      setCopied(true);
+      toast.success('已复制我的消息');
+      window.setTimeout(() => setCopied(false), 1800);
+    } else {
+      toast.error('复制失败，请检查剪贴板权限');
+    }
+  }, [text]);
+
   if (!text && totalImages === 0) {
     return null;
   }
@@ -78,7 +102,7 @@ export const UserBubble = memo(function UserBubble({
   return (
     <div
       className={cn(
-        'flex w-full flex-col items-end gap-1.5',
+        'group flex w-full flex-col items-end gap-1.5',
         isOptimistic && 'opacity-90',
         className,
       )}
@@ -194,11 +218,50 @@ export const UserBubble = memo(function UserBubble({
         </div>
       )}
 
-      {createdAt && createdAt > 0 && (
-        <span className="px-1.5 text-[11px] text-[var(--text-secondary)]/70 tabular-nums">
-          {formatTimestamp(createdAt, 'datetime')}
-        </span>
-      )}
+      {/* 底部元信息与轻量操作栏（时间戳 + 复制 + 回退并编辑） */}
+      <div className="flex flex-wrap items-center justify-end gap-2 px-1">
+        {!isOptimistic && text && (
+          <div className="message-action-bar flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void handleCopyText()}
+              title="复制此条消息"
+              className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-sidebar)]/85 px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              {copied ? (
+                <>
+                  <Check className="h-3 w-3 text-[var(--success)]" />
+                  <span className="text-[var(--success)]">已复制</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3" />
+                  <span>复制</span>
+                </>
+              )}
+            </button>
+
+            {onRewindAndEdit && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => onRewindAndEdit(text)}
+                title="回退到本轮之前并将此消息回填至输入框重新编辑"
+                className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-sidebar)]/85 px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <PencilLine className="h-3 w-3" />
+                <span>回退并编辑</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {createdAt && createdAt > 0 && (
+          <span className="text-[11px] text-[var(--text-secondary)]/70 tabular-nums">
+            {formatTimestamp(createdAt, 'datetime')}
+          </span>
+        )}
+      </div>
     </div>
   );
 });

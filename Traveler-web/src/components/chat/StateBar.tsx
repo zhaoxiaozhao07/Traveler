@@ -121,9 +121,10 @@ function renderSemanticIcon(field: StateField) {
 export function StateBar({ card, className }: StateBarProps) {
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
   const openWorkspaceDrawerTab = useUIStore((s) => s.openWorkspaceDrawerTab);
+  const collapsed = useUIStore((s) => s.stateBarCollapsed);
+  const setCollapsed = useUIStore((s) => s.setStateBarCollapsed);
   const highlightRecord = useStateHighlightStore((s) => s.byCard[card.id]);
 
-  const [collapsed, setCollapsed] = useState(false);
   const [pinnedFieldKey, setPinnedFieldKey] = useState<string | null>(null);
   const [hoveredFieldKey, setHoveredFieldKey] = useState<string | null>(null);
   const [popoverCoords, setPopoverCoords] = useState<{

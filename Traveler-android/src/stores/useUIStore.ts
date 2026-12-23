@@ -9,6 +9,13 @@ import { kvStorage } from '@/lib/storage';
 import type { ThemeMode } from '@/theme';
 import { transportManager } from '@/transport/TransportManager';
 
+export interface ArchitectPresetImportFile {
+  fileUri: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes?: number;
+}
+
 export type ActiveView =
   | 'chat'
   | 'cardGallery'
@@ -26,10 +33,18 @@ export type GlobalSettingsTab =
   | 'appearance';
 export type WorkspaceTab = 'state' | 'files';
 export type CardSettingsTab = 'slots' | 'state' | 'trigger' | 'heartbeat' | 'dream';
+export type SidebarSortMode = 'smart' | 'default' | 'name';
+
+export interface CardDraft {
+  text: string;
+  forceDirector: boolean;
+}
 
 export interface ArchitectEntryPreset {
   mode?: ArchitectMode;
   cardId?: string;
+  /** 从酒馆角色卡画廊一键送入构建师的本地原卡文件 */
+  importFile?: ArchitectPresetImportFile | null;
 }
 
 export interface LightboxImage {
@@ -37,12 +52,28 @@ export interface LightboxImage {
   title?: string;
   caption?: string;
   mediaId?: string;
+  /** 关联角色卡 ID（用于灯箱内直达该角色对话） */
+  cardId?: string;
 }
+
+export interface LightboxState {
+  items: LightboxImage[];
+  currentIndex: number;
+}
+
+export type OpenLightboxInput =
+  | LightboxImage
+  | {
+      items: LightboxImage[];
+      initialIndex?: number;
+    };
 
 const THEME_STORAGE_KEY = 'traveler:theme_mode';
 const ACTIVE_CARD_STORAGE_KEY = 'traveler:ui:active_card_id';
 const KEEPALIVE_STORAGE_KEY = 'traveler:ui:bg_keepalive';
 const ONBOARDING_STORAGE_KEY = 'traveler:ui:onboarding_done';
+const SIDEBAR_SORT_STORAGE_KEY = 'traveler:ui:sidebar_sort_mode';
+const DRAFTS_STORAGE_KEY = 'traveler:ui:card_drafts';
 
 function readStoredTheme(): ThemeMode {
   const saved = kvStorage.getString(THEME_STORAGE_KEY);
@@ -50,6 +81,49 @@ function readStoredTheme(): ThemeMode {
     return saved;
   }
   return 'light';
+}
+
+function readStoredSidebarSortMode(): SidebarSortMode {
+  const saved = kvStorage.getString(SIDEBAR_SORT_STORAGE_KEY);
+  if (saved === 'smart' || saved === 'default' || saved === 'name') {
+    return saved;
+  }
+  return 'smart';
+}
+
+function readStoredDrafts(): Record<string, CardDraft> {
+  const raw = kvStorage.getString(DRAFTS_STORAGE_KEY);
+  if (!raw) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') {
+      return {};
+    }
+    const result: Record<string, CardDraft> = {};
+    for (const [cardId, value] of Object.entries(parsed)) {
+      if (value && typeof value === 'object') {
+        const rec = value as Record<string, unknown>;
+        const text = typeof rec.text === 'string' ? rec.text : '';
+        const forceDirector = Boolean(rec.forceDirector);
+        if (text.trim() || forceDirector) {
+          result[cardId] = { text, forceDirector };
+        }
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function persistDrafts(drafts: Record<string, CardDraft>): void {
+  try {
+    kvStorage.setString(DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+  } catch {
+    // 忽略存储异常
+  }
 }
 
 /**
@@ -64,14 +138,16 @@ export interface UIStoreState {
   theme: ThemeMode;
   activeCardId: string | null;
   activeView: ActiveView;
+  sidebarSortMode: SidebarSortMode;
   directorDebugMode: boolean;
   unreadCounts: Record<string, number>;
+  draftsByCard: Record<string, CardDraft>;
   backgroundKeepAliveEnabled: boolean;
   isDrawerOpen: boolean;
   hasCompletedOnboarding: boolean;
   pendingDeepLinkCardId: string | null;
   architectEntryPreset: ArchitectEntryPreset | null;
-  lightbox: LightboxImage | null;
+  lightbox: LightboxState | null;
 
   /** 异步降级存储水合完成后从 kvStorage 重载全部 UI 持久化偏好 */
   hydrate: () => void;
@@ -79,6 +155,7 @@ export interface UIStoreState {
   setActiveCardId: (cardId: string | null) => void;
   selectCard: (cardId: string) => void;
   setActiveView: (view: ActiveView) => void;
+  setSidebarSortMode: (mode: SidebarSortMode) => void;
   setDirectorDebugMode: (enabled: boolean) => void;
   toggleDirectorDebugMode: () => void;
   setBackgroundKeepAliveEnabled: (enabled: boolean) => void;
@@ -87,8 +164,12 @@ export interface UIStoreState {
   setPendingDeepLinkCardId: (cardId: string | null) => void;
   consumePendingDeepLinkCardId: () => string | null;
   setArchitectEntryPreset: (preset: ArchitectEntryPreset | null) => void;
-  openLightbox: (image: LightboxImage) => void;
+  openLightbox: (input: OpenLightboxInput) => void;
+  stepLightbox: (delta: number) => void;
   closeLightbox: () => void;
+
+  setCardDraft: (cardId: string, patch: Partial<CardDraft>) => void;
+  clearCardDraft: (cardId: string) => void;
 
   setUnreadCount: (cardId: string, count: number) => void;
   incrementUnread: (cardId: string, delta?: number) => void;
@@ -104,8 +185,10 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
   theme: readStoredTheme(),
   activeCardId: kvStorage.getString(ACTIVE_CARD_STORAGE_KEY) ?? null,
   activeView: 'chat',
+  sidebarSortMode: readStoredSidebarSortMode(),
   directorDebugMode: false,
   unreadCounts: {},
+  draftsByCard: readStoredDrafts(),
   backgroundKeepAliveEnabled: initialKeepAlive,
   isDrawerOpen: false,
   hasCompletedOnboarding: kvStorage.getBoolean(ONBOARDING_STORAGE_KEY) ?? false,
@@ -116,6 +199,8 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
   hydrate: () => {
     const theme = readStoredTheme();
     const activeCardId = kvStorage.getString(ACTIVE_CARD_STORAGE_KEY) ?? null;
+    const sidebarSortMode = readStoredSidebarSortMode();
+    const draftsByCard = readStoredDrafts();
     const backgroundKeepAliveEnabled =
       kvStorage.getBoolean(KEEPALIVE_STORAGE_KEY) ?? false;
     const hasCompletedOnboarding =
@@ -124,6 +209,8 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
     set({
       theme,
       activeCardId,
+      sidebarSortMode,
+      draftsByCard,
       backgroundKeepAliveEnabled,
       hasCompletedOnboarding,
     });
@@ -158,6 +245,11 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
 
   setActiveView: (activeView) => {
     set({ activeView, isDrawerOpen: false });
+  },
+
+  setSidebarSortMode: (sidebarSortMode) => {
+    kvStorage.setString(SIDEBAR_SORT_STORAGE_KEY, sidebarSortMode);
+    set({ sidebarSortMode });
   },
 
   setDirectorDebugMode: (directorDebugMode) => {
@@ -200,12 +292,97 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
     set({ architectEntryPreset });
   },
 
-  openLightbox: (lightbox) => {
-    set({ lightbox });
+  openLightbox: (input) => {
+    if ('items' in input) {
+      if (input.items.length === 0) {
+        return;
+      }
+      const rawIdx = input.initialIndex ?? 0;
+      const clampedIdx = Math.max(0, Math.min(input.items.length - 1, rawIdx));
+      set({
+        lightbox: {
+          items: input.items,
+          currentIndex: clampedIdx,
+        },
+      });
+      return;
+    }
+    set({
+      lightbox: {
+        items: [input],
+        currentIndex: 0,
+      },
+    });
+  },
+
+  stepLightbox: (delta) => {
+    set((state) => {
+      if (!state.lightbox || state.lightbox.items.length <= 1) {
+        return state;
+      }
+      const len = state.lightbox.items.length;
+      const nextIndex = (state.lightbox.currentIndex + delta + len) % len;
+      return {
+        lightbox: {
+          ...state.lightbox,
+          currentIndex: nextIndex,
+        },
+      };
+    });
   },
 
   closeLightbox: () => {
     set({ lightbox: null });
+  },
+
+  setCardDraft: (cardId, patch) => {
+    if (!cardId) {
+      return;
+    }
+    set((state) => {
+      const prev = state.draftsByCard[cardId] ?? { text: '', forceDirector: false };
+      const nextDraft: CardDraft = {
+        text: patch.text !== undefined ? patch.text : prev.text,
+        forceDirector:
+          patch.forceDirector !== undefined
+            ? patch.forceDirector
+            : prev.forceDirector,
+      };
+      const isEmpty = !nextDraft.text.trim() && !nextDraft.forceDirector;
+      const nextMap = { ...state.draftsByCard };
+      if (isEmpty) {
+        if (!(cardId in nextMap)) {
+          return state;
+        }
+        delete nextMap[cardId];
+      } else {
+        if (
+          prev.text === nextDraft.text &&
+          prev.forceDirector === nextDraft.forceDirector &&
+          cardId in nextMap
+        ) {
+          return state;
+        }
+        nextMap[cardId] = nextDraft;
+      }
+      persistDrafts(nextMap);
+      return { draftsByCard: nextMap };
+    });
+  },
+
+  clearCardDraft: (cardId) => {
+    if (!cardId) {
+      return;
+    }
+    set((state) => {
+      if (!(cardId in state.draftsByCard)) {
+        return state;
+      }
+      const nextMap = { ...state.draftsByCard };
+      delete nextMap[cardId];
+      persistDrafts(nextMap);
+      return { draftsByCard: nextMap };
+    });
   },
 
   setUnreadCount: (cardId, count) => {

@@ -18,6 +18,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import {
   Activity,
+  ArrowUpDown,
   Blocks,
   BookOpen,
   Image as ImageIcon,
@@ -47,7 +48,17 @@ import {
   useStreamStore,
   useUIStore,
   type ActiveView,
+  type SidebarSortMode,
 } from '@/stores';
+
+const SORT_MODE_META: Record<
+  SidebarSortMode,
+  { label: string; next: SidebarSortMode }
+> = {
+  smart: { label: '智能排序', next: 'name' },
+  name: { label: '按名称', next: 'default' },
+  default: { label: '默认顺序', next: 'smart' },
+};
 import { useTheme, useThemeMode } from '@/theme';
 
 const APP_ICON = require('../../../assets/icon.png');
@@ -122,8 +133,11 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
 
   const activeCardId = useUIStore((s) => s.activeCardId);
   const unreadCounts = useUIStore((s) => s.unreadCounts);
+  const draftsByCard = useUIStore((s) => s.draftsByCard);
+  const sidebarSortMode = useUIStore((s) => s.sidebarSortMode);
   const selectCard = useUIStore((s) => s.selectCard);
   const setActiveView = useUIStore((s) => s.setActiveView);
+  const setSidebarSortMode = useUIStore((s) => s.setSidebarSortMode);
   const setUITheme = useUIStore((s) => s.setTheme);
   const syncUnreadFromCards = useUIStore((s) => s.syncUnreadFromCards);
   const setArchitectEntryPreset = useUIStore((s) => s.setArchitectEntryPreset);
@@ -178,14 +192,36 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
 
   const filteredCards = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) {
-      return cards;
+    const matched = q
+      ? cards.filter(
+          (c) =>
+            c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q),
+        )
+      : [...cards];
+
+    if (sidebarSortMode === 'name') {
+      return [...matched].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
     }
-    return cards.filter(
-      (c) =>
-        c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q),
-    );
-  }, [cards, searchQuery]);
+
+    if (sidebarSortMode === 'smart') {
+      const score = (c: CardRecord): number => {
+        const streaming = Boolean(streamsByCard[c.id]?.isStreaming);
+        const unread =
+          c.id in unreadCounts ? unreadCounts[c.id] : getCardUiUnreadCount(c);
+        const hasDraft = Boolean(draftsByCard[c.id]?.text?.trim());
+        let s = 0;
+        if (streaming) s += 4;
+        if (unread > 0) s += 2;
+        if (hasDraft) s += 1;
+        return s;
+      };
+      return [...matched].sort((a, b) => score(b) - score(a));
+    }
+
+    return matched;
+  }, [cards, draftsByCard, searchQuery, sidebarSortMode, streamsByCard, unreadCounts]);
+
+  const sortMeta = SORT_MODE_META[sidebarSortMode];
 
   const handleSelectCard = useCallback(
     (card: CardRecord) => {
@@ -308,18 +344,41 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
               ) : null}
             </View>
 
-            {/* 角色名 */}
+            {/* 角色名与草稿徽标 */}
             <View style={styles.cardNameWrap}>
-              <Text
-                numberOfLines={1}
-                style={{
-                  fontSize: 14.5,
-                  fontWeight: isSelected ? '600' : '500',
-                  color: colors.foreground,
-                }}
-              >
-                {card.name}
-              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    flexShrink: 1,
+                    fontSize: 14.5,
+                    fontWeight: isSelected ? '600' : '500',
+                    color: colors.foreground,
+                  }}
+                >
+                  {card.name}
+                </Text>
+                {Boolean(draftsByCard[card.id]?.text?.trim()) ? (
+                  <View
+                    style={{
+                      backgroundColor: colors.warnSoft,
+                      borderRadius: radii.sm,
+                      paddingHorizontal: 5,
+                      paddingVertical: 1,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 10,
+                        fontWeight: '600',
+                        color: colors.directorWarn,
+                      }}
+                    >
+                      草稿
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
             </View>
 
             {/* 未读红点徽标 */}
@@ -615,6 +674,9 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
             paddingHorizontal: spacing.md,
             marginTop: spacing.md,
             borderTopColor: colors.borderSubtle,
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
           },
         ]}
       >
@@ -627,6 +689,27 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
         >
           角色卡（{filteredCards.length}）
         </Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`切换排序方式，当前${sortMeta.label}`}
+          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+          onPress={() => {
+            void Haptics.selectionAsync().catch(() => {});
+            setSidebarSortMode(sortMeta.next);
+          }}
+          style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+        >
+          <ArrowUpDown size={12} color={colors.foregroundMuted} />
+          <Text
+            style={{
+              fontSize: 11,
+              fontWeight: '600',
+              color: colors.foregroundMuted,
+            }}
+          >
+            {sortMeta.label}
+          </Text>
+        </Pressable>
       </View>
 
       <View style={styles.listContainer}>

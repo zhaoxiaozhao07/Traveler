@@ -1,6 +1,10 @@
-import { useEffect, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { cn } from '@/lib/utils';
-import { useUIStore } from '@/stores/useUIStore';
+import {
+  useUIStore,
+  WORKSPACE_DRAWER_MAX_WIDTH,
+  WORKSPACE_DRAWER_MIN_WIDTH,
+} from '@/stores/useUIStore';
 
 export interface AppShellProps {
   /** 桌面端左侧栏内容 */
@@ -20,7 +24,7 @@ export interface AppShellProps {
 /**
  * 响应式三栏骨架：
  * - 根容器强制 h-[100dvh] overflow-hidden，杜绝手机浏览器地址栏/软键盘导致的高度错位；
- * - 桌面端（>= 768px）：左侧 264px 可折叠 + 中央主区 + 右侧 400px 工作区抽屉；
+ * - 桌面端（>= 768px）：左侧 264px 可折叠 + 中央主区 + 右侧可拖拽调宽工作区抽屉（340~680px）；
  * - 移动端（< 768px）：左侧滑出抽屉带遮罩，右侧工作区抽屉自动切换为全屏覆层。
  */
 export function AppShell({
@@ -34,7 +38,11 @@ export function AppShell({
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
   const mobileSidebarOpen = useUIStore((s) => s.mobileSidebarOpen);
   const workspaceDrawerOpen = useUIStore((s) => s.workspaceDrawerOpen);
+  const workspaceDrawerWidth = useUIStore((s) => s.workspaceDrawerWidth);
+  const setWorkspaceDrawerWidth = useUIStore((s) => s.setWorkspaceDrawerWidth);
   const setMobileSidebarOpen = useUIStore((s) => s.setMobileSidebarOpen);
+
+  const [isResizingDrawer, setIsResizingDrawer] = useState(false);
 
   // 支持 ESC 关闭移动端侧滑抽屉
   useEffect(() => {
@@ -52,11 +60,48 @@ export function AppShell({
     };
   }, [mobileSidebarOpen, setMobileSidebarOpen]);
 
+  const handleStartResizeDrawer = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startWidth = workspaceDrawerWidth;
+      setIsResizingDrawer(true);
+
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        const delta = startX - moveEvent.clientX;
+        const maxAllowed = Math.min(
+          WORKSPACE_DRAWER_MAX_WIDTH,
+          Math.max(WORKSPACE_DRAWER_MIN_WIDTH, window.innerWidth - 360),
+        );
+        const nextWidth = Math.max(
+          WORKSPACE_DRAWER_MIN_WIDTH,
+          Math.min(maxAllowed, startWidth + delta),
+        );
+        setWorkspaceDrawerWidth(nextWidth);
+      };
+
+      const onMouseUp = () => {
+        setIsResizingDrawer(false);
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+      };
+
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+    },
+    [setWorkspaceDrawerWidth, workspaceDrawerWidth],
+  );
+
   const shouldRenderRightDrawer =
     Boolean(workspaceDrawer) && showWorkspaceDrawer && workspaceDrawerOpen;
 
   return (
-    <div className="relative flex h-[100dvh] w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div
+      className={cn(
+        'relative flex h-[100dvh] w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]',
+        isResizingDrawer && 'select-none cursor-col-resize',
+      )}
+    >
       {/* 桌面端可折叠左侧栏（264px） */}
       <div
         className={cn(
@@ -103,12 +148,25 @@ export function AppShell({
         </main>
       </div>
 
-      {/* 右侧工作区文件抽屉：桌面端 400px 侧栏 / 移动端全屏覆层 */}
+      {/* 右侧工作区文件抽屉：桌面端可拖拽调宽侧栏 / 移动端全屏覆层 */}
       {shouldRenderRightDrawer && (
         <section
           aria-label="工作区文件抽屉"
-          className="fixed inset-0 z-40 flex h-full w-full flex-col bg-[var(--bg-surface)] md:static md:z-auto md:w-[400px] md:shrink-0 md:border-l md:border-[var(--border-subtle)]"
+          style={{ ['--ws-drawer-w' as string]: `${workspaceDrawerWidth}px` }}
+          className="fixed inset-0 z-40 flex h-full w-full flex-col bg-[var(--bg-surface)] md:relative md:inset-auto md:z-auto md:w-[var(--ws-drawer-w)] md:shrink-0 md:border-l md:border-[var(--border-subtle)]"
         >
+          {/* 桌面端左边缘拖拽调宽手柄 */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="拖拽调整工作区抽屉宽度"
+            title="左右拖拽调整工作区宽度"
+            onMouseDown={handleStartResizeDrawer}
+            className={cn(
+              'hidden md:block absolute -left-1 top-0 bottom-0 z-20 w-2 cursor-col-resize transition-colors hover:bg-[var(--accent)]/35',
+              isResizingDrawer && 'bg-[var(--accent)]/45',
+            )}
+          />
           {workspaceDrawer}
         </section>
       )}

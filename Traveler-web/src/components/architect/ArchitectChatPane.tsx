@@ -29,13 +29,24 @@ export interface ArchitectChatPaneProps {
   session: ArchitectSession;
   isSending: boolean;
   isAborting: boolean;
-  onSendMessage: (message: string) => void;
+  onSendMessage: (message: string) => Promise<boolean> | boolean | void;
   onAbort: () => void;
   /** 点击工具胶囊时联动定位右侧草稿文件、世界书分层视图或开场白管理面板 */
   onToolNavigate: (target: {
     kind: 'file' | 'worldbook' | 'greetings';
     path?: string;
   }) => void;
+}
+
+function isDesktopEnterSendEnv(): boolean {
+  if (typeof window === 'undefined') {
+    return true;
+  }
+  const isWideViewport = window.innerWidth >= 768;
+  const isCoarsePointer =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches;
+  return isWideViewport && !isCoarsePointer;
 }
 
 interface NormalizedCapsule {
@@ -287,22 +298,42 @@ export function ArchitectChatPane({
     el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
   }, [inputText]);
 
-  const handleSubmit = () => {
+  const isComposingRef = useRef(false);
+
+  const handleSubmit = async () => {
     const trimmed = inputText.trim();
     if (!trimmed || isGenerating) {
       return;
     }
     autoScrollRef.current = true;
     clearError();
+    const prevDraft = inputText;
     setInputText('');
-    onSendMessage(trimmed);
+    const result = await onSendMessage(trimmed);
+    if (result === false) {
+      setInputText((current) => (current.trim() ? current : prevDraft));
+    }
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      handleSubmit();
+    if (e.key !== 'Enter') {
+      return;
     }
+    if (
+      isComposingRef.current ||
+      e.nativeEvent.isComposing ||
+      e.keyCode === 229
+    ) {
+      return;
+    }
+    if (!isDesktopEnterSendEnv()) {
+      return;
+    }
+    if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) {
+      return;
+    }
+    e.preventDefault();
+    void handleSubmit();
   };
 
   return (
@@ -486,14 +517,19 @@ export function ArchitectChatPane({
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
             onKeyDown={handleKeyDown}
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              isComposingRef.current = false;
+            }}
             rows={1}
-            disabled={isGenerating}
             placeholder={
               isGenerating
-                ? '构建师正在回复与更新草稿，可点击右侧按钮中断…'
+                ? '构建师正在回复与更新草稿，可提前起草下一条反馈或点击右侧停止…'
                 : '与构建师讨论设定、提出修改要求或推进阶段…（Enter 发送，Shift+Enter 换行）'
             }
-            className="max-h-[168px] min-h-[24px] min-w-0 flex-1 resize-none bg-transparent text-[13.5px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]/70 disabled:opacity-60"
+            className="max-h-[168px] min-h-[24px] min-w-0 flex-1 resize-none bg-transparent text-[13.5px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-secondary)]/70"
           />
 
           {isGenerating ? (
@@ -514,7 +550,7 @@ export function ArchitectChatPane({
           ) : (
             <button
               type="button"
-              onClick={handleSubmit}
+              onClick={() => void handleSubmit()}
               disabled={!inputText.trim()}
               aria-label="发送消息"
               className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] text-white transition-opacity hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-40 dark:text-[#131314]"

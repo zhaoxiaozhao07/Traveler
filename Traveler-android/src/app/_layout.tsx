@@ -47,8 +47,15 @@ function extractDeepLinkCardId(rawUrl: string): string | null {
  * 确保任意页面打开灯箱都能在直连或加密中转模式下稳定显示并支持保存至相册。
  */
 function GlobalImageLightboxHost() {
-  const lightbox = useUIStore((s) => s.lightbox);
+  const router = useRouter();
+  const lightboxState = useUIStore((s) => s.lightbox);
   const closeLightbox = useUIStore((s) => s.closeLightbox);
+  const stepLightbox = useUIStore((s) => s.stepLightbox);
+  const selectCard = useUIStore((s) => s.selectCard);
+
+  const items = lightboxState?.items ?? [];
+  const currentIndex = lightboxState?.currentIndex ?? 0;
+  const lightbox = items[currentIndex] ?? null;
 
   const { localUri, loading: authImageLoading } = useAuthImage({
     uri: lightbox?.uri ?? null,
@@ -61,6 +68,15 @@ function GlobalImageLightboxHost() {
   );
   const resolvedUri = localUri ?? (isProtectedRelative ? null : (lightbox?.uri ?? null));
 
+  const handleOpenCard = lightbox?.cardId
+    ? () => {
+        const targetId = lightbox.cardId!;
+        closeLightbox();
+        selectCard(targetId);
+        router.replace('/(drawer)');
+      }
+    : undefined;
+
   return (
     <ImageLightbox
       testID="global-image-lightbox"
@@ -69,6 +85,11 @@ function GlobalImageLightboxHost() {
       loading={Boolean(lightbox) && !resolvedUri && (authImageLoading || isProtectedRelative)}
       title={lightbox?.title}
       caption={lightbox?.caption}
+      currentIndex={currentIndex}
+      totalCount={items.length}
+      onPrev={items.length > 1 ? () => stepLightbox(-1) : undefined}
+      onNext={items.length > 1 ? () => stepLightbox(1) : undefined}
+      onOpenCard={handleOpenCard}
       onClose={closeLightbox}
     />
   );

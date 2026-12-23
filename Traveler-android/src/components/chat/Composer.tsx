@@ -35,6 +35,7 @@ import {
 import { GLOBAL_SCOPE_ID, type UserContentBlock } from '@/api/types';
 import { BottomSheetModal } from '@/components/ui';
 import { toast } from '@/components/common';
+import { useUIStore } from '@/stores';
 import { useTheme } from '@/theme';
 import { getShortModelLabel } from './ModelQuickPickerSheet';
 
@@ -57,6 +58,8 @@ export interface ComposerProps {
   cardName?: string;
   isStreaming: boolean;
   isBusy: boolean;
+  /** 外部触发聚焦并同步草稿的版本号（如用户气泡回退并编辑） */
+  focusTrigger?: number;
   onSubmit: (payload: {
     content: UserContentBlock[];
     forceDirector: boolean;
@@ -68,7 +71,8 @@ export interface ComposerProps {
 /**
  * 底部悬浮胶囊输入区（Composer）：
  * - 基于 KeyboardStickyView 紧贴软键盘，收起时适配安全区 insets.bottom + 8dp；
- * - 顶部单手拇指易触达控制条：「推进剧情」单轮开关 + 当前卡 main 模型快切胶囊；
+ * - 按 cardId 自动持久化并恢复输入草稿与单轮「推进剧情」开关，切卡不丢失未发内容；
+ * - 未配置主模型时展示温和前置引导条，点击直达模型选择面板；
  * - 主胶囊栏：左侧 + 附件钮（相册选图 / 相机拍照，调 uploadMedia 实时展示进度）+ 最大高度 140dp 多行输入框 + 墨黑发送/红色停止中断圆钮。
  */
 export function Composer({
@@ -76,29 +80,54 @@ export function Composer({
   cardName,
   isStreaming,
   isBusy,
+  focusTrigger = 0,
   onSubmit,
   onAbort,
   onOpenModelPicker,
 }: ComposerProps) {
   const insets = useSafeAreaInsets();
   const { colors, isDark, radii, spacing } = useTheme();
+  const setCardDraft = useUIStore((s) => s.setCardDraft);
+  const clearCardDraft = useUIStore((s) => s.clearCardDraft);
 
-  const [text, setText] = useState('');
+  const [text, setText] = useState(
+    () => useUIStore.getState().draftsByCard[cardId]?.text ?? '',
+  );
   const [isFocused, setIsFocused] = useState(false);
-  const [forceDirector, setForceDirector] = useState(false);
+  const [forceDirector, setForceDirector] = useState(
+    () => useUIStore.getState().draftsByCard[cardId]?.forceDirector ?? false,
+  );
   const [attachments, setAttachments] = useState<MobileAttachmentItem[]>([]);
   const [attachSheetOpen, setAttachSheetOpen] = useState(false);
   const [isAborting, setIsAborting] = useState(false);
 
+  const inputRef = useRef<TextInput | null>(null);
   const activeCardIdRef = useRef(cardId);
   activeCardIdRef.current = cardId;
 
-  // 切换角色卡时清理草稿、附件与单轮开关
+  // 切换角色卡时清理局部附件并恢复目标卡已保留的草稿与单轮开关
   useEffect(() => {
-    setText('');
-    setForceDirector(false);
+    const nextDraft = useUIStore.getState().draftsByCard[cardId];
+    setText(nextDraft?.text ?? '');
+    setForceDirector(nextDraft?.forceDirector ?? false);
     setAttachments([]);
   }, [cardId]);
+
+  // 外部回填草稿后自动同步文本并聚焦输入框（如回退并编辑）
+  useEffect(() => {
+    if (focusTrigger <= 0) {
+      return;
+    }
+    const latestDraft = useUIStore.getState().draftsByCard[cardId];
+    if (latestDraft) {
+      setText(latestDraft.text);
+      setForceDirector(latestDraft.forceDirector);
+    }
+    const timer = setTimeout(() => {
+      inputRef.current?.focus();
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [cardId, focusTrigger]);
 
   const { data: models = [] } = useQuery({
     queryKey: queryKeys.models(),
@@ -106,13 +135,13 @@ export function Composer({
     staleTime: 30_000,
   });
 
-  const { data: globalSlots = [] } = useQuery({
+  const { data: globalSlots = [], isSuccess: isGlobalSlotsLoaded } = useQuery({
     queryKey: queryKeys.modelSlots(GLOBAL_SCOPE_ID),
     queryFn: () => getModelSlots(GLOBAL_SCOPE_ID),
     staleTime: 30_000,
   });
 
-  const { data: cardSlots = [] } = useQuery({
+  const { data: cardSlots = [], isSuccess: isCardSlotsLoaded } = useQuery({
     queryKey: queryKeys.modelSlots(cardId),
     queryFn: () => getModelSlots(cardId),
     staleTime: 15_000,
@@ -338,26 +367,35 @@ export function Composer({
     setText('');
     setForceDirector(false);
     setAttachments([]);
+    clearCardDraft(submitCardId);
 
     const accepted = await onSubmit({
       content: blocks,
       forceDirector: prevForceDirector,
     });
 
-    if (!accepted && activeCardIdRef.current === submitCardId) {
-      setText(prevText);
-      setForceDirector(prevForceDirector);
-      setAttachments(prevAttachments);
+    if (!accepted) {
+      setCardDraft(submitCardId, {
+        text: prevText,
+        forceDirector: prevForceDirector,
+      });
+      if (activeCardIdRef.current === submitCardId) {
+        setText(prevText);
+        setForceDirector(prevForceDirector);
+        setAttachments(prevAttachments);
+      }
     }
   }, [
     attachments,
     cardId,
+    clearCardDraft,
     forceDirector,
     hasUploading,
     isBusy,
     isStreaming,
     onSubmit,
     readyAttachments,
+    setCardDraft,
     text,
   ]);
 
@@ -376,8 +414,15 @@ export function Composer({
 
   const handleToggleForceDirector = () => {
     void Haptics.selectionAsync().catch(() => {});
-    setForceDirector((prev) => !prev);
+    setForceDirector((prev) => {
+      const next = !prev;
+      setCardDraft(cardId, { forceDirector: next });
+      return next;
+    });
   };
+
+  const showMissingModelHint =
+    isGlobalSlotsLoaded && isCardSlotsLoaded && !effectiveModelId;
 
   const composerOuterBg = colors.background;
   const capsuleSurfaceBg = colors.card;
@@ -402,6 +447,39 @@ export function Composer({
           },
         ]}
       >
+        {/* 0. 未配置主模型时的温和前置引导条 */}
+        {showMissingModelHint ? (
+          <Pressable
+            onPress={onOpenModelPicker}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              paddingHorizontal: 12,
+              paddingVertical: 7,
+              marginBottom: 6,
+              borderRadius: radii.md,
+              borderWidth: StyleSheet.hairlineWidth * 2,
+              borderColor: colors.directorWarn,
+              backgroundColor: colors.warnSoft,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+              <AlertCircle size={13} color={colors.directorWarn} />
+              <Text
+                numberOfLines={1}
+                style={{ fontSize: 11.5, fontWeight: '600', color: colors.directorWarn, flex: 1 }}
+              >
+                尚未配置主对话模型（main 槽位）
+              </Text>
+            </View>
+            <Text style={{ fontSize: 11.5, fontWeight: '700', color: colors.accent }}>
+              去配置 ›
+            </Text>
+          </Pressable>
+        ) : null}
+
         {/* 1. 顶部单手紧凑控制条：推进剧情单轮开关 + main 模型快切胶囊 */}
         <View style={styles.controlsBar}>
           <Pressable
@@ -581,11 +659,13 @@ export function Composer({
 
           {/* 自适应多行输入框（最大高度 140dp） */}
           <TextInput
+            ref={inputRef}
             testID="chat-composer-input"
             accessibilityLabel="对话消息输入框"
             value={text}
             onChangeText={(next) => {
               setText(next);
+              setCardDraft(cardId, { text: next });
               if (!next.includes('\n') && next.length < 24) {
                 setIsMultilineInput(false);
               }

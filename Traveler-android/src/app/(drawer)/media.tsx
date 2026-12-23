@@ -22,17 +22,21 @@ import { DrawerActions, useNavigation } from '@react-navigation/native';
 import { useRouter, type Href } from 'expo-router';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { FlashList } from '@shopify/flash-list';
+import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import {
   AlertCircle,
+  Check,
   Clock,
+  Copy,
   Image as ImageIcon,
   Menu,
+  MessageSquare,
   RefreshCw,
   Sparkles,
   Upload,
 } from 'lucide-react-native';
-import { listCards, listMediaPage, queryKeys } from '@/api/endpoints';
+import { getMediaUrl, listCards, listMediaPage, queryKeys } from '@/api/endpoints';
 import { mediaCache } from '@/api/mediaCache';
 import type {
   MediaAssetWithUrl,
@@ -81,9 +85,11 @@ export default function MediaGalleryScreen() {
   const [selectedCardId, setSelectedCardId] = useState<string>('');
   const [filterKind, setFilterKind] = useState<MediaFilterKind>('all');
   const [openingId, setOpeningId] = useState<string | null>(null);
+  const [copiedMediaId, setCopiedMediaId] = useState<string | null>(null);
 
   const mediaStatusMap = useStreamStore((s) => s.mediaStatusMap);
   const openLightbox = useUIStore((s) => s.openLightbox);
+  const selectCard = useUIStore((s) => s.selectCard);
 
   const { data: cards = [] } = useQuery({
     queryKey: queryKeys.cards,
@@ -227,23 +233,51 @@ export default function MediaGalleryScreen() {
     if (item.status !== 'ready' || openingId === item.id) {
       return;
     }
-    const cardName = cardNameMap.get(item.card_id) ?? item.card_id;
-    const typeLabel = item.isAi ? 'AI 生图' : '用户上传';
     setOpeningId(item.id);
     try {
-      // 优先通过 mediaCache 获取本地缓存 file:// URI，保障 Direct 与 Relay 加密模式下灯箱稳定渲染与保存相册
+      const readyAssets = displayedAssets.filter((a) => a.status === 'ready');
+      const currentIdx = Math.max(
+        0,
+        readyAssets.findIndex((a) => a.id === item.id),
+      );
+      // 优先通过 mediaCache 获取当前选中图的本地缓存 file:// URI，其余项传 mediaId 由 GlobalImageLightboxHost 按需解析
       const localUri = await mediaCache.getCachedMediaUri(item.id);
+      const lightboxItems = readyAssets.map((asset) => {
+        const assetCardName = cardNameMap.get(asset.card_id) ?? asset.card_id;
+        const assetTypeLabel = asset.isAi ? 'AI 生图' : '用户上传';
+        return {
+          uri: asset.id === item.id ? localUri : getMediaUrl(asset.id),
+          title: `${assetCardName} · ${assetTypeLabel}`,
+          caption: asset.prompt_used ?? undefined,
+          mediaId: asset.id,
+          cardId: cardNameMap.has(asset.card_id) ? asset.card_id : undefined,
+        };
+      });
       openLightbox({
-        uri: localUri,
-        title: `${cardName} · ${typeLabel}`,
-        caption: item.prompt_used ?? undefined,
-        mediaId: item.id,
+        items: lightboxItems,
+        initialIndex: currentIdx,
       });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '加载原图失败');
     } finally {
       setOpeningId(null);
     }
+  };
+
+  const handleCopyPrompt = async (mediaId: string, prompt: string) => {
+    void Haptics.selectionAsync().catch(() => {});
+    await Clipboard.setStringAsync(prompt);
+    setCopiedMediaId(mediaId);
+    toast.success('已复制生图提示词');
+    setTimeout(() => {
+      setCopiedMediaId((prev) => (prev === mediaId ? null : prev));
+    }, 1600);
+  };
+
+  const handleGoToCard = (cardId: string) => {
+    void Haptics.selectionAsync().catch(() => {});
+    selectCard(cardId);
+    router.navigate('/(drawer)' as Href);
   };
 
   return (
@@ -626,17 +660,47 @@ export default function MediaGalleryScreen() {
                     {/* 底部角色与 Prompt 元信息 */}
                     <View style={styles.metaArea}>
                       <View style={styles.metaTopRow}>
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            flex: 1,
-                            fontSize: 12,
-                            fontWeight: '600',
-                            color: colors.foreground,
-                          }}
-                        >
-                          {cardName}
-                        </Text>
+                        {cardNameMap.has(item.card_id) ? (
+                          <Pressable
+                            hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              handleGoToCard(item.card_id);
+                            }}
+                            style={{
+                              flex: 1,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              minWidth: 0,
+                            }}
+                          >
+                            <MessageSquare size={10.5} color={colors.accent} />
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                flex: 1,
+                                fontSize: 12,
+                                fontWeight: '600',
+                                color: colors.accent,
+                              }}
+                            >
+                              {cardName}
+                            </Text>
+                          </Pressable>
+                        ) : (
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              flex: 1,
+                              fontSize: 12,
+                              fontWeight: '600',
+                              color: colors.foreground,
+                            }}
+                          >
+                            {cardName}
+                          </Text>
+                        )}
                         <View style={styles.timeRow}>
                           <Clock size={10} color={colors.foregroundExtraMuted} />
                           <Text
@@ -649,21 +713,48 @@ export default function MediaGalleryScreen() {
                           </Text>
                         </View>
                       </View>
-                      <Text
-                        numberOfLines={2}
+                      <View
                         style={{
                           marginTop: 4,
-                          fontSize: 11,
-                          lineHeight: 15.5,
-                          color: colors.foregroundMuted,
+                          flexDirection: 'row',
+                          alignItems: 'flex-start',
+                          gap: 6,
                         }}
                       >
-                        {item.prompt_used
-                          ? item.prompt_used
-                          : item.isAi
-                            ? '无附带提示词记录'
-                            : '对话上传图片附件'}
-                      </Text>
+                        <Text
+                          numberOfLines={2}
+                          style={{
+                            flex: 1,
+                            fontSize: 11,
+                            lineHeight: 15.5,
+                            color: colors.foregroundMuted,
+                          }}
+                        >
+                          {item.prompt_used
+                            ? item.prompt_used
+                            : item.isAi
+                              ? '无附带提示词记录'
+                              : '对话上传图片附件'}
+                        </Text>
+                        {item.prompt_used ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="复制生图提示词"
+                            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              void handleCopyPrompt(item.id, item.prompt_used!);
+                            }}
+                            style={{ padding: 2 }}
+                          >
+                            {copiedMediaId === item.id ? (
+                              <Check size={12} color={colors.statusDotOnline} />
+                            ) : (
+                              <Copy size={12} color={colors.foregroundMuted} />
+                            )}
+                          </Pressable>
+                        ) : null}
+                      </View>
                     </View>
                   </Pressable>
                 </View>

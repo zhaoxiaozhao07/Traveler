@@ -13,6 +13,7 @@ import {
   Tag,
   Trash2,
   Upload,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
@@ -43,12 +44,14 @@ const ALLOWED_EXT_RE = /\.(png|json|charx)$/i;
 export function CardGalleryView({ cards }: CardGalleryViewProps) {
   const queryClient = useQueryClient();
   const selectCard = useUIStore((s) => s.selectCard);
+  const openArchitect = useUIStore((s) => s.openArchitect);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [detailItem, setDetailItem] = useState<STCardGalleryItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<STCardGalleryItem | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [importingId, setImportingId] = useState<string | null>(null);
 
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: queryKeys.galleryCards,
@@ -126,6 +129,27 @@ export function CardGalleryView({ cards }: CardGalleryViewProps) {
       toast.error(err instanceof Error ? err.message : '下载原卡失败');
     } finally {
       setDownloadingId(null);
+    }
+  };
+
+  const handleSendToArchitect = async (item: STCardGalleryItem) => {
+    if (importingId) {
+      return;
+    }
+    setImportingId(item.id);
+    try {
+      const blob = await downloadGalleryCardBlob(item.id);
+      const filename =
+        item.original_filename || `${item.card_name}.${item.source_format || 'png'}`;
+      const mimeType = item.mime_type || blob.type || 'application/octet-stream';
+      const file = new File([blob], filename, { type: mimeType });
+      setDetailItem(null);
+      openArchitect({ mode: 'import_st', importFile: file });
+      toast.success(`已将「${item.card_name}」送入构建师导入`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '载入原卡至构建师失败');
+    } finally {
+      setImportingId(null);
     }
   };
 
@@ -325,29 +349,46 @@ export function CardGalleryView({ cards }: CardGalleryViewProps) {
                     <div className="mt-auto flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2.5">
                       <button
                         type="button"
+                        disabled={importingId === item.id}
+                        onClick={() => void handleSendToArchitect(item)}
+                        title="直接送入角色卡构建师导入建卡"
+                        className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl bg-[var(--accent)] px-2.5 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50 dark:text-[#131314]"
+                      >
+                        {importingId === item.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Wand2 className="h-3.5 w-3.5" />
+                        )}
+                        <span>导入建卡</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => setDetailItem(item)}
-                        className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                        title="查看原卡详情"
+                        className="inline-flex items-center justify-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                       >
                         <Eye className="h-3.5 w-3.5" />
-                        <span>查看</span>
+                        <span>详情</span>
                       </button>
                       <button
                         type="button"
                         disabled={downloadingId === item.id}
                         onClick={() => void handleDownload(item)}
-                        className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl bg-[var(--accent)] px-2.5 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50 dark:text-[#131314]"
+                        title="下载原始文件"
+                        aria-label="下载原始文件"
+                        className="rounded-xl border border-[var(--border-subtle)] p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                       >
                         {downloadingId === item.id ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : (
                           <Download className="h-3.5 w-3.5" />
                         )}
-                        <span>下载</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => setDeleteTarget(item)}
                         title="删除画廊归档"
+                        aria-label="删除画廊归档"
                         className="rounded-xl border border-[var(--border-subtle)] p-1.5 text-[var(--text-secondary)] transition-colors hover:border-[var(--danger)]/40 hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -388,9 +429,22 @@ export function CardGalleryView({ cards }: CardGalleryViewProps) {
                   <div className="flex shrink-0 items-center gap-2">
                     <button
                       type="button"
+                      disabled={importingId === detailItem.id}
+                      onClick={() => void handleSendToArchitect(detailItem)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 dark:text-[#131314]"
+                    >
+                      {importingId === detailItem.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Wand2 className="h-3.5 w-3.5" />
+                      )}
+                      <span>导入建卡</span>
+                    </button>
+                    <button
+                      type="button"
                       disabled={downloadingId === detailItem.id}
                       onClick={() => void handleDownload(detailItem)}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 dark:text-[#131314]"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                     >
                       <Download className="h-3.5 w-3.5" />
                       <span>下载原卡</span>

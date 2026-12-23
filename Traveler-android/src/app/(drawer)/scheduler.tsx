@@ -71,6 +71,8 @@ import {
   formatCountdown,
   formatTimestamp,
 } from '@/lib/utils';
+import * as Haptics from 'expo-haptics';
+import { useUIStore } from '@/stores/useUIStore';
 import { useTheme } from '@/theme';
 
 const JOB_TYPE_LABELS: Record<JobType, string> = {
@@ -141,6 +143,7 @@ export default function SchedulerScreen() {
   const navigation = useNavigation();
   const router = useRouter();
   const queryClient = useQueryClient();
+  const selectCard = useUIStore((s) => s.selectCard);
 
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [filterType, setFilterType] = useState<JobType | ''>('');
@@ -584,9 +587,21 @@ export default function SchedulerScreen() {
                     variant="card"
                     style={{ gap: 10 }}
                   >
-                    {/* 角色头 */}
+                    {/* 角色头（点击直达角色对话） */}
                     <View style={styles.cardHeader}>
-                      <View style={styles.cardIdentity}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`前往与 ${card.name} 对话`}
+                        onPress={() => {
+                          void Haptics.selectionAsync().catch(() => {});
+                          selectCard(card.id);
+                          router.navigate('/(drawer)' as Href);
+                        }}
+                        style={({ pressed }) => [
+                          styles.cardIdentity,
+                          { opacity: pressed ? 0.72 : 1 },
+                        ]}
+                      >
                         <AuthImage
                           mediaId={card.avatar_media_id}
                           fallbackText={card.name}
@@ -615,7 +630,7 @@ export default function SchedulerScreen() {
                             {card.id}
                           </Text>
                         </View>
-                      </View>
+                      </Pressable>
 
                       <Pressable
                         onPress={() =>

@@ -54,6 +54,7 @@ import {
   SurfaceCard,
 } from '@/components/ui';
 import { formatFileSize } from '@/lib/utils';
+import type { ArchitectPresetImportFile } from '@/stores/useUIStore';
 import { useTheme } from '@/theme';
 import {
   ALLOWED_ST_EXT_RE,
@@ -71,6 +72,7 @@ export interface ArchitectLauncherProps {
   existingSession: ArchitectSession | null;
   initialMode?: ArchitectMode;
   initialCardId?: string;
+  initialFile?: ArchitectPresetImportFile | null;
   selectedModelId: string | null;
   isStarting: boolean;
   uploadProgress: number | null;
@@ -114,6 +116,7 @@ export function ArchitectLauncher({
   existingSession,
   initialMode = 'import_st',
   initialCardId,
+  initialFile = null,
   selectedModelId,
   isStarting,
   uploadProgress,
@@ -124,7 +127,16 @@ export function ArchitectLauncher({
   const { colors, radii, spacing, typography } = useTheme();
 
   const [mode, setMode] = useState<ArchitectMode>(initialMode);
-  const [pickedFile, setPickedFile] = useState<PickedCardFile | null>(null);
+  const [pickedFile, setPickedFile] = useState<PickedCardFile | null>(
+    initialFile
+      ? {
+          fileUri: initialFile.fileUri,
+          fileName: initialFile.fileName,
+          mimeType: initialFile.mimeType,
+          sizeBytes: initialFile.sizeBytes,
+        }
+      : null,
+  );
   const [roleName, setRoleName] = useState('');
   const [playerName, setPlayerName] = useState('');
   const [ideaText, setIdeaText] = useState('');
@@ -133,12 +145,24 @@ export function ArchitectLauncher({
   );
   const [cardSearch, setCardSearch] = useState('');
 
-  // 当外部预设变化（如从单卡设置页跳转改造此卡）时自动同步模式与选中卡片
+  // 当外部预设变化（如从单卡设置页跳转改造此卡、或画廊一键导入原卡）时自动同步
   useEffect(() => {
     if (initialMode) {
       setMode(initialMode);
     }
   }, [initialMode]);
+
+  useEffect(() => {
+    if (initialFile) {
+      setMode('import_st');
+      setPickedFile({
+        fileUri: initialFile.fileUri,
+        fileName: initialFile.fileName,
+        mimeType: initialFile.mimeType,
+        sizeBytes: initialFile.sizeBytes,
+      });
+    }
+  }, [initialFile]);
 
   useEffect(() => {
     if (initialCardId) {
