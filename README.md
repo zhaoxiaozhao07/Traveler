@@ -3,6 +3,7 @@
   <h1>Traveler</h1>
   <p><strong>面向深度叙事与长期陪伴的双 Agent 常驻型 Role Play 智能体系统</strong></p>
   <p>本地独立工作区 · 演导分离双智能体 · 强约束状态引擎 · 主动心跳与定时做梦 · 零信任端到端加密跨端同步</p>
+  <p>中文 | <a href="README.en.md">English</a></p>
 </div>
 
 ---
