@@ -891,3 +891,13 @@ def test_rest_security_contracts_delete_conflict_read_and_pagination(tmp_path: P
         assert client.get("/api/v1/cards/Card_Beta", headers=headers).status_code == 404
         assert client.delete("/api/v1/cards/Card_Beta", headers=headers).status_code == 404
 
+        sync_after_delete = client.get("/api/v1/sync?after_seq=0&limit=200", headers=headers).json()
+        deleted_events = [
+            ev
+            for ev in sync_after_delete["events"]
+            if ev["event_type"] == "card_updated"
+            and ev["payload"].get("reason") == "deleted"
+            and ev["payload"].get("card_id") == "Card_Beta"
+        ]
+        assert len(deleted_events) >= 1
+

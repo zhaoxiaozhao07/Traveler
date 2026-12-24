@@ -77,6 +77,7 @@ export default function App() {
   const setActiveView = useUIStore((s) => s.setActiveView);
   const openArchitect = useUIStore((s) => s.openArchitect);
   const setWorkspaceDirty = useUIStore((s) => s.setWorkspaceDirty);
+  const setWorkspaceDrawerOpen = useUIStore((s) => s.setWorkspaceDrawerOpen);
   const syncUnreadFromCards = useUIStore((s) => s.syncUnreadFromCards);
   const syncSystemTheme = useUIStore((s) => s.syncSystemTheme);
 
@@ -166,19 +167,35 @@ export default function App() {
     staleTime: 15_000,
   });
 
-  // 同步角色卡未读主动消息数，并在尚未选中或旧卡失效时默认选中首张卡片
+  // 同步角色卡未读主动消息数，并在尚未选中、旧卡失效或全部清空时对齐选中态
   useEffect(() => {
-    if (cards.length === 0) {
+    if (isLoadingCards) {
       return;
     }
     syncUnreadFromCards(cards);
+    if (cards.length === 0) {
+      if (activeCardId !== null) {
+        setWorkspaceDirty(false);
+        setWorkspaceDrawerOpen(false);
+        setActiveCardId(null);
+      }
+      return;
+    }
     const exists = activeCardId
       ? cards.some((card) => card.id === activeCardId)
       : false;
     if (!exists) {
       setActiveCardId(cards[0].id);
     }
-  }, [cards, activeCardId, setActiveCardId, syncUnreadFromCards]);
+  }, [
+    cards,
+    isLoadingCards,
+    activeCardId,
+    setActiveCardId,
+    setWorkspaceDirty,
+    setWorkspaceDrawerOpen,
+    syncUnreadFromCards,
+  ]);
 
   const activeCard = useMemo(
     () => cards.find((c) => c.id === activeCardId) ?? null,

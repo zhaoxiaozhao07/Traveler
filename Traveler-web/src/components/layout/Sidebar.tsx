@@ -16,11 +16,13 @@ import {
   Search,
   Settings,
   Sun,
+  Trash2,
   UserRound,
   WifiOff,
   X,
 } from 'lucide-react';
 import {
+  deleteCard,
   getArchitectSession,
   markCardRead,
   queryKeys,
@@ -31,6 +33,7 @@ import { wsManager } from '@/api/ws';
 import { AuthImage } from '@/components/common/AuthImage';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
+import { cleanupDeletedCardState } from '@/lib/cardCleanup';
 import { cn, getInitials } from '@/lib/utils';
 import { useStreamStore } from '@/stores/useStreamStore';
 import {
@@ -122,6 +125,7 @@ export function Sidebar({
   const queryClient = useQueryClient();
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<CardRecord | null>(null);
   const [pendingNavAction, setPendingNavAction] = useState<{
     description: string;
     run: () => void;
@@ -170,6 +174,18 @@ export function Sidebar({
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : '扫描角色卡失败');
+    },
+  });
+
+  const deleteCardMutation = useMutation({
+    mutationFn: (card: CardRecord) => deleteCard(card.id),
+    onSuccess: (_res, card) => {
+      setDeleteTarget(null);
+      cleanupDeletedCardState(queryClient, card.id);
+      toast.success(`已彻底删除角色卡「${card.name}」`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '删除角色卡失败');
     },
   });
 
@@ -558,7 +574,7 @@ export function Sidebar({
                       }
                     }}
                     className={cn(
-                      'flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 pr-9 text-left transition-colors',
+                      'flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 pr-16 text-left transition-colors',
                       isSelected
                         ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                         : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
@@ -621,20 +637,36 @@ export function Sidebar({
                     )}
                   </div>
 
-                  {/* 单卡设置按钮：独立点击，不强制切换当前对话 */}
-                  <button
-                    type="button"
+                  {/* 单卡快捷操作条：单卡设置 + 删除角色卡（独立点击，不强制切换当前对话） */}
+                  <div
                     data-visible={isSelected ? 'true' : 'false'}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openCardSettings(card.id);
-                    }}
-                    aria-label={`${card.name} 单卡设置`}
-                    title="单卡设置"
-                    className="message-action-bar absolute right-1.5 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                    className="message-action-bar absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5"
                   >
-                    <Settings className="h-3.5 w-3.5" />
-                  </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openCardSettings(card.id);
+                      }}
+                      aria-label={`${card.name} 单卡设置`}
+                      title="单卡设置"
+                      className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                    >
+                      <Settings className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDeleteTarget(card);
+                      }}
+                      aria-label={`删除角色卡 ${card.name}`}
+                      title="删除角色卡"
+                      className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </li>
               );
             })}
@@ -724,6 +756,39 @@ export function Sidebar({
           </button>
         </div>
       </div>
+
+      {/* 删除角色卡高危二次确认弹窗 */}
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open && !deleteCardMutation.isPending) {
+            setDeleteTarget(null);
+          }
+        }}
+        variant="danger"
+        title={
+          deleteTarget
+            ? `确认永久删除角色卡「${deleteTarget.name}」？`
+            : '确认删除角色卡？'
+        }
+        description={
+          deleteTarget
+            ? `标识：${deleteTarget.id}。此操作将彻底删除该角色卡的全部对话记录、工作区记忆与世界书文件、结构化状态、关联媒体与待执行定时任务，且无法撤销（若该卡关联有酒馆画廊原卡归档，原卡文件会被保留）。${
+                streamsByCard[deleteTarget.id]?.isStreaming
+                  ? '当前角色正在生成回复，删除将先中断本次生成。'
+                  : ''
+              }`
+            : undefined
+        }
+        confirmText="确认永久删除"
+        cancelText="取消"
+        loading={deleteCardMutation.isPending}
+        onConfirm={() => {
+          if (deleteTarget) {
+            deleteCardMutation.mutate(deleteTarget);
+          }
+        }}
+      />
 
       {/* 工作区存在未保存修改时的切换二次确认弹窗 */}
       <ConfirmDialog

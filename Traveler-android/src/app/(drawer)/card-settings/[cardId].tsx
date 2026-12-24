@@ -38,10 +38,12 @@ import {
   Plus,
   Save,
   Sparkles,
+  Trash2,
   Wand2,
   X,
 } from 'lucide-react-native';
 import {
+  deleteCard,
   getAgentPinnedPrompts,
   getCard,
   getCardState,
@@ -82,6 +84,7 @@ import {
   isValidHHMM,
   timeToCron,
 } from '@/lib/utils';
+import { cleanupDeletedCardState } from '@/lib/cardCleanup';
 import { useUIStore, type CardSettingsTab } from '@/stores/useUIStore';
 import { useTheme } from '@/theme';
 
@@ -2513,12 +2516,29 @@ export default function CardSettingsScreen() {
   const [sectionDirty, setSectionDirty] = useState(false);
   const [pendingAction, setPendingAction] =
     useState<PendingLeaveAction | null>(null);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
 
   useEffect(() => {
     setActiveTab(initialTab);
     setSectionDirty(false);
     setPendingAction(null);
+    setDeleteConfirmOpen(false);
   }, [cardId, initialTab]);
+
+  const deleteCardMutation = useMutation({
+    mutationFn: (target: CardRecord) => deleteCard(target.id),
+    onSuccess: (_res, target) => {
+      setDeleteConfirmOpen(false);
+      setSectionDirty(false);
+      setPendingAction(null);
+      cleanupDeletedCardState(queryClient, target.id);
+      toast.success(`已彻底删除角色卡「${target.name}」`);
+      router.replace('/(drawer)' as Href);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '删除角色卡失败');
+    },
+  });
 
   // 优先从 cards 列表缓存获取首帧数据，同时请求 getCard 同步最新状态
   const cachedCard = useMemo(() => {
@@ -2640,33 +2660,58 @@ export default function CardSettingsScreen() {
         </View>
 
         {card ? (
-          <Pressable
-            testID="card-settings-refactor-btn"
-            accessibilityRole="button"
-            accessibilityLabel="进入角色卡构建师改造此卡"
-            onPress={() => requestAction({ type: 'refactor' })}
-            style={({ pressed }) => [
-              styles.refactorBtn,
-              {
-                backgroundColor: pressed
-                  ? colors.surfaceActive
-                  : colors.accentSoft,
-                borderColor: colors.accent,
-                borderRadius: radii.pill,
-              },
-            ]}
-          >
-            <Wand2 size={14} color={colors.accent} />
-            <Text
-              style={{
-                fontSize: 12,
-                fontWeight: '600',
-                color: colors.accent,
-              }}
+          <View style={styles.topActions}>
+            <Pressable
+              testID="card-settings-refactor-btn"
+              accessibilityRole="button"
+              accessibilityLabel="进入角色卡构建师改造此卡"
+              onPress={() => requestAction({ type: 'refactor' })}
+              style={({ pressed }) => [
+                styles.refactorBtn,
+                {
+                  backgroundColor: pressed
+                    ? colors.surfaceActive
+                    : colors.accentSoft,
+                  borderColor: colors.accent,
+                  borderRadius: radii.pill,
+                },
+              ]}
             >
-              构建师改造
-            </Text>
-          </Pressable>
+              <Wand2 size={14} color={colors.accent} />
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: '600',
+                  color: colors.accent,
+                }}
+              >
+                改造
+              </Text>
+            </Pressable>
+
+            <Pressable
+              testID="card-settings-delete-btn"
+              accessibilityRole="button"
+              accessibilityLabel={`删除角色卡 ${card.name}`}
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+                setDeleteConfirmOpen(true);
+              }}
+              hitSlop={touchTarget.hitSlop}
+              style={({ pressed }) => [
+                styles.deleteBtn,
+                {
+                  backgroundColor: pressed
+                    ? colors.dangerSoft
+                    : colors.background,
+                  borderColor: colors.danger,
+                  borderRadius: radii.pill,
+                },
+              ]}
+            >
+              <Trash2 size={15} color={colors.danger} />
+            </Pressable>
+          </View>
         ) : null}
       </View>
 
@@ -2821,6 +2866,32 @@ export default function CardSettingsScreen() {
         )}
       </View>
 
+      {/* 删除角色卡高危二次确认弹窗 */}
+      <ConfirmDialog
+        testID="card-settings-delete-dialog"
+        visible={deleteConfirmOpen && Boolean(card)}
+        destructive
+        title={card ? `确认永久删除角色卡「${card.name}」？` : '确认删除角色卡？'}
+        description={
+          card
+            ? `标识：${card.id}。此操作将彻底删除该角色卡的全部历史对话、记忆与世界书文件、结构化状态、关联媒体与待执行定时任务，且无法撤销（若关联酒馆画廊原卡归档，原卡文件会被保留）。`
+            : undefined
+        }
+        confirmLabel="确认永久删除"
+        cancelLabel="取消"
+        loading={deleteCardMutation.isPending}
+        onCancel={() => {
+          if (!deleteCardMutation.isPending) {
+            setDeleteConfirmOpen(false);
+          }
+        }}
+        onConfirm={() => {
+          if (card) {
+            deleteCardMutation.mutate(card);
+          }
+        }}
+      />
+
       {/* 未保存改动拦截弹窗 */}
       <ConfirmDialog
         visible={pendingAction !== null}
@@ -2872,13 +2943,25 @@ const styles = StyleSheet.create({
     gap: 10,
     minWidth: 0,
   },
+  topActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
   refactorBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
     borderWidth: 1,
-    paddingHorizontal: 11,
+    paddingHorizontal: 10,
     paddingVertical: 7,
+  },
+  deleteBtn: {
+    width: 34,
+    height: 34,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   tabBarWrap: {
     borderBottomWidth: StyleSheet.hairlineWidth * 2,

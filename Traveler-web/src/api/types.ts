@@ -605,6 +605,15 @@ export interface DeleteResponse {
   id: string;
 }
 
+export interface DeleteCardResponse {
+  deleted: boolean;
+  card_id: string;
+  db_deleted: boolean;
+  disk_removed: boolean;
+  media_removed: boolean;
+  cancelled_jobs: number;
+}
+
 export interface ModelRecord {
   id: string;
   provider_id: string;

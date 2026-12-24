@@ -30,6 +30,7 @@ import type {
   CardRecord,
   CardStateResponse,
   CompactTriggerResponse,
+  DeleteCardResponse,
   DeleteResponse,
   DreamRunResponse,
   FetchProviderModelsResponse,
@@ -167,6 +168,16 @@ export function getCard(cardId: string): Promise<CardRecord> {
   return transportManager.requestJson<CardRecord>(
     `/api/v1/cards/${encodeURIComponent(cardId)}`,
     { method: 'GET' },
+  );
+}
+
+/**
+ * 彻底删除指定角色卡（中断活跃对话、级联清理数据库记录/FTS5/模型槽位/调度任务，并安全移除磁盘工作区与媒体目录）。
+ */
+export function deleteCard(cardId: string): Promise<DeleteCardResponse> {
+  return transportManager.requestJson<DeleteCardResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}`,
+    { method: 'DELETE' },
   );
 }
 

@@ -22,10 +22,12 @@ import {
   Plus,
   Save,
   Sparkles,
+  Trash2,
   Wand2,
   X,
 } from 'lucide-react';
 import {
+  deleteCard,
   getAgentPinnedPrompts,
   getCardState,
   getRuntimeSettings,
@@ -45,6 +47,7 @@ import { AuthImage } from '@/components/common/AuthImage';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
 import { ModelSlotSelector } from '@/components/settings/ModelSlotSelector';
+import { cleanupDeletedCardState } from '@/lib/cardCleanup';
 import {
   cn,
   cronToTime,
@@ -2412,6 +2415,7 @@ type PendingDiscardAction =
  * - 支持切换分组与关闭抽屉时的未保存修改二次确认。
  */
 export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
+  const queryClient = useQueryClient();
   const cardSettingsCardId = useUIStore((s) => s.cardSettingsCardId);
   const cardSettingsTab = useUIStore((s) => s.cardSettingsTab);
   const closeCardSettings = useUIStore((s) => s.closeCardSettings);
@@ -2422,6 +2426,7 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
   const [isSectionDirty, setIsSectionDirty] = useState(false);
   const [pendingDiscard, setPendingDiscard] =
     useState<PendingDiscardAction | null>(null);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
 
   const card = useMemo(
     () => cards.find((item) => item.id === cardSettingsCardId) ?? null,
@@ -2435,7 +2440,22 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
     }
     setIsSectionDirty(false);
     setPendingDiscard(null);
+    setDeleteConfirmOpen(false);
   }, [cardSettingsCardId, cardSettingsTab]);
+
+  const deleteCardMutation = useMutation({
+    mutationFn: (target: CardRecord) => deleteCard(target.id),
+    onSuccess: (_res, target) => {
+      setDeleteConfirmOpen(false);
+      setIsSectionDirty(false);
+      setPendingDiscard(null);
+      cleanupDeletedCardState(queryClient, target.id);
+      toast.success(`已彻底删除角色卡「${target.name}」`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '删除角色卡失败');
+    },
+  });
 
   const handleSectionDirtyChange = useCallback((dirty: boolean) => {
     setIsSectionDirty(dirty);
@@ -2537,16 +2557,29 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
 
               <div className="flex shrink-0 items-center gap-1.5">
                 {card && (
-                  <button
-                    type="button"
-                    onClick={requestEnterArchitectRefactor}
-                    title="将该角色卡载入构建师工作台进行二次改造"
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/55 px-2.5 py-1.5 text-xs font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent-soft)]"
-                  >
-                    <Wand2 className="h-3.5 w-3.5 shrink-0" />
-                    <span className="hidden sm:inline">进入构建师改造</span>
-                    <span className="sm:hidden">改造</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={requestEnterArchitectRefactor}
+                      title="将该角色卡载入构建师工作台进行二次改造"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/55 px-2.5 py-1.5 text-xs font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent-soft)]"
+                    >
+                      <Wand2 className="h-3.5 w-3.5 shrink-0" />
+                      <span className="hidden sm:inline">进入构建师改造</span>
+                      <span className="sm:hidden">改造</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setDeleteConfirmOpen(true)}
+                      aria-label={`删除角色卡 ${card.name}`}
+                      title="永久删除此角色卡"
+                      className="inline-flex items-center gap-1 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/50 px-2.5 py-1.5 text-xs font-medium text-[var(--danger)] transition-colors hover:bg-[var(--danger-bg)]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                      <span className="hidden sm:inline">删除</span>
+                    </button>
+                  </>
                 )}
 
                 <button
@@ -2655,6 +2688,30 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
+
+      <ConfirmDialog
+        open={deleteConfirmOpen && Boolean(card)}
+        onOpenChange={(open) => {
+          if (!open && !deleteCardMutation.isPending) {
+            setDeleteConfirmOpen(false);
+          }
+        }}
+        title={card ? `确认永久删除角色卡「${card.name}」？` : '确认删除角色卡？'}
+        description={
+          card
+            ? `标识：${card.id}。此操作将彻底删除该角色卡的全部历史对话、记忆与世界书文件、结构化状态、关联媒体与待执行定时任务，且无法撤销（若该卡关联有酒馆画廊原卡归档，原卡文件会被保留）。`
+            : undefined
+        }
+        confirmText="确认永久删除"
+        cancelText="取消"
+        variant="danger"
+        loading={deleteCardMutation.isPending}
+        onConfirm={() => {
+          if (card) {
+            deleteCardMutation.mutate(card);
+          }
+        }}
+      />
 
       <ConfirmDialog
         open={Boolean(pendingDiscard)}

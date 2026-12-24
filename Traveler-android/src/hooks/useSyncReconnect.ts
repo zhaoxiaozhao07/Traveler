@@ -29,6 +29,7 @@ import {
   showProactiveMessageNotification,
   subscribeProactiveNotificationClicks,
 } from '@/background/ProactiveNotifier';
+import { cleanupDeletedCardState } from '@/lib/cardCleanup';
 import { narratorLabel } from '@/lib/narrative';
 import { createScopedStorage, type KvStorage } from '@/lib/storage';
 import { useArchitectStreamStore } from '@/stores/useArchitectStreamStore';
@@ -451,6 +452,10 @@ export function useSyncReconnect(
         }
 
         case 'card_updated': {
+          if (cardId && event.payload.reason === 'deleted') {
+            cleanupDeletedCardState(queryClient, cardId);
+            break;
+          }
           if (cardId && event.payload.reason === 'read') {
             uiState.clearUnread(cardId);
             queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>

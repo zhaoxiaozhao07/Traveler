@@ -101,16 +101,21 @@ export default function ChatScreen() {
     }
   }, [pendingDeepLinkCardId, cards, consumePendingDeepLinkCardId, setActiveCardId]);
 
-  // 自动回退选中第一张可用角色卡
+  // 自动回退选中第一张可用角色卡，全部清空时及时重置选中态
   useEffect(() => {
-    if (
-      !pendingDeepLinkCardId &&
-      cards.length > 0 &&
-      (!activeCardId || !cards.some((c) => c.id === activeCardId))
-    ) {
+    if (isLoadingCards || pendingDeepLinkCardId) {
+      return;
+    }
+    if (cards.length === 0) {
+      if (activeCardId !== null) {
+        setActiveCardId(null);
+      }
+      return;
+    }
+    if (!activeCardId || !cards.some((c) => c.id === activeCardId)) {
       setActiveCardId(cards[0].id);
     }
-  }, [activeCardId, cards, pendingDeepLinkCardId, setActiveCardId]);
+  }, [activeCardId, cards, isLoadingCards, pendingDeepLinkCardId, setActiveCardId]);
 
   const activeCard = useMemo<CardRecord | null>(
     () => (activeCardId ? cards.find((c) => c.id === activeCardId) ?? null : null),

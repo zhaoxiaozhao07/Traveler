@@ -9,6 +9,7 @@ import type {
   WsServerFrame,
 } from '@/api/types';
 import { wsManager } from '@/api/ws';
+import { cleanupDeletedCardState } from '@/lib/cardCleanup';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { useArchitectStreamStore } from '@/stores/useArchitectStreamStore';
 import { useStateHighlightStore } from '@/stores/useStateHighlightStore';
@@ -362,6 +363,10 @@ export function useSyncReconnect(): {
         }
 
         case 'card_updated': {
+          if (cardId && event.payload.reason === 'deleted') {
+            cleanupDeletedCardState(queryClient, cardId);
+            break;
+          }
           if (cardId && event.payload.reason === 'read') {
             uiState.clearUnread(cardId);
             queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>

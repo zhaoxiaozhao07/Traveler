@@ -32,6 +32,7 @@ import {
   X,
 } from 'lucide-react-native';
 import {
+  deleteCard,
   getArchitectSession,
   listCards,
   markCardRead,
@@ -39,9 +40,15 @@ import {
   rescanCards,
 } from '@/api/endpoints';
 import type { CardRecord } from '@/api/types';
-import { AuthImage, ConnectionStatusPill, toast } from '@/components/common';
+import {
+  AuthImage,
+  ConfirmDialog,
+  ConnectionStatusPill,
+  toast,
+} from '@/components/common';
 import { HostSwitcherSheet } from '@/components/connection';
 import { PillBadge } from '@/components/ui';
+import { cleanupDeletedCardState } from '@/lib/cardCleanup';
 import {
   getCardUiUnreadCount,
   useHostStore,
@@ -123,6 +130,7 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [hostSheetOpen, setHostSheetOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<CardRecord | null>(null);
 
   const activeProfile = useHostStore((s) =>
     s.activeProfileId
@@ -153,16 +161,24 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
     staleTime: 10_000,
   });
 
-  // 同步服务端卡片列表的未读主动消息数，并在未选中任何卡片时默认选中第一张
+  // 同步服务端卡片列表的未读主动消息数，并在未选中、旧卡失效或全部清空时对齐选中态
   useEffect(() => {
-    if (cards.length > 0) {
-      syncUnreadFromCards(cards);
-      const currentSelected = useUIStore.getState().activeCardId;
-      if (!currentSelected || !cards.some((c) => c.id === currentSelected)) {
-        useUIStore.getState().setActiveCardId(cards[0].id);
-      }
+    if (isLoadingCards) {
+      return;
     }
-  }, [cards, syncUnreadFromCards]);
+    syncUnreadFromCards(cards);
+    const ui = useUIStore.getState();
+    const currentSelected = ui.activeCardId;
+    if (cards.length === 0) {
+      if (currentSelected !== null) {
+        ui.setActiveCardId(null);
+      }
+      return;
+    }
+    if (!currentSelected || !cards.some((c) => c.id === currentSelected)) {
+      ui.setActiveCardId(cards[0].id);
+    }
+  }, [cards, isLoadingCards, syncUnreadFromCards]);
 
   // 检测角色卡构建师是否存在未落盘草稿
   const { data: architectSessionRes } = useQuery({
@@ -187,6 +203,18 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : '扫描角色卡失败');
+    },
+  });
+
+  const deleteCardMutation = useMutation({
+    mutationFn: (card: CardRecord) => deleteCard(card.id),
+    onSuccess: (_res, card) => {
+      setDeleteTarget(null);
+      cleanupDeletedCardState(queryClient, card.id);
+      toast.success(`已彻底删除角色卡「${card.name}」`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '删除角色卡失败');
     },
   });
 
@@ -316,8 +344,12 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
           <Pressable
             testID={`drawer-card-item-${card.id}`}
             accessibilityRole="button"
-            accessibilityLabel={`选择角色 ${card.name}`}
+            accessibilityLabel={`选择角色 ${card.name}，长按可删除`}
             onPress={() => handleSelectCard(card)}
+            onLongPress={() => {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+              setDeleteTarget(card);
+            }}
             style={({ pressed }) => [
               styles.cardRowMain,
               pressed && !isSelected && { backgroundColor: colors.surfaceActive },
@@ -831,6 +863,36 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
           </Pressable>
         </View>
       </View>
+
+      {/* 删除角色卡高危二次确认弹窗（长按列表项触发） */}
+      <ConfirmDialog
+        testID="drawer-delete-card-dialog"
+        visible={deleteTarget !== null}
+        destructive
+        title={
+          deleteTarget
+            ? `确认永久删除角色卡「${deleteTarget.name}」？`
+            : '确认删除角色卡？'
+        }
+        description={
+          deleteTarget
+            ? `标识：${deleteTarget.id}。此操作将彻底删除该角色卡的全部历史对话、记忆与世界书文件、结构化状态、关联媒体与待执行定时任务，且无法撤销（若关联酒馆画廊原卡归档，原卡文件会被保留）。`
+            : undefined
+        }
+        confirmLabel="确认永久删除"
+        cancelLabel="取消"
+        loading={deleteCardMutation.isPending}
+        onCancel={() => {
+          if (!deleteCardMutation.isPending) {
+            setDeleteTarget(null);
+          }
+        }}
+        onConfirm={() => {
+          if (deleteTarget) {
+            deleteCardMutation.mutate(deleteTarget);
+          }
+        }}
+      />
 
       {/* 主机切换底部抽屉 */}
       <HostSwitcherSheet

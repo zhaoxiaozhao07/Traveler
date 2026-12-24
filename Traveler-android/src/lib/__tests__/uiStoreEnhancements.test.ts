@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import { QueryClient } from '@tanstack/react-query';
+import { queryKeys } from '@/api/endpoints';
+import type { CardRecord } from '@/api/types';
+import { cleanupDeletedCardState } from '@/lib/cardCleanup';
 import { kvStorage } from '@/lib/storage';
+import { useStreamStore } from '@/stores/useStreamStore';
 import { useUIStore } from '@/stores/useUIStore';
 
 describe('useUIStore 交互体验增强', () => {
@@ -112,5 +117,34 @@ describe('useUIStore 交互体验增强', () => {
 
     useUIStore.getState().setArchitectEntryPreset(null);
     expect(useUIStore.getState().architectEntryPreset).toBeNull();
+  });
+
+  it('cleanupDeletedCardState 清理被删角色卡缓存、草稿与未读，并平滑切换或清空活跃卡', () => {
+    const queryClient = new QueryClient();
+    const cardA = { id: 'card-a', name: '爱丽丝' } as CardRecord;
+    const cardB = { id: 'card-b', name: '鲍勃' } as CardRecord;
+
+    queryClient.setQueryData(queryKeys.cards, [cardA, cardB]);
+    queryClient.setQueryData(queryKeys.card('card-a'), cardA);
+    queryClient.setQueryData(queryKeys.turns('card-a', false), []);
+
+    useUIStore.getState().setActiveCardId('card-a');
+    useUIStore.getState().setCardDraft('card-a', { text: '未发草稿' });
+    useUIStore.getState().setUnreadCount('card-a', 3);
+    useStreamStore.getState().resetAllStreams();
+
+    // 删除当前活跃卡 card-a，应自动切至剩余首卡 card-b
+    const remainingAfterA = cleanupDeletedCardState(queryClient, 'card-a');
+    expect(remainingAfterA.map((c) => c.id)).toEqual(['card-b']);
+    expect(queryClient.getQueryData(queryKeys.card('card-a'))).toBeUndefined();
+    expect(queryClient.getQueryData(queryKeys.turns('card-a', false))).toBeUndefined();
+    expect(useUIStore.getState().activeCardId).toBe('card-b');
+    expect(useUIStore.getState().draftsByCard['card-a']).toBeUndefined();
+    expect(useUIStore.getState().unreadCounts['card-a'] ?? 0).toBe(0);
+
+    // 删除最后一张卡 card-b，应将 activeCardId 置为 null
+    const remainingAfterB = cleanupDeletedCardState(queryClient, 'card-b');
+    expect(remainingAfterB).toEqual([]);
+    expect(useUIStore.getState().activeCardId).toBeNull();
   });
 });
