@@ -22,6 +22,7 @@ const MEDIA_CACHE_SUBDIR = 'traveler-media';
 const CACHE_INDEX_STORAGE_KEY = 'traveler:media_cache:lru_index';
 const MAX_CACHE_BYTES = 150 * 1024 * 1024; // 150 MiB 上限
 const MAX_CACHE_FILES = 400;
+const MAX_MEMORY_URI_HITS = 500;
 
 interface CacheIndexEntry {
   uri: string;
@@ -88,7 +89,34 @@ export interface MediaCacheStats {
 
 class TravelerMediaCache {
   private readonly inFlight = new Map<string, InFlightDownload>();
+  /** 已确认落盘的同步内存命中表（flightKey -> localUri），用于避免 FlatList 复用重挂载时的首帧占位闪烁 */
+  private readonly memoryUriCache = new Map<string, string>();
   private taskVersionSeq = 0;
+
+  private rememberMemoryUri(flightKey: string, uri: string): void {
+    if (!flightKey || !uri) {
+      return;
+    }
+    // 维护简单 LRU 顺序：先删再插以置为最新
+    if (this.memoryUriCache.has(flightKey)) {
+      this.memoryUriCache.delete(flightKey);
+    }
+    this.memoryUriCache.set(flightKey, uri);
+    if (this.memoryUriCache.size > MAX_MEMORY_URI_HITS) {
+      const oldestKey = this.memoryUriCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.memoryUriCache.delete(oldestKey);
+      }
+    }
+  }
+
+  private forgetMemoryUriByTarget(targetUri: string): void {
+    for (const [k, v] of this.memoryUriCache.entries()) {
+      if (v === targetUri) {
+        this.memoryUriCache.delete(k);
+      }
+    }
+  }
 
   private readIndex(): Record<string, CacheIndexEntry> {
     return kvStorage.getJson<Record<string, CacheIndexEntry>>(CACHE_INDEX_STORAGE_KEY) ?? {};
@@ -129,6 +157,35 @@ class TravelerMediaCache {
   }
 
   /**
+   * 同步查询已确认落盘的内存命中 URI（零 I/O，用于首帧直出消除重挂载闪烁）。
+   */
+  public peekMemoryCachedPathUri(
+    relativePath: string,
+    serverIdentityKey?: string,
+  ): string | null {
+    const cleanPath = normalizeRelativePath(relativePath);
+    if (!cleanPath) {
+      return null;
+    }
+    const namespace = resolveNamespace(serverIdentityKey);
+    const flightKey = `${namespace}::${cleanPath}`;
+    return this.memoryUriCache.get(flightKey) ?? null;
+  }
+
+  public peekMemoryCachedMediaUri(
+    mediaId: string,
+    serverIdentityKey?: string,
+  ): string | null {
+    if (!mediaId || !mediaId.trim()) {
+      return null;
+    }
+    return this.peekMemoryCachedPathUri(
+      getMediaUrl(mediaId.trim()),
+      serverIdentityKey,
+    );
+  }
+
+  /**
    * 若本地缓存已命中且非空，直接返回 localUri；否则返回 null（供通知图标等轻量读取）。
    */
   public async peekCachedPathUri(
@@ -141,11 +198,14 @@ class TravelerMediaCache {
     }
     const namespace = resolveNamespace(serverIdentityKey);
     const targetUri = buildCacheFileUri(namespace, cleanPath);
+    const flightKey = `${namespace}::${cleanPath}`;
     const size = await getExistingFileSize(targetUri);
     if (size !== null && size > 0) {
       this.touchIndexEntry(targetUri, namespace, size);
+      this.rememberMemoryUri(flightKey, targetUri);
       return targetUri;
     }
+    this.memoryUriCache.delete(flightKey);
     return null;
   }
 
@@ -190,14 +250,17 @@ class TravelerMediaCache {
           const existingSize = await getExistingFileSize(targetUri);
           if (existingSize !== null && existingSize > 0) {
             this.touchIndexEntry(targetUri, namespace, existingSize);
+            this.rememberMemoryUri(flightKey, targetUri);
             return targetUri;
           }
+          this.memoryUriCache.delete(flightKey);
         }
         await ensureDirectory(getServerCacheDir(namespace));
         const res = await transportManager.downloadToFile(cleanPath, targetUri, {
           signal: controller.signal,
         });
         this.touchIndexEntry(targetUri, namespace, res.sizeBytes);
+        this.rememberMemoryUri(flightKey, targetUri);
         void this.pruneCacheIfNeeded();
         return targetUri;
       })();
@@ -311,6 +374,7 @@ class TravelerMediaCache {
     }
     const namespace = resolveNamespace(serverIdentityKey);
     const targetUri = buildCacheFileUri(namespace, cleanPath);
+    this.memoryUriCache.delete(`${namespace}::${cleanPath}`);
     this.removeIndexEntry(targetUri);
     await deletePathIfExists(targetUri);
   }
@@ -337,6 +401,7 @@ class TravelerMediaCache {
         break;
       }
       delete index[item.uri];
+      this.forgetMemoryUriByTarget(item.uri);
       totalBytes = Math.max(0, totalBytes - item.sizeBytes);
       remainingCount -= 1;
       removed += 1;
@@ -374,6 +439,12 @@ class TravelerMediaCache {
     const index = this.readIndex();
     if (serverIdentityKey) {
       const namespace = resolveNamespace(serverIdentityKey);
+      const keyPrefix = `${namespace}::`;
+      for (const key of Array.from(this.memoryUriCache.keys())) {
+        if (key.startsWith(keyPrefix)) {
+          this.memoryUriCache.delete(key);
+        }
+      }
       for (const [uri, entry] of Object.entries(index)) {
         if (entry.namespace === namespace) {
           delete index[uri];
@@ -383,6 +454,7 @@ class TravelerMediaCache {
       await deletePathIfExists(getServerCacheDir(namespace));
       return;
     }
+    this.memoryUriCache.clear();
     this.writeIndex({});
     await deletePathIfExists(`${getCacheDirectoryUri()}${MEDIA_CACHE_SUBDIR}/`);
   }

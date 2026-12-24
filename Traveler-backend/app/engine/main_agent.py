@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -53,6 +54,9 @@ logger = logging.getLogger(__name__)
 
 # MainAgent 单轮最大工具循环步数，防止工具调用死循环
 MAX_MAIN_TOOL_STEPS = 6
+# 流式增量广播微合批节流窗口（秒）与字符上限：首帧零延迟直发，后续高频微碎片合批降低 Relay 帧压
+_DELTA_BROADCAST_COALESCE_SECONDS = 0.03
+_DELTA_BROADCAST_COALESCE_MAX_CHARS = 64
 _ALLOWED_TOOL_TOKEN_RE = re.compile(r"[\s,]+")
 
 
@@ -841,6 +845,78 @@ class MainAgentExecutor:
             step_done: StreamDoneEvent | None = None
             step_error: StreamErrorEvent | None = None
 
+            # 流式增量微合批缓冲：每段首帧零延迟直发，后续 30ms 内同类同索引小碎片合并发送，
+            # 显著降低公网 Relay 加密帧频与慢消费者 1013 风险，并严格在切换/完成/中断/异常前刷出。
+            pending_delta_type: str | None = None
+            pending_delta_index: int | None = None
+            pending_delta_parts: list[str] = []
+            pending_delta_chars = 0
+            last_delta_sent_at = 0.0
+            emitted_first_keys: set[tuple[str, int]] = set()
+
+            async def _flush_pending_delta() -> None:
+                nonlocal pending_delta_type, pending_delta_index, pending_delta_chars, last_delta_sent_at
+                if not pending_delta_parts or pending_delta_type is None or pending_delta_index is None:
+                    pending_delta_parts.clear()
+                    pending_delta_chars = 0
+                    return
+                merged = "".join(pending_delta_parts)
+                ev_type = pending_delta_type
+                c_idx = pending_delta_index
+                pending_delta_parts.clear()
+                pending_delta_chars = 0
+                pending_delta_type = None
+                pending_delta_index = None
+                last_delta_sent_at = time.monotonic()
+                await self.ws_manager.broadcast_transient(
+                    ev_type,
+                    {
+                        "turn_id": turn_id,
+                        "content_index": c_idx,
+                        "delta": merged,
+                    },
+                    card_id=card.id,
+                )
+
+            async def _emit_delta_throttled(ev_type: str, content_index: int, delta: str) -> None:
+                nonlocal pending_delta_type, pending_delta_index, pending_delta_chars, last_delta_sent_at
+                if not delta:
+                    return
+                key = (ev_type, content_index)
+                now_mono = time.monotonic()
+
+                # 切换事件类型或 content_index 前必须先保序刷出旧缓冲
+                if pending_delta_parts and (
+                    pending_delta_type != ev_type or pending_delta_index != content_index
+                ):
+                    await _flush_pending_delta()
+
+                # 每个分段的首帧立即直发保证 TTFT 零延迟
+                if key not in emitted_first_keys:
+                    emitted_first_keys.add(key)
+                    last_delta_sent_at = now_mono
+                    await self.ws_manager.broadcast_transient(
+                        ev_type,
+                        {
+                            "turn_id": turn_id,
+                            "content_index": content_index,
+                            "delta": delta,
+                        },
+                        card_id=card.id,
+                    )
+                    return
+
+                pending_delta_type = ev_type
+                pending_delta_index = content_index
+                pending_delta_parts.append(delta)
+                pending_delta_chars += len(delta)
+
+                if (
+                    now_mono - last_delta_sent_at >= _DELTA_BROADCAST_COALESCE_SECONDS
+                    or pending_delta_chars >= _DELTA_BROADCAST_COALESCE_MAX_CHARS
+                ):
+                    await _flush_pending_delta()
+
             try:
                 async for event in self.llm_registry.stream_for_slot(
                     card.id,
@@ -850,44 +926,45 @@ class MainAgentExecutor:
                 ):
                     if isinstance(event, ThinkingDeltaEvent):
                         step_thinking_chunks.setdefault(event.content_index, []).append(event.delta)
-                        # 严禁附带 partial 全量文本，仅广播本次增量 delta
-                        await self.ws_manager.broadcast_transient(
+                        # 严禁附带 partial 全量文本，仅广播增量 delta
+                        await _emit_delta_throttled(
                             "thinking_delta",
-                            {
-                                "turn_id": turn_id,
-                                "content_index": event.content_index,
-                                "delta": event.delta,
-                            },
-                            card_id=card.id,
+                            event.content_index,
+                            event.delta,
                         )
                     elif isinstance(event, TextDeltaEvent):
                         step_text_chunks.setdefault(event.content_index, []).append(event.delta)
-                        # 严禁附带 partial 全量文本，仅广播本次增量 delta
-                        await self.ws_manager.broadcast_transient(
+                        # 严禁附带 partial 全量文本，仅广播增量 delta
+                        await _emit_delta_throttled(
                             "text_delta",
-                            {
-                                "turn_id": turn_id,
-                                "content_index": event.content_index,
-                                "delta": event.delta,
-                            },
-                            card_id=card.id,
+                            event.content_index,
+                            event.delta,
                         )
                     elif isinstance(event, StreamDoneEvent):
+                        await _flush_pending_delta()
                         step_done = event
                         break
                     elif isinstance(event, StreamErrorEvent):
+                        await _flush_pending_delta()
                         step_error = event
                         break
 
                     # 兜底检测：若底层驱动未及时中断，在消费下一事件前立即响应 abort_event
                     if abort_event is not None and abort_event.is_set():
+                        await _flush_pending_delta()
                         partial_blocks = _build_partial_blocks_from_deltas(
                             step_thinking_chunks,
                             step_text_chunks,
                         )
                         return _make_aborted_result(extra_blocks=partial_blocks)
 
+                await _flush_pending_delta()
+
             except (AbortError, asyncio.CancelledError) as exc:
+                try:
+                    await _flush_pending_delta()
+                except Exception:
+                    pass
                 partial_blocks = _build_partial_blocks_from_deltas(
                     step_thinking_chunks,
                     step_text_chunks,

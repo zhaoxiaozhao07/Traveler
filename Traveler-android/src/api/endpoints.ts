@@ -288,10 +288,16 @@ export function submitTurn(
   cardId: string,
   body: SubmitTurnRequest,
   signal?: AbortSignal,
+  options?: { debug?: boolean },
 ): Promise<TurnRecord> {
   return transportManager.requestJson<TurnRecord>(
     `/api/v1/cards/${encodeURIComponent(cardId)}/turns`,
-    { method: 'POST', body, signal },
+    {
+      method: 'POST',
+      body,
+      signal,
+      query: { debug: options?.debug ? 1 : undefined },
+    },
   );
 }
 
@@ -306,10 +312,16 @@ export function regenerateTurn(
   cardId: string,
   body: RegenerateRequest,
   signal?: AbortSignal,
+  options?: { debug?: boolean },
 ): Promise<TurnRecord> {
   return transportManager.requestJson<TurnRecord>(
     `/api/v1/cards/${encodeURIComponent(cardId)}/turns/regenerate`,
-    { method: 'POST', body, signal },
+    {
+      method: 'POST',
+      body,
+      signal,
+      query: { debug: options?.debug ? 1 : undefined },
+    },
   );
 }
 

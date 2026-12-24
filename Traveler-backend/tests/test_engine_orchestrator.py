@@ -1507,3 +1507,75 @@ async def test_regenerate_opening_greeting_is_forbidden(tmp_path: Path) -> None:
         await db.close()
 
 
+async def test_main_agent_coalesces_high_frequency_deltas_without_loss(tmp_path: Path) -> None:
+    """验证高频微碎片流式吐字首帧直发、后续微合批降低 Relay 帧压且逐字保序零丢失。"""
+    from app.transport.relay_adapter import DEFAULT_RELAY_OUTBOUND_QUEUE_SIZE
+
+    assert DEFAULT_RELAY_OUTBOUND_QUEUE_SIZE >= 1024
+
+    thinking_tokens = [f"思{i}" for i in range(30)]
+    text_tokens = [f"字{i}" for i in range(40)]
+    expected_thinking = "".join(thinking_tokens)
+    expected_text = "".join(text_tokens)
+
+    async def _handler(
+        provider: ProviderConfig,
+        model: ModelConfig,
+        context: LLMContext,
+        options: StreamOptions,
+    ) -> AsyncIterator[StreamEvent]:
+        _ = (provider, model, context, options)
+        yield StreamStartEvent()
+        yield ThinkingStartEvent(content_index=0)
+        for tok in thinking_tokens:
+            yield ThinkingDeltaEvent(content_index=0, delta=tok)
+        yield ThinkingEndEvent(content_index=0)
+        yield TextStartEvent(content_index=1)
+        for tok in text_tokens:
+            yield TextDeltaEvent(content_index=1, delta=tok)
+        yield TextEndEvent(content_index=1)
+        usage = Usage(input=10, output=70, total_tokens=80)
+        msg = AssistantMessage(
+            content=[
+                ThinkingBlock(thinking=expected_thinking),
+                TextBlock(text=expected_text),
+            ],
+            provider_id=provider.id,
+            api_type=provider.api_type,
+            model_name=model.model_name,
+            stop_reason="stop",
+            usage=usage,
+        )
+        yield StreamDoneEvent(stop_reason="stop", message=msg, usage=usage)
+
+    _, db, _, _, _, channel, _, orchestrator, _ = await _setup_test_env(tmp_path, _handler)
+    try:
+        await orchestrator.rescan_cards()
+        turn = await orchestrator.submit_user_turn("Card_001", "请继续讲述接下来的故事。")
+        assert turn.status == "completed"
+
+        thinking_msgs = [
+            m
+            for m in channel.messages
+            if m.get("kind") == "transient" and m.get("event_type") == "thinking_delta"
+        ]
+        text_msgs = [
+            m
+            for m in channel.messages
+            if m.get("kind") == "transient" and m.get("event_type") == "text_delta"
+        ]
+
+        # 首帧直发 + 后续微合批：帧数应显著少于原始 30 + 40 碎片
+        assert 2 <= len(thinking_msgs) < len(thinking_tokens)
+        assert 2 <= len(text_msgs) < len(text_tokens)
+        # 首帧严格零延迟直发
+        assert thinking_msgs[0]["payload"]["delta"] == thinking_tokens[0]
+        assert text_msgs[0]["payload"]["delta"] == text_tokens[0]
+        # 完整拼接后逐字保序零丢失
+        assert "".join(m["payload"]["delta"] for m in thinking_msgs) == expected_thinking
+        assert "".join(m["payload"]["delta"] for m in text_msgs) == expected_text
+    finally:
+        await db.close()
+
+
+

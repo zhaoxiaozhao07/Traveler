@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback, useEffect, useRef } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -51,14 +51,34 @@ export function AuthImage({
   testID,
 }: AuthImageProps) {
   const { colors } = useTheme();
-  const { localUri, loading, cacheKey } = useAuthImage({ uri, path, mediaId });
+  const { localUri, loading, fromMemoryCache, cacheKey, reload } = useAuthImage(
+    {
+      uri,
+      path,
+      mediaId,
+    },
+  );
+  const retriedStaleCacheRef = useRef(false);
+
+  useEffect(() => {
+    retriedStaleCacheRef.current = false;
+  }, [uri, path, mediaId]);
+
+  const handleImageError = useCallback(() => {
+    // 若系统清理了应用缓存目录导致内存命中表中的本地文件失效，自动强制回源重拉一次
+    if (fromMemoryCache && !retriedStaleCacheRef.current) {
+      retriedStaleCacheRef.current = true;
+      reload({ forceRefresh: true });
+    }
+  }, [fromMemoryCache, reload]);
 
   const inner = localUri ? (
     <Image
       source={{ uri: localUri, cacheKey }}
       contentFit={contentFit}
-      transition={140}
+      transition={fromMemoryCache ? 0 : 140}
       cachePolicy="disk"
+      onError={handleImageError}
       style={[styles.fill, { borderRadius }, imageStyle]}
     />
   ) : (

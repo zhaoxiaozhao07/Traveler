@@ -35,7 +35,10 @@ import { createScopedStorage, type KvStorage } from '@/lib/storage';
 import { useArchitectStreamStore } from '@/stores/useArchitectStreamStore';
 import { useHostStore } from '@/stores/useHostStore';
 import { useStateHighlightStore } from '@/stores/useStateHighlightStore';
-import { useStreamStore } from '@/stores/useStreamStore';
+import {
+  isTurnSettledLocally,
+  useStreamStore,
+} from '@/stores/useStreamStore';
 import { getCardUiUnreadCount, useUIStore } from '@/stores/useUIStore';
 import { transportManager } from '@/transport/TransportManager';
 import { getServerIdentityKey } from '@/transport/types';
@@ -43,6 +46,11 @@ import { getServerIdentityKey } from '@/transport/types';
 const LAST_SEQ_KEY = 'lastSeqId';
 const SYNC_EPOCH_KEY = 'syncEpoch';
 const MAX_BUFFERED_SYNC_EVENTS = 1000;
+/**
+ * Relay 单通道下 turn_completed 同步帧略早于 POST /turns 权威响应到达，
+ * 延迟极短合并窗口检查缓存，避免每轮发言后白白重拉一次 50 轮大包 turns。
+ */
+const TURN_COMPLETED_REFETCH_COALESCE_MS = 180;
 
 interface BufferedSyncEvent extends SyncEventRecord {
   epoch?: string;
@@ -113,6 +121,19 @@ export function useSyncReconnect(
   const pendingResyncRef = useRef(false);
   const syncBufferRef = useRef<BufferedSyncEvent[]>([]);
   const inFlightReadCardsRef = useRef<Set<string>>(new Set());
+  const turnCompletedTimersRef = useRef<
+    Map<string, ReturnType<typeof setTimeout>>
+  >(new Map());
+
+  useEffect(() => {
+    const timers = turnCompletedTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
 
   const advanceSeqId = useCallback((seqId: number): boolean => {
     if (seqId > lastSeqRef.current) {
@@ -274,15 +295,66 @@ export function useSyncReconnect(
               ? event.payload.turn_id
               : null;
           if (cardId) {
-            // 先等待持久化轮次查询刷新完毕再清除流式态，彻底消除流式收尾瞬间的空白闪烁与高度塌陷
-            void queryClient
-              .invalidateQueries({
-                queryKey: queryKeys.turns(cardId),
-                refetchType: 'active',
-              })
-              .finally(() => {
-                streamActions.completeCardStream(cardId, turnId);
+            const activeDebugMode = uiState.directorDebugMode;
+            const isLocallyApplied = (): boolean => {
+              if (!turnId || !isTurnSettledLocally(cardId, turnId)) {
+                return false;
+              }
+              const cached = queryClient.getQueryData<TurnRecord[]>(
+                queryKeys.turns(cardId, activeDebugMode),
+              );
+              if (!Array.isArray(cached)) {
+                return false;
+              }
+              const hit = cached.find((item) => item.id === turnId);
+              return Boolean(hit && hit.status !== 'running');
+            };
+
+            const refetchTurnsAndComplete = () => {
+              // 先等待持久化轮次查询刷新完毕再清除流式态，彻底消除流式收尾瞬间的空白闪烁与高度塌陷
+              void queryClient
+                .invalidateQueries({
+                  queryKey: queryKeys.turns(cardId),
+                  refetchType: 'active',
+                })
+                .finally(() => {
+                  streamActions.completeCardStream(cardId, turnId);
+                });
+            };
+
+            if (isLocallyApplied()) {
+              // 本机 POST /turns 或重生成已落权威缓存，直接收敛流式态并仅标记非当前视角失效
+              streamActions.completeCardStream(cardId, turnId);
+              void queryClient.invalidateQueries({
+                queryKey: queryKeys.turns(cardId, !activeDebugMode),
+                refetchType: 'none',
               });
+            } else if (event.payload.origin === 'proactive' || !turnId) {
+              refetchTurnsAndComplete();
+            } else {
+              // 用户轮次等待极短合并窗口，若本机 POST 响应紧随到达则直接免去 50 轮全量重拉；
+              // 跨端发言/跨端重生成或重连补拉场景超时后自动兜底刷新
+              const prevTimer = turnCompletedTimersRef.current.get(cardId);
+              if (prevTimer) {
+                clearTimeout(prevTimer);
+              }
+              const timer = setTimeout(() => {
+                turnCompletedTimersRef.current.delete(cardId);
+                if (isLocallyApplied()) {
+                  useStreamStore
+                    .getState()
+                    .completeCardStream(cardId, turnId);
+                  void queryClient.invalidateQueries({
+                    queryKey: queryKeys.turns(cardId, !activeDebugMode),
+                    refetchType: 'none',
+                  });
+                } else {
+                  refetchTurnsAndComplete();
+                }
+              }, TURN_COMPLETED_REFETCH_COALESCE_MS);
+              turnCompletedTimersRef.current.set(cardId, timer);
+            }
+
             void queryClient.invalidateQueries({
               queryKey: queryKeys.card(cardId),
             });

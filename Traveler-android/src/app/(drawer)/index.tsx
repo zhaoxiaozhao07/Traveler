@@ -33,6 +33,7 @@ import {
   useStreamStore,
   useUIStore,
 } from '@/stores';
+import { markTurnSettledLocally } from '@/stores/useStreamStore';
 import { useTheme } from '@/theme';
 
 const APP_ICON = require('../../../assets/icon.png');
@@ -246,16 +247,24 @@ export default function ChatScreen() {
       }
 
       try {
-        const finalTurn = await submitTurn(targetCardId, {
-          content,
-          force_director: forceDirector,
-        });
+        const finalTurn = await submitTurn(
+          targetCardId,
+          {
+            content,
+            force_director: forceDirector,
+          },
+          undefined,
+          { debug: debugMode },
+        );
 
         const activeDebugMode = useUIStore.getState().directorDebugMode;
         queryClient.setQueryData<TurnRecord[]>(
-          queryKeys.turns(targetCardId, activeDebugMode),
+          queryKeys.turns(targetCardId, debugMode),
           (prev) => upsertTurnInCache(prev, finalTurn),
         );
+        if (activeDebugMode === debugMode) {
+          markTurnSettledLocally(targetCardId, finalTurn.id);
+        }
         useStreamStore
           .getState()
           .completeCardStream(targetCardId, finalTurn.id);
@@ -269,9 +278,19 @@ export default function ChatScreen() {
           return next;
         });
 
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.turns(targetCardId),
-        });
+        // 本机已通过权威响应更新当前视角的 turns 缓存：
+        // - 视角未切换时仅标记另一视角失效，避免在 Relay 模式下每次发言后冗余重拉 50 轮大包 JSON；
+        // - 若生成中途切换了导演视角，则刷新当前新视角。
+        if (activeDebugMode !== debugMode) {
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.turns(targetCardId, activeDebugMode),
+          });
+        } else {
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.turns(targetCardId, !debugMode),
+            refetchType: 'none',
+          });
+        }
         void queryClient.invalidateQueries({
           queryKey: queryKeys.card(targetCardId),
         });
@@ -367,23 +386,38 @@ export default function ChatScreen() {
       }
 
       try {
-        const regenerated = await regenerateTurn(targetCardId, {
-          mode,
-          hint: hint ?? null,
-        });
+        const regenerated = await regenerateTurn(
+          targetCardId,
+          {
+            mode,
+            hint: hint ?? null,
+          },
+          undefined,
+          { debug: debugMode },
+        );
 
         const activeDebugMode = useUIStore.getState().directorDebugMode;
         queryClient.setQueryData<TurnRecord[]>(
-          queryKeys.turns(targetCardId, activeDebugMode),
+          queryKeys.turns(targetCardId, debugMode),
           (prev) => upsertTurnInCache(prev, regenerated),
         );
+        if (activeDebugMode === debugMode) {
+          markTurnSettledLocally(targetCardId, regenerated.id);
+        }
         useStreamStore
           .getState()
           .completeCardStream(targetCardId, regenerated.id);
 
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.turns(targetCardId),
-        });
+        if (activeDebugMode !== debugMode) {
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.turns(targetCardId, activeDebugMode),
+          });
+        } else {
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.turns(targetCardId, !debugMode),
+            refetchType: 'none',
+          });
+        }
         void queryClient.invalidateQueries({
           queryKey: queryKeys.card(targetCardId),
         });

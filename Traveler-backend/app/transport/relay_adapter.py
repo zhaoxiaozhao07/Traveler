@@ -29,8 +29,8 @@ DEFAULT_RELAY_MAX_FRAME_BYTES = 32 * 1024 * 1024 - 14
 DEFAULT_CONTROL_MAX_FRAME_BYTES = 64 * 1024
 # Data WS 握手超时时间（15 秒）
 DEFAULT_HANDSHAKE_TIMEOUT_SECONDS = 15.0
-# 默认单通道出站背压队列大小
-DEFAULT_RELAY_OUTBOUND_QUEUE_SIZE = 256
+# 默认单通道出站背压队列大小（公网 Relay 高频流式吐字抗抖动水位，兼顾有界防 OOM）
+DEFAULT_RELAY_OUTBOUND_QUEUE_SIZE = 1024
 # 流式二进制下载在途分块窗口上限（8 * 256 KiB = 2 MiB），防多图并发塞爆队列及阻塞实时文本流
 DEFAULT_STREAM_OUTBOUND_WINDOW = 8
 # 流式下载单块等待排空超时时间（30 秒），仅真阻塞超时才按慢消费者断开

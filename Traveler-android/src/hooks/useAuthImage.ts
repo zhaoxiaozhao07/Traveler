@@ -22,6 +22,8 @@ export interface UseAuthImageResult {
   localUri: string | null;
   loading: boolean;
   error: Error | null;
+  /** 是否在挂载首帧即从同步内存命中表解析到缓存（用于跳过重挂载淡入闪烁） */
+  fromMemoryCache: boolean;
   /** 当 forceRefresh 覆写同路径磁盘文件时递增，用于通知 expo-image 打破旧图缓存 */
   cacheKey: string | undefined;
   reload: (options?: { forceRefresh?: boolean }) => void;
@@ -37,6 +39,33 @@ function isDirectLocalUri(uri: string): boolean {
   );
 }
 
+function resolveInitialImageUri(
+  params: UseAuthImageParams,
+  serverIdentityKey: string,
+): { uri: string | null; fromMemoryCache: boolean } {
+  const trimmedUri = params.uri?.trim() || '';
+  if (trimmedUri && isDirectLocalUri(trimmedUri)) {
+    return { uri: trimmedUri, fromMemoryCache: true };
+  }
+  const trimmedMediaId = params.mediaId?.trim() || '';
+  const trimmedPath = params.path?.trim() || '';
+  let targetPath = '';
+  if (trimmedMediaId) {
+    targetPath = getMediaUrl(trimmedMediaId);
+  } else if (trimmedPath) {
+    targetPath = trimmedPath;
+  } else if (trimmedUri.startsWith('/')) {
+    targetPath = trimmedUri;
+  } else if (trimmedUri) {
+    return { uri: trimmedUri, fromMemoryCache: true };
+  }
+  if (!targetPath) {
+    return { uri: null, fromMemoryCache: false };
+  }
+  const hit = mediaCache.peekMemoryCachedPathUri(targetPath, serverIdentityKey);
+  return { uri: hit, fromMemoryCache: Boolean(hit) };
+}
+
 export function useAuthImage({
   uri,
   path,
@@ -49,10 +78,15 @@ export function useAuthImage({
   );
   const serverIdentityKey = getServerIdentityKey(activeProfile);
 
-  const [localUri, setLocalUri] = useState<string | null>(() => {
-    const direct = uri?.trim();
-    return direct && isDirectLocalUri(direct) ? direct : null;
-  });
+  const initialResolved = resolveInitialImageUri(
+    { uri, path, mediaId },
+    serverIdentityKey,
+  );
+
+  const [localUri, setLocalUri] = useState<string | null>(initialResolved.uri);
+  const [fromMemoryCache, setFromMemoryCache] = useState<boolean>(
+    initialResolved.fromMemoryCache,
+  );
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<Error | null>(null);
   const [reloadTick, setReloadTick] = useState<{ tick: number; force: boolean }>({
@@ -75,6 +109,7 @@ export function useAuthImage({
     // 1. 本地文件或 data URI 直接渲染，不走网络缓存
     if (trimmedUri && isDirectLocalUri(trimmedUri)) {
       setLocalUri(trimmedUri);
+      setFromMemoryCache(true);
       setLoading(false);
       setError(null);
       return;
@@ -91,6 +126,7 @@ export function useAuthImage({
     } else if (trimmedUri) {
       // 其他外部完整 URL 兜底透传
       setLocalUri(trimmedUri);
+      setFromMemoryCache(true);
       setLoading(false);
       setError(null);
       return;
@@ -98,13 +134,30 @@ export function useAuthImage({
 
     if (!targetPath) {
       setLocalUri(null);
+      setFromMemoryCache(false);
       setLoading(false);
       setError(null);
       return;
     }
 
+    // 3. 若未要求强制刷新且同步内存命中表已确认落盘，直接复用避免重挂载占位与网络抖动
+    if (!reloadTick.force) {
+      const memHit = mediaCache.peekMemoryCachedPathUri(
+        targetPath,
+        serverIdentityKey,
+      );
+      if (memHit) {
+        setLocalUri(memHit);
+        setFromMemoryCache(true);
+        setLoading(false);
+        setError(null);
+        return;
+      }
+    }
+
     let cancelled = false;
     const controller = new AbortController();
+    setFromMemoryCache(false);
     setLoading(true);
     setError(null);
 
@@ -139,5 +192,5 @@ export function useAuthImage({
     ? `${localUri}#v${reloadTick.tick}`
     : undefined;
 
-  return { localUri, loading, error, cacheKey, reload };
+  return { localUri, loading, error, fromMemoryCache, cacheKey, reload };
 }

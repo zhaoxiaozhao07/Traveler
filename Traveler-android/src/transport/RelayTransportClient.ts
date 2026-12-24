@@ -1126,6 +1126,12 @@ export class RelayTransportClient implements TransportClient {
       return;
     }
 
+    // 任意成功通过 ChaCha20-Poly1305 验签解密的入站帧均证明后端通道存活，
+    // 同步刷新活性时间戳，防止长对话高吞吐流式/分块下载期间因 pong 排队延迟触发假心跳超时断连。
+    if (this.phase === 'ready') {
+      this.lastPongAt = Date.now();
+    }
+
     if (decrypted.kind === 'binary') {
       this.handleDecryptedBinaryFrame(decrypted.data);
       return;

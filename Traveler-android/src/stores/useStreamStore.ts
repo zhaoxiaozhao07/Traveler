@@ -223,6 +223,40 @@ function joinSegments(segments: StreamContentSegment[]): string {
 const pendingBuffers = new Map<string, PendingDeltaBuffer>();
 let throttleTimerHandle: ReturnType<typeof setTimeout> | null = null;
 
+// 记录本机刚刚通过 POST /turns 或 POST /turns/regenerate 权威写入缓存的轮次（5s 内有效），
+// 用于让随后到达的 turn_completed 同步帧免于触发冗余 50 轮全量拉取，同时绝不误吞跨端 main_only 重生成。
+const LOCAL_SETTLED_TURN_TTL_MS = 5_000;
+const locallySettledTurns = new Map<string, { turnId: string; at: number }>();
+
+export function markTurnSettledLocally(cardId: string, turnId: string): void {
+  if (!cardId || !turnId) {
+    return;
+  }
+  locallySettledTurns.set(cardId, { turnId, at: Date.now() });
+}
+
+export function isTurnSettledLocally(
+  cardId: string,
+  turnId: string | null | undefined,
+): boolean {
+  if (!cardId || !turnId) {
+    return false;
+  }
+  const entry = locallySettledTurns.get(cardId);
+  if (!entry) {
+    return false;
+  }
+  if (Date.now() - entry.at > LOCAL_SETTLED_TURN_TTL_MS) {
+    locallySettledTurns.delete(cardId);
+    return false;
+  }
+  return entry.turnId === turnId;
+}
+
+export function clearLocallySettledTurns(): void {
+  locallySettledTurns.clear();
+}
+
 function scheduleBufferFlush(): void {
   if (throttleTimerHandle !== null) {
     return;

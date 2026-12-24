@@ -1,0 +1,334 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { TurnRecord } from '@/api/types';
+import { mediaCache } from '@/api/mediaCache';
+import {
+  clearLocallySettledTurns,
+  isTurnSettledLocally,
+  markTurnSettledLocally,
+} from '@/stores/useStreamStore';
+import { RelayTransportClient } from '@/transport/RelayTransportClient';
+import { transportManager } from '@/transport/TransportManager';
+import {
+  acceptDaemonHandshake,
+  encodeBase64,
+  generateX25519KeyPair,
+} from '@/transport/crypto/noiseNk';
+import type { ProtectedCodec } from '@/transport/crypto/protectedRecords';
+import type { WebSocketLike } from '@/transport/types';
+import {
+  collectSlidOutTurns,
+  computePostGenerationScrollTarget,
+  mergePreservedOlderTurns,
+  OLDER_LOAD_COOLDOWN_MS,
+  shouldAutoLoadOlderTurns,
+} from '../messageListHelpers';
+
+function makeTurn(turnIndex: number, id = `turn-${turnIndex}`): TurnRecord {
+  return {
+    id,
+    card_id: 'card-test',
+    turn_index: turnIndex,
+    origin: 'user',
+    user_content: [{ type: 'text', text: `用户发言 #${turnIndex}` }],
+    director_tier: null,
+    director_note: null,
+    assistant_content: [{ type: 'text', text: `角色回复 #${turnIndex}` }],
+    tool_trace: [],
+    pre_turn_commit: 'a',
+    post_back_commit: 'b',
+    post_turn_commit: 'c',
+    status: 'completed',
+    is_compacted: false,
+    model_used_main: null,
+    model_used_back: null,
+    usage: {},
+    state_patches: [],
+    created_at: 1700000000 + turnIndex,
+  };
+}
+
+describe('MessageList 长对话防跳动与滚动定位辅助逻辑', () => {
+  it('聊超 50 轮最新页右移时精确捕获被滑出的旧轮次，且绝不误留 Rewind 未来轮次', () => {
+    const prev51 = Array.from({ length: 51 }, (_, idx) => makeTurn(idx + 1));
+    const next50 = Array.from({ length: 50 }, (_, idx) => makeTurn(idx + 2));
+
+    const slidOut = collectSlidOutTurns(prev51, next50, 50);
+    expect(slidOut.map((t) => t.turn_index)).toEqual([1]);
+
+    // 连续新增多轮导致左边界右移多条
+    const prev50 = Array.from({ length: 50 }, (_, idx) => makeTurn(idx + 1));
+    const jumpedNext50 = Array.from({ length: 50 }, (_, idx) => makeTurn(idx + 5));
+    expect(
+      collectSlidOutTurns(prev50, jumpedNext50, 50).map((t) => t.turn_index),
+    ).toEqual([1, 2, 3, 4]);
+
+    // 外部 Rewind 导致最大轮次倒退时必须返回空数组
+    const rewound = Array.from({ length: 40 }, (_, idx) => makeTurn(idx + 1));
+    expect(collectSlidOutTurns(prev50, rewound, 50)).toEqual([]);
+
+    // 未满一页（< 50）不归档
+    const shortPrev = Array.from({ length: 10 }, (_, idx) => makeTurn(idx + 1));
+    const shortNext = Array.from({ length: 11 }, (_, idx) => makeTurn(idx + 1));
+    expect(collectSlidOutTurns(shortPrev, shortNext, 50)).toEqual([]);
+  });
+
+  it('mergePreservedOlderTurns 去重升序并遵守软上限保留较新历史', () => {
+    const existing = [makeTurn(3), makeTurn(1)];
+    const incoming = [makeTurn(2), makeTurn(3), makeTurn(4)];
+    const merged = mergePreservedOlderTurns(existing, incoming, 3);
+    expect(merged.map((t) => t.turn_index)).toEqual([2, 3, 4]);
+  });
+
+  it('computePostGenerationScrollTarget 精准计算单次定位目标且不依赖估算递归', () => {
+    // 整页不足一屏无需滚动
+    expect(
+      computePostGenerationScrollTarget({
+        contentHeight: 500,
+        layoutHeight: 700,
+        footerHeight: 18,
+        latestTurnHeight: 320,
+        bottomContentPadding: 16,
+      }),
+    ).toEqual({ kind: 'none' });
+
+    // 最新轮次装得进当前屏幕，直接停靠底部避免无意义上跳
+    expect(
+      computePostGenerationScrollTarget({
+        contentHeight: 12000,
+        layoutHeight: 720,
+        footerHeight: 18,
+        latestTurnHeight: 540,
+        bottomContentPadding: 16,
+      }),
+    ).toEqual({ kind: 'bottom' });
+
+    // 超长回复（1400dp > 视口 720dp）精准回落至本轮顶部并留出 8dp 顶距
+    expect(
+      computePostGenerationScrollTarget({
+        contentHeight: 15000,
+        layoutHeight: 720,
+        footerHeight: 18,
+        latestTurnHeight: 1400,
+        bottomContentPadding: 16,
+      }),
+    ).toEqual({
+      kind: 'offset',
+      offset: 15000 - 18 - 16 - 1400 - 8,
+    });
+
+    // 最新轮次尚未完成测量时安全贴底
+    expect(
+      computePostGenerationScrollTarget({
+        contentHeight: 8000,
+        layoutHeight: 720,
+        footerHeight: 18,
+        latestTurnHeight: 0,
+        bottomContentPadding: 16,
+      }),
+    ).toEqual({ kind: 'bottom' });
+  });
+
+  it('shouldAutoLoadOlderTurns 严格拦截非用户交互、入场收敛、流式期间及冷却期内误触', () => {
+    const validBase = {
+      offsetY: 20,
+      prevOffsetY: 160,
+      contentHeight: 6000,
+      layoutHeight: 720,
+      hasCompletedInitialScroll: true,
+      isInitialSettling: false,
+      isActivelyGenerating: false,
+      isUserInitiatedScroll: true,
+      hasMoreOlder: true,
+      isLoading: false,
+      turnCount: 50,
+      nowMs: 10_000,
+      lastLoadCompletedAtMs: 0,
+    };
+
+    expect(shouldAutoLoadOlderTurns(validBase)).toBe(true);
+    // 非用户拖拽/惯性（例如虚拟列表重排瞬间报出 y=0）必须拦截
+    expect(
+      shouldAutoLoadOlderTurns({ ...validBase, isUserInitiatedScroll: false }),
+    ).toBe(false);
+    // 首次进入卡片收敛期内必须拦截
+    expect(
+      shouldAutoLoadOlderTurns({ ...validBase, isInitialSettling: true }),
+    ).toBe(false);
+    // 流式吐字中必须拦截
+    expect(
+      shouldAutoLoadOlderTurns({ ...validBase, isActivelyGenerating: true }),
+    ).toBe(false);
+    // 正在往下滚动时必须拦截
+    expect(
+      shouldAutoLoadOlderTurns({ ...validBase, offsetY: 60, prevOffsetY: 10 }),
+    ).toBe(false);
+    // 冷却窗口内必须拦截防雪崩连拉
+    expect(
+      shouldAutoLoadOlderTurns({
+        ...validBase,
+        nowMs: 10_000,
+        lastLoadCompletedAtMs: 10_000 - OLDER_LOAD_COOLDOWN_MS + 50,
+      }),
+    ).toBe(false);
+  });
+
+  it('本地权威落盘轮次追踪精确区分本机提交与跨端更新且支持 TTL 过期', () => {
+    vi.useFakeTimers();
+    try {
+      clearLocallySettledTurns();
+      markTurnSettledLocally('card-1', 'turn-51');
+      expect(isTurnSettledLocally('card-1', 'turn-51')).toBe(true);
+      expect(isTurnSettledLocally('card-1', 'turn-50')).toBe(false);
+      expect(isTurnSettledLocally('card-2', 'turn-51')).toBe(false);
+
+      vi.advanceTimersByTime(6_000);
+      expect(isTurnSettledLocally('card-1', 'turn-51')).toBe(false);
+    } finally {
+      clearLocallySettledTurns();
+      vi.useRealTimers();
+    }
+  });
+
+  it('mediaCache 支持同步内存命中查询并在逐出/清空时同步失效', async () => {
+    const serverKey = 'relay:test-server-memory-hit';
+    const mediaPath = '/api/v1/media/avatar-sync-hit';
+    const downloadSpy = vi
+      .spyOn(transportManager, 'downloadToFile')
+      .mockResolvedValue({ mimeType: 'image/png', sizeBytes: 512 });
+
+    try {
+      expect(mediaCache.peekMemoryCachedPathUri(mediaPath, serverKey)).toBeNull();
+      const resolvedUri = await mediaCache.getCachedPathUri(mediaPath, {
+        serverIdentityKey: serverKey,
+        forceRefresh: true,
+      });
+      expect(mediaCache.peekMemoryCachedPathUri(mediaPath, serverKey)).toBe(
+        resolvedUri,
+      );
+
+      await mediaCache.evictPath(mediaPath, serverKey);
+      expect(mediaCache.peekMemoryCachedPathUri(mediaPath, serverKey)).toBeNull();
+    } finally {
+      downloadSpy.mockRestore();
+      await mediaCache.clearCache(serverKey);
+    }
+  });
+
+  it('RelayTransportClient 持续收到已解密业务帧时刷新活性时间戳，不误触发心跳超时断连', async () => {
+    vi.useFakeTimers();
+    const daemonKeys = generateX25519KeyPair();
+    let daemonCodec: ProtectedCodec | null = null;
+    let fakeWsInstance: {
+      readyState: number;
+      binaryType: string;
+      onopen: ((event: unknown) => void) | null;
+      onmessage: ((event: { data: unknown }) => void) | null;
+      onerror: ((event: unknown) => void) | null;
+      onclose: ((event: { code?: number; reason?: string }) => void) | null;
+      send: (data: string | ArrayBuffer | Uint8Array) => void;
+      close: (code?: number, reason?: string) => void;
+      closedCode: number | null;
+    } | null = null;
+
+    class MockRelayWebSocket implements WebSocketLike {
+      public readyState = 0;
+      public binaryType = 'arraybuffer';
+      public onopen: ((event: unknown) => void) | null = null;
+      public onmessage: ((event: { data: unknown }) => void) | null = null;
+      public onerror: ((event: unknown) => void) | null = null;
+      public onclose: ((event: { code?: number; reason?: string }) => void) | null = null;
+      public closedCode: number | null = null;
+
+      constructor(_url: string) {
+        fakeWsInstance = this;
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.onopen?.({});
+        });
+      }
+
+      send(data: string | ArrayBuffer | Uint8Array): void {
+        if (typeof data === 'string') {
+          const parsed = JSON.parse(data) as { type?: string };
+          if (parsed.type === 'e2ee_hello') {
+            const accepted = acceptDaemonHandshake(data, daemonKeys.privateKey);
+            daemonCodec = accepted.codec;
+            queueMicrotask(() => {
+              this.onmessage?.({ data: accepted.readyText });
+            });
+          }
+          return;
+        }
+        if (daemonCodec) {
+          const raw =
+            data instanceof Uint8Array ? data : new Uint8Array(data);
+          const dec = daemonCodec.decrypt(true, raw);
+          if (dec.kind === 'text' && dec.text) {
+            const msg = JSON.parse(dec.text) as { type?: string };
+            if (msg.type === 'auth') {
+              const authOk = daemonCodec.encrypt(
+                JSON.stringify({ kind: 'control', event_type: 'auth_ok' }),
+              );
+              queueMicrotask(() => {
+                this.onmessage?.({ data: authOk.payload });
+              });
+            }
+            // 故意不回复 pong，模拟大流量期间 pong 排队延迟，仅靠业务流帧维持活性
+          }
+        }
+      }
+
+      close(code?: number, reason?: string): void {
+        this.closedCode = code ?? 1000;
+        this.readyState = 3;
+        this.onclose?.({ code, reason });
+      }
+    }
+
+    const client = new RelayTransportClient({
+      profile: {
+        id: 'p-relay-hb',
+        name: '测试中转',
+        mode: 'relay',
+        relayEndpoint: 'wss://relay.example.test',
+        relayServerId: 'srv-hb-test',
+        daemonPublicKeyB64: encodeBase64(daemonKeys.publicKey),
+        minimumSecurity: 'protected',
+        hasAuthToken: true,
+      },
+      secrets: { authToken: 'secret-token' },
+      WebSocketImpl: MockRelayWebSocket,
+    });
+
+    try {
+      const connectPromise = client.connect();
+      await vi.advanceTimersByTimeAsync(20);
+      await connectPromise;
+      expect(client.getStatus()).toBe('connected');
+      expect(daemonCodec).not.toBeNull();
+      expect(fakeWsInstance).not.toBeNull();
+
+      // 连续 90 秒（超过 60s 心跳超时阈值）期间没有收到 pong，但每 20 秒收到合法加密流式帧
+      for (let i = 0; i < 4; i += 1) {
+        await vi.advanceTimersByTimeAsync(20_000);
+        const frame = daemonCodec!.encrypt(
+          JSON.stringify({
+            kind: 'transient',
+            card_id: 'card-1',
+            event_type: 'text_delta',
+            payload: { turn_id: 't-1', content_index: 0, delta: `片段${i}` },
+          }),
+        );
+        fakeWsInstance!.onmessage?.({ data: frame.payload });
+      }
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      // 连接必须保持健康在线，绝不能被误判为 4000 Heartbeat timeout
+      expect(client.getStatus()).toBe('connected');
+      expect(fakeWsInstance!.closedCode).toBeNull();
+    } finally {
+      client.disconnect();
+      vi.useRealTimers();
+    }
+  });
+});
