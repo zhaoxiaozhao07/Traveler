@@ -223,6 +223,18 @@ _DIRECTOR_PASSIVE_LOCK_RE = re.compile(
     r"默认.{0,4}PASS|非必要不.{0,4}(?:出手|介入)|"
     r"玩家不主动.{0,12}(?:不许|不要|绝不|禁止).{0,8}推)"
 )
+# 玩家贴身可感知的基础状态字段特征（仅用于非阻断建议：提醒评估是否应对玩家可见）
+_PLAYER_TANGIBLE_STATE_RE = re.compile(
+    r"(?:money|cash|gold|coin|balance|wealth|fund|salary|debt|employment|job|work|occupation|"
+    r"shell_state|body|health|hp|stamina|energy|hunger|fatigue|injury|sanity|mp|realm|cultivation|"
+    r"现金|余额|金钱|资金|存款|灵石|金币|银两|欠款|债务|生计|职业|工作|收入|躯壳|体能|体力|健康|伤势|饥饿|疲劳|精力|境界)",
+    re.IGNORECASE,
+)
+_PLAYER_SECRET_STATE_EXCLUSION_RE = re.compile(
+    r"(?:secret|hidden|darkline|killer|case|suspicion|trust|affinity|favor|stage|arc|ending|flag|threat|"
+    r"秘密|暗线|幕后|凶手|悬案|阶段|结局|好感|信任|怀疑|警觉|威胁)",
+    re.IGNORECASE,
+)
 
 
 def _has_clause_prohibition_prefix(line: str, match_start: int) -> bool:
@@ -469,6 +481,19 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
 
     if "narrative_mode" in parsed:
         raise DraftValidationError("card.yaml 顶层 narrative_mode 已移除，请改用 narrative.mode")
+
+    if parsed.get("player_brief") is not None:
+        raw_brief = parsed["player_brief"]
+        if not isinstance(raw_brief, str):
+            raise DraftValidationError("card.yaml player_brief 必须是 Markdown/纯文本字符串或 null")
+        if len(raw_brief.strip()) > 3000:
+            raise DraftValidationError("card.yaml player_brief 超过 3000 字上限，请保持精炼面向玩家阅读")
+        if _BARE_PLACEHOLDER_RE.search(raw_brief) or _ST_MACRO_OR_EJS_RE.search(raw_brief):
+            raise DraftValidationError(
+                "card.yaml 的 player_brief 中残留未净化的 {{user}}/{{char}} 占位符或 ST 宏标签，请先净化后再写入。"
+            )
+        if _HTML_COMMENT_RE.search(raw_brief):
+            raise DraftValidationError("card.yaml 的 player_brief 严禁包含 HTML 注释（<!-- ... -->）")
 
     if parsed.get("initial_greeting") is not None and not isinstance(parsed["initial_greeting"], str):
         raise DraftValidationError("card.yaml initial_greeting 必须是文本或 null")
@@ -1192,10 +1217,45 @@ def audit_draft_workspace(
                         warnings.append(
                             "card.yaml 的 player.identity 包含幕后/魂穿/悬案敏感词；"
                             "该字段会随角色契约常驻进入 MainAgent System Prompt，"
-                            "请仅填写前台主角已知的公开身份，将幕后真相独占保留在 BackAgentWorkSpace。"
+                            "请仅填写前台主角已知的公开身份，将幕后真相独占保留在 BackAgentWorkSpace，面向玩家的前情说明请写入 card.yaml 的 player_brief。"
                         )
+
+                # 玩家前情背景简报（player_brief）完整性与防剧透审计
+                raw_brief = parsed_yaml.get("player_brief")
+                brief_text = raw_brief.strip() if isinstance(raw_brief, str) else ""
+                if not brief_text:
+                    warnings.append(
+                        "card.yaml 尚未填写面向玩家的背景简报 player_brief（仅展示给玩家与幕后导演，绝不注入 MainAgent）；"
+                        "建议补充 200~550 字去剧透前情（来历/当前身份与现实约束/已知人物/开放方向），避免玩家开局无从下手或设定穿帮。"
+                    )
+                else:
+                    if len(brief_text) > 1000:
+                        warnings.append(
+                            f"card.yaml 的 player_brief 偏长（{len(brief_text)} 字），建议精炼至 250~600 字以便玩家快速展开扫读。"
+                        )
+                    if protected_titles:
+                        leaked_brief_titles = [t for t in protected_titles if t and t in brief_text]
+                        if leaked_brief_titles:
+                            errors.append(
+                                f"card.yaml 的 player_brief 泄露了条件解锁隐藏结局词条标题 {leaked_brief_titles}，请移除剧透内容。"
+                            )
         except Exception:
             pass
+
+    # 5b. 玩家本人贴身状态字段过度隐藏提醒（非阻断，鼓励因卡制宜区分贴身现实与幕后暗线）
+    if parsed_schema_obj is not None and parsed_schema_obj.fields:
+        hidden_tangible_keys: list[str] = []
+        for fld in parsed_schema_obj.fields:
+            if not fld.hidden or fld.owner_id != "player":
+                continue
+            key_label = f"{fld.key} {fld.label}"
+            if _PLAYER_TANGIBLE_STATE_RE.search(key_label) and not _PLAYER_SECRET_STATE_EXCLUSION_RE.search(key_label):
+                hidden_tangible_keys.append(f"{fld.key}({fld.label})")
+        if hidden_tangible_keys:
+            warnings.append(
+                f"State/schema.json 中以下玩家自身贴身处境字段被设为了 hidden=true：{', '.join(hidden_tangible_keys)}；"
+                "玩家本人理应实时感知自身余额/生计/身体等基础约束，建议评估改为 hidden=false（仅隐藏他人心理数值与幕后剧情进度）。"
+            )
 
     # 6. 导演机制错位检测（误把机密档案塞进 VIBE 给前台演员看、或误写导演直接改 State）
     director_mechanism_targets = [

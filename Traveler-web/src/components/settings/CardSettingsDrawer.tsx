@@ -375,9 +375,15 @@ function StateTrackingSection({
   const [playerNameInput, setPlayerNameInput] = useState(
     card.player_name ?? contract?.player.name ?? '用户',
   );
+  const [playerBriefInput, setPlayerBriefInput] = useState(
+    card.player_brief ?? '',
+  );
   useEffect(() => {
     setPlayerNameInput(card.player_name ?? contract?.player.name ?? '用户');
   }, [card.id, card.player_name, contract?.player.name]);
+  useEffect(() => {
+    setPlayerBriefInput(card.player_brief ?? '');
+  }, [card.id, card.player_brief]);
 
   const changePlayerName = useMutation({
     mutationFn: (playerName: string) =>
@@ -391,6 +397,23 @@ function StateTrackingSection({
     },
     onError: (e) =>
       toast.error(e instanceof Error ? e.message : '更新玩家姓名失败'),
+  });
+
+  const savePlayerBrief = useMutation({
+    mutationFn: (brief: string) =>
+      patchCardConfig(card.id, { player_brief: brief.trim() || null }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: ['cards', updated.id, 'files'] });
+      toast.success(
+        updated.player_brief
+          ? '已保存前情背景（对话页默认折叠展示）'
+          : '已清空前情背景',
+      );
+    },
+    onError: (e) =>
+      toast.error(e instanceof Error ? e.message : '更新前情背景失败'),
   });
 
   const changeMode = useMutation({
@@ -476,6 +499,49 @@ function StateTrackingSection({
             </p>)}
           </> : <p>旧版卡尚无人物阵容。可使用构建师补齐角色与玩家身份。</p>}
           <p>只切换旁白，不改变角色对白。修改阵容或开场白请使用「二次改造」。</p>
+        </div>
+
+        {/* 面向玩家的开局背景简报（player_brief） */}
+        <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label
+              htmlFor={`card-player-brief-${card.id}`}
+              className="text-xs font-medium text-[var(--text-primary)]"
+            >
+              玩家前情背景（默认折叠展示）
+            </label>
+            <span className="text-[11px] text-[var(--text-secondary)]">
+              仅玩家与幕后导演可见，绝不发送给前台演员
+            </span>
+          </div>
+          <textarea
+            id={`card-player-brief-${card.id}`}
+            rows={5}
+            value={playerBriefInput}
+            onChange={(e) => setPlayerBriefInput(e.target.value)}
+            placeholder="支持简洁 Markdown：交代你的来历、当前身份与现实处境、已知人物与开放方向（留空则聊天页不显示前情背景折叠条）"
+            maxLength={3000}
+            className="w-full resize-y rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+          />
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+              {playerBriefInput.trim().length} / 3000 字
+            </span>
+            <button
+              type="button"
+              disabled={
+                savePlayerBrief.isPending ||
+                playerBriefInput.trim() === (card.player_brief ?? '').trim()
+              }
+              onClick={() => savePlayerBrief.mutate(playerBriefInput)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-45 dark:text-[#131314]"
+            >
+              {savePlayerBrief.isPending && (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              )}
+              <span>保存背景</span>
+            </button>
+          </div>
         </div>
       </section>
       {/* 全局置顶系统提示词单卡开关 */}

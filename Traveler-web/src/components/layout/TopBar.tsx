@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   AlertTriangle,
+  BookOpen,
   Cpu,
   Eye,
   FolderOpen,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import { getModelSlots, queryKeys } from '@/api/endpoints';
 import { GLOBAL_SCOPE_ID, type CardRecord } from '@/api/types';
+import { PlayerBriefDialog } from '@/components/chat/PlayerBriefCard';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { cn } from '@/lib/utils';
 import { useUIStore, type ActiveView } from '@/stores/useUIStore';
@@ -51,8 +53,10 @@ export function TopBar({ activeCard }: TopBarProps) {
 
   const [closeWorkspaceConfirmOpen, setCloseWorkspaceConfirmOpen] =
     useState(false);
+  const [briefDialogOpen, setBriefDialogOpen] = useState(false);
 
   const isChatView = activeView === 'chat';
+  const activeBrief = activeCard?.player_brief?.trim() || '';
 
   const handleToggleWorkspaceDrawer = () => {
     if (workspaceDrawerOpen) {
@@ -186,6 +190,19 @@ export function TopBar({ activeCard }: TopBarProps) {
 
         {isChatView && activeCard && (
           <>
+            {activeBrief && (
+              <button
+                type="button"
+                onClick={() => setBriefDialogOpen(true)}
+                aria-label={`查看「${activeCard.name}」前情背景`}
+                title="随时展开查看角色前情背景与已知关系"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                <span className="hidden md:inline">前情背景</span>
+              </button>
+            )}
+
             <button
               type="button"
               role="switch"
@@ -252,6 +269,16 @@ export function TopBar({ activeCard }: TopBarProps) {
           </>
         )}
       </div>
+
+      {/* 顶栏随时唤起的前情背景弹窗 */}
+      {isChatView && activeCard && activeBrief && (
+        <PlayerBriefDialog
+          open={briefDialogOpen}
+          onOpenChange={setBriefDialogOpen}
+          cardName={activeCard.name}
+          brief={activeBrief}
+        />
+      )}
 
       {/* 关闭右侧工作区抽屉前存在未保存文件时的二次确认 */}
       <ConfirmDialog

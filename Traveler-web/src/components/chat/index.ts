@@ -15,4 +15,10 @@ export { AssistantTurn, type AssistantTurnProps } from './AssistantTurn';
 export { MessageList, type MessageListProps, type OptimisticUserMessage } from './MessageList';
 export { StateBar, type StateBarProps } from './StateBar';
 export { StateChangesCard, type StateChangesCardProps } from './StateChangesCard';
+export {
+  PlayerBriefCard,
+  PlayerBriefDialog,
+  type PlayerBriefCardProps,
+  type PlayerBriefDialogProps,
+} from './PlayerBriefCard';
 export { Composer, type ComposerProps } from './Composer';

@@ -5,6 +5,7 @@ import { useQuery } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import {
   AlertTriangle,
+  BookOpen,
   Cpu,
   Eye,
   FolderOpen,
@@ -20,6 +21,7 @@ import { BottomSheetModal } from '@/components/ui';
 import { useUIStore } from '@/stores';
 import { useTheme } from '@/theme';
 import { getShortModelLabel } from './ModelQuickPickerSheet';
+import { PlayerBriefSheet } from './PlayerBriefCard';
 
 export interface TopBarProps {
   activeCard: CardRecord | null;
@@ -52,6 +54,8 @@ export function TopBar({
   const toggleDirectorDebugMode = useUIStore((s) => s.toggleDirectorDebugMode);
 
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [briefSheetOpen, setBriefSheetOpen] = useState(false);
+  const activeBrief = activeCard?.player_brief?.trim() || '';
 
   const { data: models = [] } = useQuery({
     queryKey: queryKeys.models(),
@@ -198,6 +202,26 @@ export function TopBar({
         {/* 右侧操作区 */}
         {activeCard ? (
           <View style={styles.rightActions}>
+            {/* 前情背景快捷按钮（仅当存在 player_brief 时展示） */}
+            {activeBrief ? (
+              <Pressable
+                testID="chat-player-brief-btn"
+                accessibilityRole="button"
+                accessibilityLabel="查看前情背景"
+                hitSlop={{ top: 2, bottom: 2, left: 2, right: 2 }}
+                onPress={() => setBriefSheetOpen(true)}
+                style={({ pressed }) => [
+                  styles.iconBtn,
+                  {
+                    borderRadius: radii.md,
+                    backgroundColor: pressed ? colors.surfaceActive : 'transparent',
+                  },
+                ]}
+              >
+                <BookOpen size={19} color={colors.accent} />
+              </Pressable>
+            ) : null}
+
             {/* 导演调试视角开关 */}
             <Pressable
               testID="chat-debug-toggle-btn"
@@ -293,6 +317,16 @@ export function TopBar({
             导演调试视角已开启 · 隐藏状态与幕后文件可见
           </Text>
         </View>
+      ) : null}
+
+      {/* 顶栏随时唤起的前情背景抽屉 */}
+      {activeCard && activeBrief ? (
+        <PlayerBriefSheet
+          visible={briefSheetOpen}
+          onClose={() => setBriefSheetOpen(false)}
+          cardName={activeCard.name}
+          brief={activeBrief}
+        />
       ) : null}
 
       {/* 更多菜单底部抽屉 */}

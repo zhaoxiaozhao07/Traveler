@@ -276,6 +276,8 @@ export interface CardRecord {
   role_contract: RoleContract;
   name: string;
   player_name?: string;
+  /** 面向玩家的开局背景简报（Markdown，仅玩家与幕后导演可见，绝不注入 MainAgent） */
+  player_brief?: string | null;
   greetings?: CardGreetingOption[];
   selected_greeting_index?: number;
   can_switch_greeting?: boolean;
@@ -312,6 +314,7 @@ export interface CardRecord {
 export interface CardConfigPatchRequest {
   name?: string;
   player_name?: string;
+  player_brief?: string | null;
   narrative_mode?: NarrativeMode;
   role_contract?: RoleContract;
   avatar_media_id?: string | null;

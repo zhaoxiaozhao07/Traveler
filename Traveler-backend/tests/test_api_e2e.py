@@ -861,6 +861,19 @@ def test_rest_security_contracts_delete_conflict_read_and_pagination(tmp_path: P
         assert del_p_force.json()["deleted"] is True
         assert client.get("/api/v1/model-slots/__global__", headers=headers).json() == []
 
+        # 11b. PATCH /api/v1/cards/{card_id}/config 更新 player_brief 仅写 card.yaml 不清空 frozen_system_prompt
+        before_brief_card = client.get("/api/v1/cards/Card_Beta", headers=headers).json()
+        brief_resp = client.patch(
+            "/api/v1/cards/Card_Beta/config",
+            headers=headers,
+            json={"player_brief": "### 你的来历\n这是仅给玩家与导演看的背景简报。"},
+        )
+        assert brief_resp.status_code == 200, brief_resp.text
+        brief_data = brief_resp.json()
+        assert brief_data["player_brief"] == "### 你的来历\n这是仅给玩家与导演看的背景简报。"
+        assert brief_data["frozen_prompt_version"] == before_brief_card["frozen_prompt_version"]
+        assert client.get("/api/v1/cards/Card_Beta", headers=headers).json()["player_brief"] == brief_data["player_brief"]
+
         # 12. DELETE /api/v1/cards/{card_id} 彻底清理 DB、磁盘工作区、媒体目录与 FTS5，且保护全局共享 Skills
         shared_skill_file = settings.global_skills_dir / "keep_me" / "SKILL.md"
         shared_skill_file.parent.mkdir(parents=True, exist_ok=True)

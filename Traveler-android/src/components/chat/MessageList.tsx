@@ -45,6 +45,7 @@ import {
 } from '@/stores';
 import { useTheme } from '@/theme';
 import { AssistantTurn } from './AssistantTurn';
+import { PlayerBriefCard } from './PlayerBriefCard';
 import {
   TurnActionSheet,
   type TurnActionSheetInitialPanel,
@@ -772,77 +773,95 @@ export function MessageList({
     ],
   );
 
+  const hasUserTurn = mergedTurns.some(
+    (t) => t.origin === 'user' || t.turn_index > 1,
+  );
+  const showBriefInHeader = Boolean(
+    card.player_brief?.trim() &&
+      (!hasMoreOlder || earliestTurnIndex === null || earliestTurnIndex <= 1),
+  );
+
   const listHeader = useMemo(() => {
     if (mergedTurns.length === 0) {
       return null;
     }
     return (
-      <View style={styles.historyHeader}>
-        {isLoadingOlder ? (
-          <View
-            style={[
-              styles.historyPill,
-              { backgroundColor: colors.sidebar, borderRadius: radii.pill },
-            ]}
-          >
-            <ActivityIndicator size="small" color={colors.accent} />
-            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-              正在加载更早对话...
+      <View>
+        <View style={styles.historyHeader}>
+          {isLoadingOlder ? (
+            <View
+              style={[
+                styles.historyPill,
+                { backgroundColor: colors.sidebar, borderRadius: radii.pill },
+              ]}
+            >
+              <ActivityIndicator size="small" color={colors.accent} />
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                正在加载更早对话...
+              </Text>
+            </View>
+          ) : olderError ? (
+            <Pressable
+              onPress={() => void loadOlderTurns()}
+              style={[
+                styles.historyPill,
+                {
+                  backgroundColor: colors.dangerSoft,
+                  borderColor: colors.danger,
+                  borderWidth: StyleSheet.hairlineWidth * 2,
+                  borderRadius: radii.pill,
+                },
+              ]}
+            >
+              <RefreshCw size={12} color={colors.danger} />
+              <Text style={{ fontSize: 12, color: colors.danger }}>
+                加载失败，点击重试
+              </Text>
+            </Pressable>
+          ) : hasMoreOlder && earliestTurnIndex !== null && earliestTurnIndex > 1 ? (
+            <Pressable
+              onPress={() => void loadOlderTurns()}
+              style={[
+                styles.historyPill,
+                { backgroundColor: colors.sidebar, borderRadius: radii.pill },
+              ]}
+            >
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                加载更早对话记录
+              </Text>
+            </Pressable>
+          ) : (
+            <Text style={{ fontSize: 11.5, color: colors.foregroundExtraMuted }}>
+              已展示全部历史对话
             </Text>
-          </View>
-        ) : olderError ? (
-          <Pressable
-            onPress={() => void loadOlderTurns()}
-            style={[
-              styles.historyPill,
-              {
-                backgroundColor: colors.dangerSoft,
-                borderColor: colors.danger,
-                borderWidth: StyleSheet.hairlineWidth * 2,
-                borderRadius: radii.pill,
-              },
-            ]}
-          >
-            <RefreshCw size={12} color={colors.danger} />
-            <Text style={{ fontSize: 12, color: colors.danger }}>
-              加载失败，点击重试
-            </Text>
-          </Pressable>
-        ) : hasMoreOlder && earliestTurnIndex !== null && earliestTurnIndex > 1 ? (
-          <Pressable
-            onPress={() => void loadOlderTurns()}
-            style={[
-              styles.historyPill,
-              { backgroundColor: colors.sidebar, borderRadius: radii.pill },
-            ]}
-          >
-            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-              加载更早对话记录
-            </Text>
-          </Pressable>
-        ) : (
-          <Text style={{ fontSize: 11.5, color: colors.foregroundExtraMuted }}>
-            已展示全部历史对话
-          </Text>
-        )}
+          )}
+        </View>
+        {showBriefInHeader && card.player_brief ? (
+          <PlayerBriefCard
+            cardId={card.id}
+            brief={card.player_brief}
+            isFreshOpening={!hasUserTurn}
+          />
+        ) : null}
       </View>
     );
   }, [
+    card.id,
+    card.player_brief,
     colors,
     earliestTurnIndex,
     hasMoreOlder,
+    hasUserTurn,
     isLoadingOlder,
     loadOlderTurns,
     mergedTurns.length,
     olderError,
     radii.pill,
+    showBriefInHeader,
   ]);
 
   const greetingOptions = card.greetings ?? [];
   const selectedGreetingIndex = card.selected_greeting_index ?? 0;
-  const hasUserTurn = mergedTurns.some(
-    (t) => t.origin === 'user' || t.turn_index > 1,
-  );
   const canSwitchOpening =
     Boolean(card.can_switch_greeting) &&
     greetingOptions.length > 1 &&
@@ -1088,6 +1107,15 @@ export function MessageList({
     <View style={[styles.root, { backgroundColor: canvasBg }]}>
       {!hasAnyContent ? (
         <View style={[styles.centerState, { paddingHorizontal: spacing.xl }]}>
+          {card.player_brief?.trim() ? (
+            <View style={{ width: '100%', marginBottom: spacing.md }}>
+              <PlayerBriefCard
+                cardId={card.id}
+                brief={card.player_brief}
+                isFreshOpening
+              />
+            </View>
+          ) : null}
           <AuthImage
             mediaId={card.avatar_media_id}
             fallbackText={card.name}

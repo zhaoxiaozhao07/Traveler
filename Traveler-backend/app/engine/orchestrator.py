@@ -510,7 +510,7 @@ class TurnOrchestrator:
             # 3. 若活跃构建师会话关联了该卡，将其清空防止遗留悬挂引用
             active_arch = await self.repo.get_active_architect_session()
             if active_arch is not None and active_arch.target_card_id == cid:
-                await self.repo.delete_architect_session(active_arch.id)
+                await self.repo.delete_all_architect_sessions()
 
             # 4. 清理数据库记录（级联删 turns/compactions/scheduled_jobs/media_assets + fts_docs/model_slots/sync_events）
             db_deleted = await self.repo.delete_card(cid)

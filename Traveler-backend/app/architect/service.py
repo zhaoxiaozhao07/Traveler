@@ -144,6 +144,8 @@ STAGE4_CRITIC_SYSTEM_PROMPT = (
     "4. 【机制错位】：Traveler 中 BackAgent 的 VIBE/NUDGE/STATE_SHIFT note 是发给前台演员 MainAgent 的演出指导（玩家正常界面看不到、反而演员会读到），且 BackAgent 无权直接修改 State/ 文件（由 StateAgent 自动结算）。检查草稿是否错误地指示导演把上帝视角小剧场/机密档案写进 VIBE note 给玩家看（正确做法是建为 State/schema.json 的 hidden=false, visible_to_main=false 字段），或错误要求导演直接修改 State。\n"
     "5. 【状态不一致】：BackAgentWorkSpace/AGENTS.md 或世界书中引用的状态字段名、枚举值、阈值，是否与 State/schema.json 存在不一致或引用不存在字段？\n"
     "6. 【游玩引导与防死锁】：站在“玩家没有上帝视角、看不到幕后世界书和隐藏条件”的真实游玩立场审查：\n"
+    "   - card.yaml 的 `player_brief`（仅给玩家与导演看、不进 MainAgent）是否缺失或信息不足，导致玩家开局不知道自己是谁/现实约束（如穷困、身体状态、基础关系网）/故事前提而无目的闲聊或设定穿帮？同时核查 `player_brief` 是否越界剧透了主角保密过去、幕后反派剧本或隐藏结局！\n"
+    "   - State/schema.json 是否因卡制宜贴合题材（不硬套无关模板），且玩家本人贴身可感知的基础约束（如现金余额、生计、自身伤势/躯壳状态）是否合理设为 `hidden: false`（而非被误藏导致玩家无感知）？\n"
     "   - BackAgentWorkSpace/AGENTS.md 是否过度消极（如写“能不出手就不出手 / 绝大多数轮次 PASS / 玩家不主动碰就不推”），导致纯靠玩家硬推剧情？\n"
     "   - card.yaml 的 trigger_config 是否间隔过疏（如 min_turns>=6 或 max_turns>=10），或 keywords/regexes 全是玩家无上帝视角不可能在早期说出的后期剧透词、缺少正常日常转折触发词？\n"
     "   - 条件事件与阶段跃迁是否存在闭环死锁（如所有暗线/事件都依赖二幕，却没有明确由导演或日常推进进入二幕的入口，或把唯一入口绑死在极窄巧合动作上）？\n"
@@ -159,6 +161,8 @@ STAGE4_CRITIC_SELF_CHECK_SYSTEM_PROMPT = (
     "2. 【机制错位】：Traveler 中 BackAgent 的 VIBE/NUDGE/STATE_SHIFT note 是发给前台演员 MainAgent 的演出指导（玩家正常界面看不到、反而演员会读到），且 BackAgent 无权直接修改 State/ 文件（由 StateAgent 自动结算）。检查草稿是否错误地指示导演把上帝视角小剧场/机密档案写进 VIBE note 给玩家看（正确做法是建为 State/schema.json 的 hidden=false, visible_to_main=false 字段），或错误要求导演直接修改 State，或 State/schema.json 的 update_rule 误写“由导演层推进”导致 StateAgent 不敢结算？\n"
     "3. 【状态不一致】：BackAgentWorkSpace/AGENTS.md 或世界书中引用的状态字段名、枚举值、阈值，是否与 State/schema.json 存在不一致或引用不存在字段？\n"
     "4. 【游玩引导与防死锁】：站在“玩家没有上帝视角、看不到幕后世界书和隐藏条件”的真实游玩立场审查：\n"
+    "   - card.yaml 的 `player_brief`（仅给玩家与导演看、不进 MainAgent）是否缺失或漏掉关键初始处境/已知关系，或越界剧透了主角保密过去/幕后暗线？\n"
+    "   - State/schema.json 是否因卡制宜，且玩家本人贴身可感知的基础约束（如余额、生计、自身伤势/状态）是否合理对玩家可见（`hidden: false`）？\n"
     "   - BackAgentWorkSpace/AGENTS.md 是否过度消极（如写“能不出手就不出手 / 绝大多数轮次 PASS / 玩家不主动碰就不推”），导致纯靠玩家硬推剧情？\n"
     "   - card.yaml 的 trigger_config 是否间隔过疏（如 min_turns>=6 或 max_turns>=10），或 keywords/regexes 全是玩家无上帝视角不可能在早期说出的后期剧透词、缺少正常日常转折触发词？\n"
     "   - 条件事件与阶段跃迁是否存在闭环死锁（如所有暗线/事件都依赖二幕，却没有明确由导演或日常推进进入二幕的入口，或把唯一入口绑死在极窄巧合动作上）？\n"
@@ -1823,13 +1827,23 @@ class ArchitectService:
             "   - `BackAgentWorkSpace/HEARTBEAT.md`：**现实长时间空闲时的主动问候准则与情境灵感**（仅 Heartbeat 模式加载，绝不是每 N 轮触发的剧情事件库！写何时 `SKIP`、何时 `SEND`、不同时段/关系阶段给演员的情境引导灵感，以及防打扰边界）。\n"
             "   - `BackAgentWorkSpace/USER.md`：**导演视角的已确认用户偏好与画像沉淀区**。分开列出本人明确提出的风格偏好与剧中玩家身份（如魂穿/前世真相独占写在此处）；没有证据时写“尚未确认”，不能由虚构角色性格推测真人喜好或禁忌。静态剧情观察标准请写入 `BackAgentWorkSpace/AGENTS.md`。\n"
             "   - `BackAgentWorkSpace/Worldbook/*.md`：**仅导演可见的幕后黑幕、配角底牌与条件解锁隐藏结局词条**。预写精准 `keywords`（含主角姓名与核心触发词）以保障后续 `STATE_SHIFT` 解封至 Main 后可被 FTS5 与状态锚点稳定召回！严禁残留 ST MVU 变量/宏垃圾与已归并的常驻重复词条。\n"
-            "3. **State/schema.json 与 State/current.json（独立 StateAgent 状态引擎）**：\n"
-            "   - 每轮对话后由专职 StateAgent 按字段 `update_rule` 自动结算补丁；一级扁平 key，通过 `hidden`（控制玩家 UI 是否可见）与 `visible_to_main`（控制前台演员是否可见）精准解耦玩家 UI / 演员 / 导演三视角（例如玩家可见但演员不可见的暗线档案：`hidden: false, visible_to_main: false`）。\n"
+            "3. **State/schema.json 与 State/current.json（独立 StateAgent 状态引擎 · 因卡制宜设计）**：\n"
+            "   - 每轮对话后由专职 StateAgent 按字段 `update_rule` 自动结算补丁；一级扁平 key，通过 `hidden`（控制玩家 UI 是否可见）与 `visible_to_main`（控制前台演员是否可见）精准解耦玩家 UI / 演员 / 导演三视角。\n"
+            "   - **因卡制宜，严禁千篇一律套模板**：不同题材与原卡机制需要记录的状态截然不同，由你结合原卡设定与玩法自主裁剪！不要给每张卡生搬硬套同一组字段——例如：纯异地网聊/短信卡无需天气与穿搭，修仙/奇幻卡应记录境界、灵石、伤势或宗门声望，悬疑推理卡应记录线索、警觉度或机密档案，现实求生卡应记录现金、生计、体能与关键关系。唯一运行时引擎约定：仅当为多角色卡（`len(cast) > 1`）需要防瞬移与激活在场世界书锚点时，必须包含公共可见 tags 字段 `present_characters`；单人极简闲聊卡甚至可保持精简字段或关闭状态追踪。\n"
+            "   - **`hidden` 三层智能分级铁律**：\n"
+            "     1) **玩家本人贴身可感知的基础约束**（如现金/资金余额、生计/职业、自身伤势/体力/躯壳状态、随身物品、当前场景时空）默认设为 **`hidden: false`**，避免玩家因看不见自身处境（例如不知道身上只剩几十块）而做出严重违背设定的行为；\n"
+            "     2) **他人隐性心理数值与幕后剧情推进度**（如未表露的信任阶段数值、场外未登场势力计数、暗线查案阶段、真凶距离）设为 **`hidden: true`**，保留真实博弈与悬疑感；\n"
+            "     3) **上帝视角暗线小剧场 / 机密档案**设为 **`hidden: false, visible_to_main: false`**（玩家可见、前台演员完全不可见）。\n"
             "   - **枚举初值严格一致铁律**：凡在 `update_rule` 中写明 `取值：A / B / C` 枚举列表的 `text` 字段，其 `default` 与 `State/current.json` 初值**必须严格等于枚举项之一**，严禁追加多余括号注释（如写了 `取值：未登场 / 敌对`，初值就只能写 `未登场`，不要写成 `未登场（尚未出现）`）。\n"
             "   - **忠于原卡单轨数值铁律**：若原卡已有完整变量体系（见 `mvu_state_specs` 与 `event_controllers`），必须忠实继承原卡核心数值量表、区间与初值，**严禁额外捏造与原卡结局阈值并行冲突的冗余核心数值量表**！确保 `State/schema.json` 所有字段的 `update_rule` 阈值与 `BackAgentWorkSpace/AGENTS.md` 100% 一致（并核对开场日期对应的真实星期，避免明显日历矛盾）。\n\n"
-            "### 二、可执行角色契约（必须写进 card.yaml，不能只在聊天里列阵容）\n"
+            "### 二、可执行角色契约与面向玩家的背景简报（必须写进 card.yaml，不能只在聊天里列阵容）\n"
             "name 是卡片标题，id 优先使用简洁 ASCII 英文/拼音标识（如 `ShuangchengZhiying`）。不能把群像、场景或卡名当成人名。只登记演员已知的主要人物，不把幕后身份或路人塞进 cast。\n"
             "**【极重要·`card.yaml` 常驻前台防剧透】**：`card.yaml` 的 `narrative / cast / player` 会被渲染并**每轮常驻注入 `MainAgent` System Prompt**！因此 `player.identity` **只能填写前台主角视角下已知的公开身份**，严禁把主角不知道的魂穿真相、前世死因、幕后身份写进 `player.identity`（那些独占写在 `BackAgentWorkSpace/USER.md` 与 `Back` 世界书）；同时前台核心文件与前台世界书一律称角色本名，**严禁出现第四面墙剧透词「原主」**！\n"
+            "**【极重要·面向玩家的开局背景简报 `player_brief`】**：\n"
+            "- 在 `card.yaml` 顶层填写可选多行 Markdown 字符串 `player_brief`。它**仅展示给人类玩家（聊天页默认折叠、可随时展开查看）并作为已知边界参考提供给幕后导演 `BackAgent`，绝不注入 `MainAgent` System Prompt**！\n"
+            "- 用途：彻底消除玩家开局信息真空，防止无目的闲聊或设定穿帮（例如不知道自己魂穿前是谁、不知道身上只剩几十元、不知道自己是什么学籍/职业或身边已知熟人是谁）。\n"
+            "- 写作原则（不死板，因题材裁剪，建议 250~550 字，第二人称“你”面向玩家书写）：简明分节交代 ① 故事前提/你的来历（如魂穿前提、世界观基础）；② 你的当前身份与现实约束（年龄、住处、经济/身体/学业等开局既成处境）；③ 你按设定/残留记忆已知的关键人物关系（仅写玩家角色开局本应知道的表层认知）；④ 开放探索方向或轻量游玩提示（不写成死板任务清单）。\n"
+            "- 严禁剧透红线：`player_brief` 绝不能泄露主角保密过去中玩家尚无从知晓的隐秘（如私下留存的验伤单/离婚协议）、绝不能泄露幕后黑幕/反派真身/后期未登场暗线人物的剧本或隐藏结局标题、绝不能出现任何状态数值阈值、三幕结构名、系统术语或未净化占位符。\n"
             "保持已确认 ID 稳定，改造前先读取原 card.yaml，未解锁的 USER.md 和 Memories 禁止改写。\n"
             "以下仅为结构示例，替换为本卡人物（未知玩家用 name: 用户），不要照抄：\n"
             "```yaml\nnarrative: {mode: third_person_limited, viewpoint_character_id: lead, player_reference: second_person, allow_player_control: false, allow_npc_inner_thoughts: false}\n"
@@ -1863,11 +1877,11 @@ class ArchitectService:
             1: (
                 "【当前阶段：阶段 1 - 蓝图诊断与写入规划】\n"
                 "请仔细分析下方的原始素材、MVU 状态规格、事件控制器与已有草稿，向用户输出清晰、结构化的诊断报告：\n"
-                "1. 原卡概览、**`narrative.mode` 视角判定（`first_person` / `third_person_limited` / `third_person_ensemble`）** 与 **角色阵容矩阵**（核查 `player.identity` 仅填前台公开身份）；\n"
+                "1. 原卡概览、**`narrative.mode` 视角判定（`first_person` / `third_person_limited` / `third_person_ensemble`）**、**角色阵容矩阵**（核查 `player.identity` 仅填前台公开身份）以及 **面向玩家的开局背景简报（`player_brief`）信息边界规划**（明确列出哪些属于玩家开局理应知道的前情/处境/已知熟人，哪些必须保密留作悬疑）；\n"
                 "2. **原卡硬约束与特殊反应逐条映射表**：把原卡 `description` / `system_prompt` / `post_history_instructions` 中所有编号规则、核心反应逻辑、节奏铁律与状态栏/小剧场机制逐条列出并明确目标落位文件，确保阶段 2 零遗漏；\n"
                 "3. 按 SSOT 职责划分的写入映射表：明确哪些精简进 `Main/{IDENTITY,SOUL,AGENTS,USER}.md`，哪些拆出至 `Main/Worldbook/`（如配角档案、详细衣柜、舞台地点），哪些独占留在 `Back/`（幕后暗线与隐藏结局，确保前台零剧透）；\n"
                 "4. 完整汇总 `mvu_state_specs` 与 `event_controllers`（及其引用的 `enabled=false` 隐藏结局词条），确认忠于原卡单轨数值与精确触发阈值；\n"
-                "5. 拟规划的 `State/schema.json` 字段草案（所有卡必含公共可见字段 `present_characters`；如有上帝视角小剧场/机密档案则设为 `hidden: false, visible_to_main: false`）与世界书路由预案（已并入核心的常驻词条须标为 `merged_delete`）。\n"
+                "5. **因卡制宜的 `State/schema.json` 字段草案**：结合本卡题材与玩法量身裁剪字段（不硬套无关模板；多角色卡必含公共可见字段 `present_characters`；明确区分玩家贴身可感知处境 `hidden: false`、他人隐性数值/幕后进度 `hidden: true`、上帝视角机密档案 `hidden: false, visible_to_main: false`）与世界书路由预案（已并入核心的常驻词条须标为 `merged_delete`）。\n"
                 "注意：阶段 1 以诊断与确认方案为主（优先用 `read_draft_file` 查阅常驻词条与配角条目），输出蓝图后询问用户确认再进入阶段 2。"
             ),
             2: (
@@ -1882,10 +1896,10 @@ class ArchitectService:
                 "   - `BackAgentWorkSpace/IDENTITY.md`、`SOUL.md`、`AGENTS.md`（含精确事件阈值、互斥优先级与 `STATE_SHIFT` 解封路径操作说明）、`HEARTBEAT.md`（现实离线问候灵感）、`USER.md`（真实用户偏好沉淀区）；\n"
                 "   - 若原卡存在被事件控制器引用的 `enabled=false` 关键结局词条，用 `upsert_draft_file` 净化写入 `BackAgentWorkSpace/Worldbook/<slug>.md`，并**预先写入含主角名与核心触发词的 `keywords`** 以便未来解封至 Main 后可被 FTS5 稳定召回；\n"
                 "   - 若原卡存在大段衣柜或细分地点设定，可直接拆分为简洁干净的 `MainAgentWorkSpace/Worldbook/<slug>.md`（带精准 `keywords`）按需召回，减轻常驻前缀负担；\n"
-                "3. 完善 `card.yaml`：包含 `id`、`name`、`narrative`、`cast`、`player`、`initial_greeting`（无占位符且人称统一）、`state_config: {enabled: true}`、`trigger_config`（`mode` 只能是 `fixed` 或 `random`，推荐 `min_turns: 3, max_turns: 5` 避免导演过疏；另配置 `keywords`、`regexes`，**`keywords` 严禁包含主角姓名或系统元词**，且须同时覆盖配角名、暗线词与玩家无上帝视角下日常游玩就会自然说出的行动/转折词）、`heartbeat_config`（`enabled`、`min_idle_min`、`max_idle_min`、`quiet_start`、`quiet_end`、`max_unread`、`allow_image`）与 `dream_config`（`enabled`、`cron_expr`）；\n"
+                "3. 完善 `card.yaml`：包含 `id`、`name`、`narrative`、`cast`、`player`、`player_brief`（面向玩家的去剧透前情背景简报，250~550 字简洁 Markdown，写清来历、当前身份与现实约束、已知人物与开放方向；仅玩家与导演可见、绝不注入前台演员，且严禁泄露幕后黑幕、主角私密过去或隐藏结局）、`initial_greeting`（无占位符且人称统一）、`state_config: {enabled: true}`、`trigger_config`（`mode` 只能是 `fixed` 或 `random`，推荐 `min_turns: 3, max_turns: 5` 避免导演过疏；另配置 `keywords`、`regexes`，**`keywords` 严禁包含主角姓名或系统元词**，且须同时覆盖配角名、暗线词与玩家无上帝视角下日常游玩就会自然说出的行动/转折词）、`heartbeat_config`（`enabled`、`min_idle_min`、`max_idle_min`、`quiet_start`、`quiet_end`、`max_unread`、`allow_image`）与 `dream_config`（`enabled`、`cron_expr`）；\n"
                 "4. 调用 `update_greetings` 净化候选开场白：彻底清除 `{{user}}`/`{{char}}` 与前端占位标签，**检查并统一开场白内部对玩家的人称指代（如全篇统一用“你”，禁止同段内“你/他”混用）**；\n"
-                "5. 忠实依据 `mvu_state_specs` 与 `event_controllers` 生成 `State/schema.json` 与 `State/current.json`（工具层会严格校验键白名单）：\n"
-                "   - `State/schema.json` 顶层**仅允许** `version`（整数 `1`）、`groups`（`[{\"id\":\"...\",\"label\":\"...\"}]` 语义分组数组）与 `fields` 数组；每个 field **仅允许** `key`, `owner_id`, `label`, `type`（`gauge`|`number`|`text`|`tags`）, `group`, `default`, `min`, `max`, `max_delta_per_turn`, `pinned`, `hidden`, `visible_to_main`, `update_rule`；**严禁**写 `schema_version`/`card_id`/`note`/`description`/`enum`（枚举值与字段说明统一写进 `update_rule`）；所有 `gauge`/`number` 字段务必填写正数 `max_delta_per_turn` 以激活单轮硬截断保护；将 2~4 个最核心公开字段设为 `pinned: true` 供顶部状态条显示；所有卡必含演员与玩家可见的公共 tags 字段 `present_characters`（仅登记已入场人物，使用 cast 或 player 中的姓名，不可隐藏或归属个人）；若有共享物品清单请用 tags 字段 `items`，每项格式 `持有人姓名：物品名（可选说明）`，须实际接收后才能转手；每个人物专属字段必须填写其唯一 `owner_id`（使用 cast.id 或 player，公共字段省略），同名量表要区分 key 与 owner_id；忠于原卡单轨数值不造冗余量表；\n"
+                "5. 忠实依据原卡题材、`mvu_state_specs` 与 `event_controllers` **因卡制宜**生成 `State/schema.json` 与 `State/current.json`（工具层会严格校验键白名单）：\n"
+                "   - `State/schema.json` 顶层**仅允许** `version`（整数 `1`）、`groups`（`[{\"id\":\"...\",\"label\":\"...\"}]` 语义分组数组）与 `fields` 数组；每个 field **仅允许** `key`, `owner_id`, `label`, `type`（`gauge`|`number`|`text`|`tags`）, `group`, `default`, `min`, `max`, `max_delta_per_turn`, `pinned`, `hidden`, `visible_to_main`, `update_rule`；**严禁**写 `schema_version`/`card_id`/`note`/`description`/`enum`（枚举值与字段说明统一写进 `update_rule`）；所有 `gauge`/`number` 字段务必填写正数 `max_delta_per_turn` 以激活单轮硬截断保护；将 2~4 个最核心公开字段设为 `pinned: true` 供顶部状态条显示；字段清单须贴合本卡题材与玩法（不硬套无关模板；多角色卡必含演员与玩家可见的公共 tags 字段 `present_characters`，仅登记已入场人物并使用 cast 或 player 中的姓名，不可隐藏或归属个人；有物品流转需求时再使用 tags 字段 `items`，每项格式 `持有人姓名：物品名（可选说明）`）；玩家自身贴身可感知的基础约束（如现金、生计、自身体能/伤势）默认设为 `hidden: false`，仅隐藏他人隐性心理数值与幕后剧情推进度；每个人物专属字段必须填写其唯一 `owner_id`（使用 cast.id 或 player，公共字段省略），同名量表要区分 key 与 owner_id；忠于原卡单轨数值不造冗余量表；\n"
                 "   - `State/current.json` 顶层**必须**使用标准包裹结构 `{\"values\": { ...全部 schema 字段初值... }, \"last_turn_index\": 0, \"last_patches\": []}`，严禁将字段扁平展开到顶层！\n"
                 "完成后向用户汇报已写入清单并等待进入阶段 3。"
             ),
@@ -2028,6 +2042,7 @@ class ArchitectService:
                     priority_keys = (
                         "id",
                         "name",
+                        "player_brief",
                         "trigger_config",
                         "state_config",
                         "narrative",
@@ -2055,7 +2070,7 @@ class ArchitectService:
                             allow_unicode=True,
                             sort_keys=False,
                         )[:1800]
-                    card_yaml_preview = yaml.safe_dump(compact_yaml, allow_unicode=True, sort_keys=False)[:4000]
+                    card_yaml_preview = yaml.safe_dump(compact_yaml, allow_unicode=True, sort_keys=False)[:5200]
             except Exception as exc:
                 card_yaml_preview = f"【注意：card.yaml YAML 语法解析失败：{exc}】\n{raw_card_yaml[:3500]}"
             parts.append(f"--- card.yaml ---\n{card_yaml_preview}")

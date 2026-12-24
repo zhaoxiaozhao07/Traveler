@@ -5,6 +5,12 @@ export {
   type StateChangesCardProps,
 } from './StateChangesCard';
 export {
+  PlayerBriefCard,
+  PlayerBriefSheet,
+  type PlayerBriefCardProps,
+  type PlayerBriefSheetProps,
+} from './PlayerBriefCard';
+export {
   MessageList,
   type MessageListProps,
   type OptimisticUserMessage,

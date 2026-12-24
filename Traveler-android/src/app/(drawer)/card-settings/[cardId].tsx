@@ -366,9 +366,15 @@ function StateTrackingSection({
   const [playerNameInput, setPlayerNameInput] = useState(
     card.player_name ?? contract?.player.name ?? '用户',
   );
+  const [playerBriefInput, setPlayerBriefInput] = useState(
+    card.player_brief ?? '',
+  );
   useEffect(() => {
     setPlayerNameInput(card.player_name ?? contract?.player.name ?? '用户');
   }, [card.id, card.player_name, contract?.player.name]);
+  useEffect(() => {
+    setPlayerBriefInput(card.player_brief ?? '');
+  }, [card.id, card.player_brief]);
 
   const changePlayerName = useMutation({
     mutationFn: (playerName: string) =>
@@ -383,6 +389,22 @@ function StateTrackingSection({
     },
     onError: (e) =>
       toast.error(e instanceof Error ? e.message : '更新玩家姓名失败'),
+  });
+
+  const savePlayerBrief = useMutation({
+    mutationFn: (brief: string) =>
+      patchCardConfig(card.id, { player_brief: brief.trim() || null }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(
+        updated.player_brief
+          ? '已保存前情背景（对话页默认折叠展示）'
+          : '已清空前情背景',
+      );
+    },
+    onError: (e) =>
+      toast.error(e instanceof Error ? e.message : '更新前情背景失败'),
   });
 
   const changeMode = useMutation({
@@ -455,6 +477,31 @@ function StateTrackingSection({
           </Text>)}
         </> : <Text style={{ color: colors.foregroundMuted }}>旧版卡尚无人物阵容，可使用构建师补齐。</Text>}
         <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>只切换旁白，不改变角色对白。修改阵容或开场白请使用「二次改造」。</Text>
+
+        <View style={{ gap: 8, marginTop: 4 }}>
+          <FormField
+            testID="card-settings-player-brief-input"
+            label="玩家前情背景（默认折叠展示）"
+            hint="仅玩家界面与幕后导演可见，绝不发送给前台演员；留空则不显示"
+            value={playerBriefInput}
+            onChangeText={setPlayerBriefInput}
+            placeholder="支持简洁 Markdown：来历、当前身份与现实处境、已知人物与开放方向"
+            multiline
+            numberOfLines={5}
+          />
+          <PrimaryButton
+            testID="card-settings-player-brief-save"
+            label="保存前情背景"
+            variant="secondary"
+            size="sm"
+            loading={savePlayerBrief.isPending}
+            disabled={
+              savePlayerBrief.isPending ||
+              playerBriefInput.trim() === (card.player_brief ?? '').trim()
+            }
+            onPress={() => savePlayerBrief.mutate(playerBriefInput)}
+          />
+        </View>
       </SurfaceCard>
       <SurfaceCard variant="card" padded={false} style={{ paddingHorizontal: 14 }}>
         <SwitchRow

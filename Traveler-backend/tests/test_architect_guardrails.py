@@ -126,6 +126,12 @@ def _make_base_session_and_clean_drafts() -> tuple[ArchitectSessionRecord, list[
         "  id: player\n"
         "  name: 林泽\n"
         "  identity: 阮宁的丈夫，城中村住户\n"
+        "player_brief: |\n"
+        "  ### 你的来历与处境\n"
+        "  你在申海市遇害后魂穿至半小时高铁外的津港市，接管了林泽的躯壳。目前失业断粮，仅剩几十元现金。\n"
+        "  ### 已知人物\n"
+        "  - 阮宁：你的妻子，长期受林泽家暴而极度恐惧。\n"
+        "  - 黎曼：阮宁的闺蜜，对林泽极为敌视。\n"
         "initial_greeting: 雨敲在窗上。阮宁低着头，不敢看你。\n"
         "state_config:\n"
         "  enabled: true\n"
@@ -580,4 +586,130 @@ async def test_stage4_critic_runs_on_from_scratch_and_refactor_without_pinned_pr
     finally:
         await registry.aclose()
         await db.close()
+
+
+def test_audit_player_brief_and_tangible_player_state_visibility() -> None:
+    """验证 player_brief 缺失告警、隐藏结局剧透阻断，以及玩家自身贴身状态过度隐藏提醒。"""
+    # 1. 缺失 player_brief 时给出非阻断告警
+    session, drafts = _make_base_session_and_clean_drafts()
+    for d in drafts:
+        if d.rel_path == "card.yaml":
+            d.draft_content = "\n".join(
+                line for line in d.draft_content.splitlines()
+                if not line.startswith("player_brief:") and not line.startswith("  ###") and not line.startswith("  你在申海") and not line.startswith("  - 阮宁") and not line.startswith("  - 黎曼")
+            ) + "\n"
+    res_missing = audit_draft_workspace(session, drafts)
+    assert res_missing["errors"] == []
+    assert any("player_brief" in w for w in res_missing["warnings"])
+
+    # 2. player_brief 泄露条件解锁隐藏结局标题时触发 ERROR 阻断
+    session2, drafts2 = _make_base_session_and_clean_drafts()
+    session2.raw_source["event_controllers"] = [
+        {"name": "结局控制器", "referenced_entries": ["真结局：双城黎明"]}
+    ]
+    for d in drafts2:
+        if d.rel_path == "card.yaml":
+            d.draft_content = d.draft_content.replace("黎曼：阮宁的闺蜜", "终局可解锁真结局：双城黎明")
+    res_leak = audit_draft_workspace(session2, drafts2)
+    assert any("真结局：双城黎明" in e for e in res_leak["errors"])
+
+    # 3. 玩家贴身状态（money/employment）设为 hidden=true 时产生提醒，改为 hidden=false 后消除
+    session3, drafts3 = _make_base_session_and_clean_drafts()
+    for d in drafts3:
+        if d.rel_path == "State/schema.json":
+            data = json.loads(d.draft_content)
+            data["fields"].append(
+                {
+                    "key": "money",
+                    "label": "现金",
+                    "type": "number",
+                    "group": "scene",
+                    "owner_id": "player",
+                    "default": 62,
+                    "min": 0,
+                    "max": 9999,
+                    "max_delta_per_turn": 200,
+                    "pinned": False,
+                    "hidden": True,
+                    "visible_to_main": True,
+                    "update_rule": "当前现金余额。",
+                }
+            )
+            d.draft_content = json.dumps(data, ensure_ascii=False, indent=2)
+        elif d.rel_path == "State/current.json":
+            cur = json.loads(d.draft_content)
+            cur["values"]["money"] = 62
+            d.draft_content = json.dumps(cur, ensure_ascii=False, indent=2)
+    res_hidden = audit_draft_workspace(session3, drafts3)
+    assert res_hidden["errors"] == []
+    assert any("money(现金)" in w for w in res_hidden["warnings"])
+
+    for d in drafts3:
+        if d.rel_path == "State/schema.json":
+            data = json.loads(d.draft_content)
+            for f in data["fields"]:
+                if f["key"] == "money":
+                    f["hidden"] = False
+            d.draft_content = json.dumps(data, ensure_ascii=False, indent=2)
+    res_visible = audit_draft_workspace(session3, drafts3)
+    assert res_visible["errors"] == []
+    assert res_visible["warnings"] == []
+
+
+@pytest.mark.asyncio
+async def test_player_brief_visible_to_back_agent_but_strictly_hidden_from_main_agent(
+    tmp_path: Path,
+) -> None:
+    """验证三视角安全铁律：player_brief 仅注入 BackAgent 供掌握玩家边界，绝对不进入 MainAgent System Prompt。"""
+    from app.engine.context_assembler import build_back_system_prompt, build_main_system_prompt
+    from app.narrative import role_fields
+    from app.sandbox.vfs import CardVFS
+    import yaml
+
+    card_dir = tmp_path / "CardBriefTest"
+    (card_dir / "MainAgentWorkSpace").mkdir(parents=True)
+    (card_dir / "BackAgentWorkSpace").mkdir(parents=True)
+    secret_brief_marker = "魂穿自申海市互联网大厂，兜里仅剩六十二元现金"
+    card_yaml_text = (
+        "id: CardBriefTest\n"
+        "name: 双城测试卡\n"
+        "narrative:\n"
+        "  mode: third_person_limited\n"
+        "  viewpoint_character_id: ruanning\n"
+        "  player_reference: second_person\n"
+        "cast:\n"
+        "  - id: ruanning\n"
+        "    name: 阮宁\n"
+        "    role: protagonist\n"
+        "player:\n"
+        "  id: player\n"
+        "  name: 林泽\n"
+        "  identity: 阮宁的丈夫\n"
+        f"player_brief: |\n  {secret_brief_marker}\n"
+    )
+    (card_dir / "card.yaml").write_text(card_yaml_text, encoding="utf-8")
+    (card_dir / "MainAgentWorkSpace" / "IDENTITY.md").write_text("# 阮宁\n普通家庭主妇。", encoding="utf-8")
+    (card_dir / "BackAgentWorkSpace" / "IDENTITY.md").write_text("# 导演\n幕后导演。", encoding="utf-8")
+
+    roles = role_fields(yaml.safe_load(card_yaml_text))["role_contract"]
+    vfs = CardVFS(card_id="CardBriefTest", card_dir=card_dir, global_skills_dir=tmp_path / "skills")
+    main_prompt = await build_main_system_prompt(
+        vfs=vfs,
+        card_dir=card_dir,
+        global_skills_dir=tmp_path / "skills",
+        card_name="双城测试卡",
+        roles=roles,
+    )
+    back_prompt = await build_back_system_prompt(
+        vfs=vfs,
+        card_dir=card_dir,
+        global_skills_dir=tmp_path / "skills",
+        mode="director",
+        card_name="双城测试卡",
+        roles=roles,
+    )
+    assert secret_brief_marker not in main_prompt
+    assert secret_brief_marker in back_prompt
+    assert "玩家开局背景简报" in back_prompt
+
 

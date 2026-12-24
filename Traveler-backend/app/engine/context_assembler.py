@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from app.db.models import CardRecord, CompactionRecord, FtsDocHit, MediaAssetRecord, TurnRecord
 from app.db.repositories import Repository
 from app.llm.types import (
@@ -427,6 +429,24 @@ def _extract_worldbook_title_sync(file_path: Path) -> str:
     return m.group(1).strip().strip("\"'")
 
 
+def _read_card_player_brief_sync(card_dir: Path) -> str:
+    """从磁盘 card.yaml 读取面向玩家的背景简报（player_brief），供 BackAgent 掌握玩家已知边界；MainAgent 严禁调用。"""
+    yaml_path = card_dir / "card.yaml"
+    if not yaml_path.is_file():
+        return ""
+    try:
+        meta = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    if not isinstance(meta, dict):
+        return ""
+    raw = meta.get("player_brief")
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    return cleaned[:2500] if cleaned else ""
+
+
 def _build_director_worldbook_catalog_sync(card_dir: Path) -> str:
     """生成轻量双端世界书目录清单（文件名、标题与解封状态），减少导演每次唤醒反复 list_dir 探路。"""
     back_dir = card_dir / "BackAgentWorkSpace" / "Worldbook"
@@ -517,6 +537,15 @@ async def build_back_system_prompt(
         text = without_stale_rules(await _read_optional_file(vfs, AgentRole.BACK, rel), narrative_mode)
         if text:
             sections.append(f"## {heading}\n{text}")
+
+    player_brief = await asyncio.to_thread(_read_card_player_brief_sync, card_dir)
+    if player_brief:
+        sections.append(
+            "## 玩家开局背景简报 (Player Brief · 仅用于掌握玩家已知信息边界)\n"
+            "（以下为玩家在界面上可展开查阅的前情背景，MainAgent 看不到此内容；"
+            "请据此了解玩家开局已知的处境与关系边界，严禁把其中主角未知的真相直接写进发给前台演员的 director_note 中。）\n\n"
+            f"{player_brief}"
+        )
 
     today = date_str or datetime.now().strftime("%Y-%m-%d")
     sections.append(f"## 当前日期\n{today}")

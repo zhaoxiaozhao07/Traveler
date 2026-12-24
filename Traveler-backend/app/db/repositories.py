@@ -718,11 +718,12 @@ class Repository:
         return await self.get_default_compact_ratio()
 
     async def delete_card(self, card_id: str) -> bool:
-        """删除角色卡及其级联数据（含 FTS5 索引、单卡模型槽位覆写与关联同步事件）。"""
+        """删除角色卡及其级联数据（含 FTS5 索引、单卡模型槽位覆写、画廊关联解绑与同步事件）。"""
         cursor = await self.db.execute_write("DELETE FROM cards WHERE id = ?", (card_id,))
         await self.clear_card_fts_docs(card_id)
         await self.db.execute_write("DELETE FROM model_slots WHERE scope_id = ?", (card_id,))
         await self.db.execute_write("DELETE FROM sync_events WHERE card_id = ?", (card_id,))
+        await self.db.execute_write("UPDATE st_card_gallery SET card_id = NULL WHERE card_id = ?", (card_id,))
         return cursor.rowcount > 0
 
     # =========================================================================

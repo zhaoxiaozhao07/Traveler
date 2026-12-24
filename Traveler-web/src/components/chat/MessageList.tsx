@@ -40,6 +40,7 @@ import {
 } from '@/stores/useStreamStore';
 import { useUIStore } from '@/stores/useUIStore';
 import { AssistantTurn } from './AssistantTurn';
+import { PlayerBriefCard } from './PlayerBriefCard';
 import { UserBubble } from './UserBubble';
 
 const PAGE_SIZE = 50;
@@ -668,6 +669,19 @@ export function MessageList({
               )}
             </div>
           )}
+
+          {/* 对话开头默认折叠的前情背景卡片 */}
+          {!isLoadingLatest &&
+            card.player_brief?.trim() &&
+            (!hasMoreOlder ||
+              earliestTurnIndex === null ||
+              earliestTurnIndex <= 1) && (
+              <PlayerBriefCard
+                cardId={card.id}
+                brief={card.player_brief}
+                isFreshOpening={!hasUserTurn}
+              />
+            )}
 
           {/* 首次加载骨架态 */}
           {isLoadingLatest && mergedTurns.length === 0 && (

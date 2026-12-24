@@ -149,10 +149,11 @@ _ALLOWED_IMAGE_DECLARED_MIMES: frozenset[str] = frozenset(
 
 
 class CardConfigPatchRequest(BaseModel):
-    """局部更新角色卡配置的请求体（支持嵌套配置局部合并与 compact_ratio=null 恢复继承）。"""
+    """局部更新角色卡配置的请求体（支持嵌套配置局部合并、player_brief 更新与 compact_ratio=null 恢复继承）。"""
 
     name: str | None = None
     player_name: str | None = None
+    player_brief: str | None = None
     narrative_mode: Literal["first_person", "third_person_limited", "third_person_ensemble"] | None = None
     role_contract: RoleContract | None = None
     avatar_media_id: str | None = None
@@ -515,17 +516,17 @@ def _detect_allowed_image_mime(raw_bytes: bytes) -> str | None:
     return None
 
 
-def _read_card_greetings_meta(card_dir: Path) -> tuple[list[dict[str, Any]], int]:
-    """从磁盘 card.yaml 读取多开局列表与当前选中索引，兼容旧卡单一 initial_greeting。"""
+def _read_card_ui_meta(card_dir: Path) -> tuple[list[dict[str, Any]], int, str | None]:
+    """一次读取 card.yaml 解析多开局列表、当前选中索引与玩家前情背景（player_brief）。"""
     yaml_path = card_dir / "card.yaml"
     if not yaml_path.is_file():
-        return [], 0
+        return [], 0, None
     try:
         meta = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
     except Exception:
-        return [], 0
+        return [], 0, None
     if not isinstance(meta, dict):
-        return [], 0
+        return [], 0, None
 
     items: list[dict[str, Any]] = []
     raw_greetings = meta.get("greetings")
@@ -568,6 +569,15 @@ def _read_card_greetings_meta(card_dir: Path) -> tuple[list[dict[str, Any]], int
                 if it["content"] == init_g:
                     sel_idx = i
                     break
+
+    raw_brief = meta.get("player_brief")
+    player_brief = raw_brief.strip() if isinstance(raw_brief, str) and raw_brief.strip() else None
+    return items, sel_idx, player_brief
+
+
+def _read_card_greetings_meta(card_dir: Path) -> tuple[list[dict[str, Any]], int]:
+    """从磁盘 card.yaml 读取多开局列表与当前选中索引，兼容旧卡单一 initial_greeting。"""
+    items, sel_idx, _ = _read_card_ui_meta(card_dir)
     return items, sel_idx
 
 
@@ -578,8 +588,9 @@ def _serialize_card(
     greetings: list[dict[str, Any]] | None = None,
     selected_greeting_index: int = 0,
     can_switch_greeting: bool = False,
+    player_brief: str | None = None,
 ) -> dict[str, Any]:
-    """序列化角色卡响应，确保附带 ui_unread_proactive_count、player_name、多开局与 effective_compact_ratio。"""
+    """序列化角色卡响应，确保附带 ui_unread_proactive_count、player_name、player_brief、多开局与 effective_compact_ratio。"""
     data = card.model_dump()
     if card.compact_ratio is not None and 0.0 < float(card.compact_ratio) <= 1.0:
         effective_ratio = float(card.compact_ratio)
@@ -587,6 +598,7 @@ def _serialize_card(
         effective_ratio = float(default_compact_ratio)
     data["effective_compact_ratio"] = effective_ratio
     data["player_name"] = card.role_contract.player.name
+    data["player_brief"] = player_brief
     data["greetings"] = greetings if greetings is not None else []
     data["selected_greeting_index"] = int(selected_greeting_index)
     data["can_switch_greeting"] = bool(can_switch_greeting)
@@ -594,9 +606,9 @@ def _serialize_card(
 
 
 async def _serialize_card_rich(rt: Any, card: CardRecord, default_compact_ratio: float) -> dict[str, Any]:
-    """附带磁盘多开局清单与首聊切换状态的完整角色卡序列化。"""
+    """附带磁盘多开局清单、玩家前情背景与首聊切换状态的完整角色卡序列化。"""
     card_dir = rt.settings.cards_dir / card.id
-    greetings, sel_idx = await asyncio.to_thread(_read_card_greetings_meta, card_dir)
+    greetings, sel_idx, player_brief = await asyncio.to_thread(_read_card_ui_meta, card_dir)
     can_switch = False
     if len(greetings) > 1:
         started = await rt.repo.has_user_started_chat(card.id)
@@ -607,6 +619,7 @@ async def _serialize_card_rich(rt: Any, card: CardRecord, default_compact_ratio:
         greetings=greetings,
         selected_greeting_index=sel_idx,
         can_switch_greeting=can_switch,
+        player_brief=player_brief,
     )
 
 
@@ -1088,7 +1101,8 @@ def build_api_router() -> APIRouter:
             updates["state_config"] = merged_state
 
         identity_change = {'role_contract', 'name', 'narrative_mode', 'player_name'} & fields_set
-        if identity_change or CARD_SETTINGS.keys() & updates.keys():
+        brief_change = 'player_brief' in fields_set
+        if identity_change or brief_change or CARD_SETTINGS.keys() & updates.keys():
             async with rt.orchestrator.get_card_lock(card_id):
                 vfs = rt.orchestrator.get_card_vfs(card_id)
                 old_player_name = existing.role_contract.player.name
@@ -1101,6 +1115,12 @@ def build_api_router() -> APIRouter:
                         meta[key] = updates[key].model_dump()
                     if "name" in updates:
                         meta["name"] = updates["name"]
+                    if brief_change:
+                        cleaned_brief = (body.player_brief or "").strip() if body.player_brief is not None else ""
+                        if cleaned_brief:
+                            meta["player_brief"] = cleaned_brief
+                        else:
+                            meta.pop("player_brief", None)
                     if "role_contract" in fields_set:
                         if not body.role_contract or not body.role_contract.cast:
                             raise ValueError("角色契约和 cast 不能为空")
@@ -1209,10 +1229,11 @@ def build_api_router() -> APIRouter:
         if "dream_config" in updates:
             await rt.scheduler.ensure_dream_job(card_id)
 
+        updated_event_fields = sorted(set(updates.keys()) | ({"player_brief"} if brief_change else set()))
         await rt.ws_manager.emit_sync_event(
             rt.repo,
             "card_updated",
-            {"card_id": card_id, "updated_fields": sorted(updates.keys())},
+            {"card_id": card_id, "updated_fields": updated_event_fields},
             card_id=card_id,
         )
         default_ratio = await rt.repo.get_default_compact_ratio()
