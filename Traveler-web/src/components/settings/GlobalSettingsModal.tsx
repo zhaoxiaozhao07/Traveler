@@ -7,6 +7,8 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import {
   AlertTriangle,
+  Archive,
+  BarChart3,
   Brain,
   Check,
   ChevronDown,
@@ -77,8 +79,10 @@ import {
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
 import { AgentPinnedPromptsTab } from '@/components/settings/AgentPinnedPromptsTab';
+import { BackupMigrationTab } from '@/components/settings/BackupMigrationTab';
 import { ModelSlotSelector } from '@/components/settings/ModelSlotSelector';
 import { RelayPairingCard } from '@/components/settings/RelayPairingCard';
+import { UsageStatsTab } from '@/components/settings/UsageStatsTab';
 import {
   cn,
   cronToTime,
@@ -132,6 +136,20 @@ const NAV_TABS: ReadonlyArray<{
     shortLabel: '运行策略',
     description: '每日做梦时间与默认上下文压缩水位',
     icon: SlidersHorizontal,
+  },
+  {
+    id: 'usage',
+    label: '用量统计',
+    shortLabel: '用量统计',
+    description: 'Token 消耗、缓存命中率与费用汇总',
+    icon: BarChart3,
+  },
+  {
+    id: 'backup',
+    label: '数据与备份',
+    shortLabel: '备份迁移',
+    description: '全量导出/导入（含模型配置）与单卡迁移',
+    icon: Archive,
   },
   {
     id: 'appearance',
@@ -4141,6 +4159,10 @@ export function GlobalSettingsModal() {
                 {activeTab === 'runtime' && (
                   <RuntimeSettingsTab onDirtyChange={setRuntimeDirty} />
                 )}
+
+                {activeTab === 'usage' && <UsageStatsTab />}
+
+                {activeTab === 'backup' && <BackupMigrationTab />}
 
                 {activeTab === 'appearance' && <AppearanceAndConnectionTab />}
               </div>

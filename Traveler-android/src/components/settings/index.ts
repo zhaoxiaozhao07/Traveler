@@ -53,3 +53,7 @@ export {
   SkillImportSheet,
   type SkillImportSheetProps,
 } from './SkillImportSheet';
+
+export { UsageStatsPanel } from './UsageStatsPanel';
+
+export { BackupMigrationPanel } from './BackupMigrationPanel';

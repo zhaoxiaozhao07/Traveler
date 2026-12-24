@@ -1223,6 +1223,11 @@ export function MessageList({
         onClose={() => setActionSheetState(null)}
         onRegenerate={onRegenerate}
         onRequestRewind={(target) => setRewindTarget(target)}
+        onTurnEdited={(updated) => {
+          setOlderTurns((prev) =>
+            prev.map((item) => (item.id === updated.id ? updated : item)),
+          );
+        }}
       />
 
       {/* 单例：回退并重新编辑用户消息确认弹窗 */}

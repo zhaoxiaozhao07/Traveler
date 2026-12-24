@@ -27,14 +27,22 @@ import type {
   CardFileEntry,
   CardFileReadResponse,
   CardFileWriteResponse,
+  CardGitDiffResponse,
+  CardGitLogResponse,
   CardRecord,
   CardStateResponse,
+  ClearJobsHistoryResponse,
   CompactTriggerResponse,
+  DeleteCardFileResponse,
   DeleteCardResponse,
+  DeleteMediaResponse,
   DeleteResponse,
+  DeleteSkillResponse,
   DreamRunResponse,
   FetchProviderModelsResponse,
   HeartbeatTriggerResponse,
+  ImportCardBackupResponse,
+  ImportFullBackupResponse,
   ImportSkillsResponse,
   JobsListQueryParams,
   JobType,
@@ -71,12 +79,16 @@ import type {
   STCardGalleryListResponse,
   ScheduledJobRecord,
   SelectCardGreetingResponse,
+  SkillDetailResponse,
   SkillRecord,
   SkillUploadItem,
   SkillsRefreshResponse,
+  StateManualPatchRequest,
   SubmitTurnRequest,
   SyncEventsResponse,
   TurnRecord,
+  TurnSearchResponse,
+  UsageStatsResponse,
 } from '@/api/types';
 import { encodePathSegments } from '@/lib/utils';
 import { transportManager } from '@/transport/TransportManager';
@@ -125,6 +137,10 @@ export const queryKeys = {
   architectFilesPrefix: ['architect', 'files'] as const,
   architectFile: (relPath: string, ref?: DraftRef) =>
     ['architect', 'files', relPath, ...(ref ? [ref.id, ref.revision] : [])] as const,
+  cardGitLog: (cardId: string, debug = false) =>
+    ['cards', cardId, 'git', 'log', debug ? 'debug' : 'normal'] as const,
+  usageStats: (params?: { days?: number; card_id?: string }) =>
+    ['stats', 'usage', params ?? {}] as const,
 };
 
 /**
@@ -1239,5 +1255,237 @@ export function deleteArchitectSession(ref: DraftRef): Promise<ArchitectDeleteSe
   return transportManager.requestJson<ArchitectDeleteSessionResponse>(
     `/api/v1/architect/session${draftQuery(ref)}`,
     { method: 'DELETE' },
+  );
+}
+
+// =============================================================================
+// 7. 扩展能力（对话编辑/搜索/导出、文件删除、Git历史、状态修正、媒体/技能删除、任务管理、统计与全量迁移）
+// =============================================================================
+
+export function editTurnAssistantText(
+  cardId: string,
+  turnId: string,
+  text: string,
+  debug = false,
+): Promise<TurnRecord> {
+  return transportManager.requestJson<TurnRecord>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/turns/${encodeURIComponent(turnId)}`,
+    { method: 'PATCH', query: { debug: debug ? 1 : undefined }, body: { text } },
+  );
+}
+
+export function searchCardTurns(
+  cardId: string,
+  query: string,
+  limit = 50,
+): Promise<TurnSearchResponse> {
+  return transportManager.requestJson<TurnSearchResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/turns/search`,
+    { method: 'GET', query: { q: query, limit } },
+  );
+}
+
+export async function downloadCardTurnsToFile(
+  cardId: string,
+  destUri: string,
+  options?: { format?: 'markdown' | 'json'; includeThinking?: boolean },
+) {
+  const qs = buildQueryString({
+    format: options?.format ?? 'markdown',
+    include_thinking: options?.includeThinking ? true : undefined,
+  });
+  return transportManager.downloadToFile(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/turns/export${qs}`,
+    destUri,
+  );
+}
+
+export function deleteCardFile(
+  cardId: string,
+  filePath: string,
+): Promise<DeleteCardFileResponse> {
+  return transportManager.requestJson<DeleteCardFileResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/files/${encodePathSegments(filePath)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function listCardGitLog(
+  cardId: string,
+  params?: { limit?: number; debug?: boolean },
+): Promise<CardGitLogResponse> {
+  return transportManager.requestJson<CardGitLogResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/git/log`,
+    {
+      method: 'GET',
+      query: {
+        limit: params?.limit ?? 50,
+        debug: params?.debug ? 1 : undefined,
+      },
+    },
+  );
+}
+
+export function getCardGitDiff(
+  cardId: string,
+  commitSha: string,
+  debug = false,
+): Promise<CardGitDiffResponse> {
+  return transportManager.requestJson<CardGitDiffResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/git/diff/${encodeURIComponent(commitSha)}`,
+    { method: 'GET', query: { debug: debug ? 1 : undefined } },
+  );
+}
+
+export function patchCardStateManual(
+  cardId: string,
+  body: StateManualPatchRequest,
+): Promise<CardStateResponse> {
+  return transportManager.requestJson<CardStateResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/state`,
+    { method: 'PATCH', body },
+  );
+}
+
+export function deleteMediaAsset(mediaId: string): Promise<DeleteMediaResponse> {
+  return transportManager.requestJson<DeleteMediaResponse>(
+    `/api/v1/media/${encodeURIComponent(mediaId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function getSkillDetail(params: {
+  name: string;
+  card_id?: string;
+  agent?: 'main' | 'back';
+  file_path?: string;
+}): Promise<SkillDetailResponse> {
+  return transportManager.requestJson<SkillDetailResponse>(
+    '/api/v1/skills/detail',
+    {
+      method: 'GET',
+      query: {
+        name: params.name,
+        card_id: params.card_id,
+        agent: params.agent,
+        file_path: params.file_path,
+      },
+    },
+  );
+}
+
+export function deleteSkill(params: {
+  name: string;
+  scope: 'global' | 'card';
+  card_id?: string;
+  agent?: 'main' | 'back';
+}): Promise<DeleteSkillResponse> {
+  return transportManager.requestJson<DeleteSkillResponse>(
+    `/api/v1/skills/${encodeURIComponent(params.name)}`,
+    {
+      method: 'DELETE',
+      query: {
+        scope: params.scope,
+        card_id: params.card_id,
+        agent: params.agent,
+      },
+    },
+  );
+}
+
+export function cancelJob(jobId: string): Promise<ScheduledJobRecord> {
+  return transportManager.requestJson<ScheduledJobRecord>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
+    { method: 'POST' },
+  );
+}
+
+export function clearJobsHistory(params?: {
+  card_id?: string;
+  status?: 'done' | 'cancelled' | 'failed';
+}): Promise<ClearJobsHistoryResponse> {
+  return transportManager.requestJson<ClearJobsHistoryResponse>(
+    '/api/v1/jobs/history',
+    {
+      method: 'DELETE',
+      query: {
+        card_id: params?.card_id,
+        status: params?.status,
+      },
+    },
+  );
+}
+
+export function getUsageStats(params?: {
+  days?: number;
+  card_id?: string;
+}): Promise<UsageStatsResponse> {
+  return transportManager.requestJson<UsageStatsResponse>('/api/v1/stats/usage', {
+    method: 'GET',
+    query: {
+      days: params?.days,
+      card_id: params?.card_id,
+    },
+  });
+}
+
+export async function downloadCardBackupToFile(cardId: string, destUri: string) {
+  return transportManager.downloadToFile(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/export`,
+    destUri,
+  );
+}
+
+export function importCardBackup(
+  file: Omit<MultipartFilePart, 'fieldName'> & { fieldName?: string },
+  conflictStrategy: 'rename' | 'overwrite' = 'rename',
+): Promise<ImportCardBackupResponse> {
+  return transportManager.uploadMultipart<ImportCardBackupResponse>(
+    '/api/v1/cards/import',
+    {
+      method: 'POST',
+      fields: { conflict_strategy: conflictStrategy },
+      files: [
+        {
+          fieldName: file.fieldName ?? 'file',
+          fileUri: file.fileUri,
+          bytes: file.bytes,
+          fileName: file.fileName || 'card-backup.zip',
+          mimeType: file.mimeType || 'application/zip',
+          sizeBytes: file.sizeBytes,
+        },
+      ],
+    },
+  );
+}
+
+export async function downloadFullBackupToFile(
+  destUri: string,
+  includeSecrets = true,
+) {
+  const qs = buildQueryString({ include_secrets: includeSecrets ? 1 : 0 });
+  return transportManager.downloadToFile(`/api/v1/backup/export${qs}`, destUri);
+}
+
+export function importFullBackup(
+  file: Omit<MultipartFilePart, 'fieldName'> & { fieldName?: string },
+  mode: 'merge' | 'replace' = 'merge',
+): Promise<ImportFullBackupResponse> {
+  return transportManager.uploadMultipart<ImportFullBackupResponse>(
+    '/api/v1/backup/import',
+    {
+      method: 'POST',
+      fields: { mode },
+      files: [
+        {
+          fieldName: file.fieldName ?? 'file',
+          fileUri: file.fileUri,
+          bytes: file.bytes,
+          fileName: file.fileName || 'traveler-backup.zip',
+          mimeType: file.mimeType || 'application/zip',
+          sizeBytes: file.sizeBytes,
+        },
+      ],
+    },
   );
 }

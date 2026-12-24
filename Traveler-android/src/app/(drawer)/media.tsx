@@ -20,7 +20,12 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { DrawerActions, useNavigation } from '@react-navigation/native';
 import { useRouter, type Href } from 'expo-router';
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import { FlashList } from '@shopify/flash-list';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
@@ -34,16 +39,28 @@ import {
   MessageSquare,
   RefreshCw,
   Sparkles,
+  Trash2,
   Upload,
 } from 'lucide-react-native';
-import { getMediaUrl, listCards, listMediaPage, queryKeys } from '@/api/endpoints';
+import {
+  deleteMediaAsset,
+  getMediaUrl,
+  listCards,
+  listMediaPage,
+  queryKeys,
+} from '@/api/endpoints';
 import { mediaCache } from '@/api/mediaCache';
 import type {
   MediaAssetWithUrl,
   MediaSourceFilter,
   MediaStatus,
 } from '@/api/types';
-import { AuthImage, LoadingSpinner, toast } from '@/components/common';
+import {
+  AuthImage,
+  ConfirmDialog,
+  LoadingSpinner,
+  toast,
+} from '@/components/common';
 import { EmptyState, PillBadge } from '@/components/ui';
 import { formatTimestamp } from '@/lib/utils';
 import { useStreamStore } from '@/stores/useStreamStore';
@@ -81,11 +98,28 @@ export default function MediaGalleryScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
   const router = useRouter();
+  const queryClient = useQueryClient();
 
   const [selectedCardId, setSelectedCardId] = useState<string>('');
   const [filterKind, setFilterKind] = useState<MediaFilterKind>('all');
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [copiedMediaId, setCopiedMediaId] = useState<string | null>(null);
+  const [deletingMedia, setDeletingMedia] = useState<ResolvedMediaItem | null>(
+    null,
+  );
+
+  const deleteMediaMutation = useMutation({
+    mutationFn: (mediaId: string) => deleteMediaAsset(mediaId),
+    onSuccess: () => {
+      setDeletingMedia(null);
+      void queryClient.invalidateQueries({ queryKey: ['media'] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success('已删除媒体文件');
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '删除媒体失败');
+    },
+  });
 
   const mediaStatusMap = useStreamStore((s) => s.mediaStatusMap);
   const openLightbox = useUIStore((s) => s.openLightbox);
@@ -754,6 +788,19 @@ export default function MediaGalleryScreen() {
                             )}
                           </Pressable>
                         ) : null}
+                        <Pressable
+                          testID={`media-delete-${item.id}`}
+                          accessibilityRole="button"
+                          accessibilityLabel="删除该媒体文件"
+                          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                          onPress={(e) => {
+                            e.stopPropagation();
+                            setDeletingMedia(item);
+                          }}
+                          style={{ padding: 2 }}
+                        >
+                          <Trash2 size={12.5} color={colors.danger} />
+                        </Pressable>
                       </View>
                     </View>
                   </Pressable>
@@ -763,6 +810,26 @@ export default function MediaGalleryScreen() {
           />
         )}
       </View>
+
+      <ConfirmDialog
+        visible={Boolean(deletingMedia)}
+        destructive
+        title="确认删除该媒体文件？"
+        description="将从磁盘与数据库中永久移除此图片记录；若该图片当前被用作角色卡头像，头像引用也将自动清除。"
+        confirmLabel="确认删除"
+        cancelLabel="取消"
+        loading={deleteMediaMutation.isPending}
+        onCancel={() => {
+          if (!deleteMediaMutation.isPending) {
+            setDeletingMedia(null);
+          }
+        }}
+        onConfirm={() => {
+          if (deletingMedia) {
+            deleteMediaMutation.mutate(deletingMedia.id);
+          }
+        }}
+      />
     </View>
   );
 }

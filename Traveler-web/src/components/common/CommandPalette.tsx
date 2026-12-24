@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   Activity,
+  Archive,
+  BarChart3,
   Blocks,
   BookOpen,
   Eye,
@@ -214,6 +216,30 @@ export function CommandPalette({
         run: () => {
           setOpen(false);
           openGlobalSettings();
+        },
+      },
+      {
+        id: 'action:usage-stats',
+        group: '快捷操作',
+        label: '查看 Token 用量与费用统计',
+        subtitle: '按日、角色卡与模型维度统计 Token 与估算费用',
+        keywords: 'usage stats token cost 用量 统计 费用',
+        icon: BarChart3,
+        run: () => {
+          setOpen(false);
+          openGlobalSettings('usage');
+        },
+      },
+      {
+        id: 'action:backup-migration',
+        group: '快捷操作',
+        label: '数据备份与全量导出/导入',
+        subtitle: '全量迁移供应商、模型配置、技能与全部角色卡',
+        keywords: 'backup export import 备份 导出 导入 迁移 全量',
+        icon: Archive,
+        run: () => {
+          setOpen(false);
+          openGlobalSettings('backup');
         },
       },
       {

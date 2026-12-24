@@ -223,3 +223,143 @@ class GitTracker:
                 return []
             _, out, _ = await self._run_git("diff", "--name-only", from_sha, to_sha)
             return [line.strip() for line in out.splitlines() if line.strip()]
+
+    async def list_commits(self, *, limit: int = 50) -> list[dict[str, object]]:
+        """获取角色卡隐式仓库最近提交历史（含提交时间、提交说明与改动文件清单）。"""
+        safe_limit = max(1, min(200, int(limit)))
+        async with self._lock:
+            rc, out, _ = await self._run_git(
+                "log",
+                f"-n{safe_limit}",
+                "--format=__COMMIT__%x1f%H%x1f%h%x1f%ct%x1f%s",
+                "--name-only",
+                check=False,
+            )
+            if rc != 0 or not out:
+                return []
+
+            commits: list[dict[str, object]] = []
+            current: dict[str, object] | None = None
+            for raw_line in out.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("__COMMIT__\x1f"):
+                    parts = line.split("\x1f", 4)
+                    if len(parts) == 5:
+                        _, full_sha, short_sha, ts_str, subject = parts
+                        try:
+                            ts = int(ts_str)
+                        except ValueError:
+                            ts = 0
+                        current = {
+                            "sha": full_sha,
+                            "short_sha": short_sha,
+                            "timestamp": ts,
+                            "message": subject,
+                            "files": [],
+                        }
+                        commits.append(current)
+                elif current is not None:
+                    files_list = current["files"]
+                    if isinstance(files_list, list):
+                        files_list.append(line.replace("\\", "/"))
+            return commits
+
+    async def show_commit_diff(
+        self,
+        commit_sha: str,
+        *,
+        max_patch_chars: int = 200_000,
+    ) -> dict[str, object]:
+        """读取指定提交的元信息与按文件拆分的统一 Diff 补丁。"""
+        cleaned = (commit_sha or "").strip()
+        if not cleaned or len(cleaned) > 64 or not all(c in "0123456789abcdefABCDEF" for c in cleaned):
+            raise ValueError("非法的 Git Commit SHA")
+
+        async with self._lock:
+            await self._run_git("rev-parse", "--verify", f"{cleaned}^{{commit}}")
+            _, meta_out, _ = await self._run_git(
+                "show",
+                "-s",
+                "--format=%H%x1f%h%x1f%ct%x1f%s",
+                cleaned,
+            )
+            parts = meta_out.split("\x1f", 3)
+            full_sha = parts[0] if len(parts) > 0 else cleaned
+            short_sha = parts[1] if len(parts) > 1 else cleaned[:7]
+            try:
+                ts = int(parts[2]) if len(parts) > 2 else 0
+            except ValueError:
+                ts = 0
+            subject = parts[3] if len(parts) > 3 else ""
+
+            _, name_status_out, _ = await self._run_git(
+                "diff-tree",
+                "--no-commit-id",
+                "--name-status",
+                "-r",
+                "--root",
+                full_sha,
+            )
+            status_by_path: dict[str, str] = {}
+            for line in name_status_out.splitlines():
+                cols = line.split("\t")
+                if len(cols) >= 2:
+                    st = cols[0].strip()
+                    p = cols[-1].strip().replace("\\", "/")
+                    status_by_path[p] = st
+
+            _, patch_out, _ = await self._run_git(
+                "show",
+                "--format=",
+                "--patch",
+                "--unified=3",
+                full_sha,
+            )
+
+            file_diffs: list[dict[str, str]] = []
+            current_path: str | None = None
+            current_lines: list[str] = []
+
+            def _flush() -> None:
+                if current_path is not None:
+                    patch_text = "\n".join(current_lines)
+                    if len(patch_text) > max_patch_chars:
+                        patch_text = patch_text[:max_patch_chars] + "\n...（差异内容过长，已截断）"
+                    file_diffs.append(
+                        {
+                            "path": current_path,
+                            "status": status_by_path.get(current_path, "M"),
+                            "patch": patch_text,
+                        }
+                    )
+
+            for line in patch_out.splitlines():
+                if line.startswith("diff --git "):
+                    _flush()
+                    current_lines = [line]
+                    # 解析 b/<path>
+                    marker = " b/"
+                    idx = line.rfind(marker)
+                    if idx >= 0:
+                        current_path = line[idx + len(marker) :].strip().strip('"').replace("\\", "/")
+                    else:
+                        current_path = "unknown"
+                elif current_path is not None:
+                    current_lines.append(line)
+            _flush()
+
+            # 对仅存在状态记录但无文本补丁的文件（如空文件或二进制文件）补齐条目
+            seen_paths = {item["path"] for item in file_diffs}
+            for p, st in status_by_path.items():
+                if p not in seen_paths:
+                    file_diffs.append({"path": p, "status": st, "patch": ""})
+
+            return {
+                "sha": full_sha,
+                "short_sha": short_sha,
+                "timestamp": ts,
+                "message": subject,
+                "files": file_diffs,
+            }

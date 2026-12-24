@@ -15,8 +15,10 @@ export type GlobalSettingsTab =
   | 'slots'
   | 'prompts'
   | 'runtime'
+  | 'usage'
+  | 'backup'
   | 'appearance';
-export type WorkspaceDrawerTab = 'state' | 'files';
+export type WorkspaceDrawerTab = 'state' | 'files' | 'git';
 export type CardSettingsTab = 'slots' | 'state' | 'trigger' | 'heartbeat' | 'dream';
 
 export interface ArchitectEntryPreset {

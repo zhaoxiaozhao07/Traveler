@@ -21,6 +21,7 @@ import type { CardFileEntry } from '@/api/types';
 import { ConfirmDialog, LoadingSpinner, toast } from '@/components/common';
 import { SegmentedTabs } from '@/components/ui';
 import {
+  GitHistoryTab,
   isSafeMainPath,
   MarkdownCodeEditor,
   StateReadOnlyTab,
@@ -32,6 +33,7 @@ import { useTheme } from '@/theme';
 const WORKSPACE_TABS = [
   { value: 'state' as const, label: '状态' },
   { value: 'files' as const, label: '文件' },
+  { value: 'git' as const, label: '历史' },
 ];
 
 /**
@@ -55,7 +57,9 @@ export default function WorkspaceScreen() {
       : useUIStore.getState().activeCardId ?? '';
 
   const requestedTab: WorkspaceTab =
-    params.tab === 'state' || params.tab === 'files' ? params.tab : 'state';
+    params.tab === 'state' || params.tab === 'files' || params.tab === 'git'
+      ? params.tab
+      : 'state';
 
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
   const toggleDirectorDebugMode = useUIStore((s) => s.toggleDirectorDebugMode);
@@ -67,7 +71,7 @@ export default function WorkspaceScreen() {
 
   // 路由 tab 参数更新时同步切换页签
   useEffect(() => {
-    if (params.tab === 'state' || params.tab === 'files') {
+    if (params.tab === 'state' || params.tab === 'files' || params.tab === 'git') {
       setActiveTab(params.tab);
     }
   }, [params.tab]);
@@ -182,7 +186,9 @@ export default function WorkspaceScreen() {
   const card = cardQuery.data;
   // 状态尚在首次加载时保持用户的 activeTab（避免先闪出文件页签再跳回状态页签）
   const effectiveTab: WorkspaceTab =
-    stateQuery.isSuccess && !hasSchema ? 'files' : activeTab;
+    activeTab === 'state' && stateQuery.isSuccess && !hasSchema
+      ? 'files'
+      : activeTab;
 
   return (
     <View
@@ -376,6 +382,8 @@ export default function WorkspaceScreen() {
                 });
               }}
             />
+          ) : effectiveTab === 'git' ? (
+            <GitHistoryTab cardId={cardId} />
           ) : (
             <VfsFileTreeTab
               cardId={cardId}

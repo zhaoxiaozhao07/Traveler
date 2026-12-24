@@ -19,8 +19,14 @@ import {
   Lock,
   Save,
   Settings2,
+  Trash2,
 } from 'lucide-react-native';
-import { queryKeys, readCardFile, writeCardFile } from '@/api/endpoints';
+import {
+  deleteCardFile,
+  queryKeys,
+  readCardFile,
+  writeCardFile,
+} from '@/api/endpoints';
 import type { CardFileEntry } from '@/api/types';
 import { MarkdownBlock } from '@/components/chat';
 import { ConfirmDialog, LoadingSpinner, toast } from '@/components/common';
@@ -42,6 +48,19 @@ export function isStateDirPath(filePath: string): boolean {
 
 function isCardYamlPath(filePath: string): boolean {
   return normalizeRelPath(filePath).toLowerCase() === 'card.yaml';
+}
+
+const PROTECTED_WORKSPACE_PATHS = new Set([
+  'card.yaml',
+  'state/current.json',
+  'state/schema.json',
+  'mainagentworkspace/identity.md',
+  'mainagentworkspace/soul.md',
+  'mainagentworkspace/agents.md',
+]);
+
+function isProtectedFilePath(filePath: string): boolean {
+  return PROTECTED_WORKSPACE_PATHS.has(normalizeRelPath(filePath).toLowerCase());
 }
 
 function isMarkdownFile(filePath: string): boolean {
@@ -92,6 +111,9 @@ export function MarkdownCodeEditor({
   const [baselineContent, setBaselineContent] = useState('');
   const [syncedKey, setSyncedKey] = useState<string | null>(null);
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+
+  const canDeleteFile = !isReadOnly && !isProtectedFilePath(entry.path);
 
   const fileKey = `${cardId}::${entry.path}`;
 
@@ -183,6 +205,23 @@ export function MarkdownCodeEditor({
     },
   });
 
+  const deleteMutation = useMutation({
+    mutationFn: () => deleteCardFile(cardId, entry.path),
+    onSuccess: (res) => {
+      setDeleteConfirmOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ['cards', cardId, 'files'] });
+      void queryClient.invalidateQueries({ queryKey: ['cards', cardId, 'fileContent'] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cardGitLog(cardId, directorDebugMode) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(`已删除文件 ${res.path}`);
+      onDirtyChange?.(false);
+      onBack();
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '删除文件失败');
+    },
+  });
+
   const handleRequestBack = useCallback(() => {
     if (isDirty) {
       setLeaveConfirmOpen(true);
@@ -270,21 +309,42 @@ export function MarkdownCodeEditor({
         </View>
 
         {!isReadOnly ? (
-          <PrimaryButton
-            testID="workspace-editor-save-btn"
-            label="保存"
-            variant={isDirty ? 'primary' : 'secondary'}
-            size="sm"
-            loading={saveMutation.isPending}
-            disabled={!isDirty}
-            icon={
-              <Save
-                size={13.5}
-                color={isDirty ? colors.primaryFg : colors.foregroundMuted}
-              />
-            }
-            onPress={handleSave}
-          />
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            {canDeleteFile ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="删除此文件"
+                onPress={() => setDeleteConfirmOpen(true)}
+                style={{
+                  width: 34,
+                  height: 34,
+                  borderRadius: radii.md,
+                  borderWidth: 1,
+                  borderColor: colors.danger,
+                  backgroundColor: colors.dangerSoft,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Trash2 size={14} color={colors.danger} />
+              </Pressable>
+            ) : null}
+            <PrimaryButton
+              testID="workspace-editor-save-btn"
+              label="保存"
+              variant={isDirty ? 'primary' : 'secondary'}
+              size="sm"
+              loading={saveMutation.isPending}
+              disabled={!isDirty}
+              icon={
+                <Save
+                  size={13.5}
+                  color={isDirty ? colors.primaryFg : colors.foregroundMuted}
+                />
+              }
+              onPress={handleSave}
+            />
+          </View>
         ) : null}
       </View>
 
@@ -527,6 +587,22 @@ export function MarkdownCodeEditor({
       )}
 
       {/* 未保存修改离开拦截确认 */}
+      <ConfirmDialog
+        visible={deleteConfirmOpen}
+        destructive
+        title="确认删除工作区文件？"
+        description={`确认删除「${entry.path}」吗？删除将写入 Git 历史并同步移除 FTS5 索引。`}
+        confirmLabel="确认删除"
+        cancelLabel="取消"
+        loading={deleteMutation.isPending}
+        onCancel={() => {
+          if (!deleteMutation.isPending) {
+            setDeleteConfirmOpen(false);
+          }
+        }}
+        onConfirm={() => deleteMutation.mutate()}
+      />
+
       <ConfirmDialog
         visible={leaveConfirmOpen}
         title="放弃未保存的修改？"

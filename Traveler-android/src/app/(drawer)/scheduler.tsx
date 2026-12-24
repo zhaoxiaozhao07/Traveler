@@ -38,8 +38,12 @@ import {
   RotateCw,
   Settings2,
   Sparkles,
+  Trash2,
+  XCircle,
 } from 'lucide-react-native';
 import {
+  cancelJob,
+  clearJobsHistory,
   getRuntimeSettings,
   listCards,
   listJobs,
@@ -58,7 +62,12 @@ import type {
   JobType,
   ScheduledJobRecord,
 } from '@/api/types';
-import { AuthImage, LoadingSpinner, toast } from '@/components/common';
+import {
+  AuthImage,
+  ConfirmDialog,
+  LoadingSpinner,
+  toast,
+} from '@/components/common';
 import {
   EmptyState,
   PillBadge,
@@ -163,6 +172,10 @@ export default function SchedulerScreen() {
     () => new Set(),
   );
   const [busyJobIds, setBusyJobIds] = useState<Set<string>>(() => new Set());
+  const [busyCancelIds, setBusyCancelIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [clearHistoryConfirmOpen, setClearHistoryConfirmOpen] = useState(false);
   const [expandedJobIds, setExpandedJobIds] = useState<Set<string>>(
     () => new Set(),
   );
@@ -366,8 +379,49 @@ export default function SchedulerScreen() {
     },
   });
 
+  const cancelOneMutation = useMutation({
+    mutationFn: (jobId: string) => {
+      addBusy(setBusyCancelIds, jobId);
+      return cancelJob(jobId);
+    },
+    onSuccess: (updated) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
+      toast.success(
+        `已取消待执行任务「${JOB_TYPE_LABELS[updated.job_type] ?? updated.job_type}」`,
+      );
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '取消任务失败');
+    },
+    onSettled: (_d, _e, jobId) => {
+      removeBusy(setBusyCancelIds, jobId);
+    },
+  });
+
+  const clearHistoryMutation = useMutation({
+    mutationFn: () => clearJobsHistory(),
+    onSuccess: (res) => {
+      setClearHistoryConfirmOpen(false);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
+      toast.success(`已清理 ${res.deleted_count} 条终态历史任务记录`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '清理任务历史失败');
+    },
+  });
+
   const failedJobsCount = useMemo(
     () => jobs.filter((j) => j.status === 'failed').length,
+    [jobs],
+  );
+  const finishedJobsCount = useMemo(
+    () =>
+      jobs.filter(
+        (j) =>
+          j.status === 'done' ||
+          j.status === 'cancelled' ||
+          j.status === 'failed',
+      ).length,
     [jobs],
   );
 
@@ -917,6 +971,16 @@ export default function SchedulerScreen() {
                 持久化任务流水（{filteredJobs.length}）
               </Text>
             </View>
+            <PrimaryButton
+              testID="scheduler-clear-history-btn"
+              label="清理历史"
+              variant="secondary"
+              size="sm"
+              disabled={finishedJobsCount === 0}
+              loading={clearHistoryMutation.isPending}
+              icon={<Trash2 size={13} color={colors.foregroundMuted} />}
+              onPress={() => setClearHistoryConfirmOpen(true)}
+            />
           </View>
 
           {/* 按任务类型筛选胶囊 */}
@@ -1245,7 +1309,24 @@ export default function SchedulerScreen() {
                     ) : null}
 
                     {canRetry ? (
-                      <View style={{ alignItems: 'flex-end' }}>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          justifyContent: 'flex-end',
+                          gap: 8,
+                        }}
+                      >
+                        {job.status === 'pending' ? (
+                          <PrimaryButton
+                            testID={`scheduler-cancel-job-${job.id}`}
+                            label="取消"
+                            variant="ghost"
+                            size="sm"
+                            loading={busyCancelIds.has(job.id)}
+                            icon={<XCircle size={13} color={colors.danger} />}
+                            onPress={() => cancelOneMutation.mutate(job.id)}
+                          />
+                        ) : null}
                         <PrimaryButton
                           testID={`scheduler-retry-job-${job.id}`}
                           label={job.status === 'failed' ? '立即重试' : '立即执行'}
@@ -1273,6 +1354,22 @@ export default function SchedulerScreen() {
           )}
         </View>
       </ScrollView>
+
+      <ConfirmDialog
+        visible={clearHistoryConfirmOpen}
+        destructive
+        title="确认清理终态历史任务？"
+        description={`将永久清除 ${finishedJobsCount} 条已完成、已取消或已失败的任务记录，正在运行与待执行任务不受影响。`}
+        confirmLabel="确认清理"
+        cancelLabel="取消"
+        loading={clearHistoryMutation.isPending}
+        onCancel={() => {
+          if (!clearHistoryMutation.isPending) {
+            setClearHistoryConfirmOpen(false);
+          }
+        }}
+        onConfirm={() => clearHistoryMutation.mutate()}
+      />
     </View>
   );
 }

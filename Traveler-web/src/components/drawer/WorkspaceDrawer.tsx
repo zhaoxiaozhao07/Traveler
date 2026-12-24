@@ -5,6 +5,7 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
+import * as Dialog from '@radix-ui/react-dialog';
 import {
   Activity,
   AlertTriangle,
@@ -14,9 +15,11 @@ import {
   Code2,
   Eye,
   FileCode2,
+  FilePlus2,
   FileText,
   Folder,
   FolderOpen,
+  GitCommitHorizontal,
   Info,
   Loader2,
   Lock,
@@ -25,9 +28,11 @@ import {
   Search,
   Settings2,
   Shield,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
+  deleteCardFile,
   getCardState,
   listCardFiles,
   queryKeys,
@@ -38,6 +43,7 @@ import type { CardFileEntry, CardRecord } from '@/api/types';
 import { MarkdownBlock } from '@/components/chat/MarkdownBlock';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
+import { GitHistoryPanel } from '@/components/drawer/GitHistoryPanel';
 import { StateReadOnlyPanel } from '@/components/drawer/StateReadOnlyPanel';
 import { cn, formatFileSize } from '@/lib/utils';
 import { useUIStore } from '@/stores/useUIStore';
@@ -51,6 +57,19 @@ const BACK_WS_NAME = 'BackAgentWorkSpace';
 const STATE_DIR_NAME = 'State';
 const STATE_CURRENT_PATH = 'State/current.json';
 const CARD_YAML_NAME = 'card.yaml';
+
+const PROTECTED_WORKSPACE_PATHS = new Set([
+  'card.yaml',
+  'state/current.json',
+  'state/schema.json',
+  'mainagentworkspace/identity.md',
+  'mainagentworkspace/soul.md',
+  'mainagentworkspace/agents.md',
+]);
+
+function isProtectedWorkspaceFile(filePath: string): boolean {
+  return PROTECTED_WORKSPACE_PATHS.has(normalizeRelPath(filePath).toLowerCase());
+}
 
 /**
  * 规范化相对路径（统一正斜杠并去除前导斜杠）。
@@ -209,6 +228,13 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
   const [refreshing, setRefreshing] = useState(false);
   // 目录树文件名快速过滤词
   const [fileSearch, setFileSearch] = useState('');
+  // 新建文件弹窗状态
+  const [createFileOpen, setCreateFileOpen] = useState(false);
+  const [newFileDir, setNewFileDir] = useState('MainAgentWorkSpace/Worldbook');
+  const [newFileName, setNewFileName] = useState('');
+  const [newFileContent, setNewFileContent] = useState('');
+  // 删除当前文件二次确认状态
+  const [deleteFileConfirmOpen, setDeleteFileConfirmOpen] = useState(false);
 
   // 打开文件请求序号，防止快速连点或防剧透关闭时产生异步竞态
   const openSeqRef = useRef(0);
@@ -232,7 +258,10 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
   });
 
   const hasStateSchema = Boolean(stateQuery.data?.has_schema);
-  const activeTab = hasStateSchema ? workspaceDrawerTab : 'files';
+  const activeTab =
+    workspaceDrawerTab === 'state' && !hasStateSchema
+      ? 'files'
+      : workspaceDrawerTab;
 
   // 若切换卡片后该卡无有效 State/schema.json，则自动回退到文件页签
   useEffect(() => {
@@ -530,6 +559,41 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : '保存文件失败');
+    },
+  });
+
+  // 新建文件 Mutation
+  const createFileMutation = useMutation({
+    mutationFn: async (params: { filePath: string; content: string }) =>
+      writeCardFile(card.id, params.filePath, params.content),
+    onSuccess: (res, variables) => {
+      setCreateFileOpen(false);
+      setNewFileName('');
+      setNewFileContent('');
+      void queryClient.invalidateQueries({ queryKey: ['cards', card.id, 'files'] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cardGitLog(card.id, directorDebugMode) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(`已创建文件 ${res.path || variables.filePath}`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '创建文件失败');
+    },
+  });
+
+  // 删除文件 Mutation
+  const deleteFileMutation = useMutation({
+    mutationFn: (filePath: string) => deleteCardFile(card.id, filePath),
+    onSuccess: (res) => {
+      setDeleteFileConfirmOpen(false);
+      clearSelectedFile();
+      void queryClient.invalidateQueries({ queryKey: ['cards', card.id, 'files'] });
+      void queryClient.invalidateQueries({ queryKey: ['cards', card.id, 'fileContent'] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cardGitLog(card.id, directorDebugMode) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(`已删除文件 ${res.path}`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '删除文件失败');
     },
   });
 
@@ -924,16 +988,18 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
             <>
               {activeTab === 'state' ? (
                 <Activity className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+              ) : activeTab === 'git' ? (
+                <GitCommitHorizontal className="h-4 w-4 shrink-0 text-[var(--accent)]" />
               ) : (
                 <FolderOpen className="h-4 w-4 shrink-0 text-[var(--accent)]" />
               )}
               <div className="min-w-0">
                 <div className="truncate text-sm font-semibold">
-                  {hasStateSchema
-                    ? activeTab === 'state'
-                      ? '角色状态'
-                      : '工作区文件'
-                    : '工作区文件'}
+                  {activeTab === 'state'
+                    ? '角色状态'
+                    : activeTab === 'git'
+                      ? '版本历史'
+                      : '工作区文件'}
                 </div>
               </div>
             </>
@@ -974,20 +1040,20 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
         </div>
       </div>
 
-      {/* 存在有效 State/schema.json 时提供「状态 / 文件」双页签切换 */}
-      {hasStateSchema && (
-        <div
-          role="tablist"
-          aria-label="工作区抽屉页签"
-          className="flex shrink-0 items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5"
-        >
+      {/* 顶部分段页签切换：状态（若有 Schema）/ 文件 / 历史（Git） */}
+      <div
+        role="tablist"
+        aria-label="工作区抽屉页签"
+        className="flex shrink-0 items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5"
+      >
+        {hasStateSchema && (
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'state'}
             onClick={() => setWorkspaceDrawerTab('state')}
             className={cn(
-              'inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
+              'inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors',
               activeTab === 'state'
                 ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-2xs ring-1 ring-[var(--border-subtle)]'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
@@ -996,29 +1062,44 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
             <Activity className="h-3.5 w-3.5" />
             <span>状态</span>
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'files'}
-            onClick={() => setWorkspaceDrawerTab('files')}
-            className={cn(
-              'inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
-              activeTab === 'files'
-                ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-2xs ring-1 ring-[var(--border-subtle)]'
-                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-            )}
-          >
-            <FolderOpen className="h-3.5 w-3.5" />
-            <span>文件</span>
-            {isDirty && (
-              <span
-                className="h-1.5 w-1.5 rounded-full bg-[var(--warning)]"
-                aria-label="存在未保存文件修改"
-              />
-            )}
-          </button>
-        </div>
-      )}
+        )}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'files'}
+          onClick={() => setWorkspaceDrawerTab('files')}
+          className={cn(
+            'inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors',
+            activeTab === 'files'
+              ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-2xs ring-1 ring-[var(--border-subtle)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+          )}
+        >
+          <FolderOpen className="h-3.5 w-3.5" />
+          <span>文件</span>
+          {isDirty && (
+            <span
+              className="h-1.5 w-1.5 rounded-full bg-[var(--warning)]"
+              aria-label="存在未保存文件修改"
+            />
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'git'}
+          onClick={() => setWorkspaceDrawerTab('git')}
+          className={cn(
+            'inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors',
+            activeTab === 'git'
+              ? 'bg-[var(--bg-surface)] text-[var(--accent)] shadow-2xs ring-1 ring-[var(--border-subtle)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+          )}
+        >
+          <GitCommitHorizontal className="h-3.5 w-3.5" />
+          <span>历史</span>
+        </button>
+      </div>
 
       {/* 防剧透视角状态横幅 */}
       <div
@@ -1050,7 +1131,7 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
         )}
       </div>
 
-      {/* 主内容区：状态只读页签 <-> 目录树 / 文件阅读编辑视图 */}
+      {/* 主内容区：状态页签 / Git 历史页签 / 目录树与文件阅读编辑视图 */}
       {activeTab === 'state' ? (
         <StateReadOnlyPanel
           card={card}
@@ -1059,11 +1140,13 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
           errorMessage={stateErrorMessage}
           onRetry={() => void stateQuery.refetch()}
         />
+      ) : activeTab === 'git' ? (
+        <GitHistoryPanel cardId={card.id} />
       ) : !selectedEntry ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* 文件快速过滤框 */}
-          <div className="shrink-0 border-b border-[var(--border-subtle)]/70 px-3 py-2">
-            <div className="relative">
+          {/* 文件快速过滤框 + 新建文件入口 */}
+          <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)]/70 px-3 py-2">
+            <div className="relative flex-1">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-secondary)]" />
               <input
                 type="text"
@@ -1089,6 +1172,15 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                 </button>
               )}
             </div>
+            <button
+              type="button"
+              onClick={() => setCreateFileOpen(true)}
+              title="新建工作区文件（世界书条目/记忆笔记）"
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+            >
+              <FilePlus2 className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>新建</span>
+            </button>
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))]">
@@ -1182,22 +1274,36 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
                 </button>
               </div>
 
-              {/* 保存按钮 */}
+              {/* 保存与删除按钮 */}
               {!isSelectedReadOnly && (
-                <button
-                  type="button"
-                  disabled={!isDirty || saveFileMutation.isPending}
-                  onClick={handleSaveFile}
-                  title="保存更改并提交 Git 版本（Ctrl/Cmd + S）"
-                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-45 dark:text-[#131314]"
-                >
-                  {saveFileMutation.isPending ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <Save className="h-3 w-3" />
+                <div className="flex items-center gap-1.5">
+                  {selectedEntry && !isProtectedWorkspaceFile(selectedEntry.path) && (
+                    <button
+                      type="button"
+                      onClick={() => setDeleteFileConfirmOpen(true)}
+                      title="删除此工作区文件"
+                      aria-label="删除此文件"
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-bg)]/45 px-2 py-1 text-[11px] font-medium text-[var(--danger)] transition-colors hover:bg-[var(--danger-bg)]"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>删除</span>
+                    </button>
                   )}
-                  保存
-                </button>
+                  <button
+                    type="button"
+                    disabled={!isDirty || saveFileMutation.isPending}
+                    onClick={handleSaveFile}
+                    title="保存更改并提交 Git 版本（Ctrl/Cmd + S）"
+                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-92 disabled:cursor-not-allowed disabled:opacity-45 dark:text-[#131314]"
+                  >
+                    {saveFileMutation.isPending ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Save className="h-3 w-3" />
+                    )}
+                    保存
+                  </button>
+                </div>
               )}
             </div>
 
@@ -1312,6 +1418,150 @@ export function WorkspaceDrawer({ card }: WorkspaceDrawerProps) {
           </div>
         </div>
       )}
+
+      {/* 新建工作区文件弹窗 */}
+      <Dialog.Root
+        open={createFileOpen}
+        onOpenChange={(open) => {
+          if (!open && !createFileMutation.isPending) {
+            setCreateFileOpen(false);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/45 backdrop-blur-[1px]" />
+          <Dialog.Content className="fixed left-1/2 top-1/2 z-[71] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-floating)] focus:outline-none">
+            <div className="flex items-center justify-between gap-2">
+              <Dialog.Title className="text-sm font-semibold text-[var(--text-primary)]">
+                新建工作区文件
+              </Dialog.Title>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  aria-label="关闭"
+                  className="rounded-lg p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </Dialog.Close>
+            </div>
+
+            <div className="mt-3.5 space-y-3 text-xs">
+              <div>
+                <label className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  目标目录
+                </label>
+                <select
+                  value={newFileDir}
+                  onChange={(e) => setNewFileDir(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                >
+                  <option value="MainAgentWorkSpace/Worldbook">
+                    MainAgentWorkSpace/Worldbook（公开世界书）
+                  </option>
+                  <option value="MainAgentWorkSpace/Memories">
+                    MainAgentWorkSpace/Memories（演员记忆）
+                  </option>
+                  {directorDebugMode && (
+                    <>
+                      <option value="BackAgentWorkSpace/Worldbook">
+                        BackAgentWorkSpace/Worldbook（导演隐藏世界书）
+                      </option>
+                      <option value="BackAgentWorkSpace/Memories">
+                        BackAgentWorkSpace/Memories（导演记忆）
+                      </option>
+                    </>
+                  )}
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  文件名（建议 .md 结尾）
+                </label>
+                <input
+                  type="text"
+                  value={newFileName}
+                  onChange={(e) => setNewFileName(e.target.value)}
+                  placeholder="例如：silver_bell_tower.md"
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  初始内容
+                </label>
+                <textarea
+                  rows={5}
+                  value={newFileContent}
+                  onChange={(e) => setNewFileContent(e.target.value)}
+                  placeholder="# 条目标题&#10;在此编写设定或记忆正文…"
+                  className="w-full resize-y rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+            </div>
+
+            <div className="mt-4 flex justify-end gap-2">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  disabled={createFileMutation.isPending}
+                  className="rounded-xl border border-[var(--border-subtle)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  取消
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                disabled={!newFileName.trim() || createFileMutation.isPending}
+                onClick={() => {
+                  const cleanedName = newFileName.trim().replace(/^\/+/, '');
+                  const safeDir =
+                    !directorDebugMode && !isSafeMainPath(newFileDir)
+                      ? 'MainAgentWorkSpace/Worldbook'
+                      : newFileDir;
+                  createFileMutation.mutate({
+                    filePath: `${safeDir}/${cleanedName}`,
+                    content: newFileContent || `# ${cleanedName.replace(/\.md$/i, '')}\n`,
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-50 dark:text-[#131314]"
+              >
+                {createFileMutation.isPending && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
+                <span>创建文件</span>
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* 删除工作区文件二次确认 */}
+      <ConfirmDialog
+        open={deleteFileConfirmOpen && Boolean(selectedEntry)}
+        onOpenChange={(open) => {
+          if (!open && !deleteFileMutation.isPending) {
+            setDeleteFileConfirmOpen(false);
+          }
+        }}
+        variant="danger"
+        title="确认删除工作区文件？"
+        description={
+          selectedEntry
+            ? `确认删除「${selectedEntry.path}」吗？删除操作会写入 Git 历史并同步移除 FTS5 全文索引。`
+            : undefined
+        }
+        confirmText="确认删除"
+        cancelText="取消"
+        loading={deleteFileMutation.isPending}
+        onConfirm={() => {
+          if (selectedEntry) {
+            deleteFileMutation.mutate(selectedEntry.path);
+          }
+        }}
+      />
 
       {/* 未保存更改放弃确认 */}
       <ConfirmDialog

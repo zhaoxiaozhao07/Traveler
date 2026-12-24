@@ -2,26 +2,38 @@ import React, { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useQuery } from '@tanstack/react-query';
+import * as FileSystem from 'expo-file-system';
 import * as Haptics from 'expo-haptics';
 import {
   AlertTriangle,
+  Archive,
   BookOpen,
   Cpu,
+  Download,
   Eye,
   FolderOpen,
   History,
   Menu,
   MoreVertical,
+  Search,
   Settings,
 } from 'lucide-react-native';
-import { getModelSlots, listModels, queryKeys } from '@/api/endpoints';
+import {
+  downloadCardBackupToFile,
+  downloadCardTurnsToFile,
+  getModelSlots,
+  listModels,
+  queryKeys,
+} from '@/api/endpoints';
 import { GLOBAL_SCOPE_ID, type CardRecord } from '@/api/types';
-import { AuthImage } from '@/components/common';
+import { AuthImage, toast } from '@/components/common';
 import { BottomSheetModal } from '@/components/ui';
+import { saveDownloadedFileToUserStorage } from '@/lib/fileSave';
 import { useUIStore } from '@/stores';
 import { useTheme } from '@/theme';
 import { getShortModelLabel } from './ModelQuickPickerSheet';
 import { PlayerBriefSheet } from './PlayerBriefCard';
+import { TurnSearchSheet } from './TurnSearchSheet';
 
 export interface TopBarProps {
   activeCard: CardRecord | null;
@@ -55,7 +67,74 @@ export function TopBar({
 
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [briefSheetOpen, setBriefSheetOpen] = useState(false);
+  const [searchSheetOpen, setSearchSheetOpen] = useState(false);
+  const [exportingKind, setExportingKind] = useState<
+    null | 'markdown' | 'json' | 'zip'
+  >(null);
   const activeBrief = activeCard?.player_brief?.trim() || '';
+
+  const handleExportTurns = async (format: 'markdown' | 'json') => {
+    if (!activeCard || exportingKind) {
+      return;
+    }
+    setExportingKind(format);
+    try {
+      const safeName = (activeCard.name || activeCard.id).replace(
+        /[\\/:*?"<>|]/g,
+        '_',
+      );
+      const ext = format === 'markdown' ? 'md' : 'json';
+      const fileName = `${safeName}-turns.${ext}`;
+      const baseDir =
+        FileSystem.cacheDirectory ?? FileSystem.documentDirectory ?? '';
+      const localUri = `${baseDir}${fileName}`;
+      await downloadCardTurnsToFile(activeCard.id, localUri, {
+        format,
+        includeThinking: false,
+      });
+      const msg = await saveDownloadedFileToUserStorage({
+        localUri,
+        fileName,
+        mimeType:
+          format === 'markdown' ? 'text/markdown' : 'application/json',
+      });
+      toast.success(msg);
+      setMoreMenuOpen(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '导出对话失败');
+    } finally {
+      setExportingKind(null);
+    }
+  };
+
+  const handleExportCardZip = async () => {
+    if (!activeCard || exportingKind) {
+      return;
+    }
+    setExportingKind('zip');
+    try {
+      const safeName = (activeCard.name || activeCard.id).replace(
+        /[\\/:*?"<>|]/g,
+        '_',
+      );
+      const fileName = `${safeName}-card-backup.zip`;
+      const baseDir =
+        FileSystem.cacheDirectory ?? FileSystem.documentDirectory ?? '';
+      const localUri = `${baseDir}${fileName}`;
+      await downloadCardBackupToFile(activeCard.id, localUri);
+      const msg = await saveDownloadedFileToUserStorage({
+        localUri,
+        fileName,
+        mimeType: 'application/zip',
+      });
+      toast.success(msg);
+      setMoreMenuOpen(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '导出单卡整包失败');
+    } finally {
+      setExportingKind(null);
+    }
+  };
 
   const { data: models = [] } = useQuery({
     queryKey: queryKeys.models(),
@@ -329,6 +408,16 @@ export function TopBar({
         />
       ) : null}
 
+      {/* 历史对话搜索抽屉 */}
+      {activeCard ? (
+        <TurnSearchSheet
+          visible={searchSheetOpen}
+          onClose={() => setSearchSheetOpen(false)}
+          cardId={activeCard.id}
+          cardName={activeCard.name}
+        />
+      ) : null}
+
       {/* 更多菜单底部抽屉 */}
       <BottomSheetModal
         testID="chat-more-sheet"
@@ -338,6 +427,44 @@ export function TopBar({
         subtitle="角色对话与快捷管理操作"
       >
         <View style={{ gap: 10 }}>
+          <Pressable
+            testID="chat-more-search-turns"
+            onPress={() => {
+              setMoreMenuOpen(false);
+              setSearchSheetOpen(true);
+            }}
+            style={({ pressed }) => [
+              styles.menuItem,
+              {
+                backgroundColor: pressed ? colors.surfaceActive : colors.card,
+                borderColor: colors.border,
+                borderRadius: radii.card,
+              },
+            ]}
+          >
+            <Search size={17} color={colors.accent} />
+            <View style={{ flex: 1 }}>
+              <Text
+                style={{
+                  fontSize: 14.5,
+                  fontWeight: '600',
+                  color: colors.foreground,
+                }}
+              >
+                搜索历史对话
+              </Text>
+              <Text
+                style={{
+                  fontSize: 12,
+                  color: colors.foregroundMuted,
+                  marginTop: 2,
+                }}
+              >
+                按关键词检索本卡全部历史对话轮次
+              </Text>
+            </View>
+          </Pressable>
+
           <Pressable
             testID="chat-more-card-settings"
             onPress={() => {
@@ -371,7 +498,112 @@ export function TopBar({
                   marginTop: 2,
                 }}
               >
-                调整模型覆写、导演触发频率、主动心跳与做梦压缩策略
+                修改名称头像、模型覆写、导演触发频率、主动心跳与做梦压缩策略
+              </Text>
+            </View>
+          </Pressable>
+
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <Pressable
+              testID="chat-more-export-md"
+              disabled={Boolean(exportingKind)}
+              onPress={() => void handleExportTurns('markdown')}
+              style={({ pressed }) => [
+                styles.menuItem,
+                {
+                  flex: 1,
+                  backgroundColor: pressed ? colors.surfaceActive : colors.card,
+                  borderColor: colors.border,
+                  borderRadius: radii.card,
+                  opacity: exportingKind ? 0.55 : 1,
+                },
+              ]}
+            >
+              <Download size={16} color={colors.foreground} />
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={{
+                    fontSize: 13.5,
+                    fontWeight: '600',
+                    color: colors.foreground,
+                  }}
+                >
+                  {exportingKind === 'markdown' ? '导出中...' : '导出 MD'}
+                </Text>
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
+                  Markdown 对话记录
+                </Text>
+              </View>
+            </Pressable>
+
+            <Pressable
+              testID="chat-more-export-json"
+              disabled={Boolean(exportingKind)}
+              onPress={() => void handleExportTurns('json')}
+              style={({ pressed }) => [
+                styles.menuItem,
+                {
+                  flex: 1,
+                  backgroundColor: pressed ? colors.surfaceActive : colors.card,
+                  borderColor: colors.border,
+                  borderRadius: radii.card,
+                  opacity: exportingKind ? 0.55 : 1,
+                },
+              ]}
+            >
+              <Download size={16} color={colors.foreground} />
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={{
+                    fontSize: 13.5,
+                    fontWeight: '600',
+                    color: colors.foreground,
+                  }}
+                >
+                  {exportingKind === 'json' ? '导出中...' : '导出 JSON'}
+                </Text>
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
+                  结构化对话数据
+                </Text>
+              </View>
+            </Pressable>
+          </View>
+
+          <Pressable
+            testID="chat-more-export-card-zip"
+            disabled={Boolean(exportingKind)}
+            onPress={() => void handleExportCardZip()}
+            style={({ pressed }) => [
+              styles.menuItem,
+              {
+                backgroundColor: pressed ? colors.surfaceActive : colors.card,
+                borderColor: colors.border,
+                borderRadius: radii.card,
+                opacity: exportingKind ? 0.55 : 1,
+              },
+            ]}
+          >
+            <Archive size={17} color={colors.accent} />
+            <View style={{ flex: 1 }}>
+              <Text
+                style={{
+                  fontSize: 14.5,
+                  fontWeight: '600',
+                  color: colors.foreground,
+                }}
+              >
+                {exportingKind === 'zip'
+                  ? '正在打包单卡备份...'
+                  : '导出角色卡整包（.zip）'}
+              </Text>
+              <Text
+                style={{
+                  fontSize: 12,
+                  color: colors.foregroundMuted,
+                  marginTop: 2,
+                }}
+              >
+                打包工作区设定、记忆、Git 历史、全部对话与配图资产
               </Text>
             </View>
           </Pressable>

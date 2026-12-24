@@ -1,4 +1,6 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import * as Dialog from '@radix-ui/react-dialog';
 import {
   Activity,
   AlertCircle,
@@ -6,18 +8,25 @@ import {
   History,
   Info,
   Loader2,
+  PencilLine,
   Pin,
+  RotateCcw,
+  Save,
   Settings2,
   ShieldAlert,
   TrendingDown,
   TrendingUp,
+  X,
 } from 'lucide-react';
+import { patchCardStateManual, queryKeys } from '@/api/endpoints';
 import type {
   CardRecord,
   CardStateResponse,
   StateField,
   StatePatchRecord,
 } from '@/api/types';
+import { ConfirmDialog } from '@/components/common/ConfirmDialog';
+import { toast } from '@/components/common/Toast';
 import {
   computeGaugePercent,
   formatNumericValue,
@@ -103,12 +112,84 @@ export function StateReadOnlyPanel({
   errorMessage,
   onRetry,
 }: StateReadOnlyPanelProps) {
+  const queryClient = useQueryClient();
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
   const openCardSettings = useUIStore((s) => s.openCardSettings);
+
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [draftValues, setDraftValues] = useState<Record<string, string>>({});
+  const [editReason, setEditReason] = useState('导演手动修正状态');
 
   const schema = stateData?.schema ?? null;
   const current = stateData?.current ?? null;
   const values = current?.values ?? null;
+
+  const manualStateMutation = useMutation({
+    mutationFn: (payload: {
+      values?: Record<string, unknown>;
+      reset?: boolean;
+      reason?: string;
+    }) => patchCardStateManual(card.id, payload),
+    onSuccess: (updated, vars) => {
+      queryClient.setQueryData(queryKeys.cardState(card.id, true), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cardStatePrefix(card.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cardGitLog(card.id, true) });
+      setEditModalOpen(false);
+      setResetConfirmOpen(false);
+      toast.success(vars.reset ? '已将状态快照重置为 Schema 初始值' : '已保存导演手动修正的状态数值');
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '修改角色状态失败');
+    },
+  });
+
+  const openManualEditModal = () => {
+    if (!schema) {
+      return;
+    }
+    const nextDraft: Record<string, string> = {};
+    for (const f of schema.fields) {
+      const val = resolveFieldValue(f, values);
+      if (f.type === 'tags') {
+        nextDraft[f.key] = Array.isArray(val) ? val.join(', ') : '';
+      } else {
+        nextDraft[f.key] = String(val ?? '');
+      }
+    }
+    setDraftValues(nextDraft);
+    setEditReason('导演手动修正状态');
+    setEditModalOpen(true);
+  };
+
+  const handleSubmitManualEdit = () => {
+    if (!schema) {
+      return;
+    }
+    const parsedValues: Record<string, unknown> = {};
+    for (const f of schema.fields) {
+      const raw = draftValues[f.key] ?? '';
+      if (f.type === 'gauge' || f.type === 'number') {
+        const num = Number(raw.trim());
+        if (!Number.isFinite(num)) {
+          toast.error(`字段「${f.label}」必须输入有效数字`);
+          return;
+        }
+        parsedValues[f.key] = num;
+      } else if (f.type === 'tags') {
+        parsedValues[f.key] = raw
+          .split(/[,，\n]/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+      } else {
+        parsedValues[f.key] = raw;
+      }
+    }
+    manualStateMutation.mutate({
+      values: parsedValues,
+      reason: editReason.trim() || '导演手动修正状态',
+    });
+  };
 
   // 当前视角下可见的字段列表（普通模式兜底过滤 hidden 字段）
   const visibleFields = useMemo<StateField[]>(() => {
@@ -249,15 +330,164 @@ export function StateReadOnlyPanel({
         </div>
       )}
 
-      {/* 顶部摘要行 */}
+      {/* 顶部摘要行（开启导演调试视角时解锁受控手动修正与重置基线） */}
       <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2 px-0.5 text-xs text-[var(--text-secondary)]">
         <span>
           {current && current.last_turn_index > 0
             ? `最近结算：第 ${current.last_turn_index} 轮`
             : '当前为初始基线状态'}
         </span>
-        <span>共 {visibleFields.length} 项可见 · 严格只读</span>
+        {directorDebugMode ? (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={openManualEditModal}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--director-warn)]/45 bg-[var(--director-warn-bg)]/70 px-2 py-1 text-[11px] font-medium text-[var(--director-warn)] transition-colors hover:bg-[var(--director-warn-bg)]"
+            >
+              <PencilLine className="h-3 w-3" />
+              <span>手动修正</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setResetConfirmOpen(true)}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--danger)]"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>重置</span>
+            </button>
+          </div>
+        ) : (
+          <span>共 {visibleFields.length} 项可见 · 严格只读</span>
+        )}
       </div>
+
+      {/* 导演视角受控状态手动修正弹窗 */}
+      <Dialog.Root
+        open={editModalOpen}
+        onOpenChange={(open) => {
+          if (!open && !manualStateMutation.isPending) {
+            setEditModalOpen(false);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/45 backdrop-blur-[1px]" />
+          <Dialog.Content className="fixed left-1/2 top-1/2 z-[71] flex max-h-[84vh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-floating)] focus:outline-none">
+            <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+              <div>
+                <Dialog.Title className="text-sm font-semibold text-[var(--text-primary)]">
+                  导演调试 · 手动修正状态数值
+                </Dialog.Title>
+                <Dialog.Description className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                  提交前自动按 State/schema.json 上下界校验并写入 Git 版本历史。
+                </Dialog.Description>
+              </div>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  aria-label="关闭"
+                  className="rounded-lg p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </Dialog.Close>
+            </div>
+
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4 text-xs">
+              <div>
+                <label className="mb-1 block font-medium text-[var(--text-secondary)]">
+                  修改备注（写入 Git 提交记录）
+                </label>
+                <input
+                  type="text"
+                  value={editReason}
+                  onChange={(e) => setEditReason(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+
+              {schema.fields.map((field) => (
+                <div
+                  key={field.key}
+                  className="space-y-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="font-medium text-[var(--text-primary)]">
+                      {field.label}{' '}
+                      <span className="font-mono text-[10.5px] text-[var(--text-secondary)]">
+                        ({field.key})
+                      </span>
+                    </label>
+                    <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+                      {field.type}
+                      {field.min !== undefined && field.min !== null ? ` min:${field.min}` : ''}
+                      {field.max !== undefined && field.max !== null ? ` max:${field.max}` : ''}
+                    </span>
+                  </div>
+                  <input
+                    type={field.type === 'gauge' || field.type === 'number' ? 'number' : 'text'}
+                    value={draftValues[field.key] ?? ''}
+                    onChange={(e) =>
+                      setDraftValues((prev) => ({
+                        ...prev,
+                        [field.key]: e.target.value,
+                      }))
+                    }
+                    placeholder={
+                      field.type === 'tags' ? '多个标签用逗号分隔' : ''
+                    }
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="flex shrink-0 justify-end gap-2 border-t border-[var(--border-subtle)] px-5 py-3">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  disabled={manualStateMutation.isPending}
+                  className="rounded-xl border border-[var(--border-subtle)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  取消
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                disabled={manualStateMutation.isPending}
+                onClick={handleSubmitManualEdit}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-white disabled:opacity-50 dark:text-[#131314]"
+              >
+                {manualStateMutation.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                <span>保存状态</span>
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* 重置为初始基线二次确认 */}
+      <ConfirmDialog
+        open={resetConfirmOpen}
+        onOpenChange={(open) => {
+          if (!open && !manualStateMutation.isPending) {
+            setResetConfirmOpen(false);
+          }
+        }}
+        variant="danger"
+        title="确认重置状态为初始基线？"
+        description="将按 State/schema.json 的默认值重置当前角色卡所有结构化状态字段，并记录一次 Git 提交快照。"
+        confirmText="确认重置"
+        cancelText="取消"
+        loading={manualStateMutation.isPending}
+        onConfirm={() => {
+          manualStateMutation.mutate({ reset: true, reason: '导演重置初始状态' });
+        }}
+      />
 
       {/* 按分组渲染状态字段卡片 */}
       {groupedBuckets.length === 0 ? (

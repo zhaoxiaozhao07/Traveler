@@ -7,21 +7,29 @@ import {
   Text,
   View,
 } from 'react-native';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   ChevronRight,
   FileCode2,
+  FilePlus2,
   FileText,
   Folder,
   Home,
   Lock,
   Shield,
 } from 'lucide-react-native';
-import { listCardFiles, queryKeys } from '@/api/endpoints';
+import { listCardFiles, queryKeys, writeCardFile } from '@/api/endpoints';
 import type { CardFileEntry } from '@/api/types';
-import { LoadingSpinner } from '@/components/common';
-import { EmptyState, PillBadge, PrimaryButton, SurfaceCard } from '@/components/ui';
+import { LoadingSpinner, toast } from '@/components/common';
+import {
+  BottomSheetModal,
+  EmptyState,
+  FormField,
+  PillBadge,
+  PrimaryButton,
+  SurfaceCard,
+} from '@/components/ui';
 import { formatFileSize } from '@/lib/utils';
 import { useTheme } from '@/theme';
 import { isStateCurrentPath } from './MarkdownCodeEditor';
@@ -109,6 +117,26 @@ export function VfsFileTreeTab({
   const [currentPath, setCurrentPath] = useState<string>(() =>
     directorDebugMode ? '.' : MAIN_WS_NAME,
   );
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newFileName, setNewFileName] = useState('');
+  const [newFileContent, setNewFileContent] = useState('');
+
+  const createFileMutation = useMutation({
+    mutationFn: (params: { filePath: string; content: string }) =>
+      writeCardFile(cardId, params.filePath, params.content),
+    onSuccess: (res, vars) => {
+      setCreateOpen(false);
+      setNewFileName('');
+      setNewFileContent('');
+      void queryClient.invalidateQueries({ queryKey: ['cards', cardId, 'files'] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cardGitLog(cardId, directorDebugMode) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(`已创建文件 ${res.path || vars.filePath}`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '创建文件失败');
+    },
+  });
 
   // 联动导演调试视角：
   // - 开启调试视角时自动切回根目录 `.`，使 BackAgentWorkSpace/ 与 State/ 立即可见；
@@ -279,7 +307,75 @@ export function VfsFileTreeTab({
             );
           })}
         </ScrollView>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="新建文件"
+          onPress={() => setCreateOpen(true)}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+            paddingHorizontal: 9,
+            paddingVertical: 6,
+            borderRadius: radii.md,
+            backgroundColor: colors.accentSoft,
+            marginLeft: 6,
+          }}
+        >
+          <FilePlus2 size={13} color={colors.accent} />
+          <Text style={{ fontSize: 12, fontWeight: '600', color: colors.accent }}>
+            新建
+          </Text>
+        </Pressable>
       </View>
+
+      <BottomSheetModal
+        visible={createOpen}
+        onClose={() => {
+          if (!createFileMutation.isPending) {
+            setCreateOpen(false);
+          }
+        }}
+        title="新建工作区文件"
+        subtitle={`目标目录：${effectivePath === '.' ? 'MainAgentWorkSpace/Worldbook' : effectivePath}`}
+      >
+        <View style={{ gap: 12 }}>
+          <FormField
+            label="文件名（建议 .md）"
+            placeholder="例如：silver_tower.md"
+            value={newFileName}
+            onChangeText={setNewFileName}
+          />
+          <FormField
+            label="初始内容"
+            multiline
+            numberOfLines={5}
+            placeholder="# 标题"
+            value={newFileContent}
+            onChangeText={setNewFileContent}
+          />
+          <PrimaryButton
+            label="创建文件"
+            variant="accent"
+            fullWidth
+            disabled={!newFileName.trim()}
+            loading={createFileMutation.isPending}
+            onPress={() => {
+              const targetDir =
+                effectivePath === '.'
+                  ? 'MainAgentWorkSpace/Worldbook'
+                  : effectivePath;
+              const cleaned = newFileName.trim().replace(/^\/+/, '');
+              createFileMutation.mutate({
+                filePath: `${targetDir}/${cleaned}`,
+                content:
+                  newFileContent || `# ${cleaned.replace(/\.md$/i, '')}\n`,
+              });
+            }}
+          />
+        </View>
+      </BottomSheetModal>
 
       {/* 防剧透说明条（普通模式） */}
       {!directorDebugMode ? (

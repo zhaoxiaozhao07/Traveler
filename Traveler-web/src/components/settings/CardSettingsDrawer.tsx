@@ -8,6 +8,8 @@ import { z } from 'zod';
 import {
   Activity,
   AlertTriangle,
+  Archive,
+  Camera,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -28,6 +30,7 @@ import {
 } from 'lucide-react';
 import {
   deleteCard,
+  exportCardBackupBlob,
   getAgentPinnedPrompts,
   getCardState,
   getRuntimeSettings,
@@ -35,6 +38,7 @@ import {
   queryKeys,
   triggerCompact,
   triggerDream,
+  uploadMedia,
 } from '@/api/endpoints';
 import type {
   CardRecord,
@@ -376,6 +380,9 @@ function StateTrackingSection({
     ['third_person_ensemble', '第三人称群像'],
   ] as const;
   const contract = card.role_contract;
+  const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [cardNameInput, setCardNameInput] = useState(card.name);
+  const [exportingCardZip, setExportingCardZip] = useState(false);
   const [playerNameInput, setPlayerNameInput] = useState(
     card.player_name ?? contract?.player.name ?? '用户',
   );
@@ -383,11 +390,73 @@ function StateTrackingSection({
     card.player_brief ?? '',
   );
   useEffect(() => {
+    setCardNameInput(card.name);
+  }, [card.id, card.name]);
+  useEffect(() => {
     setPlayerNameInput(card.player_name ?? contract?.player.name ?? '用户');
   }, [card.id, card.player_name, contract?.player.name]);
   useEffect(() => {
     setPlayerBriefInput(card.player_brief ?? '');
   }, [card.id, card.player_brief]);
+
+  const renameCardMutation = useMutation({
+    mutationFn: (name: string) => patchCardConfig(card.id, { name }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
+        prev?.map((c) => (c.id === updated.id ? updated : c)),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(`已将角色卡名称修改为「${updated.name}」`);
+    },
+    onError: (e) =>
+      toast.error(e instanceof Error ? e.message : '修改角色卡名称失败'),
+  });
+
+  const avatarMutation = useMutation({
+    mutationFn: async (file: File | null) => {
+      if (file === null) {
+        return patchCardConfig(card.id, { avatar_media_id: null });
+      }
+      const asset = await uploadMedia(card.id, file);
+      return patchCardConfig(card.id, { avatar_media_id: asset.id });
+    },
+    onSuccess: (updated, file) => {
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
+        prev?.map((c) => (c.id === updated.id ? updated : c)),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: ['media'] });
+      toast.success(file ? '角色头像已更换' : '已清除角色头像');
+    },
+    onError: (e) =>
+      toast.error(e instanceof Error ? e.message : '更新角色头像失败'),
+  });
+
+  const handleExportSingleCard = async () => {
+    if (exportingCardZip) {
+      return;
+    }
+    setExportingCardZip(true);
+    try {
+      const blob = await exportCardBackupBlob(card.id);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      anchor.href = url;
+      anchor.download = `traveler-card-${card.name}-${stamp}.zip`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      toast.success(`已导出角色卡「${card.name}」整包备份`);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '导出角色卡失败');
+    } finally {
+      setExportingCardZip(false);
+    }
+  };
 
   const changePlayerName = useMutation({
     mutationFn: (playerName: string) =>
@@ -436,6 +505,119 @@ function StateTrackingSection({
 
   return (
     <div className="space-y-4 pb-[env(safe-area-inset-bottom)]">
+      {/* 基础资料：角色卡名称、头像更换与整包导出 */}
+      <section className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+            基础资料与备份
+          </h3>
+          <button
+            type="button"
+            disabled={exportingCardZip}
+            onClick={() => void handleExportSingleCard()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          >
+            {exportingCardZip ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Archive className="h-3.5 w-3.5 text-[var(--accent)]" />
+            )}
+            <span>导出整包备份</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3.5">
+          <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]">
+            {card.avatar_media_id ? (
+              <AuthImage
+                mediaId={card.avatar_media_id}
+                alt={card.name}
+                compact
+                className="h-full w-full"
+              />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center text-base font-semibold text-[var(--accent)]">
+                {getInitials(card.name)}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={avatarFileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (file) {
+                  avatarMutation.mutate(file);
+                }
+              }}
+            />
+            <button
+              type="button"
+              disabled={avatarMutation.isPending}
+              onClick={() => avatarFileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            >
+              {avatarMutation.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Camera className="h-3.5 w-3.5 text-[var(--accent)]" />
+              )}
+              <span>更换头像</span>
+            </button>
+            {card.avatar_media_id && (
+              <button
+                type="button"
+                disabled={avatarMutation.isPending}
+                onClick={() => avatarMutation.mutate(null)}
+                className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--danger)] disabled:opacity-50"
+              >
+                清除头像
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <label
+            htmlFor={`card-display-name-${card.id}`}
+            className="text-xs font-medium text-[var(--text-primary)]"
+          >
+            角色卡显示名称
+          </label>
+          <div className="flex items-center gap-2">
+            <input
+              id={`card-display-name-${card.id}`}
+              type="text"
+              value={cardNameInput}
+              onChange={(e) => setCardNameInput(e.target.value)}
+              maxLength={64}
+              placeholder="输入角色卡名称"
+              className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+            />
+            <button
+              type="button"
+              disabled={
+                renameCardMutation.isPending ||
+                !cardNameInput.trim() ||
+                cardNameInput.trim() === card.name
+              }
+              onClick={() => renameCardMutation.mutate(cardNameInput.trim())}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-45 dark:text-[#131314]"
+            >
+              {renameCardMutation.isPending && (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              )}
+              <span>保存名称</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
       <section className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
         <h3 className="text-sm font-semibold text-[var(--text-primary)]">叙事视角与角色</h3>
         <div className="flex flex-wrap gap-1.5" aria-label="旁白人称">

@@ -34,6 +34,7 @@ import {
   Cpu,
   Edit3,
   EyeOff,
+  FileCode2,
   FolderInput,
   Globe,
   Image as ImageIcon,
@@ -52,6 +53,8 @@ import {
 } from 'lucide-react-native';
 import {
   deleteMcpServer,
+  deleteSkill,
+  getSkillDetail,
   listCards,
   listMcpServers,
   listSkills,
@@ -67,6 +70,7 @@ import type {
   MCPServerRecord,
   MCPServerStatus,
   SkillIssue,
+  SkillRecord,
 } from '@/api/types';
 import { ConfirmDialog, LoadingSpinner, toast } from '@/components/common';
 import {
@@ -74,6 +78,7 @@ import {
   SkillImportSheet,
 } from '@/components/settings';
 import {
+  BottomSheetModal,
   EmptyState,
   PillBadge,
   PrimaryButton,
@@ -126,6 +131,9 @@ function SkillsTabContent({ cards }: { cards: CardRecord[] }) {
   );
   const [agentScope, setAgentScope] = useState<'main' | 'back'>('main');
   const [importSheetOpen, setImportSheetOpen] = useState(false);
+  const [inspectSkill, setInspectSkill] = useState<SkillRecord | null>(null);
+  const [activeFilePath, setActiveFilePath] = useState<string>('SKILL.md');
+  const [deletingSkill, setDeletingSkill] = useState<SkillRecord | null>(null);
 
   // 防剧透守卫：关闭导演调试视角时自动撤回 back
   useEffect(() => {
@@ -165,6 +173,53 @@ function SkillsTabContent({ cards }: { cards: CardRecord[] }) {
     queryFn: () => listSkills(queryParams),
     enabled: scopeMode === 'global' || Boolean(selectedCardId),
     staleTime: 20_000,
+  });
+
+  const {
+    data: skillDetail,
+    isLoading: loadingDetail,
+    error: detailError,
+  } = useQuery({
+    queryKey: [
+      'skill-detail',
+      inspectSkill?.name ?? '',
+      scopeMode,
+      selectedCardId,
+      effectiveAgent,
+      activeFilePath,
+    ],
+    queryFn: () =>
+      getSkillDetail({
+        name: inspectSkill!.name,
+        card_id: scopeMode === 'card' ? selectedCardId : undefined,
+        agent: scopeMode === 'card' ? effectiveAgent : undefined,
+        file_path:
+          activeFilePath === 'SKILL.md' ? undefined : activeFilePath,
+      }),
+    enabled: Boolean(inspectSkill),
+    staleTime: 10_000,
+  });
+
+  const deleteSkillMutation = useMutation({
+    mutationFn: (skill: SkillRecord) =>
+      deleteSkill({
+        name: skill.name,
+        scope: scopeMode,
+        card_id: scopeMode === 'card' ? selectedCardId : undefined,
+        agent: scopeMode === 'card' ? effectiveAgent : undefined,
+      }),
+    onSuccess: (res) => {
+      setDeletingSkill(null);
+      if (inspectSkill?.name === res.name) {
+        setInspectSkill(null);
+      }
+      void queryClient.invalidateQueries({ queryKey: ['skills'] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(`已删除技能「${res.name}」`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '删除技能失败');
+    },
   });
 
   const refreshMutation = useMutation({
@@ -555,12 +610,143 @@ function SkillsTabContent({ cards }: { cards: CardRecord[] }) {
                       {skill.issues.map(renderIssueItem)}
                     </View>
                   ) : null}
+
+                  <View style={styles.twoColBtns}>
+                    <PrimaryButton
+                      testID={`skill-inspect-${skill.name}`}
+                      label="查看源码"
+                      variant="secondary"
+                      size="sm"
+                      icon={<FileCode2 size={14} color={colors.accent} />}
+                      onPress={() => {
+                        setActiveFilePath('SKILL.md');
+                        setInspectSkill(skill);
+                      }}
+                      style={{ flex: 1 }}
+                    />
+                    {scopeMode === 'global' || !skill.is_shared ? (
+                      <PrimaryButton
+                        testID={`skill-delete-${skill.name}`}
+                        label="删除"
+                        variant="ghost"
+                        size="sm"
+                        icon={<Trash2 size={14} color={colors.danger} />}
+                        onPress={() => setDeletingSkill(skill)}
+                      />
+                    ) : null}
+                  </View>
                 </SurfaceCard>
               );
             })}
           </View>
         )}
       </ScrollView>
+
+      <BottomSheetModal
+        visible={Boolean(inspectSkill)}
+        onClose={() => setInspectSkill(null)}
+        title={inspectSkill ? `技能源码 · ${inspectSkill.name}` : '技能源码'}
+        subtitle={
+          skillDetail
+            ? `${skillDetail.selected_file_path || 'SKILL.md'} · 共 ${skillDetail.files.length} 个文件`
+            : '正在读取技能目录...'
+        }
+      >
+        <View style={{ gap: 10 }}>
+          {skillDetail && skillDetail.files.length > 0 ? (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{ gap: 6 }}
+            >
+              {skillDetail.files.map((fileItem) => {
+                const currentPath =
+                  skillDetail.selected_file_path || activeFilePath || 'SKILL.md';
+                const active = fileItem.path === currentPath;
+                return (
+                  <Pressable
+                    key={fileItem.path}
+                    onPress={() => setActiveFilePath(fileItem.path)}
+                    style={[
+                      styles.chipPill,
+                      {
+                        backgroundColor: active
+                          ? colors.accentSoft
+                          : colors.background,
+                        borderColor: active ? colors.accent : colors.border,
+                        borderRadius: radii.pill,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 11.5,
+                        fontFamily: 'monospace',
+                        color: active ? colors.accent : colors.foreground,
+                      }}
+                    >
+                      {fileItem.path}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          ) : null}
+
+          {loadingDetail ? (
+            <LoadingSpinner label="正在加载技能文件内容..." />
+          ) : detailError ? (
+            <Text style={{ fontSize: 12.5, color: colors.danger }}>
+              {detailError instanceof Error ? detailError.message : '读取失败'}
+            </Text>
+          ) : (
+            <SurfaceCard variant="background">
+              <ScrollView style={{ maxHeight: 380 }} nestedScrollEnabled>
+                <Text
+                  selectable
+                  style={{
+                    fontSize: 11.5,
+                    fontFamily: 'monospace',
+                    lineHeight: 17,
+                    color: colors.foreground,
+                  }}
+                >
+                  {(activeFilePath === 'SKILL.md'
+                    ? skillDetail?.skill_md
+                    : skillDetail?.selected_file_content ??
+                      skillDetail?.skill_md) || '（文件为空）'}
+                </Text>
+              </ScrollView>
+            </SurfaceCard>
+          )}
+        </View>
+      </BottomSheetModal>
+
+      <ConfirmDialog
+        visible={Boolean(deletingSkill)}
+        destructive
+        title={
+          deletingSkill ? `确认删除技能「${deletingSkill.name}」？` : '确认删除技能？'
+        }
+        description={
+          scopeMode === 'global'
+            ? '将删除全局共享技能目录并同步移除所有角色卡中的对应软链接，此操作不可撤销。'
+            : '将永久删除该角色卡专属技能目录，此操作不可撤销。'
+        }
+        confirmLabel="确认删除"
+        cancelLabel="取消"
+        loading={deleteSkillMutation.isPending}
+        onCancel={() => {
+          if (!deleteSkillMutation.isPending) {
+            setDeletingSkill(null);
+          }
+        }}
+        onConfirm={() => {
+          if (deletingSkill) {
+            deleteSkillMutation.mutate(deletingSkill);
+          }
+        }}
+      />
 
       <SkillImportSheet
         visible={importSheetOpen}

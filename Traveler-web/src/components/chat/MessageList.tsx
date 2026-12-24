@@ -16,12 +16,19 @@ import {
   ChevronRight,
   Loader2,
   MessageSquare,
+  PencilLine,
   RefreshCw,
   RotateCw,
+  Save,
   Sparkles,
   X,
 } from 'lucide-react';
-import { listTurns, queryKeys, selectCardGreeting } from '@/api/endpoints';
+import {
+  editTurnAssistantText,
+  listTurns,
+  queryKeys,
+  selectCardGreeting,
+} from '@/api/endpoints';
 import { toast } from '@/components/common/Toast';
 import type {
   CardRecord,
@@ -111,6 +118,7 @@ interface TurnRowProps {
   ) => Promise<void>;
   onRequestFullRegenerate: (turn: TurnRecord) => void;
   onRequestRewind: (turn: TurnRecord) => void;
+  onRequestEditTurn: (turn: TurnRecord, currentText: string) => void;
   onRequestRewindAndEdit?: (turn: TurnRecord, originalText: string) => void;
 }
 
@@ -129,6 +137,7 @@ const TurnRow = memo(function TurnRow({
   onRegenerate,
   onRequestFullRegenerate,
   onRequestRewind,
+  onRequestEditTurn,
   onRequestRewindAndEdit,
 }: TurnRowProps) {
   const handleUserRewindAndEdit = useCallback(
@@ -163,6 +172,7 @@ const TurnRow = memo(function TurnRow({
         onRegenerate={onRegenerate}
         onRequestFullRegenerate={onRequestFullRegenerate}
         onRequestRewind={onRequestRewind}
+        onRequestEditTurn={onRequestEditTurn}
       />
     </div>
   );
@@ -221,6 +231,8 @@ export function MessageList({
     turn: TurnRecord;
     originalText: string;
   } | null>(null);
+  const [editTurnTarget, setEditTurnTarget] = useState<TurnRecord | null>(null);
+  const [editTurnDraft, setEditTurnDraft] = useState('');
   const [isConfirmingRewind, setIsConfirmingRewind] = useState(false);
 
   const initialScrolledCardRef = useRef<string | null>(null);
@@ -239,6 +251,8 @@ export function MessageList({
     setDirectorHint('');
     setRewindTarget(null);
     setRewindEditTarget(null);
+    setEditTurnTarget(null);
+    setEditTurnDraft('');
     setIsConfirmingRewind(false);
     loadingOlderRef.current = false;
     pendingAnchorRef.current = null;
@@ -509,6 +523,38 @@ export function MessageList({
     }
   }, [onRewind, rewindTarget]);
 
+  const handleRequestEditTurn = useCallback(
+    (turn: TurnRecord, currentText: string) => {
+      setEditTurnTarget(turn);
+      setEditTurnDraft(currentText);
+    },
+    [],
+  );
+
+  const editTurnMutation = useMutation({
+    mutationFn: ({ turnId, text }: { turnId: string; text: string }) =>
+      editTurnAssistantText(card.id, turnId, text, directorDebugMode),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<TurnRecord[]>(
+        queryKeys.turns(card.id, directorDebugMode),
+        (prev) =>
+          prev
+            ? prev.map((item) => (item.id === updated.id ? updated : item))
+            : prev,
+      );
+      setOlderTurns((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.turns(card.id) });
+      setEditTurnTarget(null);
+      setEditTurnDraft('');
+      toast.success(`已保存第 #${updated.turn_index} 轮回复修改`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '编辑回复失败');
+    },
+  });
+
   const handleConfirmRewindAndEdit = useCallback(async () => {
     if (!rewindEditTarget || !onRewindAndEdit) {
       return;
@@ -772,6 +818,7 @@ export function MessageList({
                     onRegenerate={onRegenerate}
                     onRequestFullRegenerate={handleRequestFullRegenerate}
                     onRequestRewind={handleRequestRewind}
+                    onRequestEditTurn={handleRequestEditTurn}
                     onRequestRewindAndEdit={
                       onRewindAndEdit ? handleRequestRewindAndEdit : undefined
                     }
@@ -957,6 +1004,92 @@ export function MessageList({
               >
                 <RotateCw className="h-3.5 w-3.5" />
                 <span>开始重生成</span>
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* 单例：直接微调编辑角色回复正文弹窗 */}
+      <Dialog.Root
+        open={Boolean(editTurnTarget)}
+        onOpenChange={(open) => {
+          if (!open && !editTurnMutation.isPending) {
+            setEditTurnTarget(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/45 backdrop-blur-[1px]" />
+          <Dialog.Content className="fixed left-1/2 top-1/2 z-[71] w-[calc(100%-2rem)] max-w-2xl -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-floating)] focus:outline-none sm:p-6">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <Dialog.Title className="flex items-center gap-2 text-base font-semibold text-[var(--text-primary)]">
+                  <PencilLine className="h-4 w-4 text-[var(--accent)]" />
+                  <span>
+                    编辑回复正文
+                    {editTurnTarget ? ` · 第 #${editTurnTarget.turn_index} 轮` : ''}
+                  </span>
+                </Dialog.Title>
+                <Dialog.Description className="mt-1 text-xs text-[var(--text-secondary)]">
+                  直接修正错别字、人称或局部台词，保存后立即生效并同步至其他设备（保留原有思考块与配图不变）。
+                </Dialog.Description>
+              </div>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  disabled={editTurnMutation.isPending}
+                  aria-label="关闭编辑弹窗"
+                  className="rounded-lg p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </Dialog.Close>
+            </div>
+
+            <div className="mt-4">
+              <textarea
+                value={editTurnDraft}
+                onChange={(e) => setEditTurnDraft(e.target.value)}
+                rows={10}
+                placeholder="输入修改后的回复正文…"
+                className="w-full resize-y rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3 text-sm leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+
+            <div className="mt-5 flex items-center justify-end gap-2.5">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  disabled={editTurnMutation.isPending}
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                >
+                  取消
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                disabled={
+                  !editTurnTarget ||
+                  !editTurnDraft.trim() ||
+                  editTurnMutation.isPending
+                }
+                onClick={() => {
+                  if (editTurnTarget) {
+                    editTurnMutation.mutate({
+                      turnId: editTurnTarget.id,
+                      text: editTurnDraft,
+                    });
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-92 disabled:opacity-50 dark:text-[#131314]"
+              >
+                {editTurnMutation.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                <span>保存修改</span>
               </button>
             </div>
           </Dialog.Content>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import * as Dialog from '@radix-ui/react-dialog';
 import { Controller, useFieldArray, useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -13,7 +14,9 @@ import {
   ChevronRight,
   Cpu,
   Edit3,
+  Eye,
   EyeOff,
+  FileText,
   FolderInput,
   FolderOpen,
   Globe,
@@ -37,6 +40,8 @@ import {
 } from 'lucide-react';
 import {
   deleteMcpServer,
+  deleteSkill,
+  getSkillDetail,
   importSkillsFolder,
   listMcpServers,
   listSkills,
@@ -55,6 +60,7 @@ import type {
   MCPServerRecord,
   MCPServerStatus,
   SkillIssue,
+  SkillRecord,
 } from '@/api/types';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
@@ -420,6 +426,11 @@ function SkillsSection({ cards }: { cards: CardRecord[] }) {
   );
   const [isDraggingFolder, setIsDraggingFolder] = useState(false);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const [inspectSkillName, setInspectSkillName] = useState<string | null>(null);
+  const [inspectFilePath, setInspectFilePath] = useState<string>('');
+  const [deleteSkillTarget, setDeleteSkillTarget] = useState<SkillRecord | null>(
+    null,
+  );
 
   // 严格防剧透隔离守卫：关闭导演调试视角时立即撤回 back 工作区选中状态，避免任何导演技能泄露
   useEffect(() => {
@@ -519,6 +530,47 @@ function SkillsSection({ cards }: { cards: CardRecord[] }) {
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : '导入 Skill 文件夹失败');
+    },
+  });
+
+  const skillDetailQuery = useQuery({
+    queryKey: [
+      'skills',
+      'detail',
+      inspectSkillName,
+      scopeMode,
+      selectedCardId,
+      effectiveAgentScope,
+      inspectFilePath,
+    ],
+    queryFn: () =>
+      getSkillDetail({
+        name: inspectSkillName!,
+        card_id: scopeMode === 'card' ? selectedCardId : undefined,
+        agent: scopeMode === 'card' ? effectiveAgentScope : undefined,
+        file_path: inspectFilePath || undefined,
+      }),
+    enabled: Boolean(inspectSkillName),
+    staleTime: 15_000,
+  });
+
+  const deleteSkillMutation = useMutation({
+    mutationFn: (skill: SkillRecord) =>
+      deleteSkill({
+        name: skill.name,
+        scope: scopeMode,
+        card_id: scopeMode === 'card' ? selectedCardId : undefined,
+        agent: scopeMode === 'card' ? effectiveAgentScope : undefined,
+      }),
+    onSuccess: (res) => {
+      setDeleteSkillTarget(null);
+      queryClient.setQueryData(queryKeys.skills(queryParams), res.skills);
+      void queryClient.invalidateQueries({ queryKey: ['skills'] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(`已删除技能「${res.name}」`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '删除技能失败');
     },
   });
 
@@ -1108,11 +1160,159 @@ function SkillsSection({ cards }: { cards: CardRecord[] }) {
                     })}
                   </div>
                 )}
+
+                {/* 底部操作条：查看源码 + 删除 */}
+                <div className="mt-auto flex items-center justify-end gap-2 border-t border-[var(--border-subtle)]/70 pt-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInspectFilePath('');
+                      setInspectSkillName(skill.name);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <Eye className="h-3 w-3 text-[var(--accent)]" />
+                    <span>查看源码</span>
+                  </button>
+                  {!(scopeMode === 'card' && skill.is_shared) && (
+                    <button
+                      type="button"
+                      onClick={() => setDeleteSkillTarget(skill)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-bg)]/45 px-2.5 py-1 text-[11px] font-medium text-[var(--danger)] transition-colors hover:bg-[var(--danger-bg)]"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>删除</span>
+                    </button>
+                  )}
+                </div>
               </article>
             );
           })}
         </div>
       )}
+
+      {/* Skill 源码与附属文件查看弹窗 */}
+      <Dialog.Root
+        open={Boolean(inspectSkillName)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setInspectSkillName(null);
+            setInspectFilePath('');
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/45 backdrop-blur-[1px]" />
+          <Dialog.Content className="fixed left-1/2 top-1/2 z-[71] flex max-h-[84vh] w-[calc(100%-2rem)] max-w-3xl -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-floating)] focus:outline-none">
+            <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+              <div className="min-w-0">
+                <Dialog.Title className="truncate font-mono text-sm font-semibold text-[var(--text-primary)]">
+                  Skill 源码 · {inspectSkillName}
+                </Dialog.Title>
+                <Dialog.Description className="text-[11px] text-[var(--text-secondary)]">
+                  查阅 SKILL.md 规范与目录内附属脚本/参考文件
+                </Dialog.Description>
+              </div>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  aria-label="关闭源码窗口"
+                  className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </Dialog.Close>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto p-5 text-xs">
+              {skillDetailQuery.isLoading ? (
+                <div className="flex h-40 items-center justify-center gap-2 text-[var(--text-secondary)]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                  <span>正在加载 Skill 源码…</span>
+                </div>
+              ) : skillDetailQuery.error ? (
+                <div className="rounded-xl border border-[var(--danger)]/35 bg-[var(--danger-bg)]/50 p-3 text-[var(--danger)]">
+                  {skillDetailQuery.error instanceof Error
+                    ? skillDetailQuery.error.message
+                    : '加载失败'}
+                </div>
+              ) : skillDetailQuery.data ? (
+                <div className="space-y-3">
+                  {skillDetailQuery.data.files.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setInspectFilePath('')}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-mono text-[11px]',
+                          !inspectFilePath
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                        )}
+                      >
+                        <FileText className="h-3 w-3" />
+                        SKILL.md
+                      </button>
+                      {skillDetailQuery.data.files
+                        .filter((f) => f.path.toLowerCase() !== 'skill.md')
+                        .map((f) => (
+                          <button
+                            key={f.path}
+                            type="button"
+                            onClick={() => setInspectFilePath(f.path)}
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-mono text-[11px]',
+                              inspectFilePath === f.path
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                            )}
+                          >
+                            {f.path}
+                          </button>
+                        ))}
+                    </div>
+                  )}
+
+                  <pre className="max-h-[54vh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)]">
+                    {inspectFilePath
+                      ? skillDetailQuery.data.selected_file_content ?? ''
+                      : skillDetailQuery.data.skill_md}
+                  </pre>
+                </div>
+              ) : null}
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* 删除 Skill 二次确认 */}
+      <ConfirmDialog
+        open={Boolean(deleteSkillTarget)}
+        onOpenChange={(open) => {
+          if (!open && !deleteSkillMutation.isPending) {
+            setDeleteSkillTarget(null);
+          }
+        }}
+        variant="danger"
+        title={
+          deleteSkillTarget
+            ? `确认删除技能「${deleteSkillTarget.name}」？`
+            : '确认删除技能？'
+        }
+        description={
+          scopeMode === 'global'
+            ? '将删除全局共享技能目录，并自动清理所有角色卡工作区中的共享软链接并重建提示词缓存。'
+            : '将删除当前角色卡工作区中的专属技能目录并刷新提示词缓存。'
+        }
+        confirmText="确认删除"
+        cancelText="取消"
+        loading={deleteSkillMutation.isPending}
+        onConfirm={() => {
+          if (deleteSkillTarget) {
+            deleteSkillMutation.mutate(deleteSkillTarget);
+          }
+        }}
+      />
     </div>
   );
 }

@@ -15,6 +15,7 @@ import {
   History,
   Loader2,
   OctagonX,
+  PencilLine,
   RotateCw,
   SlidersHorizontal,
   Sparkles,
@@ -384,6 +385,8 @@ export interface AssistantTurnProps {
   onRewind?: (turnIndex: number) => Promise<void> | void;
   /** 请求父级打开单例「时空回退确认」弹窗 */
   onRequestRewind?: (turn: TurnRecord) => void;
+  /** 请求父级打开单例「编辑 AI 回复」弹窗 */
+  onRequestEditTurn?: (turn: TurnRecord, currentText: string) => void;
   className?: string;
 }
 
@@ -408,6 +411,7 @@ export const AssistantTurn = memo(function AssistantTurn({
   onRequestFullRegenerate,
   onRewind,
   onRequestRewind,
+  onRequestEditTurn,
   className,
 }: AssistantTurnProps) {
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
@@ -996,6 +1000,20 @@ export const AssistantTurn = memo(function AssistantTurn({
                   </>
                 )}
               </button>
+
+              {/* 直接微调编辑本轮角色回复 */}
+              {onRequestEditTurn && turn.status !== 'running' && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onRequestEditTurn(turn, displayText)}
+                  title="直接编辑微调此轮角色回复正文（不触发重新生成）"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-sidebar)]/80 px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <PencilLine className="h-3.5 w-3.5" />
+                  <span>编辑</span>
+                </button>
+              )}
 
               {/* 重生成（仅最新一轮且非流式/非忙碌态显示） */}
               {canRegenerate && (

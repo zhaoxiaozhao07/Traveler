@@ -22,8 +22,12 @@ import {
   RotateCw,
   Settings2,
   Sparkles,
+  Trash2,
+  XCircle,
 } from 'lucide-react';
 import {
+  cancelJob,
+  clearJobsHistory,
   getRuntimeSettings,
   listJobs,
   queryKeys,
@@ -33,6 +37,7 @@ import {
   triggerDream,
   triggerHeartbeat,
 } from '@/api/endpoints';
+import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import type {
   CardRecord,
   DreamRunResponse,
@@ -171,6 +176,36 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
   const [expandedJobIds, setExpandedJobIds] = useState<Set<string>>(
     () => new Set(),
   );
+  const [clearHistoryOpen, setClearHistoryOpen] = useState(false);
+
+  const cancelJobMutation = useMutation({
+    mutationFn: (jobId: string) => {
+      addBusyId(setBusyJobIds, jobId);
+      return cancelJob(jobId);
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
+      toast.success('已取消该待执行任务');
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '取消任务失败');
+    },
+    onSettled: (_data, _err, jobId) => {
+      removeBusyId(setBusyJobIds, jobId);
+    },
+  });
+
+  const clearHistoryMutation = useMutation({
+    mutationFn: () => clearJobsHistory(),
+    onSuccess: (res) => {
+      setClearHistoryOpen(false);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.jobs() });
+      toast.success(`已清理 ${res.deleted_count} 条历史任务记录`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '清理历史任务失败');
+    },
+  });
 
   const fetchingCardsCount = useIsFetching({ queryKey: queryKeys.cards });
 
@@ -811,6 +846,15 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
                     </option>
                   ))}
                 </select>
+
+                <button
+                  type="button"
+                  onClick={() => setClearHistoryOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--danger)]/40 hover:text-[var(--danger)]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>清理历史</span>
+                </button>
               </div>
             </div>
 
@@ -995,21 +1039,34 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
                               </td>
                               <td className="whitespace-nowrap px-4 py-3 text-right">
                                 {canRetry ? (
-                                  <button
-                                    type="button"
-                                    disabled={isBusyJob}
-                                    onClick={() => retryOneMutation.mutate(job.id)}
-                                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
-                                  >
-                                    {isBusyJob ? (
-                                      <Loader2 className="h-3 w-3 animate-spin" />
-                                    ) : (
-                                      <RotateCw className="h-3 w-3" />
+                                  <div className="inline-flex items-center justify-end gap-1.5">
+                                    {job.status === 'pending' && (
+                                      <button
+                                        type="button"
+                                        disabled={isBusyJob}
+                                        onClick={() => cancelJobMutation.mutate(job.id)}
+                                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--danger)]/45 hover:text-[var(--danger)] disabled:opacity-50"
+                                      >
+                                        <XCircle className="h-3 w-3" />
+                                        取消
+                                      </button>
                                     )}
-                                    {job.status === 'failed'
-                                      ? '立即重试'
-                                      : '立即执行'}
-                                  </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusyJob}
+                                      onClick={() => retryOneMutation.mutate(job.id)}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                                    >
+                                      {isBusyJob ? (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      ) : (
+                                        <RotateCw className="h-3 w-3" />
+                                      )}
+                                      {job.status === 'failed'
+                                        ? '立即重试'
+                                        : '立即执行'}
+                                    </button>
+                                  </div>
                                 ) : (
                                   <span className="text-[11px] text-[var(--text-secondary)]/60">
                                     -
@@ -1177,7 +1234,18 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
 
                           {/* 操作按钮 */}
                           {canRetry && (
-                            <div className="flex justify-end pt-0.5">
+                            <div className="flex justify-end gap-2 pt-0.5">
+                              {job.status === 'pending' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusyJob}
+                                  onClick={() => cancelJobMutation.mutate(job.id)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--danger)]/45 hover:text-[var(--danger)] disabled:opacity-50"
+                                >
+                                  <XCircle className="h-3 w-3" />
+                                  取消
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={isBusyJob}
@@ -1205,6 +1273,22 @@ export function SchedulerView({ cards }: SchedulerViewProps) {
           </section>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={clearHistoryOpen}
+        onOpenChange={(open) => {
+          if (!open && !clearHistoryMutation.isPending) {
+            setClearHistoryOpen(false);
+          }
+        }}
+        variant="danger"
+        title="确认清理历史调度任务？"
+        description="将清理所有已完成、已取消和失败的历史调度任务记录，不影响当前待执行（pending）与运行中的任务。"
+        confirmText="确认清理"
+        cancelText="取消"
+        loading={clearHistoryMutation.isPending}
+        onConfirm={() => clearHistoryMutation.mutate()}
+      />
     </div>
   );
 }

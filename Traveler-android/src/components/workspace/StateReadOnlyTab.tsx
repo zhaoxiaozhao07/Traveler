@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Pressable,
   RefreshControl,
@@ -7,26 +7,37 @@ import {
   Text,
   View,
 } from 'react-native';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   AlertCircle,
   EyeOff,
   History,
   Info,
+  PencilLine,
   Pin,
+  RotateCcw,
   Settings2,
   ShieldAlert,
   TrendingDown,
   TrendingUp,
 } from 'lucide-react-native';
+import { patchCardStateManual, queryKeys } from '@/api/endpoints';
 import type {
   CardRecord,
   CardStateResponse,
   StateField,
   StatePatchRecord,
 } from '@/api/types';
-import { LoadingSpinner } from '@/components/common';
-import { EmptyState, PillBadge, PrimaryButton, SurfaceCard } from '@/components/ui';
+import { ConfirmDialog, LoadingSpinner, toast } from '@/components/common';
+import {
+  BottomSheetModal,
+  EmptyState,
+  FormField,
+  PillBadge,
+  PrimaryButton,
+  SurfaceCard,
+} from '@/components/ui';
 import {
   computeGaugePercent,
   formatNumericValue,
@@ -75,6 +86,11 @@ export function StateReadOnlyTab({
   onOpenCardStateSettings,
 }: StateReadOnlyTabProps) {
   const { colors, isDark, radii, spacing } = useTheme();
+  const queryClient = useQueryClient();
+  const [editSheetOpen, setEditSheetOpen] = useState(false);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [draftValues, setDraftValues] = useState<Record<string, string>>({});
+  const [editReason, setEditReason] = useState('导演手动修正状态');
   const longQuoteBg = isDark
     ? 'rgba(96, 165, 250, 0.09)'
     : 'rgba(37, 99, 235, 0.05)';
@@ -85,6 +101,73 @@ export function StateReadOnlyTab({
   const schema = stateData?.schema ?? null;
   const current = stateData?.current ?? null;
   const values = current?.values ?? null;
+
+  const manualStateMutation = useMutation({
+    mutationFn: (payload: {
+      values?: Record<string, unknown>;
+      reset?: boolean;
+      reason?: string;
+    }) => patchCardStateManual(card.id, payload),
+    onSuccess: (updated, vars) => {
+      queryClient.setQueryData(queryKeys.cardState(card.id, true), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cardStatePrefix(card.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cardGitLog(card.id, true) });
+      setEditSheetOpen(false);
+      setResetConfirmOpen(false);
+      toast.success(vars.reset ? '已将状态重置为 Schema 初始值' : '已保存导演手动修正的状态');
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '修改状态失败');
+    },
+  });
+
+  const openEditSheet = () => {
+    if (!schema) {
+      return;
+    }
+    const nextDraft: Record<string, string> = {};
+    for (const f of schema.fields) {
+      const val = resolveFieldValue(f, values);
+      nextDraft[f.key] =
+        f.type === 'tags'
+          ? Array.isArray(val)
+            ? val.join(', ')
+            : ''
+          : String(val ?? '');
+    }
+    setDraftValues(nextDraft);
+    setEditReason('导演手动修正状态');
+    setEditSheetOpen(true);
+  };
+
+  const handleSaveManual = () => {
+    if (!schema) {
+      return;
+    }
+    const parsedValues: Record<string, unknown> = {};
+    for (const f of schema.fields) {
+      const raw = draftValues[f.key] ?? '';
+      if (f.type === 'gauge' || f.type === 'number') {
+        const num = Number(raw.trim());
+        if (!Number.isFinite(num)) {
+          toast.error(`字段「${f.label}」必须为有效数字`);
+          return;
+        }
+        parsedValues[f.key] = num;
+      } else if (f.type === 'tags') {
+        parsedValues[f.key] = raw
+          .split(/[,，\n]/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+      } else {
+        parsedValues[f.key] = raw;
+      }
+    }
+    manualStateMutation.mutate({
+      values: parsedValues,
+      reason: editReason.trim() || '导演手动修正状态',
+    });
+  };
 
   // 当前视角下可见的字段列表（普通模式兜底过滤 hidden）
   const visibleFields = useMemo<StateField[]>(() => {
@@ -271,17 +354,132 @@ export function StateReadOnlyTab({
         </SurfaceCard>
       ) : null}
 
-      {/* 顶部摘要行 */}
+      {/* 顶部摘要行（导演调试视角解锁受控手动修正与重置） */}
       <View style={styles.summaryRow}>
         <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
           {current && current.last_turn_index > 0
             ? `最近结算：第 ${current.last_turn_index} 轮`
             : '当前为初始基线状态'}
         </Text>
-        <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-          共 {visibleFields.length} 项可见 · 严格只读
-        </Text>
+        {directorDebugMode ? (
+          <View style={{ flexDirection: 'row', gap: 6 }}>
+            <Pressable
+              onPress={openEditSheet}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: radii.md,
+                backgroundColor: colors.warnSoft,
+                borderWidth: 1,
+                borderColor: colors.directorWarn,
+              }}
+            >
+              <PencilLine size={12} color={colors.directorWarn} />
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: '600',
+                  color: colors.directorWarn,
+                }}
+              >
+                手动修正
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setResetConfirmOpen(true)}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: radii.md,
+                backgroundColor: colors.card,
+                borderWidth: 1,
+                borderColor: colors.border,
+              }}
+            >
+              <RotateCcw size={12} color={colors.danger} />
+              <Text
+                style={{ fontSize: 11.5, fontWeight: '600', color: colors.danger }}
+              >
+                重置
+              </Text>
+            </Pressable>
+          </View>
+        ) : (
+          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+            共 {visibleFields.length} 项可见 · 严格只读
+          </Text>
+        )}
       </View>
+
+      <BottomSheetModal
+        visible={editSheetOpen}
+        onClose={() => {
+          if (!manualStateMutation.isPending) {
+            setEditSheetOpen(false);
+          }
+        }}
+        title="导演调试 · 手动修正状态"
+        subtitle="自动按 Schema 校验范围并写入 Git 历史"
+      >
+        <ScrollView style={{ maxHeight: 420 }} nestedScrollEnabled>
+          <View style={{ gap: 10, paddingBottom: 12 }}>
+            <FormField
+              label="修改备注"
+              value={editReason}
+              onChangeText={setEditReason}
+            />
+            {schema.fields.map((field) => (
+              <FormField
+                key={field.key}
+                label={`${field.label} (${field.key})`}
+                hint={field.type === 'tags' ? '多个标签用逗号分隔' : undefined}
+                keyboardType={
+                  field.type === 'gauge' || field.type === 'number'
+                    ? 'numeric'
+                    : 'default'
+                }
+                value={draftValues[field.key] ?? ''}
+                onChangeText={(txt) =>
+                  setDraftValues((prev) => ({ ...prev, [field.key]: txt }))
+                }
+              />
+            ))}
+          </View>
+        </ScrollView>
+        <View style={{ marginTop: 10 }}>
+          <PrimaryButton
+            label="保存状态修改"
+            variant="accent"
+            fullWidth
+            loading={manualStateMutation.isPending}
+            onPress={handleSaveManual}
+          />
+        </View>
+      </BottomSheetModal>
+
+      <ConfirmDialog
+        visible={resetConfirmOpen}
+        destructive
+        title="确认重置状态为初始基线？"
+        description="将按 State/schema.json 的默认值重置所有结构化状态字段，并写入一次 Git 提交。"
+        confirmLabel="确认重置"
+        cancelLabel="取消"
+        loading={manualStateMutation.isPending}
+        onCancel={() => {
+          if (!manualStateMutation.isPending) {
+            setResetConfirmOpen(false);
+          }
+        }}
+        onConfirm={() =>
+          manualStateMutation.mutate({ reset: true, reason: '导演重置初始状态' })
+        }
+      />
 
       {/* 分组字段卡片 */}
       {groupedBuckets.length === 0 ? (

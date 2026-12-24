@@ -19,6 +19,7 @@ from croniter import croniter
 from cryptography.fernet import InvalidToken
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     Form,
@@ -26,6 +27,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
     UploadFile,
     WebSocket,
     status,
@@ -41,6 +43,14 @@ from app.architect.service import (
 )
 from app.architect.st_parser import MAX_ST_UPLOAD_BYTES
 from app.architect.tools import validate_draft_content, validate_draft_rel_path
+from app.backup import (
+    MAX_BACKUP_UPLOAD_BYTES,
+    export_card_turns,
+    export_card_zip,
+    export_full_backup_zip,
+    import_card_zip,
+    import_full_backup_zip,
+)
 from app.db.models import (
     CARD_SETTINGS,
     ApiType,
@@ -92,8 +102,10 @@ from app.narrative import RoleContract
 from app.sandbox.mcp_hub import MCPServerConfig
 from app.sandbox.skill_loader import (
     SkillPathViolationError,
+    delete_skill_dir,
     discover_skills,
     import_skill_files,
+    read_skill_detail,
     sync_shared_symlinks,
     validate_skill_dir,
 )
@@ -106,6 +118,7 @@ from app.sandbox.vfs import (
 )
 from app.state.schema import (
     StateSchema,
+    _coerce_field_value,
     build_initial_state_current,
     filter_state_for_view,
     load_card_state_current,
@@ -192,6 +205,20 @@ class FileWriteRequest(BaseModel):
     """写入角色卡工作区文件的请求体。"""
 
     content: str
+
+
+class TurnEditRequest(BaseModel):
+    """直接编辑指定轮次 AI 回复正文的请求体。"""
+
+    text: str = Field(min_length=1, max_length=200_000)
+
+
+class StatePatchManualRequest(BaseModel):
+    """导演调试视角下手动修正或重置结构化运行态数值的请求体。"""
+
+    values: dict[str, Any] | None = None
+    reset: bool = False
+    reason: str = Field(default="导演手动修正状态", max_length=120)
 
 
 class SubmitTurnRequest(BaseModel):
@@ -689,6 +716,25 @@ def _is_state_current_json_parts(parts: tuple[str, ...]) -> bool:
     return len(parts) == 2 and parts[0].lower() == "state" and parts[1].lower() == "current.json"
 
 
+_PROTECTED_WORKSPACE_FILES: frozenset[str] = frozenset(
+    {
+        "card.yaml",
+        "state/current.json",
+        "state/schema.json",
+        "mainagentworkspace/identity.md",
+        "mainagentworkspace/soul.md",
+        "mainagentworkspace/agents.md",
+    }
+)
+
+
+def _content_disposition_attachment(filename: str) -> str:
+    """构造兼顾 ASCII 回退与 UTF-8 文件名的 Content-Disposition 下载响应头。"""
+    ascii_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", filename).strip("._") or "download"
+    encoded = quote(filename, safe="")
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+
 async def _refresh_card_frozen_prefix(
     rt: Any,
     card_id: str,
@@ -864,6 +910,35 @@ def build_api_router() -> APIRouter:
             "count": len(cards),
             "cards": [await _serialize_card_rich(rt, c, default_ratio) for c in cards],
         }
+
+    @router.post("/cards/import", status_code=201)
+    async def import_single_card_backup(
+        request: Request,
+        file: UploadFile = File(...),
+        conflict_strategy: Literal["rename", "overwrite"] = Form(default="rename"),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        raw_bytes = await _read_upload_bounded(
+            file,
+            max_bytes=MAX_BACKUP_UPLOAD_BYTES,
+            label="单卡备份包",
+        )
+        try:
+            result = await import_card_zip(rt, raw_bytes, conflict_strategy=conflict_strategy)
+            default_ratio = await rt.repo.get_default_compact_ratio()
+            imported_card = await rt.repo.get_card(result["imported_card_id"])
+            return {
+                **result,
+                "card": (
+                    await _serialize_card_rich(rt, imported_card, default_ratio)
+                    if imported_card is not None
+                    else None
+                ),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
 
     @router.get("/cards/{card_id}")
     async def get_card(card_id: str, request: Request) -> dict[str, Any]:
@@ -1240,6 +1315,24 @@ def build_api_router() -> APIRouter:
         default_ratio = await rt.repo.get_default_compact_ratio()
         return await _serialize_card_rich(rt, updated, default_ratio)
 
+    @router.get("/cards/{card_id}/export")
+    async def export_single_card_backup(
+        card_id: str,
+        request: Request,
+        background_tasks: BackgroundTasks,
+    ) -> FileResponse:
+        rt = _get_runtime(request)
+        try:
+            zip_path, filename = await export_card_zip(rt, card_id)
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+        background_tasks.add_task(zip_path.unlink, True)
+        return FileResponse(
+            path=zip_path,
+            media_type="application/zip",
+            headers={"Content-Disposition": _content_disposition_attachment(filename)},
+        )
+
     @router.get("/cards/{card_id}/state")
     async def get_card_state(
         card_id: str,
@@ -1270,6 +1363,170 @@ def build_api_router() -> APIRouter:
                 "schema": view_schema.model_dump(),
                 "current": view_current.model_dump(),
             }
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.patch("/cards/{card_id}/state")
+    async def patch_card_state_manual(
+        card_id: str,
+        body: StatePatchManualRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        """导演调试视角受控手动修正或重置角色卡结构化状态快照。"""
+        rt = _get_runtime(request)
+        card = await rt.repo.get_card(card_id)
+        if card is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+        if not body.reset and not body.values:
+            raise HTTPException(status_code=400, detail="请提供要修改的字段 values 或设置 reset=true")
+
+        try:
+            async with rt.orchestrator.get_card_lock(card_id):
+                vfs = rt.orchestrator.get_card_vfs(card_id)
+                schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir)
+                if schema is None:
+                    raise HTTPException(status_code=400, detail="当前角色卡尚未配置 State/schema.json")
+
+                current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema)
+                fields_by_key = schema.field_map()
+                patches_log: list[dict[str, Any]] = []
+                reason = (body.reason or "导演手动修正状态").strip() or "导演手动修正状态"
+
+                if body.reset:
+                    baseline = build_initial_state_current(schema)
+                    for f in schema.fields:
+                        old_val = current.values.get(f.key, f.default)
+                        new_val = baseline.values.get(f.key, f.default)
+                        if old_val != new_val:
+                            patches_log.append(
+                                {
+                                    "key": f.key,
+                                    "label": f.label,
+                                    "op": "set",
+                                    "before": old_val,
+                                    "after": new_val,
+                                    "reason": reason,
+                                    "hidden": f.hidden,
+                                }
+                            )
+                    current.values = baseline.values
+
+                if body.values:
+                    for key, raw_val in body.values.items():
+                        field = fields_by_key.get(key)
+                        if field is None:
+                            raise HTTPException(status_code=422, detail=f"未知状态字段: {key}")
+                        old_val = current.values.get(key, field.default)
+                        coerced = _coerce_field_value(field, raw_val)
+                        current.values[key] = coerced
+                        if old_val != coerced:
+                            patches_log.append(
+                                {
+                                    "key": field.key,
+                                    "label": field.label,
+                                    "op": "set",
+                                    "before": old_val,
+                                    "after": coerced,
+                                    "reason": reason,
+                                    "hidden": field.hidden,
+                                }
+                            )
+
+                validate_role_bindings(schema, card.role_contract, current)
+                current.last_patches = patches_log
+                await asyncio.to_thread(save_card_state_current, vfs.card_dir, current)
+                tracker = rt.orchestrator.get_git_tracker(card_id)
+                commit_sha = await tracker.commit_snapshot(
+                    f"chore(state): {'重置初始状态' if body.reset else reason}",
+                    allow_empty=True,
+                )
+
+            visible_patches = [p for p in patches_log if not p.get("hidden")]
+            has_hidden = any(p.get("hidden") for p in patches_log)
+            await rt.ws_manager.emit_sync_event(
+                rt.repo,
+                "state_updated",
+                {
+                    "card_id": card_id,
+                    "reason": "manual_edit",
+                    "commit": commit_sha,
+                    "visible_patches": visible_patches,
+                    "has_hidden_changes": has_hidden,
+                },
+                card_id=card_id,
+            )
+            view_schema, view_current = filter_state_for_view(schema, current, debug=True)
+            return {
+                "card_id": card_id,
+                "enabled": card.state_config.enabled,
+                "has_schema": True,
+                "schema": view_schema.model_dump(),
+                "current": view_current.model_dump(),
+                "commit": commit_sha,
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.get("/cards/{card_id}/git/log")
+    async def list_card_git_log(
+        card_id: str,
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+        debug: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        if await rt.repo.get_card(card_id) is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+        try:
+            tracker = rt.orchestrator.get_git_tracker(card_id)
+            commits = await tracker.list_commits(limit=limit)
+            if not debug:
+                sanitized: list[dict[str, Any]] = []
+                for item in commits:
+                    raw_files = item.get("files") if isinstance(item.get("files"), list) else []
+                    visible_files = [
+                        f for f in raw_files if str(f).startswith("MainAgentWorkSpace/")
+                    ]
+                    hidden_cnt = len(raw_files) - len(visible_files)
+                    sanitized.append(
+                        {
+                            **item,
+                            "files": visible_files,
+                            "hidden_files_count": hidden_cnt,
+                        }
+                    )
+                commits = sanitized
+            else:
+                commits = [{**item, "hidden_files_count": 0} for item in commits]
+            return {"card_id": card_id, "commits": commits}
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.get("/cards/{card_id}/git/diff/{commit_sha}")
+    async def get_card_git_diff(
+        card_id: str,
+        commit_sha: str,
+        request: Request,
+        debug: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        if await rt.repo.get_card(card_id) is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+        try:
+            tracker = rt.orchestrator.get_git_tracker(card_id)
+            diff_data = await tracker.show_commit_diff(commit_sha)
+            raw_files = diff_data.get("files") if isinstance(diff_data.get("files"), list) else []
+            if not debug:
+                visible_files = [
+                    f for f in raw_files if str(f.get("path", "")).startswith("MainAgentWorkSpace/")
+                ]
+                hidden_cnt = len(raw_files) - len(visible_files)
+                diff_data = {**diff_data, "files": visible_files, "hidden_files_count": hidden_cnt}
+            else:
+                diff_data = {**diff_data, "hidden_files_count": 0}
+            return {"card_id": card_id, **diff_data}
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
@@ -1424,7 +1681,106 @@ def build_api_router() -> APIRouter:
         except Exception as exc:
             raise _map_domain_error(exc) from exc
 
+    @router.delete("/cards/{card_id}/files/{file_path:path}")
+    async def delete_card_file(
+        card_id: str,
+        file_path: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        if await rt.repo.get_card(card_id) is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+        try:
+            parts = CardVFS._parse_and_sanitize_rel_path(file_path, allow_empty=False)
+            normalized = "/".join(parts).casefold()
+            if normalized in _PROTECTED_WORKSPACE_FILES:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"核心保护文件不可删除: {'/'.join(parts)}",
+                )
+            async with rt.orchestrator.get_card_lock(card_id):
+                vfs = rt.orchestrator.get_card_vfs(card_id)
+                deleted = await vfs.delete_file(AgentRole.ADMIN, "/".join(parts))
+                if not deleted:
+                    raise HTTPException(status_code=404, detail=f"文件不存在: {'/'.join(parts)}")
+                tracker = rt.orchestrator.get_git_tracker(card_id)
+                commit_sha = await tracker.commit_snapshot(f"chore(file): 删除 {'/'.join(parts)}")
+                rt.orchestrator.bump_card_generation(card_id)
+                await rt.repo.update_card_fields(card_id, prefix_dirty=True, frozen_system_prompt=None)
+                refreshed = await _refresh_card_frozen_prefix(
+                    rt,
+                    card_id,
+                    lock_held=True,
+                    reason="file_deleted",
+                )
+
+            event_payload: dict[str, Any] = {
+                "card_id": card_id,
+                "file_updated": "/".join(parts),
+                "deleted": True,
+                "commit": commit_sha,
+            }
+            if refreshed is not None:
+                event_payload["frozen_prompt_version"] = refreshed.frozen_prompt_version
+            await rt.ws_manager.emit_sync_event(
+                rt.repo,
+                "card_updated",
+                event_payload,
+                card_id=card_id,
+            )
+            return {
+                "deleted": True,
+                "card_id": card_id,
+                "path": "/".join(parts),
+                "commit": commit_sha,
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
     # --- 2. 对话与回溯 ---
+
+    @router.get("/cards/{card_id}/turns/search")
+    async def search_card_turns(
+        card_id: str,
+        request: Request,
+        q: str = Query(default="", min_length=1, max_length=200),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        if await rt.repo.get_card(card_id) is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+        items = await rt.repo.search_turns(card_id, q, limit=limit)
+        return {
+            "card_id": card_id,
+            "query": q,
+            "total": len(items),
+            "items": items,
+        }
+
+    @router.get("/cards/{card_id}/turns/export")
+    async def export_turns_endpoint(
+        card_id: str,
+        request: Request,
+        fmt: Literal["markdown", "json"] = Query(default="markdown", alias="format"),
+        include_thinking: bool = Query(default=False),
+    ) -> Response:
+        rt = _get_runtime(request)
+        try:
+            raw, filename, media_type = await export_card_turns(
+                rt,
+                card_id,
+                fmt=fmt,
+                include_thinking=include_thinking,
+            )
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+        return Response(
+            content=raw,
+            media_type=media_type,
+            headers={"Content-Disposition": _content_disposition_attachment(filename)},
+        )
 
     @router.get("/cards/{card_id}/turns")
     async def list_turns(
@@ -1486,6 +1842,59 @@ def build_api_router() -> APIRouter:
             return _serialize_turn_for_view(turn, debug=debug)
         except Exception as exc:
             raise _map_domain_error(exc) from exc
+
+    @router.patch("/cards/{card_id}/turns/{turn_id}")
+    async def edit_turn_assistant_text(
+        card_id: str,
+        turn_id: str,
+        body: TurnEditRequest,
+        request: Request,
+        debug: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        """直接微调指定轮次的 AI 回复正文（保留思考块与媒体引用块不变）。"""
+        rt = _get_runtime(request)
+        if await rt.repo.get_card(card_id) is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+        cleaned_text = body.text.strip()
+        if not cleaned_text:
+            raise HTTPException(status_code=422, detail="回复内容不能为空")
+
+        async with rt.orchestrator.get_card_lock(card_id):
+            turn = await rt.repo.get_turn(turn_id)
+            if turn is None or turn.card_id != card_id:
+                raise HTTPException(status_code=404, detail=f"对话轮次不存在: {turn_id}")
+            if turn.status == "running":
+                raise HTTPException(status_code=409, detail="该轮次仍在生成中，请待生成完成后再编辑")
+
+            existing_blocks = list(turn.assistant_content or [])
+            new_blocks: list[dict[str, Any]] = []
+            text_inserted = False
+            for blk in existing_blocks:
+                if isinstance(blk, dict) and blk.get("type") == "text":
+                    if not text_inserted:
+                        new_blocks.append({"type": "text", "text": cleaned_text})
+                        text_inserted = True
+                else:
+                    new_blocks.append(blk)
+            if not text_inserted:
+                new_blocks.append({"type": "text", "text": cleaned_text})
+
+            updated = await rt.repo.update_turn(turn_id, assistant_content=new_blocks)
+            if updated is None:
+                raise HTTPException(status_code=404, detail=f"对话轮次不存在: {turn_id}")
+
+        await rt.ws_manager.emit_sync_event(
+            rt.repo,
+            "turn_updated",
+            {
+                "card_id": card_id,
+                "turn_id": updated.id,
+                "turn_index": updated.turn_index,
+                "reason": "manual_edit",
+            },
+            card_id=card_id,
+        )
+        return _serialize_turn_for_view(updated, debug=debug)
 
     @router.post("/cards/{card_id}/rewind")
     async def rewind_card(
@@ -1935,6 +2344,34 @@ def build_api_router() -> APIRouter:
             "jobs": [j.model_dump() for j in retried],
         }
 
+    @router.delete("/jobs/history")
+    async def clear_jobs_history(
+        request: Request,
+        card_id: str | None = Query(default=None),
+        job_status: Literal["done", "cancelled", "failed"] | None = Query(
+            default=None, alias="status"
+        ),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        deleted_count = await rt.repo.clear_finished_jobs(card_id=card_id, status=job_status)
+        return {"deleted_count": deleted_count}
+
+    @router.post("/jobs/{job_id}/cancel")
+    async def cancel_single_job(job_id: str, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        existing = await rt.repo.get_job(job_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"任务不存在: {job_id}")
+        if existing.status != "pending":
+            raise HTTPException(
+                status_code=409,
+                detail=f"仅支持取消待执行（pending）状态的任务，当前状态为 {existing.status}",
+            )
+        cancelled = await rt.repo.cancel_job(job_id)
+        if cancelled is None:
+            raise HTTPException(status_code=409, detail="任务状态已变更，无法取消")
+        return cancelled.model_dump()
+
     @router.post("/jobs/{job_id}/retry")
     async def retry_single_job(
         job_id: str,
@@ -2113,6 +2550,126 @@ def build_api_router() -> APIRouter:
             if await rt.repo.get_card(validated_card_id) is None:
                 raise HTTPException(status_code=404, detail=f"角色卡不存在: {validated_card_id}")
         return _scan_skills_payload(rt, validated_card_id, agent)
+
+    @router.get("/skills/detail")
+    async def get_skill_detail_endpoint(
+        request: Request,
+        name: str = Query(..., min_length=1),
+        card_id: str | None = Query(default=None),
+        agent: Literal["main", "back"] = Query(default="main"),
+        file_path: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        if card_id is not None:
+            try:
+                validated_cid = _validate_card_id(card_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if await rt.repo.get_card(validated_cid) is None:
+                raise HTTPException(status_code=404, detail=f"角色卡不存在: {validated_cid}")
+            ws_name = "MainAgentWorkSpace" if agent == "main" else "BackAgentWorkSpace"
+            skills_root = rt.settings.cards_dir / validated_cid / ws_name / "Skills"
+            global_dir = rt.settings.global_skills_dir
+        else:
+            skills_root = rt.settings.global_skills_dir
+            global_dir = rt.settings.global_skills_dir
+        try:
+            return await asyncio.to_thread(
+                read_skill_detail,
+                skills_root,
+                name,
+                file_path=file_path,
+                global_skills_dir=global_dir,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SkillPathViolationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/skills/{skill_name}")
+    async def delete_skill_endpoint(
+        skill_name: str,
+        request: Request,
+        scope: Literal["global", "card"] = Query(default="global"),
+        card_id: str | None = Query(default=None),
+        agent: Literal["main", "back"] = Query(default="main"),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        try:
+            if scope == "global":
+                removed_dir = await asyncio.to_thread(
+                    delete_skill_dir,
+                    rt.settings.global_skills_dir,
+                    skill_name,
+                    allow_shared_link=True,
+                )
+                cards = await rt.repo.list_cards()
+                synced_cards = 0
+                for card in cards:
+                    cdir = rt.settings.cards_dir / card.id
+                    if not cdir.is_dir():
+                        continue
+                    await asyncio.to_thread(
+                        sync_shared_symlinks,
+                        rt.settings.global_skills_dir,
+                        cdir / "BackAgentWorkSpace" / "Skills",
+                    )
+                    await asyncio.to_thread(
+                        sync_shared_symlinks,
+                        rt.settings.global_skills_dir,
+                        cdir / "MainAgentWorkSpace" / "Skills",
+                    )
+                    await rt.repo.mark_prefix_dirty(card.id)
+                    await _refresh_card_frozen_prefix(rt, card.id, reason="skill_deleted")
+                    synced_cards += 1
+                skills = _scan_skills_payload(rt, None, "main")
+                return {
+                    "deleted": True,
+                    "name": removed_dir,
+                    "scope": "global",
+                    "synced_cards": synced_cards,
+                    "skills": skills,
+                }
+
+            cleaned_cid = _validate_card_id((card_id or "").strip())
+            if await rt.repo.get_card(cleaned_cid) is None:
+                raise HTTPException(status_code=404, detail=f"角色卡不存在: {cleaned_cid}")
+            ws_name = "MainAgentWorkSpace" if agent == "main" else "BackAgentWorkSpace"
+            skills_root = rt.settings.cards_dir / cleaned_cid / ws_name / "Skills"
+            async with rt.orchestrator.get_card_lock(cleaned_cid):
+                removed_dir = await asyncio.to_thread(
+                    delete_skill_dir,
+                    skills_root,
+                    skill_name,
+                    allow_shared_link=False,
+                )
+                await rt.repo.mark_prefix_dirty(cleaned_cid)
+                await _refresh_card_frozen_prefix(
+                    rt,
+                    cleaned_cid,
+                    lock_held=True,
+                    reason="skill_deleted",
+                )
+            skills = _scan_skills_payload(rt, cleaned_cid, agent)
+            return {
+                "deleted": True,
+                "name": removed_dir,
+                "scope": "card",
+                "card_id": cleaned_cid,
+                "agent": agent,
+                "synced_cards": 1,
+                "skills": skills,
+            }
+        except HTTPException:
+            raise
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SkillPathViolationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/skills/refresh")
     async def refresh_skills(
@@ -2466,6 +3023,40 @@ def build_api_router() -> APIRouter:
         if not target.is_file():
             raise HTTPException(status_code=404, detail="媒体文件已丢失")
         return FileResponse(path=target, media_type=asset.mime_type)
+
+    @router.delete("/media/{media_id}")
+    async def delete_media_file(media_id: str, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        asset, affected_cards = await rt.repo.delete_media_asset(media_id)
+        if asset is None:
+            raise HTTPException(status_code=404, detail=f"媒体资源不存在: {media_id}")
+
+        file_removed = False
+        if asset.rel_path:
+            media_root = rt.settings.media_dir.resolve()
+            target = (media_root / asset.rel_path).resolve(strict=False)
+            try:
+                target.relative_to(media_root)
+                if target.is_file():
+                    await asyncio.to_thread(target.unlink)
+                    file_removed = True
+            except (ValueError, OSError):
+                pass
+
+        for cid in affected_cards:
+            await rt.ws_manager.emit_sync_event(
+                rt.repo,
+                "card_updated",
+                {"card_id": cid, "reason": "avatar_cleared"},
+                card_id=cid,
+            )
+
+        return {
+            "deleted": True,
+            "id": media_id,
+            "file_removed": file_removed,
+            "affected_card_ids": affected_cards,
+        }
 
     @router.post("/media/upload", status_code=201)
     async def upload_media_file(
@@ -3103,6 +3694,63 @@ def build_api_router() -> APIRouter:
             "public_key_b64": public_key_b64,
             "security_mode": security_mode,
         }
+
+    # --- 7. 用量统计与全量系统备份迁移（/api/v1/stats, /api/v1/backup） ---
+
+    @router.get("/stats/usage")
+    async def get_usage_stats_endpoint(
+        request: Request,
+        days: int = Query(default=30, ge=0, le=3650),
+        card_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        cleaned_cid: str | None = None
+        if card_id is not None and card_id.strip():
+            try:
+                cleaned_cid = _validate_card_id(card_id.strip())
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return await rt.repo.get_usage_stats(days=days, card_id=cleaned_cid)
+
+    @router.get("/backup/export")
+    async def export_full_backup_endpoint(
+        request: Request,
+        background_tasks: BackgroundTasks,
+        include_secrets: bool = Query(default=True),
+    ) -> FileResponse:
+        rt = _get_runtime(request)
+        try:
+            zip_path, filename = await export_full_backup_zip(
+                rt,
+                include_secrets=include_secrets,
+            )
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+        background_tasks.add_task(zip_path.unlink, True)
+        return FileResponse(
+            path=zip_path,
+            media_type="application/zip",
+            headers={"Content-Disposition": _content_disposition_attachment(filename)},
+        )
+
+    @router.post("/backup/import")
+    async def import_full_backup_endpoint(
+        request: Request,
+        file: UploadFile = File(...),
+        mode: Literal["merge", "replace"] = Form(default="merge"),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        raw_bytes = await _read_upload_bounded(
+            file,
+            max_bytes=MAX_BACKUP_UPLOAD_BYTES,
+            label="全量备份包",
+        )
+        try:
+            return await import_full_backup_zip(rt, raw_bytes, mode=mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
 
     return router
 

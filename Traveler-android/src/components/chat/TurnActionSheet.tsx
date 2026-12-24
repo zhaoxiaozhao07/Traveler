@@ -6,6 +6,7 @@ import {
   Text,
   View,
 } from 'react-native';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import {
@@ -13,10 +14,13 @@ import {
   Copy,
   FileText,
   History,
+  PencilLine,
   RotateCw,
+  Save,
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react-native';
+import { editTurnAssistantText, queryKeys } from '@/api/endpoints';
 import type {
   DirectorTier,
   ToolTraceEntry,
@@ -187,6 +191,7 @@ function UsageMetricRow({
 
 export type TurnActionSheetInitialPanel =
   | 'menu'
+  | 'edit_text'
   | 'full_regen'
   | 'select_text'
   | 'director_details';
@@ -205,6 +210,7 @@ export interface TurnActionSheetProps {
     hint?: string | null,
   ) => Promise<void> | void;
   onRequestRewind: (turn: TurnRecord) => void;
+  onTurnEdited?: (updated: TurnRecord) => void;
 }
 
 /**
@@ -224,19 +230,53 @@ export function TurnActionSheet({
   onClose,
   onRegenerate,
   onRequestRewind,
+  onTurnEdited,
 }: TurnActionSheetProps) {
   const { colors, radii, spacing, typography } = useTheme();
+  const queryClient = useQueryClient();
   const [panel, setPanel] = useState<TurnActionSheetInitialPanel>(initialPanel);
   const [directorHint, setDirectorHint] = useState('');
+  const [editDraft, setEditDraft] = useState('');
+
+  const fullText = useMemo(() => extractAssistantFullText(turn), [turn]);
 
   useEffect(() => {
     if (visible) {
       setPanel(initialPanel);
       setDirectorHint('');
+      setEditDraft(fullText);
     }
-  }, [visible, initialPanel, turn?.id]);
+  }, [visible, initialPanel, turn?.id, fullText]);
 
-  const fullText = useMemo(() => extractAssistantFullText(turn), [turn]);
+  const editMutation = useMutation({
+    mutationFn: (nextText: string) => {
+      if (!turn) {
+        throw new Error('目标轮次不存在');
+      }
+      return editTurnAssistantText(
+        turn.card_id,
+        turn.id,
+        nextText,
+        directorDebugMode,
+      );
+    },
+    onSuccess: (updated) => {
+      queryClient.setQueryData<TurnRecord[]>(
+        queryKeys.turns(updated.card_id, directorDebugMode),
+        (prev) =>
+          prev?.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      void queryClient.invalidateQueries({
+        queryKey: ['cards', updated.card_id, 'turns'],
+      });
+      onTurnEdited?.(updated);
+      toast.success('已保存修改后的回复正文');
+      onClose();
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '保存修改失败');
+    },
+  });
   const worldRecallSnapshots = useMemo(
     () => extractWorldRecallSnapshots(turn),
     [turn],
@@ -285,6 +325,7 @@ export function TurnActionSheet({
 
   const titleByPanel: Record<TurnActionSheetInitialPanel, string> = {
     menu: turn ? `第 ${turn.turn_index} 轮消息操作` : '消息操作',
+    edit_text: turn ? `编辑第 ${turn.turn_index} 轮回复` : '编辑回复正文',
     full_regen: '连同导演重生成',
     select_text: '自由选择局部文本',
     director_details: turn ? `导演调试详情 · 第 ${turn.turn_index} 轮` : '导演调试详情',
@@ -337,6 +378,19 @@ export function TurnActionSheet({
             onPress={() => setPanel('select_text')}
           />
 
+          {/* 直接编辑 AI 回复正文 */}
+          <ActionRow
+            testID="turn-action-edit-text"
+            icon={<PencilLine size={17} color={colors.accent} />}
+            title="编辑回复正文"
+            description="微调本轮角色回复文本（自动保留思考块与配图引用）"
+            disabled={isBusy || turn.status === 'running'}
+            onPress={() => {
+              setEditDraft(fullText);
+              setPanel('edit_text');
+            }}
+          />
+
           {/* 重生成（仅最新一轮可用） */}
           {canRegenerate ? (
             <>
@@ -385,6 +439,49 @@ export function TurnActionSheet({
               onRequestRewind(turn);
             }}
           />
+        </View>
+      ) : null}
+
+      {/* 子视图：直接编辑 AI 回复正文 */}
+      {panel === 'edit_text' && turn ? (
+        <View style={{ gap: spacing.md }}>
+          <Text
+            style={{
+              fontSize: 12.5,
+              lineHeight: 19,
+              color: colors.foregroundMuted,
+            }}
+          >
+            修改后将直接持久化到历史记录中并作为后续对话上下文，本轮原有的思考过程与媒体图片引用保持不变。
+          </Text>
+          <FormField
+            testID="turn-action-edit-input"
+            label="角色回复正文"
+            multiline
+            numberOfLines={8}
+            placeholder="输入修订后的角色回复..."
+            value={editDraft}
+            onChangeText={setEditDraft}
+          />
+          <View style={styles.footerButtons}>
+            <PrimaryButton
+              label="取消"
+              variant="secondary"
+              disabled={editMutation.isPending}
+              onPress={() => setPanel('menu')}
+              style={styles.flexBtn}
+            />
+            <PrimaryButton
+              testID="turn-action-confirm-edit"
+              label="保存修改"
+              variant="accent"
+              loading={editMutation.isPending}
+              disabled={!editDraft.trim()}
+              icon={<Save size={15} color="#FFFFFF" />}
+              onPress={() => editMutation.mutate(editDraft.trim())}
+              style={styles.flexBtn}
+            />
+          </View>
         </View>
       ) : null}
 

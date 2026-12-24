@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 import aiosqlite
 
@@ -836,6 +836,84 @@ class Repository:
         )
         return [self._row_to_turn(r) for r in rows]
 
+    async def list_all_turns(self, card_id: str) -> list[TurnRecord]:
+        """按 turn_index 升序返回指定角色卡全部历史对话轮次（供导出与搜索使用）。"""
+        rows = await self.db.fetchall(
+            """
+            SELECT * FROM turns
+            WHERE card_id = ?
+            ORDER BY turn_index ASC
+            """,
+            (card_id,),
+        )
+        return [self._row_to_turn(r) for r in rows]
+
+    async def search_turns(
+        self,
+        card_id: str,
+        query: str,
+        *,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """在指定角色卡全部对话轮次中按关键词大小写不敏感检索用户发言与角色回复文本。"""
+        needle = (query or "").strip().lower()
+        if not needle:
+            return []
+        safe_limit = max(1, min(200, int(limit)))
+        turns = await self.list_all_turns(card_id)
+        matches: list[dict[str, Any]] = []
+
+        def _extract_text(blocks: list[dict[str, Any]] | None) -> str:
+            if not blocks:
+                return ""
+            parts: list[str] = []
+            for b in blocks:
+                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                    txt = b["text"].strip()
+                    if txt:
+                        parts.append(txt)
+            return "\n".join(parts)
+
+        def _make_snippet(text: str, pos: int, needle_len: int) -> str:
+            start = max(0, pos - 48)
+            end = min(len(text), pos + needle_len + 96)
+            prefix = "…" if start > 0 else ""
+            suffix = "…" if end < len(text) else ""
+            return f"{prefix}{text[start:end].replace(chr(10), ' ')}{suffix}"
+
+        # 最新轮次优先返回，方便回查近期剧情
+        for turn in reversed(turns):
+            user_text = _extract_text(turn.user_content)
+            assistant_text = _extract_text(turn.assistant_content)
+            user_pos = user_text.lower().find(needle) if user_text else -1
+            asst_pos = assistant_text.lower().find(needle) if assistant_text else -1
+            if user_pos < 0 and asst_pos < 0:
+                continue
+
+            if asst_pos >= 0:
+                role = "assistant"
+                snippet = _make_snippet(assistant_text, asst_pos, len(needle))
+            else:
+                role = "user"
+                snippet = _make_snippet(user_text, user_pos, len(needle))
+
+            matches.append(
+                {
+                    "turn_id": turn.id,
+                    "turn_index": turn.turn_index,
+                    "origin": turn.origin,
+                    "role": role,
+                    "snippet": snippet,
+                    "user_preview": user_text[:180],
+                    "assistant_preview": assistant_text[:240],
+                    "created_at": turn.created_at,
+                }
+            )
+            if len(matches) >= safe_limit:
+                break
+
+        return matches
+
     async def has_user_turn(self, card_id: str) -> bool:
         """判断角色卡是否已有至少一轮用户主动发起的对话（不含开场白与系统主动消息）。"""
         row = await self.db.fetchone(
@@ -1403,6 +1481,51 @@ class Repository:
         )
         return cursor.rowcount
 
+    async def cancel_job(self, job_id: str) -> ScheduledJobRecord | None:
+        """取消单条待执行（pending）调度任务并置为 cancelled。"""
+        ts = now_ts()
+        async with self.db.transaction() as conn:
+            cursor = await conn.execute(
+                """
+                UPDATE scheduled_jobs
+                SET status = 'cancelled', updated_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (ts, job_id),
+            )
+            if cursor.rowcount <= 0:
+                return None
+            async with conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE id = ?",
+                (job_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            return self._row_to_job(row) if row else None
+
+    async def clear_finished_jobs(
+        self,
+        *,
+        card_id: str | None = None,
+        status: Literal["done", "cancelled", "failed"] | None = None,
+    ) -> int:
+        """清理终态调度任务历史记录（禁止删除 pending 与 running）。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        else:
+            clauses.append("status IN ('done', 'cancelled', 'failed')")
+        if card_id is not None:
+            clauses.append("card_id = ?")
+            params.append(card_id)
+        where = " AND ".join(clauses)
+        cursor = await self.db.execute_write(
+            f"DELETE FROM scheduled_jobs WHERE {where}",
+            params,
+        )
+        return cursor.rowcount
+
     # =========================================================================
     # 8. Media Assets
     # =========================================================================
@@ -1445,6 +1568,28 @@ class Repository:
         """按 media_id 查询多媒体记录。"""
         row = await self.db.fetchone("SELECT * FROM media_assets WHERE id = ?", (media_id,))
         return self._row_to_media(row) if row else None
+
+    async def delete_media_asset(self, media_id: str) -> tuple[MediaAssetRecord | None, list[str]]:
+        """删除单条多媒体记录，并自动解除任何引用该媒体为头像的角色卡绑定。"""
+        async with self.db.transaction() as conn:
+            async with conn.execute("SELECT * FROM media_assets WHERE id = ?", (media_id,)) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return None, []
+            asset = self._row_to_media(row)
+            async with conn.execute(
+                "SELECT id FROM cards WHERE avatar_media_id = ?",
+                (media_id,),
+            ) as card_cur:
+                affected_rows = await card_cur.fetchall()
+            affected_card_ids = [str(r["id"]) for r in affected_rows]
+            if affected_card_ids:
+                await conn.execute(
+                    "UPDATE cards SET avatar_media_id = NULL, updated_at = ? WHERE avatar_media_id = ?",
+                    (now_ts(), media_id),
+                )
+            await conn.execute("DELETE FROM media_assets WHERE id = ?", (media_id,))
+            return asset, affected_card_ids
 
     async def list_media_assets(
         self,
@@ -1925,6 +2070,183 @@ class Repository:
         epoch = uuid.uuid4().hex
         await self.set_app_setting("sync_epoch", epoch)
         return epoch
+
+    async def rotate_sync_epoch(self) -> str:
+        """主动轮换数据库同步纪元（用于全量备份还原后强制所有在线端刷新本地缓存）。"""
+        epoch = uuid.uuid4().hex
+        await self.set_app_setting("sync_epoch", epoch)
+        return epoch
+
+    async def get_usage_stats(
+        self,
+        *,
+        days: int = 30,
+        card_id: str | None = None,
+    ) -> dict[str, Any]:
+        """汇总指定时间窗口内的 Token 消耗、缓存命中率与估算费用（按全局、角色卡、日期与模型多维聚合）。"""
+        import datetime
+
+        clauses: list[str] = ["t.status = 'completed'"]
+        params: list[Any] = []
+        if days > 0:
+            cutoff = now_ts() - int(days) * 86400
+            clauses.append("t.created_at >= ?")
+            params.append(cutoff)
+        if card_id:
+            clauses.append("t.card_id = ?")
+            params.append(card_id)
+        where = " AND ".join(clauses)
+        rows = await self.db.fetchall(
+            f"""
+            SELECT t.card_id, c.name AS card_name, t.model_used_main, t.model_used_back,
+                   t.usage_json, t.created_at
+            FROM turns t
+            LEFT JOIN cards c ON c.id = t.card_id
+            WHERE {where}
+            ORDER BY t.created_at ASC
+            """,
+            params,
+        )
+
+        def _num(val: Any) -> float:
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+            return 0.0
+
+        def _int(val: Any) -> int:
+            return int(round(_num(val)))
+
+        total_turns = 0
+        total_input = 0
+        total_output = 0
+        total_cache_read = 0
+        total_cache_write = 0
+        total_reasoning = 0
+        total_tokens = 0
+        total_cost = 0.0
+
+        by_card: dict[str, dict[str, Any]] = {}
+        by_day: dict[str, dict[str, Any]] = {}
+        by_model: dict[str, dict[str, Any]] = {}
+
+        for row in rows:
+            usage = _json_loads(row["usage_json"], {})
+            if not isinstance(usage, dict):
+                usage = {}
+            inp = _int(usage.get("input"))
+            out = _int(usage.get("output"))
+            cread = _int(usage.get("cache_read"))
+            cwrite = _int(usage.get("cache_write"))
+            reas = _int(usage.get("reasoning"))
+            tot = _int(usage.get("total_tokens")) or (inp + out + cread + cwrite + reas)
+            cost = _num(usage.get("cost"))
+
+            total_turns += 1
+            total_input += inp
+            total_output += out
+            total_cache_read += cread
+            total_cache_write += cwrite
+            total_reasoning += reas
+            total_tokens += tot
+            total_cost += cost
+
+            cid = str(row["card_id"])
+            cname = str(row["card_name"] or cid)
+            c_bucket = by_card.setdefault(
+                cid,
+                {
+                    "card_id": cid,
+                    "card_name": cname,
+                    "turns": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "total_tokens": 0,
+                    "total_cost_usd": 0.0,
+                },
+            )
+            c_bucket["turns"] += 1
+            c_bucket["input_tokens"] += inp
+            c_bucket["output_tokens"] += out
+            c_bucket["cache_read_tokens"] += cread
+            c_bucket["total_tokens"] += tot
+            c_bucket["total_cost_usd"] = round(c_bucket["total_cost_usd"] + cost, 6)
+
+            ts_val = int(row["created_at"] or 0)
+            date_key = (
+                datetime.datetime.fromtimestamp(ts_val).strftime("%Y-%m-%d")
+                if ts_val > 0
+                else "unknown"
+            )
+            d_bucket = by_day.setdefault(
+                date_key,
+                {
+                    "date": date_key,
+                    "turns": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "total_tokens": 0,
+                    "total_cost_usd": 0.0,
+                },
+            )
+            d_bucket["turns"] += 1
+            d_bucket["input_tokens"] += inp
+            d_bucket["output_tokens"] += out
+            d_bucket["cache_read_tokens"] += cread
+            d_bucket["total_tokens"] += tot
+            d_bucket["total_cost_usd"] = round(d_bucket["total_cost_usd"] + cost, 6)
+
+            # 按模型细分（若 usage 含 main/back 明细则分别记账，否则归入主模型）
+            has_split = False
+            for agent_key, model_col in (("main", "model_used_main"), ("back", "model_used_back")):
+                sub = usage.get(agent_key)
+                mid = str(row[model_col] or "").strip()
+                if isinstance(sub, dict) and mid:
+                    has_split = True
+                    s_inp = _int(sub.get("input"))
+                    s_out = _int(sub.get("output"))
+                    s_cr = _int(sub.get("cache_read"))
+                    s_tot = _int(sub.get("total_tokens")) or (s_inp + s_out + s_cr)
+                    s_cost = _num(sub.get("cost"))
+                    m_bucket = by_model.setdefault(
+                        mid,
+                        {"model_id": mid, "turns": 0, "total_tokens": 0, "total_cost_usd": 0.0},
+                    )
+                    m_bucket["turns"] += 1
+                    m_bucket["total_tokens"] += s_tot
+                    m_bucket["total_cost_usd"] = round(m_bucket["total_cost_usd"] + s_cost, 6)
+            if not has_split:
+                mid = str(row["model_used_main"] or "unknown").strip() or "unknown"
+                m_bucket = by_model.setdefault(
+                    mid,
+                    {"model_id": mid, "turns": 0, "total_tokens": 0, "total_cost_usd": 0.0},
+                )
+                m_bucket["turns"] += 1
+                m_bucket["total_tokens"] += tot
+                m_bucket["total_cost_usd"] = round(m_bucket["total_cost_usd"] + cost, 6)
+
+        denom = total_input + total_cache_read
+        cache_hit_rate = round(total_cache_read / denom, 4) if denom > 0 else 0.0
+
+        return {
+            "days": int(days),
+            "card_id": card_id,
+            "summary": {
+                "total_turns": total_turns,
+                "input_tokens": total_input,
+                "output_tokens": total_output,
+                "cache_read_tokens": total_cache_read,
+                "cache_write_tokens": total_cache_write,
+                "reasoning_tokens": total_reasoning,
+                "total_tokens": total_tokens,
+                "total_cost_usd": round(total_cost, 6),
+                "cache_hit_rate": cache_hit_rate,
+            },
+            "by_card": sorted(by_card.values(), key=lambda x: x["total_tokens"], reverse=True),
+            "by_day": sorted(by_day.values(), key=lambda x: x["date"]),
+            "by_model": sorted(by_model.values(), key=lambda x: x["total_tokens"], reverse=True),
+        }
 
     # =========================================================================
     # 11. App Settings

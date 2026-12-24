@@ -1,22 +1,49 @@
 import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   AlertTriangle,
+  Archive,
   BookOpen,
   Cpu,
   Eye,
+  FileJson2,
+  FileText,
   FolderOpen,
+  History,
   Menu,
+  MoreHorizontal,
   PanelLeftOpen,
   Search,
   Settings2,
 } from 'lucide-react';
-import { getModelSlots, queryKeys } from '@/api/endpoints';
-import { GLOBAL_SCOPE_ID, type CardRecord } from '@/api/types';
+import {
+  exportCardBackupBlob,
+  exportCardTurnsBlob,
+  getModelSlots,
+  queryKeys,
+  rewindCard,
+} from '@/api/endpoints';
+import { GLOBAL_SCOPE_ID, type CardRecord, type TurnRecord } from '@/api/types';
 import { PlayerBriefDialog } from '@/components/chat/PlayerBriefCard';
+import { TurnSearchDialog } from '@/components/chat/TurnSearchDialog';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
+import { toast } from '@/components/common/Toast';
 import { cn } from '@/lib/utils';
+import { useStateHighlightStore } from '@/stores/useStateHighlightStore';
+import { useStreamStore } from '@/stores/useStreamStore';
 import { useUIStore, type ActiveView } from '@/stores/useUIStore';
+
+function triggerDownloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
 
 export interface TopBarProps {
   activeCard: CardRecord | null;
@@ -37,6 +64,7 @@ const VIEW_TITLES: Record<Exclude<ActiveView, 'chat'>, string> = {
  * - 快捷命令面板入口 + 导演调试视角开关 + 单卡设置直达钮 + 右侧工作区文件抽屉开关
  */
 export function TopBar({ activeCard }: TopBarProps) {
+  const queryClient = useQueryClient();
   const activeView = useUIStore((s) => s.activeView);
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
@@ -51,9 +79,72 @@ export function TopBar({ activeCard }: TopBarProps) {
   const openGlobalSettings = useUIStore((s) => s.openGlobalSettings);
   const setCommandPaletteOpen = useUIStore((s) => s.setCommandPaletteOpen);
 
+  const activeCardStream = useStreamStore((s) =>
+    activeCard ? s.streamsByCard[activeCard.id] : undefined,
+  );
+  const isCardStreaming = Boolean(activeCardStream?.isStreaming);
+
   const [closeWorkspaceConfirmOpen, setCloseWorkspaceConfirmOpen] =
     useState(false);
   const [briefDialogOpen, setBriefDialogOpen] = useState(false);
+  const [searchDialogOpen, setSearchDialogOpen] = useState(false);
+  const [rewindZeroOpen, setRewindZeroOpen] = useState(false);
+
+  const rewindZeroMutation = useMutation({
+    mutationFn: (cardId: string) => rewindCard(cardId, 0),
+    onSuccess: async (_res, cardId) => {
+      setRewindZeroOpen(false);
+      useStreamStore.getState().resetCardStream(cardId);
+      useStateHighlightStore.getState().clearCardHighlights(cardId);
+      queryClient.setQueriesData<TurnRecord[]>(
+        { queryKey: queryKeys.turns(cardId) },
+        (prev) => (prev ? prev.filter((t) => t.turn_index <= 1 && t.origin === 'proactive') : prev),
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.turns(cardId) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.card(cardId) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.cardStatePrefix(cardId) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.cards }),
+        queryClient.invalidateQueries({ queryKey: ['cards', cardId, 'files'] }),
+        queryClient.invalidateQueries({ queryKey: ['cards', cardId, 'fileContent'] }),
+        queryClient.invalidateQueries({ queryKey: ['jobs'] }),
+      ]);
+      toast.success('已回退至第 0 轮重新开局，初始开场白已自动保留');
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '回退至第 0 轮失败');
+    },
+  });
+
+  const handleExportTurns = async (format: 'markdown' | 'json') => {
+    if (!activeCard) {
+      return;
+    }
+    try {
+      const blob = await exportCardTurnsBlob(activeCard.id, { format });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const ext = format === 'json' ? 'json' : 'md';
+      triggerDownloadBlob(blob, `${activeCard.name}-chat-${stamp}.${ext}`);
+      toast.success(`已导出「${activeCard.name}」的对话记录（.${ext}）`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '导出对话失败');
+    }
+  };
+
+  const handleExportCardZip = async () => {
+    if (!activeCard) {
+      return;
+    }
+    try {
+      toast.info(`正在打包导出「${activeCard.name}」…`);
+      const blob = await exportCardBackupBlob(activeCard.id);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      triggerDownloadBlob(blob, `traveler-card-${activeCard.name}-${stamp}.zip`);
+      toast.success(`已开始下载角色卡整包备份`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '导出角色卡备份失败');
+    }
+  };
 
   const isChatView = activeView === 'chat';
   const activeBrief = activeCard?.player_brief?.trim() || '';
@@ -266,6 +357,64 @@ export function TopBar({ activeCard }: TopBarProps) {
               <FolderOpen className="h-3.5 w-3.5 shrink-0" />
               <span className="hidden sm:inline">工作区</span>
             </button>
+
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  aria-label="更多对话操作"
+                  title="搜索对话、导出记录、导出整包或重新开局"
+                  className="inline-flex items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus:outline-none"
+                >
+                  <MoreHorizontal className="h-4 w-4" />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  align="end"
+                  sideOffset={6}
+                  className="z-[60] min-w-[210px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-xs text-[var(--text-primary)] shadow-[var(--shadow-floating)]"
+                >
+                  <DropdownMenu.Item
+                    onSelect={() => setSearchDialogOpen(true)}
+                    className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 outline-none transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <Search className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>搜索历史对话</span>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    onSelect={() => void handleExportTurns('markdown')}
+                    className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 outline-none transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <FileText className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                    <span>导出对话（Markdown）</span>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    onSelect={() => void handleExportTurns('json')}
+                    className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 outline-none transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <FileJson2 className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                    <span>导出对话（JSON）</span>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    onSelect={() => void handleExportCardZip()}
+                    className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 outline-none transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <Archive className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                    <span>导出角色卡整包（.zip）</span>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Separator className="my-1 h-px bg-[var(--border-subtle)]" />
+                  <DropdownMenu.Item
+                    disabled={isCardStreaming || rewindZeroMutation.isPending}
+                    onSelect={() => setRewindZeroOpen(true)}
+                    className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-[var(--danger)] outline-none transition-colors hover:bg-[var(--danger-bg)] data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45"
+                  >
+                    <History className="h-3.5 w-3.5" />
+                    <span>回退至第 0 轮重新开局</span>
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
           </>
         )}
       </div>
@@ -279,6 +428,41 @@ export function TopBar({ activeCard }: TopBarProps) {
           brief={activeBrief}
         />
       )}
+
+      {/* 对话历史搜索弹窗 */}
+      {isChatView && activeCard && (
+        <TurnSearchDialog
+          open={searchDialogOpen}
+          onOpenChange={setSearchDialogOpen}
+          cardId={activeCard.id}
+          cardName={activeCard.name}
+        />
+      )}
+
+      {/* 回退至第 0 轮重新开局二次确认 */}
+      <ConfirmDialog
+        open={rewindZeroOpen && Boolean(activeCard)}
+        onOpenChange={(open) => {
+          if (!open && !rewindZeroMutation.isPending) {
+            setRewindZeroOpen(false);
+          }
+        }}
+        variant="danger"
+        title="确认回退至第 0 轮重新开局？"
+        description={
+          activeCard
+            ? `将清除「${activeCard.name}」的全部历史对话、记忆更新与状态变动，通过 Git 同步回档至初始状态，并自动保留默认开场白（initial_greeting）。此操作不可撤销。`
+            : undefined
+        }
+        confirmText="确认重新开局"
+        cancelText="取消"
+        loading={rewindZeroMutation.isPending}
+        onConfirm={() => {
+          if (activeCard) {
+            rewindZeroMutation.mutate(activeCard.id);
+          }
+        }}
+      />
 
       {/* 关闭右侧工作区抽屉前存在未保存文件时的二次确认 */}
       <ConfirmDialog

@@ -957,3 +957,128 @@ def import_skill_files(
                 )
 
     return imported_summary
+
+
+def read_skill_detail(
+    skills_dir: Path,
+    skill_name: str,
+    *,
+    file_path: str | None = None,
+    global_skills_dir: Path | None = None,
+    max_bytes: int = 512 * 1024,
+) -> dict[str, Any]:
+    """读取指定 Skill 的 SKILL.md 原文、目录文件列表与可选附属文本文件内容。"""
+    cleaned_name = (skill_name or "").strip()
+    if not cleaned_name:
+        raise ValueError("技能名称不能为空")
+
+    skills_map = discover_skills(skills_dir, global_skills_dir=global_skills_dir)
+    matched: SkillMeta | None = None
+    for meta in skills_map.values():
+        if meta.name == cleaned_name or meta.skill_dir.name == cleaned_name:
+            matched = meta
+            break
+    if matched is None:
+        raise FileNotFoundError(f"未找到技能: {cleaned_name}")
+
+    resolved_skill_dir = matched.skill_dir.resolve()
+    skill_md_content = matched.skill_md_path.read_text(encoding="utf-8", errors="replace")
+
+    files: list[dict[str, Any]] = []
+    for child in sorted(resolved_skill_dir.rglob("*")):
+        if not child.is_file():
+            continue
+        if any(part in _IGNORED_DIR_NAMES for part in child.relative_to(resolved_skill_dir).parts):
+            continue
+        resolved_child = child.resolve(strict=False)
+        if not _is_within(resolved_child, resolved_skill_dir):
+            continue
+        rel = resolved_child.relative_to(resolved_skill_dir).as_posix()
+        try:
+            size = resolved_child.stat().st_size
+        except OSError:
+            size = 0
+        files.append({"path": rel, "size": size})
+
+    selected_file_content: str | None = None
+    selected_file_path: str | None = None
+    if file_path is not None and file_path.strip():
+        norm_rel = file_path.replace("\\", "/").strip().lstrip("/")
+        if _FORBIDDEN_PATH_CHAR_RE.search(norm_rel) or ".." in PurePosixPath(norm_rel).parts:
+            raise SkillPathViolationError(f"非法的技能相对文件路径: {file_path}")
+        candidate = (resolved_skill_dir / norm_rel).resolve(strict=False)
+        if not _is_within(candidate, resolved_skill_dir):
+            raise SkillPathViolationError(f"文件路径越出技能目录: {file_path}")
+        if not candidate.is_file():
+            raise FileNotFoundError(f"技能附属文件不存在: {norm_rel}")
+        raw = candidate.read_bytes()
+        if len(raw) > max_bytes:
+            raise ValueError(f"技能文件超过 {max_bytes // 1024}KB 查看上限")
+        selected_file_path = norm_rel
+        selected_file_content = raw.decode("utf-8", errors="replace")
+
+    issues = validate_skill_dir(resolved_skill_dir)
+    return {
+        "name": matched.name,
+        "dir_name": matched.skill_dir.name,
+        "description": matched.description,
+        "license": matched.license,
+        "compatibility": matched.compatibility,
+        "allowed_tools": matched.allowed_tools,
+        "allowed_env": list(matched.allowed_env),
+        "is_shared": matched.is_shared,
+        "skill_md": skill_md_content,
+        "files": files,
+        "selected_file_path": selected_file_path,
+        "selected_file_content": selected_file_content,
+        "issues": [{"level": i.level, "message": i.message} for i in issues],
+    }
+
+
+def delete_skill_dir(
+    skills_dir: Path,
+    skill_name: str,
+    *,
+    allow_shared_link: bool = False,
+) -> str:
+    """安全删除指定技能目录（严格禁止路径穿越，且单卡视角禁止误删指向全局技能的软链接）。"""
+    cleaned_name = (skill_name or "").strip()
+    if not cleaned_name:
+        raise ValueError("技能名称不能为空")
+
+    root = Path(skills_dir).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"技能目录不存在: {cleaned_name}")
+
+    # 先按精确目录名定位，再按 SKILL.md 内 name 字段匹配
+    target_entry: Path | None = None
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if entry.name.startswith(".") or entry.name in _IGNORED_DIR_NAMES:
+            continue
+        if entry.name == cleaned_name:
+            target_entry = entry
+            break
+
+    if target_entry is None:
+        for meta in discover_skills(root).values():
+            if meta.name == cleaned_name:
+                target_entry = root / meta.skill_dir.name
+                break
+
+    if target_entry is None or (not target_entry.exists() and not _is_link_or_junction(target_entry)):
+        raise FileNotFoundError(f"未找到可删除的技能: {cleaned_name}")
+
+    if _is_link_or_junction(target_entry):
+        if not allow_shared_link:
+            raise ValueError(
+                f"「{cleaned_name}」是全局共享技能的只读链接，请切换到「全局共享 Skills」作用域执行删除"
+            )
+        _remove_link_or_junction(target_entry)
+        return target_entry.name
+
+    resolved_target = target_entry.resolve(strict=False)
+    if not _is_within(resolved_target, root) or resolved_target == root:
+        raise SkillPathViolationError(f"拒绝删除越界技能目录: {cleaned_name}")
+
+    shutil.rmtree(resolved_target)
+    return target_entry.name

@@ -30,8 +30,10 @@ export type GlobalSettingsTab =
   | 'slots'
   | 'prompts'
   | 'runtime'
+  | 'usage'
+  | 'backup'
   | 'appearance';
-export type WorkspaceTab = 'state' | 'files';
+export type WorkspaceTab = 'state' | 'files' | 'git';
 export type CardSettingsTab = 'slots' | 'state' | 'trigger' | 'heartbeat' | 'dream';
 export type SidebarSortMode = 'smart' | 'default' | 'name';
 

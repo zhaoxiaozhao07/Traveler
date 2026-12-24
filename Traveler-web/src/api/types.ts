@@ -1395,3 +1395,187 @@ export interface WsSyncFrame {
 }
 
 export type WsServerFrame = WsControlPongFrame | WsTransientFrame | WsSyncFrame;
+
+// =============================================================================
+// 扩展能力类型（对话编辑/搜索/导出、媒体/技能/文件删除、Git历史、状态修正、任务管理、用量统计、备份迁移）
+// =============================================================================
+
+export interface TurnSearchHit {
+  turn_id: string;
+  turn_index: number;
+  origin: 'user' | 'proactive';
+  role: 'user' | 'assistant';
+  snippet: string;
+  user_preview: string;
+  assistant_preview: string;
+  created_at: number;
+}
+
+export interface TurnSearchResponse {
+  card_id: string;
+  query: string;
+  total: number;
+  items: TurnSearchHit[];
+}
+
+export interface DeleteMediaResponse {
+  deleted: boolean;
+  id: string;
+  file_removed: boolean;
+  affected_card_ids: string[];
+}
+
+export interface DeleteCardFileResponse {
+  deleted: boolean;
+  card_id: string;
+  path: string;
+  commit: string;
+}
+
+export interface CardGitCommitItem {
+  sha: string;
+  short_sha: string;
+  timestamp: number;
+  message: string;
+  files: string[];
+  hidden_files_count: number;
+}
+
+export interface CardGitLogResponse {
+  card_id: string;
+  commits: CardGitCommitItem[];
+}
+
+export interface CardGitFileDiff {
+  path: string;
+  status: string;
+  patch: string;
+}
+
+export interface CardGitDiffResponse {
+  card_id: string;
+  sha: string;
+  short_sha: string;
+  timestamp: number;
+  message: string;
+  files: CardGitFileDiff[];
+  hidden_files_count: number;
+}
+
+export interface StateManualPatchRequest {
+  values?: Record<string, unknown>;
+  reset?: boolean;
+  reason?: string;
+}
+
+export interface SkillDetailResponse {
+  name: string;
+  dir_name: string;
+  description: string;
+  license: string | null;
+  compatibility: string | null;
+  allowed_tools: string | null;
+  allowed_env: string[];
+  is_shared: boolean;
+  skill_md: string;
+  files: Array<{ path: string; size: number }>;
+  selected_file_path: string | null;
+  selected_file_content: string | null;
+  issues: SkillIssue[];
+}
+
+export interface DeleteSkillResponse {
+  deleted: boolean;
+  name: string;
+  scope: 'global' | 'card';
+  card_id?: string | null;
+  agent?: 'main' | 'back' | null;
+  synced_cards: number;
+  skills: SkillRecord[];
+}
+
+export interface ClearJobsHistoryResponse {
+  deleted_count: number;
+}
+
+export interface UsageStatsSummary {
+  total_turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  cache_hit_rate: number;
+}
+
+export interface UsageStatsByCard {
+  card_id: string;
+  card_name: string;
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
+}
+
+export interface UsageStatsByDay {
+  date: string;
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
+}
+
+export interface UsageStatsByModel {
+  model_id: string;
+  turns: number;
+  total_tokens: number;
+  total_cost_usd: number;
+}
+
+export interface UsageStatsResponse {
+  days: number;
+  card_id: string | null;
+  summary: UsageStatsSummary;
+  by_card: UsageStatsByCard[];
+  by_day: UsageStatsByDay[];
+  by_model: UsageStatsByModel[];
+}
+
+export interface ImportCardBackupResponse {
+  imported_card_id: string;
+  card_name: string;
+  renamed: boolean;
+  turns_count: number;
+  compactions_count: number;
+  media_count: number;
+  warnings: string[];
+  card?: CardRecord | null;
+}
+
+export interface ImportFullBackupResponse {
+  imported: boolean;
+  mode: 'merge' | 'replace';
+  epoch: string;
+  include_secrets: boolean;
+  counts: {
+    providers: number;
+    models: number;
+    model_slots: number;
+    cards_imported: number;
+    cards_skipped: number;
+    turns: number;
+    media_assets: number;
+    gallery_items: number;
+    skills_files: number;
+    cards_files: number;
+    media_files: number;
+    gallery_files: number;
+  };
+  warnings: string[];
+}

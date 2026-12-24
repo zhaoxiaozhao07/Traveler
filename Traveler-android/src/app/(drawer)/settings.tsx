@@ -24,7 +24,9 @@ import { useLocalSearchParams, useRouter, type Href } from 'expo-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import {
+  Archive,
   ArrowLeft,
+  BarChart3,
   Bell,
   Brain,
   Check,
@@ -81,6 +83,7 @@ import { ConfirmDialog, LoadingSpinner, toast } from '@/components/common';
 import {
   API_TYPE_META,
   AgentPinnedPromptsPanel,
+  BackupMigrationPanel,
   JSON_OUTPUT_BADGE_META,
   ModelBatchPickerSheet,
   ModelEditorSheet,
@@ -88,6 +91,7 @@ import {
   ProbeJsonResultSheet,
   ProviderEditorSheet,
   RelayServerCard,
+  UsageStatsPanel,
   extractDeleteConflict,
   formatConflictScopeLabel,
   formatConflictSlotLabel,
@@ -143,6 +147,18 @@ const GLOBAL_TABS: ReadonlyArray<{
     label: '运行策略',
     testID: 'settings-tab-runtime',
     icon: SlidersHorizontal,
+  },
+  {
+    id: 'usage',
+    label: '用量统计',
+    testID: 'settings-tab-usage',
+    icon: BarChart3,
+  },
+  {
+    id: 'backup',
+    label: '数据与备份',
+    testID: 'settings-tab-backup',
+    icon: Archive,
   },
   {
     id: 'appearance',
@@ -2232,6 +2248,10 @@ export default function GlobalSettingsScreen() {
         {activeTab === 'runtime' ? (
           <RuntimeSettingsTab onDirtyChange={setRuntimeDirty} />
         ) : null}
+
+        {activeTab === 'usage' ? <UsageStatsPanel /> : null}
+
+        {activeTab === 'backup' ? <BackupMigrationPanel /> : null}
 
         {activeTab === 'appearance' ? <AppearanceAndConnectionTab /> : null}
       </View>

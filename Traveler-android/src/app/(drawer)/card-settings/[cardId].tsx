@@ -19,16 +19,20 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter, type Href } from 'expo-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import * as FileSystem from 'expo-file-system';
 import * as Haptics from 'expo-haptics';
+import * as ImagePicker from 'expo-image-picker';
 import {
   Activity,
   AlertTriangle,
+  Archive,
   ArrowLeft,
   CheckCircle2,
   Cpu,
   EyeOff,
   Film,
   HeartPulse,
+  ImagePlus,
   Layers,
   Minus,
   MoonStar,
@@ -44,6 +48,7 @@ import {
 } from 'lucide-react-native';
 import {
   deleteCard,
+  downloadCardBackupToFile,
   getAgentPinnedPrompts,
   getCard,
   getCardState,
@@ -52,6 +57,7 @@ import {
   queryKeys,
   triggerCompact,
   triggerDream,
+  uploadMedia,
 } from '@/api/endpoints';
 import type {
   CardRecord,
@@ -84,6 +90,7 @@ import {
   isValidHHMM,
   timeToCron,
 } from '@/lib/utils';
+import { saveDownloadedFileToUserStorage } from '@/lib/fileSave';
 import { cleanupDeletedCardState } from '@/lib/cardCleanup';
 import { useUIStore, type CardSettingsTab } from '@/stores/useUIStore';
 import { useTheme } from '@/theme';
@@ -367,6 +374,9 @@ function StateTrackingSection({
     ['third_person_ensemble', '第三人称群像'],
   ] as const;
   const contract = card.role_contract;
+  const [cardNameInput, setCardNameInput] = useState(card.name);
+  const [avatarUploading, setAvatarUploading] = useState(false);
+  const [exportingCardZip, setExportingCardZip] = useState(false);
   const [playerNameInput, setPlayerNameInput] = useState(
     card.player_name ?? contract?.player.name ?? '用户',
   );
@@ -374,11 +384,104 @@ function StateTrackingSection({
     card.player_brief ?? '',
   );
   useEffect(() => {
+    setCardNameInput(card.name);
+  }, [card.id, card.name]);
+  useEffect(() => {
     setPlayerNameInput(card.player_name ?? contract?.player.name ?? '用户');
   }, [card.id, card.player_name, contract?.player.name]);
   useEffect(() => {
     setPlayerBriefInput(card.player_brief ?? '');
   }, [card.id, card.player_brief]);
+
+  const renameCardMutation = useMutation({
+    mutationFn: (nextName: string) =>
+      patchCardConfig(card.id, { name: nextName }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success(`角色卡已重命名为「${updated.name}」`);
+    },
+    onError: (e) =>
+      toast.error(e instanceof Error ? e.message : '修改角色卡名称失败'),
+  });
+
+  const handlePickAndUploadAvatar = async () => {
+    if (avatarUploading) {
+      return;
+    }
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        toast.warn('未授予相册访问权限，无法更换头像');
+        return;
+      }
+      const picked = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: true,
+        aspect: [1, 1],
+        quality: 0.9,
+      });
+      if (picked.canceled || !picked.assets || picked.assets.length === 0) {
+        return;
+      }
+      const asset = picked.assets[0];
+      setAvatarUploading(true);
+      const ext = (asset.mimeType?.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+      const uploaded = await uploadMedia(card.id, {
+        fileUri: asset.uri,
+        fileName: asset.fileName || `avatar-${Date.now()}.${ext}`,
+        mimeType: asset.mimeType || 'image/jpeg',
+        sizeBytes: asset.fileSize,
+      });
+      const updated = await patchCardConfig(card.id, {
+        avatar_media_id: uploaded.id,
+      });
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: ['media'] });
+      toast.success('角色头像已更新');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '更换头像失败');
+    } finally {
+      setAvatarUploading(false);
+    }
+  };
+
+  const clearAvatarMutation = useMutation({
+    mutationFn: () => patchCardConfig(card.id, { avatar_media_id: null }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success('已清除角色头像');
+    },
+    onError: (e) =>
+      toast.error(e instanceof Error ? e.message : '清除角色头像失败'),
+  });
+
+  const handleExportCardZip = async () => {
+    if (exportingCardZip) {
+      return;
+    }
+    setExportingCardZip(true);
+    try {
+      const safeSlug = (card.name || card.id).replace(/[\\/:*?"<>|]/g, '_');
+      const fileName = `${safeSlug}-card-backup.zip`;
+      const baseDir =
+        FileSystem.cacheDirectory ?? FileSystem.documentDirectory ?? '';
+      const localUri = `${baseDir}${fileName}`;
+      await downloadCardBackupToFile(card.id, localUri);
+      const msg = await saveDownloadedFileToUserStorage({
+        localUri,
+        fileName,
+        mimeType: 'application/zip',
+      });
+      toast.success(msg);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '导出单卡备份失败');
+    } finally {
+      setExportingCardZip(false);
+    }
+  };
 
   const changePlayerName = useMutation({
     mutationFn: (playerName: string) =>
@@ -432,6 +535,84 @@ function StateTrackingSection({
       contentContainerStyle={styles.tabContent}
       showsVerticalScrollIndicator={false}
     >
+      <SurfaceCard variant="card" style={{ gap: 12 }}>
+        <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+          基础资料与单卡备份
+        </Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+          <AuthImage
+            mediaId={card.avatar_media_id}
+            fallbackText={card.name}
+            borderRadius={14}
+            style={{ width: 56, height: 56 }}
+          />
+          <View style={{ flex: 1, gap: 8 }}>
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <PrimaryButton
+                testID="card-settings-upload-avatar"
+                label={avatarUploading ? '上传中...' : '更换头像'}
+                variant="secondary"
+                size="sm"
+                loading={avatarUploading}
+                icon={<ImagePlus size={14} color={colors.accent} />}
+                onPress={() => void handlePickAndUploadAvatar()}
+                style={{ flex: 1 }}
+              />
+              {card.avatar_media_id ? (
+                <PrimaryButton
+                  testID="card-settings-clear-avatar"
+                  label="清除"
+                  variant="ghost"
+                  size="sm"
+                  loading={clearAvatarMutation.isPending}
+                  onPress={() => clearAvatarMutation.mutate()}
+                />
+              ) : null}
+            </View>
+            <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
+              从相册选取 1:1 裁切图片上传并设为该角色卡头像
+            </Text>
+          </View>
+        </View>
+
+        <View style={{ gap: 8 }}>
+          <FormField
+            testID="card-settings-name-input"
+            label="角色卡显示名称"
+            value={cardNameInput}
+            onChangeText={setCardNameInput}
+            placeholder="输入角色卡名称"
+          />
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <PrimaryButton
+              testID="card-settings-name-save"
+              label="保存名称"
+              variant="secondary"
+              size="sm"
+              loading={renameCardMutation.isPending}
+              disabled={
+                renameCardMutation.isPending ||
+                !cardNameInput.trim() ||
+                cardNameInput.trim() === card.name
+              }
+              icon={<Save size={14} color={colors.accent} />}
+              onPress={() => renameCardMutation.mutate(cardNameInput.trim())}
+              style={{ flex: 1 }}
+            />
+            <PrimaryButton
+              testID="card-settings-export-zip"
+              label={exportingCardZip ? '打包中...' : '导出整包 (.zip)'}
+              variant="secondary"
+              size="sm"
+              loading={exportingCardZip}
+              icon={<Archive size={14} color={colors.accent} />}
+              onPress={() => void handleExportCardZip()}
+              style={{ flex: 1 }}
+            />
+          </View>
+        </View>
+      </SurfaceCard>
+
       <SurfaceCard variant="card" style={{ gap: 10 }}>
         <Text style={[styles.sectionTitle, { color: colors.foreground }]}>叙事视角与角色</Text>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>

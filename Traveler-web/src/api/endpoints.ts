@@ -21,14 +21,22 @@ import type {
   CardFileEntry,
   CardFileReadResponse,
   CardFileWriteResponse,
+  CardGitDiffResponse,
+  CardGitLogResponse,
   CardRecord,
   CardStateResponse,
+  ClearJobsHistoryResponse,
   CompactTriggerResponse,
+  DeleteCardFileResponse,
   DeleteCardResponse,
+  DeleteMediaResponse,
   DeleteResponse,
+  DeleteSkillResponse,
   DreamRunResponse,
   FetchProviderModelsResponse,
   HeartbeatTriggerResponse,
+  ImportCardBackupResponse,
+  ImportFullBackupResponse,
   ImportSkillsResponse,
   JobsListQueryParams,
   JobType,
@@ -64,11 +72,15 @@ import type {
   STCardGalleryListResponse,
   ScheduledJobRecord,
   SelectCardGreetingResponse,
+  SkillDetailResponse,
   SkillRecord,
   SkillsRefreshResponse,
+  StateManualPatchRequest,
   SubmitTurnRequest,
   SyncEventsResponse,
   TurnRecord,
+  TurnSearchResponse,
+  UsageStatsResponse,
 } from '@/api/types';
 import { encodePathSegments } from '@/lib/utils';
 
@@ -114,6 +126,10 @@ export const queryKeys = {
   architectFilesPrefix: ['architect', 'files'] as const,
   architectFile: (relPath: string, ref?: DraftRef) =>
     ['architect', 'files', relPath, ...(ref ? [ref.id, ref.revision] : [])] as const,
+  cardGitLog: (cardId: string, debug = false) =>
+    ['cards', cardId, 'git', 'log', debug ? 'debug' : 'normal'] as const,
+  usageStats: (params?: { days?: number; card_id?: string }) =>
+    ['stats', 'usage', params ?? {}] as const,
 };
 
 // =============================================================================
@@ -1036,5 +1052,202 @@ export function commitArchitectSession(
 export function deleteArchitectSession(ref: DraftRef): Promise<ArchitectDeleteSessionResponse> {
   return apiRequest<ArchitectDeleteSessionResponse>(`/api/v1/architect/session${draftQuery(ref)}`, {
     method: 'DELETE',
+  });
+}
+
+// =============================================================================
+// 7. 扩展能力（对话编辑/搜索/导出、文件删除、Git历史、状态修正、媒体/技能删除、任务管理、统计与全量迁移）
+// =============================================================================
+
+export function editTurnAssistantText(
+  cardId: string,
+  turnId: string,
+  text: string,
+  debug = false,
+): Promise<TurnRecord> {
+  const qs = buildQueryString({ debug: debug ? 1 : undefined });
+  return apiRequest<TurnRecord>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/turns/${encodeURIComponent(turnId)}${qs}`,
+    { method: 'PATCH', body: { text } },
+  );
+}
+
+export function searchCardTurns(
+  cardId: string,
+  query: string,
+  limit = 50,
+): Promise<TurnSearchResponse> {
+  const qs = buildQueryString({ q: query, limit });
+  return apiRequest<TurnSearchResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/turns/search${qs}`,
+    { method: 'GET' },
+  );
+}
+
+export function exportCardTurnsBlob(
+  cardId: string,
+  options?: { format?: 'markdown' | 'json'; includeThinking?: boolean },
+): Promise<Blob> {
+  const qs = buildQueryString({
+    format: options?.format ?? 'markdown',
+    include_thinking: options?.includeThinking ? true : undefined,
+  });
+  return apiFetchBlob(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/turns/export${qs}`,
+  );
+}
+
+export function deleteCardFile(
+  cardId: string,
+  filePath: string,
+): Promise<DeleteCardFileResponse> {
+  return apiRequest<DeleteCardFileResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/files/${encodePathSegments(filePath)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function listCardGitLog(
+  cardId: string,
+  params?: { limit?: number; debug?: boolean },
+): Promise<CardGitLogResponse> {
+  const qs = buildQueryString({
+    limit: params?.limit ?? 50,
+    debug: params?.debug ? 1 : undefined,
+  });
+  return apiRequest<CardGitLogResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/git/log${qs}`,
+    { method: 'GET' },
+  );
+}
+
+export function getCardGitDiff(
+  cardId: string,
+  commitSha: string,
+  debug = false,
+): Promise<CardGitDiffResponse> {
+  const qs = buildQueryString({ debug: debug ? 1 : undefined });
+  return apiRequest<CardGitDiffResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/git/diff/${encodeURIComponent(commitSha)}${qs}`,
+    { method: 'GET' },
+  );
+}
+
+export function patchCardStateManual(
+  cardId: string,
+  body: StateManualPatchRequest,
+): Promise<CardStateResponse> {
+  return apiRequest<CardStateResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/state`,
+    { method: 'PATCH', body },
+  );
+}
+
+export function deleteMediaAsset(mediaId: string): Promise<DeleteMediaResponse> {
+  return apiRequest<DeleteMediaResponse>(
+    `/api/v1/media/${encodeURIComponent(mediaId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function getSkillDetail(params: {
+  name: string;
+  card_id?: string;
+  agent?: 'main' | 'back';
+  file_path?: string;
+}): Promise<SkillDetailResponse> {
+  const qs = buildQueryString({
+    name: params.name,
+    card_id: params.card_id,
+    agent: params.agent,
+    file_path: params.file_path,
+  });
+  return apiRequest<SkillDetailResponse>(`/api/v1/skills/detail${qs}`, {
+    method: 'GET',
+  });
+}
+
+export function deleteSkill(params: {
+  name: string;
+  scope: 'global' | 'card';
+  card_id?: string;
+  agent?: 'main' | 'back';
+}): Promise<DeleteSkillResponse> {
+  const qs = buildQueryString({
+    scope: params.scope,
+    card_id: params.card_id,
+    agent: params.agent,
+  });
+  return apiRequest<DeleteSkillResponse>(
+    `/api/v1/skills/${encodeURIComponent(params.name)}${qs}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function cancelJob(jobId: string): Promise<ScheduledJobRecord> {
+  return apiRequest<ScheduledJobRecord>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
+    { method: 'POST' },
+  );
+}
+
+export function clearJobsHistory(params?: {
+  card_id?: string;
+  status?: 'done' | 'cancelled' | 'failed';
+}): Promise<ClearJobsHistoryResponse> {
+  const qs = buildQueryString({
+    card_id: params?.card_id,
+    status: params?.status,
+  });
+  return apiRequest<ClearJobsHistoryResponse>(`/api/v1/jobs/history${qs}`, {
+    method: 'DELETE',
+  });
+}
+
+export function getUsageStats(params?: {
+  days?: number;
+  card_id?: string;
+}): Promise<UsageStatsResponse> {
+  const qs = buildQueryString({
+    days: params?.days,
+    card_id: params?.card_id,
+  });
+  return apiRequest<UsageStatsResponse>(`/api/v1/stats/usage${qs}`, {
+    method: 'GET',
+  });
+}
+
+export function exportCardBackupBlob(cardId: string): Promise<Blob> {
+  return apiFetchBlob(`/api/v1/cards/${encodeURIComponent(cardId)}/export`);
+}
+
+export function importCardBackup(
+  file: File,
+  conflictStrategy: 'rename' | 'overwrite' = 'rename',
+): Promise<ImportCardBackupResponse> {
+  const form = new FormData();
+  form.append('file', file, file.name);
+  form.append('conflict_strategy', conflictStrategy);
+  return apiRequest<ImportCardBackupResponse>('/api/v1/cards/import', {
+    method: 'POST',
+    body: form,
+  });
+}
+
+export function exportFullBackupBlob(includeSecrets = true): Promise<Blob> {
+  const qs = buildQueryString({ include_secrets: includeSecrets ? 1 : 0 });
+  return apiFetchBlob(`/api/v1/backup/export${qs}`);
+}
+
+export function importFullBackup(
+  file: File,
+  mode: 'merge' | 'replace' = 'merge',
+): Promise<ImportFullBackupResponse> {
+  const form = new FormData();
+  form.append('file', file, file.name);
+  form.append('mode', mode);
+  return apiRequest<ImportFullBackupResponse>('/api/v1/backup/import', {
+    method: 'POST',
+    body: form,
   });
 }

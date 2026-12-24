@@ -13,3 +13,4 @@ export {
   isStateDirPath,
   type MarkdownCodeEditorProps,
 } from './MarkdownCodeEditor';
+export { GitHistoryTab, type GitHistoryTabProps } from './GitHistoryTab';

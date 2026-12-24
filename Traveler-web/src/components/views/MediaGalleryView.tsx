@@ -1,5 +1,9 @@
 import { useMemo, useState } from 'react';
-import { useInfiniteQuery } from '@tanstack/react-query';
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query';
 import {
   AlertCircle,
   Check,
@@ -10,9 +14,10 @@ import {
   MessageSquare,
   RefreshCw,
   Sparkles,
+  Trash2,
   Upload,
 } from 'lucide-react';
-import { listMediaPage, queryKeys } from '@/api/endpoints';
+import { deleteMediaAsset, listMediaPage, queryKeys } from '@/api/endpoints';
 import type {
   CardRecord,
   MediaAssetWithUrl,
@@ -20,6 +25,7 @@ import type {
   MediaStatus,
 } from '@/api/types';
 import { AuthImage } from '@/components/common/AuthImage';
+import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
 import { copyToClipboard } from '@/lib/clipboard';
 import { cn, formatTimestamp } from '@/lib/utils';
@@ -96,9 +102,24 @@ function isAiGeneratedAsset(
  * - 点击任意已就绪图片进入全局大图灯箱预览并按真实 MIME 类型命名下载。
  */
 export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
+  const queryClient = useQueryClient();
   const [selectedCardId, setSelectedCardId] = useState<string>('');
   const [filterKind, setFilterKind] = useState<MediaFilterKind>('all');
   const [copiedMediaId, setCopiedMediaId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<MediaAssetWithUrl | null>(null);
+
+  const deleteMediaMutation = useMutation({
+    mutationFn: (mediaId: string) => deleteMediaAsset(mediaId),
+    onSuccess: () => {
+      setDeleteTarget(null);
+      void queryClient.invalidateQueries({ queryKey: ['media'] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      toast.success('已删除该媒体文件');
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '删除媒体失败');
+    },
+  });
 
   const mediaStatusMap = useStreamStore((s) => s.mediaStatusMap);
   const openLightbox = useUIStore((s) => s.openLightbox);
@@ -466,10 +487,21 @@ export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
                             {cardName}
                           </span>
                         )}
-                        <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--text-secondary)]">
-                          <Clock className="h-3 w-3" />
-                          {formatTimestamp(item.created_at, 'datetime')}
-                        </span>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+                            <Clock className="h-3 w-3" />
+                            {formatTimestamp(item.created_at, 'datetime')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(item)}
+                            title="删除此媒体"
+                            aria-label="删除此媒体"
+                            className="rounded-md p-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
 
                       {item.prompt_used ? (
@@ -530,6 +562,26 @@ export function MediaGalleryView({ cards }: MediaGalleryViewProps) {
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open && !deleteMediaMutation.isPending) {
+            setDeleteTarget(null);
+          }
+        }}
+        variant="danger"
+        title="确认删除此媒体资产？"
+        description="将永久删除该图片文件及其数据库记录；若该图片正被设为角色卡头像，头像将一并清除。"
+        confirmText="确认删除"
+        cancelText="取消"
+        loading={deleteMediaMutation.isPending}
+        onConfirm={() => {
+          if (deleteTarget) {
+            deleteMediaMutation.mutate(deleteTarget.id);
+          }
+        }}
+      />
     </div>
   );
 }
