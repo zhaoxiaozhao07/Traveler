@@ -823,6 +823,7 @@ def test_rest_api_patch_endpoints_and_runtime_settings_persistence(
         assert rt_get.json() == {
             "default_dream_cron": "0 2 * * *",
             "default_compact_ratio": 0.90,
+            "fts_recall_max_tokens": 3600,
         }
 
         # 非法 Cron 应返回 400
@@ -841,16 +842,21 @@ def test_rest_api_patch_endpoints_and_runtime_settings_persistence(
         )
         assert bad_ratio.status_code == 422
 
-        # 合法修改全局 Cron 与压缩比例
+        # 合法修改全局 Cron、压缩比例与世界书召回 Token 上限
         rt_patch = client.patch(
             "/api/v1/settings/runtime",
             headers=headers,
-            json={"default_dream_cron": "15 3 * * *", "default_compact_ratio": 0.82},
+            json={
+                "default_dream_cron": "15 3 * * *",
+                "default_compact_ratio": 0.82,
+                "fts_recall_max_tokens": 4800,
+            },
         )
         assert rt_patch.status_code == 200
         assert rt_patch.json() == {
             "default_dream_cron": "15 3 * * *",
             "default_compact_ratio": 0.82,
+            "fts_recall_max_tokens": 4800,
         }
 
         # Card_A 未覆写单卡 cron -> 已刷新为 15 3 * * *；Card_B 单卡覆写 45 5 * * * -> 保持不变

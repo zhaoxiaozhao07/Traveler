@@ -534,8 +534,8 @@ def test_validator_anti_bypass_clamping_proactive_and_noop_drop() -> None:
 
     # 1) 防 set 绕过截断（当前 40，max_delta_per_turn=5，试图 set=100 必须被截断到 45）
     #    且同轮追加第二条 affection delta +5 拆单绕过必须被截断丢弃！
-    long_reason = "这是一个非常非常非常非常非常非常非常非常非常非常非常非常长的原因超过四十个字"
-    long_loc = "  " + "银钟塔广场" * 60 + "  "
+    long_reason = "这是一个非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常长的原因超过八十个字"
+    long_loc = "  " + "银钟塔广场" * 120 + "  "
     raw_patches = [
         {"key": "unknown_key", "op": "set", "value": 999, "reason": "未知字段应忽略"},
         {"key": "affection", "op": "set", "value": 100, "reason": long_reason},
@@ -551,12 +551,12 @@ def test_validator_anti_bypass_clamping_proactive_and_noop_drop() -> None:
     next_cur, applied = apply_state_patches(schema, current, raw_patches, turn_index=1, origin="user")
     assert next_cur.values["affection"] == 45
     assert next_cur.values["suspicion"] == 12
-    assert len(next_cur.values["location"]) == 200
+    assert len(next_cur.values["location"]) == 500
     assert not next_cur.values["location"].startswith(" ")
     assert next_cur.values["inventory"] == ["折叠伞", "热可可"]
     assert next_cur.last_turn_index == 1
 
-    # 校验生效 patch 规范结构与 reason 截断 <= 40
+    # 校验生效 patch 规范结构与 reason 截断 <= 80
     by_key = {p["key"]: p for p in applied}
     assert set(by_key.keys()) == {"affection", "location", "inventory", "suspicion"}
     aff_patch = by_key["affection"]
@@ -564,7 +564,7 @@ def test_validator_anti_bypass_clamping_proactive_and_noop_drop() -> None:
     assert aff_patch["after"] == 45
     assert aff_patch["effective_delta"] == 5
     assert aff_patch["hidden"] is False
-    assert len(aff_patch["reason"]) <= 40
+    assert len(aff_patch["reason"]) <= 80
     assert by_key["suspicion"]["hidden"] is True
 
     # 2) 已达上限 max=100 继续 +5，自动丢弃无效 +0 补丁

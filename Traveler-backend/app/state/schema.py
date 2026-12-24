@@ -31,9 +31,9 @@ STATE_SCHEMA_REL_PATH = f"{STATE_DIR_NAME}/{STATE_SCHEMA_FILENAME}"
 STATE_CURRENT_REL_PATH = f"{STATE_DIR_NAME}/{STATE_CURRENT_FILENAME}"
 
 # 文本、标签与原因字段的全局硬上限
-MAX_TEXT_VALUE_LENGTH = 200
+MAX_TEXT_VALUE_LENGTH = 500
 MAX_TAGS_PER_FIELD = 50
-MAX_PATCH_REASON_LENGTH = 40
+MAX_PATCH_REASON_LENGTH = 80
 
 # 严格扁平标识符正则（禁止点号、斜杠、空格与嵌套路径）
 _FLAT_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
@@ -316,15 +316,23 @@ def get_present_characters(schema: StateSchema, current: StateCurrent) -> list[s
 def validate_role_bindings(schema: StateSchema, roles: RoleContract, current: StateCurrent | None = None) -> None:
     groups = {g.id: g.label for g in schema.groups}
     labels: dict[str, set[str | None]] = {}
+    public_names = roles.names
+    all_names = roles.all_names
+    hidden_ids = {m.id for m in roles.hidden_cast}
     for f in schema.fields:
         owner = f.owner_id
-        if owner and owner not in roles.names:
-            raise ValueError(f"{f.key} 的 owner_id 不在角色契约中：{owner}")
-        group_owner = roles.resolve(groups.get(f.group, "")) if f.group else None
+        if owner:
+            if owner not in all_names:
+                raise ValueError(f"{f.key} 的 owner_id 不在角色契约中：{owner}")
+            if owner in hidden_ids and not f.hidden and f.visible_to_main:
+                raise ValueError(
+                    f"{f.key} 绑定了幕后人物 {owner}，不能同时设为对玩家与前台演员公开可见（请设 hidden=true 或 visible_to_main=false）"
+                )
+        group_owner = roles.resolve(groups.get(f.group, ""), include_hidden=True) if f.group else None
         if group_owner and owner != group_owner:
             raise ValueError(f"{f.key} 的 owner_id 必须与分组人物一致（{group_owner}）")
         owners = labels.setdefault(f.label, set())
-        if len(roles.cast) > 1 and owners and (owner is None or None in owners or owner in owners):
+        if len(roles.all_cast) > 1 and owners and (owner is None or None in owners or owner in owners):
             raise ValueError(f"同名字段 {f.label} 必须使用不同的 owner_id 明确归属")
         owners.add(owner)
     present = schema.field_map().get("present_characters")
@@ -334,9 +342,20 @@ def validate_role_bindings(schema: StateSchema, roles: RoleContract, current: St
         return
     if present.type != "tags" or not present.visible_to_main or present.hidden or present.owner_id:
         raise ValueError("present_characters 必须是演员与玩家可见的公共 tags")
-    for values in (present.default, current.values.get(present.key, []) if current else []):
-        if not isinstance(values, list) or any(not isinstance(x, str) or not roles.resolve(x) for x in values):
-            raise ValueError("在场名单只能包含 cast 和 player 已登记的人物姓名或 ID")
+    # 开局默认在场名单严禁包含未公开幕后人物 hidden_cast
+    if not isinstance(present.default, list) or any(
+        not isinstance(x, str) or roles.resolve(x, include_hidden=False) is None
+        for x in present.default
+    ):
+        raise ValueError("present_characters 初始默认值只能包含公开 cast 和 player 已登记的人物姓名或 ID，不能提前放入 hidden_cast")
+    if current is not None:
+        cur_present = current.values.get(present.key, [])
+        if not isinstance(cur_present, list) or any(
+            not isinstance(x, str) or roles.resolve(x, include_hidden=True) is None
+            for x in cur_present
+        ):
+            raise ValueError("在场名单只能包含 cast、hidden_cast 和 player 已登记的人物姓名或 ID")
+    _ = public_names
 
 
 def validate_owner_migration(old: StateSchema | None, new: StateSchema) -> None:

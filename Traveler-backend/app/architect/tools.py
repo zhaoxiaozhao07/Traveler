@@ -55,7 +55,17 @@ _MAIN_WORLDBOOK_PREFIX = "MainAgentWorkSpace/Worldbook/"
 
 # card.yaml 各受控配置子块允许的严格标准键集合（拦截构建师幻觉键防落盘静默丢弃）
 _ALLOWED_TRIGGER_CONFIG_KEYS: frozenset[str] = frozenset(
-    {"mode", "min_turns", "max_turns", "keywords", "regexes"}
+    {
+        "mode",
+        "min_turns",
+        "max_turns",
+        "pacing_style",
+        "min_event_cooldown",
+        "keywords",
+        "regexes",
+        "state_watch_fields",
+        "watch_rules",
+    }
 )
 _ALLOWED_HEARTBEAT_CONFIG_KEYS: frozenset[str] = frozenset(
     {"enabled", "min_idle_min", "max_idle_min", "quiet_start", "quiet_end", "max_unread", "allow_image"}
@@ -136,6 +146,56 @@ _SINGLE_CJK_CHAR_RE = re.compile(r"^[\u4e00-\u9fff]$")
 # 禁止写入 trigger_config.keywords 的系统元词
 _FORBIDDEN_TRIGGER_META_KEYWORDS: frozenset[str] = frozenset(
     {"心声", "好感度", "压力值", "状态栏", "系统提示", "director_note", "current_state"}
+)
+# 易击穿导演冷却间隔的高频日常水词（建议改由 state_watch_fields 与 min_turns/max_turns 驱动）
+_HIGH_FREQ_DAILY_TRIGGER_WORDS: frozenset[str] = frozenset(
+    {
+        "热水",
+        "做饭",
+        "吃饭",
+        "喝水",
+        "睡觉",
+        "休息",
+        "明天",
+        "今天",
+        "昨天",
+        "出门",
+        "回家",
+        "过去",
+        "手机",
+        "电话",
+        "药",
+        "退烧",
+        "退烧药",
+        "烧水",
+        "买菜",
+        "洗漱",
+        "起床",
+        "安排",
+    }
+)
+# 前台世界书禁止出现的幕后系统元词
+_MAIN_WB_SYSTEM_META_RE = re.compile(
+    r"(本条仅导演可读|仅导演可见|State\s*字段|visible_to_main|STATE_SHIFT|unlock_worldbook)",
+    re.IGNORECASE,
+)
+# 导演世界书未归入导演备注分段前的散落元信息检测
+_BACK_WB_DIRECTOR_META_HINT_RE = re.compile(
+    r"(本条仅导演可读|仅导演可见|State\s*字段|解封条件\s*[：:]|状态联动\s*[：:])",
+    re.IGNORECASE,
+)
+# read_raw_source 允许查阅的原卡分区白名单
+_ALLOWED_RAW_SOURCE_SECTIONS: frozenset[str] = frozenset(
+    {
+        "fields",
+        "depth_prompt",
+        "mvu_state_specs",
+        "event_controllers",
+        "disabled_worldbook_entries",
+        "greetings",
+        "stripped_artifacts",
+        "extra_fields",
+    }
 )
 # 跨文件 State 字段引用审计的常见状态键后缀与系统标识符白名单
 _STATE_KEY_SUFFIX_RE = re.compile(
@@ -297,10 +357,49 @@ def extract_protected_ending_titles(raw_source: dict[str, Any] | None) -> list[s
     return titles
 
 
+# 世界书导演专属备注剥离正则（解封发布至 MainAgentWorkSpace/Worldbook/ 时自动清除幕后元信息）
+_DIRECTOR_ONLY_COMMENT_BLOCK_RE = re.compile(
+    r"<!--\s*director-only\s*-->[\s\S]*?<!--\s*/director-only\s*-->",
+    re.IGNORECASE,
+)
+_DIRECTOR_HEADING_RE = re.compile(
+    r"^(#{2,3})\s*(?:导演备注|幕后约束|状态联动|解封约束|仅导演可读|导演约束|导演提示)\b.*$"
+)
+_DIRECTOR_META_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:约束\s*[：:]\s*本条仅导演可读|本条仅导演可读|状态联动\s*[：:]|解封条件\s*[：:]|导演约束\s*[：:]).*$"
+)
+
+
+def strip_director_only_sections(body: str) -> str:
+    """确定性剥离世界书正文中仅供导演阅读的备注段落与系统元信息行。"""
+    cleaned = _DIRECTOR_ONLY_COMMENT_BLOCK_RE.sub("", body or "")
+    out_lines: list[str] = []
+    skipping_level: int | None = None
+    for line in cleaned.splitlines():
+        heading_match = re.match(r"^(#{1,6})\s+", line)
+        if skipping_level is not None:
+            if heading_match and len(heading_match.group(1)) <= skipping_level:
+                skipping_level = None
+            else:
+                continue
+        dir_match = _DIRECTOR_HEADING_RE.match(line.strip())
+        if dir_match:
+            skipping_level = len(dir_match.group(1))
+            continue
+        if _DIRECTOR_META_LINE_RE.match(line):
+            continue
+        out_lines.append(line)
+    # 折叠连续多余空行
+    text = "\n".join(out_lines)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 def sanitize_main_worldbook_markdown(markdown: str, fallback_slug: str) -> tuple[str, list[str]]:
     """清洗拟解封/写入 MainAgentWorkSpace/Worldbook/ 的世界书 Markdown。
 
     仅保留 Traveler FTS5 真实使用的 title 与 keywords（移除 ST 冗余的 constant/order/position/depth/role/source_id），
+    自动剥离 `<!-- director-only -->` 与 `## 导演备注 / 幕后约束 / 状态联动 / 解封约束` 等幕后元段，
     并自动剔除极易引起中文 FTS5 误召回的单汉字关键词。返回 (净化后 Markdown, 被过滤单字关键词列表)。
     """
     title, kw_csv, body = _extract_markdown_fts_meta(markdown or "", fallback_slug)
@@ -328,7 +427,7 @@ def sanitize_main_worldbook_markdown(markdown: str, fallback_slug: str) -> tuple
         sort_keys=False,
         default_flow_style=False,
     ).strip()
-    clean_body = (body or "").strip()
+    clean_body = strip_director_only_sections(body or "")
     return f"---\n{fm_yaml}\n---\n\n{clean_body}\n", dropped_single_cjk
 
 
@@ -540,7 +639,9 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
             raise DraftValidationError(
                 f"card.yaml trigger_config 包含不支持的字段 {unknown_trig}（会被运行时丢弃）；"
                 "仅允许字段: mode ('fixed'|'random'), min_turns (int>=1), max_turns (int>=1), "
-                "keywords (字符串列表，触发导演的关键词), regexes (安全正则列表)"
+                "pacing_style ('slice_of_life'|'slow_burn'|'balanced'|'fast_paced'), "
+                "min_event_cooldown (int 0..20), keywords (强边界关键词列表), regexes (安全正则列表), "
+                "state_watch_fields (状态变化触发字段列表), watch_rules (状态阈值规则列表)"
             )
         try:
             trig = TriggerConfig.model_validate(parsed["trigger_config"])
@@ -1033,6 +1134,14 @@ def audit_draft_workspace(
                 for member in roles.cast:
                     if member.worldbook and _MAIN_WORLDBOOK_PREFIX + member.worldbook not in by_path:
                         errors.append(f"{member.name} 的 worldbook 未在前台找到：{member.worldbook}")
+                for member in roles.hidden_cast:
+                    if member.worldbook:
+                        in_back_h = (_BACK_WORLDBOOK_PREFIX + member.worldbook) in by_path
+                        in_main_h = (_MAIN_WORLDBOOK_PREFIX + member.worldbook) in by_path
+                        if not in_back_h and not in_main_h:
+                            errors.append(
+                                f"幕后人物 {member.name} 的 worldbook 未在导演或前台世界书中找到：{member.worldbook}"
+                            )
                 schema = StateSchema.model_validate_json(schema_text or "{}")
                 initial = by_path.get("State/current.json")
                 validate_role_bindings(schema, roles, StateCurrent.model_validate_json(initial.draft_content) if initial else None)
@@ -1187,7 +1296,7 @@ def audit_draft_workspace(
                     "在当前活跃世界书中不存在（可能重命名后未同步），请修正文件名。"
                 )
 
-    # 4. 前台第四面墙剧透词检测（如前台世界书/档案误称“原主”）
+    # 4. 前台第四面墙剧透词、幕后剧透词与系统元词检测
     for rec in active:
         if rec.rel_path.startswith(_MAIN_WORLDBOOK_PREFIX) or rec.rel_path in (
             "MainAgentWorkSpace/IDENTITY.md",
@@ -1198,6 +1307,88 @@ def audit_draft_workspace(
                     f"{rec.rel_path} 出现了第四面墙剧透词「原主」；"
                     "前台演员视角应使用角色本名而非「原主」，请替换为自然称谓防破防剧透。"
                 )
+        if rec.rel_path.startswith(_MAIN_WORLDBOOK_PREFIX):
+            if _MAIN_WB_SYSTEM_META_RE.search(rec.draft_content):
+                warnings.append(
+                    f"{rec.rel_path} 属于前台演员可见世界书，但残留导演/系统元信息词（如“本条仅导演可读 / State字段”）；"
+                    "请将幕后说明移入 BackAgentWorkSpace/Worldbook/ 的 `## 导演备注` 分段。"
+                )
+            if back_wbs and _PLAYER_IDENTITY_SPOILER_RE.search(rec.draft_content):
+                warnings.append(
+                    f"{rec.rel_path} 属于前台演员世界书，但出现高危幕后剧透词（魂穿/前世/遇害/真凶/连环杀手等）；"
+                    "若主角开局不应知情，请立即将幕后真相剥离至 BackAgentWorkSpace/Worldbook/，仅在前台保留主角可见的表层认知。"
+                )
+
+    # 4b. 导演独占世界书结构规范与防解封刷屏关键词审计
+    main_names_for_wb: set[str] = set()
+    if yaml_rec is not None:
+        try:
+            _parsed_role_yaml = yaml.safe_load(yaml_rec.draft_content)
+            if isinstance(_parsed_role_yaml, dict):
+                _rc = role_fields(_parsed_role_yaml)["role_contract"]
+                if _rc.focus:
+                    main_names_for_wb.add(_rc.focus.name)
+                    main_names_for_wb.update(_rc.focus.aliases)
+                if _rc.player.name not in {"用户", "玩家"}:
+                    main_names_for_wb.add(_rc.player.name)
+        except Exception:
+            pass
+
+    for wb in back_wbs:
+        slug_file = wb.rel_path[len(_BACK_WORLDBOOK_PREFIX) :]
+        slug = slug_file[:-3] if slug_file.lower().endswith(".md") else slug_file
+        if slug_file.lower() in main_wb_slugs:
+            continue
+        wb_meta = extract_worldbook_frontmatter_info(wb.draft_content, slug)
+        _, _, wb_body = _extract_markdown_fts_meta(wb.draft_content, slug)
+        stripped_wb_body = strip_director_only_sections(wb_body)
+        if _BACK_WB_DIRECTOR_META_HINT_RE.search(stripped_wb_body):
+            warnings.append(
+                f"{wb.rel_path} 在正文主体中混写了“本条仅导演可读 / State字段 / 状态联动”等元信息；"
+                "请将所有导演规则集中放入文末 `## 导演备注` 分段，以便未来 unlock_worldbook 解封时自动剥离。"
+            )
+        wb_title_str = str(wb_meta.get("title") or slug)
+        spam_kws = [
+            kw
+            for kw in (wb_meta.get("keywords") or [])
+            if kw in main_names_for_wb and kw not in wb_title_str
+        ]
+        if spam_kws:
+            warnings.append(
+                f"导演独占世界书 {wb.rel_path} 的 keywords 包含通用主角/玩家姓名 {spam_kws}；"
+                "解封至 Main 后会导致每轮日常对话都被无意义刷屏召回，请改为该词条专属的人物/地点/事件关键词。"
+            )
+
+    # 4c. 幕后独立人物登记进 hidden_cast 完整性提示
+    if parsed_schema_obj is not None and yaml_rec is not None:
+        try:
+            _parsed_hc_yaml = yaml.safe_load(yaml_rec.draft_content)
+            if isinstance(_parsed_hc_yaml, dict):
+                _rc_hc = role_fields(_parsed_hc_yaml)["role_contract"]
+                back_only_char_wbs = [
+                    wb
+                    for wb in back_wbs
+                    if wb.rel_path[len(_BACK_WORLDBOOK_PREFIX) :].lower() not in main_wb_slugs
+                    and re.search(r"^(?:角色|人物|npc)[：:_-]", wb.rel_path.rsplit("/", 1)[-1], re.IGNORECASE)
+                ]
+                unowned_hidden_stance = [
+                    f.key
+                    for f in parsed_schema_obj.fields
+                    if (f.hidden or not f.visible_to_main)
+                    and f.owner_id is None
+                    and re.search(r"(?:_stance|_trust|_affinity|_favor|_relation|_suspicion)$", f.key)
+                ]
+                if not _rc_hc.hidden_cast and (back_only_char_wbs or unowned_hidden_stance):
+                    hints = [wb.rel_path.rsplit("/", 1)[-1] for wb in back_only_char_wbs[:4]]
+                    if unowned_hidden_stance:
+                        hints.append(f"未绑 owner_id 字段: {', '.join(unowned_hidden_stance[:4])}")
+                    warnings.append(
+                        f"检测到后期/幕后独立人物档案或专属隐藏状态（{'；'.join(hints)}），"
+                        "但 card.yaml 未配置 hidden_cast；建议将后期登场的关键人物登记入 card.yaml 的 hidden_cast "
+                        "（仅导演/状态/记忆系统可见，不注入前台）并为其专属状态绑定 owner_id，避免解封登场后无法进在场名单或留存记忆。"
+                    )
+        except Exception:
+            pass
 
     # 5. card.yaml 前台 player.identity 防剧透检测 & 非 ASCII ID 建议
     if yaml_rec is not None:
@@ -1300,8 +1491,20 @@ def audit_draft_workspace(
                 if min_turns >= 6 or (trig_mode == "random" and max_turns >= 10):
                     warnings.append(
                         f"card.yaml 的 trigger_config 间隔偏疏（mode={trig_mode}, min_turns={min_turns}, max_turns={max_turns}），"
-                        "玩家无上帝视角时容易连续十几轮无导演介入；建议收紧为 min_turns=3, max_turns=5（或 fixed=3~4）。"
+                        "玩家无上帝视角时容易连续十几轮无导演介入；建议收紧为 min_turns=3~4, max_turns=5~6（或配合 state_watch_fields 状态触发）。"
                     )
+                raw_kws = trig.get("keywords")
+                if isinstance(raw_kws, list):
+                    daily_hits = [
+                        str(k).strip()
+                        for k in raw_kws
+                        if str(k).strip() in _HIGH_FREQ_DAILY_TRIGGER_WORDS
+                    ]
+                    if len(daily_hits) >= 3:
+                        warnings.append(
+                            f"card.yaml 的 trigger_config.keywords 混入了 {len(daily_hits)} 个高频日常词 {daily_hits[:8]}，"
+                            "极易在普通照护/吃饭/闲聊轮次反复击穿导演冷却间隔；请移除高频日常水词，改用 state_watch_fields 与强边界/跨区/配角词。"
+                        )
         except Exception:
             pass
 
@@ -1439,6 +1642,50 @@ def build_architect_tool_defs() -> list[ToolDef]:
                     }
                 },
                 "required": ["query"],
+            },
+        ),
+        ToolDef(
+            name="read_raw_source",
+            description=(
+                "按需分页读取原卡 raw_source 的完整原文（防大卡摘要截断导致设定遗漏）。"
+                "当系统提示中的原卡字段、MVU 规格、事件控制器、禁用世界书或开场白出现截断提示时，必须调用本工具读全。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "section": {
+                        "type": "string",
+                        "enum": [
+                            "fields",
+                            "depth_prompt",
+                            "mvu_state_specs",
+                            "event_controllers",
+                            "disabled_worldbook_entries",
+                            "greetings",
+                            "stripped_artifacts",
+                            "extra_fields",
+                        ],
+                        "description": "要查阅的原卡素材分区。",
+                    },
+                    "key_or_index": {
+                        "type": ["string", "integer", "null"],
+                        "description": "fields 分区传字段名（如 description/system_prompt/post_history_instructions）；数组分区可传下标（0起）或条目名称；省略则返回分区索引。",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "字符分页起始偏移量（默认 0）。",
+                        "minimum": 0,
+                        "default": 0,
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "单次读取最大字符数（默认 8000，上限 20000）。",
+                        "minimum": 200,
+                        "maximum": 20000,
+                        "default": 8000,
+                    },
+                },
+                "required": ["section"],
             },
         ),
         ToolDef(
@@ -1635,6 +1882,11 @@ class ArchitectToolExecutor:
         if tool_name == "search_draft_files":
             query = str(arguments.get("query") or "").strip()[:24]
             return f"正在检索草稿「{query}」", None
+        if tool_name == "read_raw_source":
+            sec = str(arguments.get("section") or "").strip()
+            key = arguments.get("key_or_index")
+            suffix = f"/{key}" if key not in (None, "") else ""
+            return f"正在查阅原卡素材 {sec}{suffix}", None
         if tool_name == "upsert_draft_file":
             short = rel_path.rsplit("/", 1)[-1] if rel_path else "草稿"
             return f"正在写入 {short}", rel_path
@@ -1667,6 +1919,8 @@ class ArchitectToolExecutor:
                 return await self._tool_read_draft_file(session_id, args)
             if tool_name == "search_draft_files":
                 return await self._tool_search_draft_files(session_id, args)
+            if tool_name == "read_raw_source":
+                return await self._tool_read_raw_source(session_id, args)
             if tool_name == "upsert_draft_file":
                 return await self._tool_upsert_draft_file(session_id, args)
             if tool_name == "patch_draft_file":
@@ -1856,6 +2110,180 @@ class ArchitectToolExecutor:
             label=f"检索「{query[:20]}」命中 {len(matches)} 个文件",
             summary=f"命中 {len(matches)} 个草稿文件",
         )
+
+    async def _tool_read_raw_source(
+        self,
+        session_id: str,
+        args: dict[str, Any],
+    ) -> ArchitectToolExecutionOutcome:
+        """分页只读查询原卡 raw_source / greetings 全文，杜绝超大酒馆卡在摘要中被截断。"""
+        section = str(args.get("section") or "").strip()
+        if section not in _ALLOWED_RAW_SOURCE_SECTIONS:
+            raise DraftValidationError(
+                f"read_raw_source 不支持的 section: {section!r}；仅支持: {sorted(_ALLOWED_RAW_SOURCE_SECTIONS)}"
+            )
+        offset = max(0, int(args.get("offset") or 0))
+        limit = max(200, min(20000, int(args.get("limit") or 8000)))
+        key_or_index = args.get("key_or_index")
+
+        session = await self.repo.get_active_architect_session()
+        if session is None or session.id != session_id:
+            raise FileNotFoundError("构建师会话不存在")
+
+        rs = session.raw_source if isinstance(session.raw_source, dict) else {}
+
+        def _slice_payload(text: str, meta: dict[str, Any]) -> ArchitectToolExecutionOutcome:
+            total = len(text)
+            chunk = text[offset : offset + limit]
+            has_more = (offset + len(chunk)) < total
+            payload = {
+                "ok": True,
+                "section": section,
+                **meta,
+                "total_chars": total,
+                "offset": offset,
+                "returned_chars": len(chunk),
+                "has_more": has_more,
+                "content": chunk,
+            }
+            label_target = str(meta.get("key") or meta.get("name") or section)
+            return ArchitectToolExecutionOutcome(
+                result_text=json.dumps(payload, ensure_ascii=False),
+                label=f"已查阅原卡 {label_target}",
+                summary=f"{label_target}（{offset}..{offset + len(chunk)} / {total} 字）",
+            )
+
+        if section == "fields":
+            fields_map = rs.get("fields") if isinstance(rs.get("fields"), dict) else {}
+            if key_or_index in (None, ""):
+                index_items = [
+                    {"key": k, "chars": len(str(v or ""))}
+                    for k, v in fields_map.items()
+                    if v not in (None, "", [], {})
+                ]
+                return ArchitectToolExecutionOutcome(
+                    result_text=json.dumps(
+                        {"ok": True, "section": section, "available_keys": index_items},
+                        ensure_ascii=False,
+                    ),
+                    label="已列举原卡标准字段长度",
+                    summary=f"共 {len(index_items)} 个非空字段",
+                )
+            key = str(key_or_index).strip()
+            if key not in fields_map:
+                raise FileNotFoundError(f"原卡 fields 中不存在字段 {key!r}")
+            raw_val = fields_map[key]
+            text_val = (
+                raw_val
+                if isinstance(raw_val, str)
+                else json.dumps(raw_val, ensure_ascii=False, indent=2)
+            )
+            return _slice_payload(text_val, {"key": key})
+
+        if section == "depth_prompt":
+            ext = rs.get("extensions") if isinstance(rs.get("extensions"), dict) else {}
+            dp = ext.get("depth_prompt") if isinstance(ext.get("depth_prompt"), dict) else {}
+            return _slice_payload(
+                str(dp.get("prompt") or ""),
+                {"depth": dp.get("depth"), "role": dp.get("role")},
+            )
+
+        if section == "greetings":
+            items = list(session.greetings or [])
+        else:
+            raw_items = rs.get(section)
+            items = list(raw_items) if isinstance(raw_items, list) else []
+
+        if key_or_index in (None, ""):
+            index_list: list[dict[str, Any]] = []
+            for idx, item in enumerate(items):
+                if isinstance(item, dict):
+                    name_val = (
+                        item.get("name")
+                        or item.get("title")
+                        or item.get("label")
+                        or item.get("path")
+                        or f"#{idx}"
+                    )
+                    body_candidate = (
+                        item.get("content")
+                        or item.get("logic_text")
+                        or item.get("cleaned_text")
+                        or item.get("raw_text")
+                        or item.get("visible_text_summary")
+                        or item.get("preview")
+                        or ""
+                    )
+                    index_list.append(
+                        {
+                            "index": idx,
+                            "name": str(name_val),
+                            "chars": len(str(body_candidate)),
+                        }
+                    )
+            return ArchitectToolExecutionOutcome(
+                result_text=json.dumps(
+                    {"ok": True, "section": section, "total": len(items), "items": index_list},
+                    ensure_ascii=False,
+                ),
+                label=f"已列举原卡 {section} 索引",
+                summary=f"{section} 共 {len(items)} 项",
+            )
+
+        selected_idx: int | None = None
+        selected_item: Any = None
+        if isinstance(key_or_index, int) or (
+            isinstance(key_or_index, str) and key_or_index.strip().isdigit()
+        ):
+            idx_num = int(key_or_index)
+            if 0 <= idx_num < len(items):
+                selected_idx = idx_num
+                selected_item = items[idx_num]
+        else:
+            needle = str(key_or_index).strip().lower()
+            for idx, item in enumerate(items):
+                if isinstance(item, dict):
+                    cand = str(
+                        item.get("name")
+                        or item.get("title")
+                        or item.get("label")
+                        or item.get("path")
+                        or ""
+                    ).strip().lower()
+                    if cand == needle or (needle and needle in cand):
+                        selected_idx = idx
+                        selected_item = item
+                        break
+
+        if selected_item is None:
+            raise FileNotFoundError(f"原卡 {section} 中未找到索引或名称为 {key_or_index!r} 的条目")
+
+        if isinstance(selected_item, dict):
+            item_name = str(
+                selected_item.get("name")
+                or selected_item.get("title")
+                or selected_item.get("label")
+                or selected_item.get("path")
+                or f"#{selected_idx}"
+            )
+            primary_text = (
+                selected_item.get("content")
+                or selected_item.get("logic_text")
+                or selected_item.get("cleaned_text")
+                or selected_item.get("raw_text")
+            )
+            if isinstance(primary_text, str) and primary_text:
+                full_text = primary_text
+            else:
+                full_text = json.dumps(selected_item, ensure_ascii=False, indent=2)
+            meta = {"index": selected_idx, "name": item_name}
+            if selected_item.get("referenced_entries"):
+                meta["referenced_entries"] = selected_item["referenced_entries"]
+            if selected_item.get("keywords"):
+                meta["keywords"] = selected_item["keywords"]
+            return _slice_payload(full_text, meta)
+
+        return _slice_payload(str(selected_item), {"index": selected_idx})
 
     async def _tool_upsert_draft_file(
         self,

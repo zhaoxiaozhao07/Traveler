@@ -335,7 +335,21 @@ class MemoryExtractor:
         slot_name = self._resolve_extraction_slot(card_id)
         roles = snapshot.contract
         focus = roles.focus.name if roles.focus else None
-        header = snapshot.render() + "\n"
+        header_director = snapshot.render(include_hidden=True) + "\n"
+        # 演员视角记忆提取仅传入在场或当轮已实际提及的幕后人物，绝不提前泄露未登场 hidden_cast
+        header_actor = snapshot.render(include_hidden=False) + "\n"
+        appeared_hidden = [
+            m
+            for m in roles.hidden_cast
+            if m.id in {roles.resolve(x, include_hidden=True) for x in [*snapshot.present_before, *snapshot.present_after]}
+            or any(name in user_text or name in assistant_text for name in (m.name, *m.aliases))
+        ]
+        if appeared_hidden:
+            extra_lines = ["【本轮已登场/被提及人物ID】"]
+            for m in appeared_hidden:
+                aliases = f"（又称{'、'.join(m.aliases)}）" if m.aliases else ""
+                extra_lines.append(f"- 配角 [{m.id}] {m.name}{aliases}")
+            header_actor = header_actor + "\n".join(extra_lines) + "\n"
 
         # 重试或重复补录时先恢复该轮已校验的事实，避免同轮事实换一种措辞重复写入每日日志。
         existing_director = await self.repo.verified_records(card_id, "director", {turn.turn_index})
@@ -344,7 +358,7 @@ class MemoryExtractor:
             director_facts = [MemoryFact.model_validate(r) for r in existing_director]
             actor_facts = [MemoryFact.model_validate(r) for r in existing_actor]
         else:
-            # 1. 导演视角独立提取（可读取用户原话 + director_note + 角色回复）
+            # 1. 导演视角独立提取（可读取用户原话 + director_note + 角色回复 + 幕后人物 ID）
             director_prompt = self._build_director_prompt(
                 turn_index=turn.turn_index,
                 origin=turn.origin,
@@ -359,12 +373,12 @@ class MemoryExtractor:
                 card_id=card_id,
                 slot_name=slot_name,
                 system_prompt=DIRECTOR_EXTRACTION_SYSTEM_PROMPT,
-                user_prompt=header + director_prompt,
+                user_prompt=header_director + director_prompt,
                 apply_pinned_prompt=card.use_pinned_system_prompts,
             )
             director_facts = verified_facts(fact_items(director_raw), [turn], "director")
 
-            # 2. 演员视角独立提取（严格防剧透：仅喂入公开角色锚点 + 用户原话 + 角色回复）
+            # 2. 演员视角独立提取（严格防剧透：仅喂入公开角色锚点 + 本轮实际登场人物 + 用户原话 + 角色回复）
             actor_prompt = self._build_actor_prompt(
                 turn_index=turn.turn_index,
                 user_text=user_text,
@@ -376,7 +390,7 @@ class MemoryExtractor:
                 card_id=card_id,
                 slot_name=slot_name,
                 system_prompt=ACTOR_EXTRACTION_SYSTEM_PROMPT,
-                user_prompt=header + actor_prompt,
+                user_prompt=header_actor + actor_prompt,
                 apply_pinned_prompt=card.use_pinned_system_prompts,
             )
             actor_facts = verified_facts(fact_items(actor_raw), [turn], "public")

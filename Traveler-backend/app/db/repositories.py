@@ -28,8 +28,8 @@ from app.db.models import (
     ProviderRecord,
     ScheduledJobRecord,
     SlotName,
-    STCardGalleryRecord,
     StateConfig,
+    STCardGalleryRecord,
     SyncEventRecord,
     TriggerConfig,
     TurnRecord,
@@ -1675,8 +1675,13 @@ class Repository:
         *,
         scopes: list[FtsScope] | None = None,
         limit: int = 8,
+        entity_only: bool = False,
     ) -> list[FtsDocHit]:
-        """三阶混合检索世界书与记忆：显式标题/关键词反向精准命中 -> FTS5 trigram BM25 -> 短词 LIKE 兜底。"""
+        """三阶混合检索世界书与记忆：显式标题/关键词反向精准命中 -> FTS5 trigram BM25 -> 短词 LIKE 兜底。
+
+        当 entity_only=True 时，仅执行第 1 阶显式标题与关键词反向精准匹配，
+        彻底避免正文 3-gram 模糊撞词与短词 LIKE 扫描污染前台世界书召回。
+        """
         if limit <= 0:
             return []
 
@@ -1759,6 +1764,9 @@ class Repository:
                         entity_match=True,
                     )
                 )
+
+        if entity_only:
+            return hits
 
         # 第 2 阶：使用 FTS5 trigram 索引进行高速模糊召回（按 BM25 排序）
         if len(hits) < limit and trigram_tokens:
@@ -1949,6 +1957,13 @@ class Repository:
             (key, _json_dumps(value), ts),
         )
         return value
+
+    async def get_fts_recall_max_tokens(self, *, default: int = 3600) -> int:
+        """读取持久化世界书被动召回 Token 预算，未配置或越界时回退默认值。"""
+        saved = await self.get_app_setting("fts_recall_max_tokens")
+        if isinstance(saved, int) and not isinstance(saved, bool) and 800 <= saved <= 12000:
+            return saved
+        return int(default)
 
     # =========================================================================
     # 12. Architect Sessions & Draft Files（全局单活跃构建师草稿会话与虚拟文件表）

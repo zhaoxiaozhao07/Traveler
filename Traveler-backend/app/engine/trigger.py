@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from app.db.models import TriggerConfig
+from app.db.models import StateWatchRule, TriggerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +200,8 @@ class TriggerDecision:
     reason: str
     next_turns_since_back: int
     next_back_threshold: int
+    watcher_hint: str = ""
+    in_cooldown: bool = False
 
 
 def sample_next_threshold(
@@ -216,6 +218,115 @@ def sample_next_threshold(
     return low
 
 
+def _is_numeric_scalar(value: Any) -> bool:
+    """判断值是否为可用于大小比较的数值标量（排除 bool）。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _match_watch_predicate(op: str, actual: Any, expected: Any) -> bool:
+    """评估单条状态规则谓词在某快照值上是否成立。"""
+    if op == "eq":
+        return actual == expected
+    if op == "neq":
+        return actual != expected
+    if op == "lte":
+        return _is_numeric_scalar(actual) and _is_numeric_scalar(expected) and float(actual) <= float(expected)
+    if op == "gte":
+        return _is_numeric_scalar(actual) and _is_numeric_scalar(expected) and float(actual) >= float(expected)
+    if op == "contains":
+        if isinstance(actual, list):
+            return expected in actual
+        if isinstance(actual, str) and isinstance(expected, str):
+            return expected in actual
+        return False
+    return False
+
+
+def _evaluate_state_watchers(
+    *,
+    config: TriggerConfig,
+    last_state_patches: list[dict[str, Any]] | None,
+    current_state_values: dict[str, Any] | None,
+) -> tuple[str, str] | None:
+    """基于上一轮已落盘状态补丁执行边沿触发判定，返回 (reason, watcher_hint) 或 None。"""
+    if not last_state_patches:
+        return None
+    if not config.watch_rules and not config.state_watch_fields:
+        return None
+
+    patch_by_key: dict[str, dict[str, Any]] = {}
+    for patch in last_state_patches:
+        if not isinstance(patch, dict):
+            continue
+        key = str(patch.get("key") or "").strip()
+        if not key:
+            continue
+        # 若同轮同一字段有多条补丁，保留最早的 before 与最新的 after
+        if key not in patch_by_key:
+            patch_by_key[key] = dict(patch)
+        else:
+            merged = dict(patch_by_key[key])
+            merged["after"] = patch.get("after")
+            if patch.get("reason"):
+                merged["reason"] = patch.get("reason")
+            patch_by_key[key] = merged
+
+    if not patch_by_key:
+        return None
+
+    # 1. 优先评估显式 watch_rules（支持边沿阈值穿越与自定义提示）
+    for rule in config.watch_rules:
+        if not isinstance(rule, StateWatchRule):
+            continue
+        patch = patch_by_key.get(rule.field)
+        if patch is None:
+            continue
+        before = patch.get("before")
+        after = patch.get("after")
+        if after is None and current_state_values and rule.field in current_state_values:
+            after = current_state_values[rule.field]
+        if before == after:
+            continue
+
+        matched = False
+        if rule.op == "changed":
+            matched = True
+        else:
+            after_ok = _match_watch_predicate(rule.op, after, rule.value)
+            before_ok = _match_watch_predicate(rule.op, before, rule.value)
+            # 边沿触发：仅在“刚刚跨入满足条件的状态”时唤醒，避免连续多轮死循环触发
+            matched = after_ok and not before_ok
+
+        if matched:
+            label = str(patch.get("label") or rule.field)
+            auto_desc = f"上轮状态跃迁触发规则：{label}({rule.field}) 从 {before!r} 变为 {after!r}"
+            hint = f"{rule.hint}（{auto_desc}）" if rule.hint.strip() else auto_desc
+            return f"state_rule:{rule.field}:{rule.op}", hint
+
+    # 2. 评估 state_watch_fields（任意受监控字段发生实质变更即唤醒）
+    watched_set = {f.strip() for f in config.state_watch_fields if isinstance(f, str) and f.strip()}
+    if watched_set:
+        hit_keys: list[str] = []
+        descriptions: list[str] = []
+        for field_key in config.state_watch_fields:
+            k = field_key.strip() if isinstance(field_key, str) else ""
+            if not k or k not in patch_by_key:
+                continue
+            patch = patch_by_key[k]
+            before = patch.get("before")
+            after = patch.get("after")
+            if before == after:
+                continue
+            hit_keys.append(k)
+            label = str(patch.get("label") or k)
+            descriptions.append(f"{label}({k}): {before!r} -> {after!r}")
+        if hit_keys:
+            hint = "上轮关键状态发生实质变化：" + "；".join(descriptions[:4])
+            return f"state_watch:{hit_keys[0]}", hint
+
+    return None
+
+
 def evaluate_back_trigger(
     *,
     user_text: str,
@@ -223,30 +334,50 @@ def evaluate_back_trigger(
     turns_since_back: int,
     next_back_threshold: int,
     force_director: bool = False,
+    turns_since_event: int | None = None,
+    last_state_patches: list[dict[str, Any]] | None = None,
+    current_state_values: dict[str, Any] | None = None,
     rng: random.Random | None = None,
 ) -> TriggerDecision:
-    """按规格书 6.1 节评估 3 类强确定性触发条件并给出新计数器状态。
+    """多维确定性导演触发判定器（支持状态跃迁触发与事件冷却门禁）。
 
     触发优先级：
-    1. 前端手动推进开关（force_director=True）
-    2. 关键词或正则表达式命中用户输入
-    3. 轮次计数器达标（turns_since_back + 1 >= next_back_threshold）
+    1. 前端手动推进开关（force_director=True，无视冷却）
+    2. 状态驱动触发（watch_rules / state_watch_fields 捕获上轮真实状态跃迁，穿透冷却并附带 watcher_hint）
+    3. 冷却期外：强边界关键词或安全正则表达式命中用户输入
+    4. 冷却期外：保底轮次计数器达标（turns_since_back + 1 >= next_back_threshold）
     """
     triggered = False
     reason = "none"
+    watcher_hint = ""
+    in_cooldown = (
+        turns_since_event is not None
+        and config.min_event_cooldown > 0
+        and turns_since_event < config.min_event_cooldown
+    )
 
     if force_director:
         triggered = True
         reason = "force_director"
 
-    if not triggered and user_text:
+    if not triggered:
+        watcher_hit = _evaluate_state_watchers(
+            config=config,
+            last_state_patches=last_state_patches,
+            current_state_values=current_state_values,
+        )
+        if watcher_hit is not None:
+            triggered = True
+            reason, watcher_hint = watcher_hit
+
+    if not triggered and not in_cooldown and user_text:
         for kw in config.keywords:
             if kw and kw in user_text:
                 triggered = True
                 reason = f"keyword:{kw}"
                 break
 
-    if not triggered and user_text:
+    if not triggered and not in_cooldown and user_text:
         scan_text = user_text[:MAX_TRIGGER_TEXT_SCAN_CHARS]
         for pattern in config.regexes:
             if not pattern:
@@ -264,7 +395,7 @@ def evaluate_back_trigger(
                 logger.warning("忽略非法的触发器正则表达式 %r: %s", pattern, exc)
 
     effective_threshold = max(1, next_back_threshold)
-    if not triggered and (turns_since_back + 1 >= effective_threshold):
+    if not triggered and not in_cooldown and (turns_since_back + 1 >= effective_threshold):
         triggered = True
         reason = "turn_threshold"
 
@@ -274,11 +405,20 @@ def evaluate_back_trigger(
             reason=reason,
             next_turns_since_back=0,
             next_back_threshold=sample_next_threshold(config, rng=rng),
+            watcher_hint=watcher_hint,
+            in_cooldown=in_cooldown,
         )
 
+    next_counter = (
+        min(turns_since_back + 1, effective_threshold)
+        if in_cooldown
+        else (turns_since_back + 1)
+    )
     return TriggerDecision(
         should_trigger=False,
-        reason="none",
-        next_turns_since_back=turns_since_back + 1,
+        reason="cooldown" if in_cooldown else "none",
+        next_turns_since_back=next_counter,
         next_back_threshold=effective_threshold,
+        watcher_hint="",
+        in_cooldown=in_cooldown,
     )

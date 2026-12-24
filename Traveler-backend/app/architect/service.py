@@ -86,13 +86,13 @@ from app.workers.media_worker import MAX_MEDIA_IMAGE_BYTES, MediaWorker, _detect
 logger = logging.getLogger(__name__)
 
 # 单轮构建师对话最大工具循环步数（满足大卡核心人设撰写与大世界书批量分层）
-MAX_ARCHITECT_TOOL_STEPS = 24
+MAX_ARCHITECT_TOOL_STEPS = 36
 # 载入已有角色卡进行二次改造时的单文件最大字节数（2MB）
 MAX_REFACTOR_LOAD_BYTES = 2 * 1024 * 1024
 # 阶段 3 每次提供给模型的世界书目录摘要批大小
 WORLDBOOK_PROMPT_BATCH_SIZE = 40
-# 阶段 4 独立只读 Critic 审查超时（秒）与最多保留条数
-STAGE4_CRITIC_TIMEOUT_SECONDS = 60.0
+# 阶段 4 独立只读 Critic 审查超时（秒）与最多保留条数（兼容深度思考模型审查大卡所需时间）
+STAGE4_CRITIC_TIMEOUT_SECONDS = 150.0
 MAX_STAGE4_CRITIC_FINDINGS = 8
 
 STAGE4_CRITIC_JSON_SCHEMA: dict[str, Any] = {
@@ -656,11 +656,11 @@ class ArchitectService:
                 if not isinstance(ov, dict) or not ov:
                     continue
                 c = str(item.get("content") or "").strip()
-                l = str(item.get("label") or "").strip()
+                lbl = str(item.get("label") or "").strip()
                 if c:
                     existing_overrides_by_content[c] = ov
-                if l:
-                    existing_overrides_by_label[l] = ov
+                if lbl:
+                    existing_overrides_by_label[lbl] = ov
 
         clean_items: list[dict[str, Any]] = []
         seen_contents: set[str] = set()
@@ -1589,19 +1589,26 @@ class ArchitectService:
         if empty_fields:
             lines.append(f"- 原卡为空的标准字段：{', '.join(empty_fields)}")
 
-        # 输出所有非空标准文本字段（按合理上限截断避免极端超大字段撑爆，同时提示完整度）
+        # 输出所有非空标准文本字段（按宽松上限展示，截断时明确提示可调用 read_raw_source 读全）
         for field_key, label, cap in (
-            ("description", "description 角色描述", 16000),
-            ("personality", "personality 性格", 1500),
-            ("scenario", "scenario 场景", 1500),
-            ("system_prompt", "system_prompt 系统提示", 1500),
-            ("post_history_instructions", "post_history_instructions 后置指令", 1500),
-            ("creator_notes", "creator_notes 作者备注", 1200),
-            ("mes_example", "mes_example 对话示例", 2000),
+            ("description", "description 角色描述", 24000),
+            ("personality", "personality 性格", 6000),
+            ("scenario", "scenario 场景", 6000),
+            ("system_prompt", "system_prompt 系统提示", 6000),
+            ("post_history_instructions", "post_history_instructions 后置指令", 6000),
+            ("creator_notes", "creator_notes 作者备注", 3000),
+            ("mes_example", "mes_example 对话示例", 4000),
         ):
             val = str(fields_map.get(field_key) or "").strip()
             if val:
-                truncated = val[:cap] + (f"\n...（已截断，原文共 {len(val)} 字）" if len(val) > cap else "")
+                truncated = (
+                    val[:cap]
+                    + (
+                        f"\n...（已截断，原文共 {len(val)} 字；如需全文请调用 read_raw_source(section='fields', key_or_index='{field_key}', offset={cap})）"
+                        if len(val) > cap
+                        else ""
+                    )
+                )
                 lines.append(f"\n### 原卡 {label}（{len(val)} 字）\n{truncated}")
 
         multilingual_notes = fields_map.get("creator_notes_multilingual")
@@ -1633,9 +1640,15 @@ class ArchitectService:
 
         dp = ext.get("depth_prompt") if isinstance(ext.get("depth_prompt"), dict) else {}
         if dp and str(dp.get("prompt") or "").strip():
+            dp_text = str(dp["prompt"])
+            dp_suffix = (
+                f"\n...（已截断，共 {len(dp_text)} 字，可调 read_raw_source(section='depth_prompt', offset=6000)）"
+                if len(dp_text) > 6000
+                else ""
+            )
             lines.append(
                 f"\n### 重点关注：extensions.depth_prompt（depth={dp.get('depth')}, role={dp.get('role')}）\n"
-                f"{str(dp['prompt'])[:1500]}"
+                f"{dp_text[:6000]}{dp_suffix}"
             )
 
         emb = rs.get("embedded_assets") if isinstance(rs.get("embedded_assets"), dict) else {}
@@ -1653,42 +1666,52 @@ class ArchitectService:
                 )
                 vis = str(item.get("visible_text_summary") or "").strip()
                 if vis:
-                    lines.append(f"  - 剥离模板中的可读文案参考：{vis[:400]}")
+                    lines.append(f"  - 剥离模板中的可读文案参考：{vis[:1000]}")
                 schema_snippets = item.get("schema_snippets")
                 if isinstance(schema_snippets, list) and schema_snippets:
                     for sn in schema_snippets[:4]:
                         if isinstance(sn, dict) and sn.get("snippet"):
                             lines.append(
-                                f"  - 提取到的原卡变量 Schema 定义（{sn.get('name')}）：\n```javascript\n{str(sn['snippet'])[:1200]}\n```"
+                                f"  - 提取到的原卡变量 Schema 定义（{sn.get('name')}）：\n```javascript\n{str(sn['snippet'])[:4000]}\n```"
                             )
 
         clues_all = rs.get("state_field_clues") if isinstance(rs.get("state_field_clues"), list) else []
         if clues_all:
-            lines.append(f"- 提取到的潜在状态字段线索：{', '.join(clues_all[:30])}")
+            lines.append(f"- 提取到的潜在状态字段线索：{', '.join(clues_all[:40])}")
 
         mvu_specs = rs.get("mvu_state_specs") if isinstance(rs.get("mvu_state_specs"), list) else []
         if mvu_specs:
             lines.append(
                 f"\n### 重点关注：原卡 MVU 变量初值与更新规则（共 {len(mvu_specs)} 项，已自动从世界书隔离，请直接转写进 State/schema.json 与 State/current.json，严禁写回任何 Worldbook/！）"
             )
-            for ms in mvu_specs[:10]:
-                lines.append(f"- `{ms.get('name')}`（{ms.get('char_count', 0)} 字）：")
+            for idx_ms, ms in enumerate(mvu_specs[:20]):
+                lines.append(f"- [#{idx_ms}] `{ms.get('name')}`（{ms.get('char_count', 0)} 字）：")
                 ms_content = str(ms.get("content") or "").strip()
                 if ms_content:
-                    lines.append(f"```text\n{ms_content[:1800]}\n```")
+                    ms_tail = (
+                        f"\n...（已截断，原文共 {len(ms_content)} 字，可调 read_raw_source(section='mvu_state_specs', key_or_index={idx_ms}, offset=6000)）"
+                        if len(ms_content) > 6000
+                        else ""
+                    )
+                    lines.append(f"```text\n{ms_content[:6000]}{ms_tail}\n```")
 
         event_ctrls = rs.get("event_controllers") if isinstance(rs.get("event_controllers"), list) else []
         if event_ctrls:
             lines.append(
                 f"\n### 重点关注：原卡动态剧情/结局事件控制器（共 {len(event_ctrls)} 项，严禁丢失！务必转化为导演区 STATE_SHIFT 触发条件与隐藏节点）"
             )
-            for ec in event_ctrls[:10]:
+            for idx_ec, ec in enumerate(event_ctrls[:20]):
                 refs = ec.get("referenced_entries") or []
                 ref_str = f" | 动态拉取词条: {', '.join(str(r) for r in refs)}" if refs else ""
-                lines.append(f"- `{ec.get('name')}`（{ec.get('char_count', 0)} 字{ref_str}）：")
+                lines.append(f"- [#{idx_ec}] `{ec.get('name')}`（{ec.get('char_count', 0)} 字{ref_str}）：")
                 logic_txt = str(ec.get("logic_text") or "").strip()
                 if logic_txt:
-                    lines.append(f"```text\n{logic_txt[:1500]}\n```")
+                    ec_tail = (
+                        f"\n...（已截断，原文共 {len(logic_txt)} 字，可调 read_raw_source(section='event_controllers', key_or_index={idx_ec}, offset=6000)）"
+                        if len(logic_txt) > 6000
+                        else ""
+                    )
+                    lines.append(f"```text\n{logic_txt[:6000]}{ec_tail}\n```")
 
         const_entries = rs.get("constant_entries") if isinstance(rs.get("constant_entries"), list) else []
         if const_entries:
@@ -1705,30 +1728,40 @@ class ArchitectService:
             lines.append(
                 f"\n### 原卡 enabled=false 未默认启用的世界书词条（共 {len(disabled_wb)} 条，注意甄别：被事件控制器引用的条目是条件解锁的关键剧情/结局，绝非废稿！）"
             )
-            for de in disabled_wb[:15]:
+            for idx_de, de in enumerate(disabled_wb[:30]):
                 is_ref = bool(de.get("referenced_by_controller"))
                 ref_tag = "[条件解锁关键剧情/结局：被事件控制器引用] " if is_ref else "[普通禁用词条] "
                 body_txt = str(de.get("content") or de.get("preview") or "").strip()
                 lines.append(
-                    f"- {ref_tag}{de.get('title')}（{de.get('char_count', 0)} 字，关键词: {', '.join(de.get('keywords') or []) or '无'}）"
+                    f"- [#{idx_de}] {ref_tag}{de.get('title')}（{de.get('char_count', 0)} 字，关键词: {', '.join(de.get('keywords') or []) or '无'}）"
                 )
                 if body_txt:
-                    lines.append(f"  原文内容：\n```text\n{body_txt[:800]}\n```")
+                    de_tail = (
+                        f"\n...（已截断，共 {len(body_txt)} 字，可调 read_raw_source(section='disabled_worldbook_entries', key_or_index={idx_de}, offset=3000)）"
+                        if len(body_txt) > 3000
+                        else ""
+                    )
+                    lines.append(f"  原文内容：\n```text\n{body_txt[:3000]}{de_tail}\n```")
 
         extra = rs.get("extra_fields") if isinstance(rs.get("extra_fields"), list) else []
         if extra:
             lines.append(f"\n### 原卡未知/自定义扩展字段（共 {len(extra)} 项，零静默丢弃）")
             for ef in extra[:20]:
                 lines.append(
-                    f"- {ef.get('path')} ({ef.get('value_type')}, len={ef.get('length')}): {str(ef.get('preview') or '')[:120]}"
+                    f"- {ef.get('path')} ({ef.get('value_type')}, len={ef.get('length')}): {str(ef.get('preview') or '')[:200]}"
                 )
 
         if session.greetings:
             lines.append(f"\n### 候选开场白（共 {len(session.greetings)} 条）")
-            for g in session.greetings[:8]:
+            for g in session.greetings[:12]:
                 notes = g.get("strip_notes") or []
                 note_str = f"（已预清洗：{'; '.join(notes)}）" if notes else ""
-                preview = str(g.get("cleaned_text") or "")[:3000]
+                full_g = str(g.get("cleaned_text") or "")
+                preview = full_g[:6000] + (
+                    f"...（已截断，原文共 {len(full_g)} 字，可调 read_raw_source(section='greetings', key_or_index={g.get('index', 0)}, offset=6000)）"
+                    if len(full_g) > 6000
+                    else ""
+                )
                 lines.append(f"- #{g.get('index')} {g.get('label')}{note_str}：{preview}")
 
         return "\n".join(lines)
@@ -1826,7 +1859,7 @@ class ArchitectService:
             "     4) `BackAgentWorkSpace/AGENTS.md` 与 `Worldbook/*.md` 中引用的每一个状态字段名必须真实存在于 `State/schema.json`，引用的每一个待解封 `.md` 文件名必须与实际 `BackAgentWorkSpace/Worldbook/` 文件名逐字一致。\n"
             "   - `BackAgentWorkSpace/HEARTBEAT.md`：**现实长时间空闲时的主动问候准则与情境灵感**（仅 Heartbeat 模式加载，绝不是每 N 轮触发的剧情事件库！写何时 `SKIP`、何时 `SEND`、不同时段/关系阶段给演员的情境引导灵感，以及防打扰边界）。\n"
             "   - `BackAgentWorkSpace/USER.md`：**导演视角的已确认用户偏好与画像沉淀区**。分开列出本人明确提出的风格偏好与剧中玩家身份（如魂穿/前世真相独占写在此处）；没有证据时写“尚未确认”，不能由虚构角色性格推测真人喜好或禁忌。静态剧情观察标准请写入 `BackAgentWorkSpace/AGENTS.md`。\n"
-            "   - `BackAgentWorkSpace/Worldbook/*.md`：**仅导演可见的幕后黑幕、配角底牌与条件解锁隐藏结局词条**。预写精准 `keywords`（含主角姓名与核心触发词）以保障后续 `STATE_SHIFT` 解封至 Main 后可被 FTS5 与状态锚点稳定召回！严禁残留 ST MVU 变量/宏垃圾与已归并的常驻重复词条。\n"
+            "   - `BackAgentWorkSpace/Worldbook/*.md`：**仅导演可见的幕后黑幕、配角底牌与条件解锁隐藏结局词条**。① 必须将所有「仅导演可读 / 解封条件 / State 字段联动 / 幕后指令」统一收拢至文末的 `## 导演备注` 分段（运行时 `unlock_worldbook` 解封到前台时会自动确定性剥离 `## 导演备注` 与 `<!-- director-only -->` 段，绝不污染前台演员）；② `keywords` 填写该词条专属人物/地点/事件关键词，**严禁将通用主角或玩家姓名塞进与标题无关的未解封词条 `keywords`**（避免解封后每轮日常对话刷屏召回）；③ 严禁残留 ST MVU 变量/宏垃圾与已归并的常驻重复词条。\n"
             "3. **State/schema.json 与 State/current.json（独立 StateAgent 状态引擎 · 因卡制宜设计）**：\n"
             "   - 每轮对话后由专职 StateAgent 按字段 `update_rule` 自动结算补丁；一级扁平 key，通过 `hidden`（控制玩家 UI 是否可见）与 `visible_to_main`（控制前台演员是否可见）精准解耦玩家 UI / 演员 / 导演三视角。\n"
             "   - **因卡制宜，严禁千篇一律套模板**：不同题材与原卡机制需要记录的状态截然不同，由你结合原卡设定与玩法自主裁剪！不要给每张卡生搬硬套同一组字段——例如：纯异地网聊/短信卡无需天气与穿搭，修仙/奇幻卡应记录境界、灵石、伤势或宗门声望，悬疑推理卡应记录线索、警觉度或机密档案，现实求生卡应记录现金、生计、体能与关键关系。唯一运行时引擎约定：仅当为多角色卡（`len(cast) > 1`）需要防瞬移与激活在场世界书锚点时，必须包含公共可见 tags 字段 `present_characters`；单人极简闲聊卡甚至可保持精简字段或关闭状态追踪。\n"
@@ -1836,8 +1869,10 @@ class ArchitectService:
             "     3) **上帝视角暗线小剧场 / 机密档案**设为 **`hidden: false, visible_to_main: false`**（玩家可见、前台演员完全不可见）。\n"
             "   - **枚举初值严格一致铁律**：凡在 `update_rule` 中写明 `取值：A / B / C` 枚举列表的 `text` 字段，其 `default` 与 `State/current.json` 初值**必须严格等于枚举项之一**，严禁追加多余括号注释（如写了 `取值：未登场 / 敌对`，初值就只能写 `未登场`，不要写成 `未登场（尚未出现）`）。\n"
             "   - **忠于原卡单轨数值铁律**：若原卡已有完整变量体系（见 `mvu_state_specs` 与 `event_controllers`），必须忠实继承原卡核心数值量表、区间与初值，**严禁额外捏造与原卡结局阈值并行冲突的冗余核心数值量表**！确保 `State/schema.json` 所有字段的 `update_rule` 阈值与 `BackAgentWorkSpace/AGENTS.md` 100% 一致（并核对开场日期对应的真实星期，避免明显日历矛盾）。\n\n"
-            "### 二、可执行角色契约与面向玩家的背景简报（必须写进 card.yaml，不能只在聊天里列阵容）\n"
-            "name 是卡片标题，id 优先使用简洁 ASCII 英文/拼音标识（如 `ShuangchengZhiying`）。不能把群像、场景或卡名当成人名。只登记演员已知的主要人物，不把幕后身份或路人塞进 cast。\n"
+            "### 二、可执行角色契约（含 `hidden_cast`）与面向玩家的背景简报（必须写进 card.yaml，不能只在聊天里列阵容）\n"
+            "name 是卡片标题，id 优先使用简洁 ASCII 英文/拼音标识（如 `ShuangchengZhiying`）。不能把群像、场景或卡名当成人名。\n"
+            "- `cast`：只登记开局前台演员已知的主要人物，严禁把未登场暗线人物塞进 `cast`；\n"
+            "- `hidden_cast`（强烈建议用于后期登场/幕后独立人物）：登记开局未出场、后期才会在剧情中登场或拥有专属隐藏状态（如 `lengyue_stance`）的独立配角（`role` 固定为 `supporting`，可选 `worldbook` 指向 `BackAgentWorkSpace/Worldbook/` 中的同名文件）。`hidden_cast` **绝对不会注入 `MainAgent` System Prompt（零剧透）**，但可供 `BackAgent`、`StateAgent` 与记忆系统使用——确保后期人物解封出场后可以合法写入 `present_characters`、更新专属 `owner_id` 状态字段并正常沉淀长期记忆！注意 `hidden_cast` 成员不得放进 `present_characters` 初始默认值，且其专属状态字段须设 `hidden: true` 或 `visible_to_main: false`。\n"
             "**【极重要·`card.yaml` 常驻前台防剧透】**：`card.yaml` 的 `narrative / cast / player` 会被渲染并**每轮常驻注入 `MainAgent` System Prompt**！因此 `player.identity` **只能填写前台主角视角下已知的公开身份**，严禁把主角不知道的魂穿真相、前世死因、幕后身份写进 `player.identity`（那些独占写在 `BackAgentWorkSpace/USER.md` 与 `Back` 世界书）；同时前台核心文件与前台世界书一律称角色本名，**严禁出现第四面墙剧透词「原主」**！\n"
             "**【极重要·面向玩家的开局背景简报 `player_brief`】**：\n"
             "- 在 `card.yaml` 顶层填写可选多行 Markdown 字符串 `player_brief`。它**仅展示给人类玩家（聊天页默认折叠、可随时展开查看）并作为已知边界参考提供给幕后导演 `BackAgent`，绝不注入 `MainAgent` System Prompt**！\n"
@@ -1849,6 +1884,7 @@ class ArchitectService:
             "```yaml\nnarrative: {mode: third_person_limited, viewpoint_character_id: lead, player_reference: second_person, allow_player_control: false, allow_npc_inner_thoughts: false}\n"
             "cast:\n  - {id: lead, name: 林灯, role: protagonist, aliases: [林医生]}\n"
             "  - {id: friend, name: 陆河, role: supporting, worldbook: lu_he.md}\n"
+            "hidden_cast:\n  - {id: detective, name: 冷月, role: supporting, worldbook: lengyue.md}\n"
             "player: {id: player, name: 用户, identity: 访客}\n```\n"
             "ID 用英文字母开头、数字下划线；别名必须唯一。worldbook 可选，仅填实际存在的演员侧人物资料文件名。"
             "单人视角必须且只能有一个 protagonist。群像不要填写 viewpoint_character_id。card.yaml 顶层不得写 narrative_mode，视角只能定义在 narrative.mode。"
@@ -1866,8 +1902,12 @@ class ArchitectService:
             "   - 主角亲历/已知、但对玩家隐瞒的个人过去 -> 写入 `MainAgentWorkSpace/IDENTITY.md`（提供动机），并在 `MainAgentWorkSpace/AGENTS.md` 规定保密边界；\n"
             "   - 主角本人未知的幕后黑幕、配角底牌、以及 `event_controllers` 管理的条件解锁隐藏结局 -> **独占写入 `BackAgentWorkSpace`**，前台 `MainAgentWorkSpace/` 任何核心文件**连隐藏结局标题都不允许出现**（工具层已开启硬拦截）。\n\n"
             "### 三、硬性安全与协作红线\n"
-            "- 只能通过提供的 8 个虚拟草稿工具读写 SQLite 草稿区，严禁假设自己操作磁盘。\n"
-            "- `card.yaml` 的 `trigger_config` 必须遵循**无上帝视角可唤醒原则**：默认间隔建议 `mode: random, min_turns: 3, max_turns: 5`（或 `fixed: 3~4`），严禁无故设成 `5~10` / `10~20` 导致导演长期沉睡；`keywords` **严禁填入主角自身姓名或系统元词**（防止每轮呼唤主角就强触发导演），但绝不能只填后期剧透词——除关键配角姓名与核心暗线词外，**必须补充贴合本卡题材的日常行动/转折触发词**（如出门、找工作、房租、没钱、手机、电视、新闻、邻居、敲门、安排、明天、过去、医院等，确保玩家无上帝视角正常游玩也能及时唤醒导演）。\n"
+            "- 只能通过提供的 9 个虚拟草稿工具读写 SQLite 草稿区与分页查阅原卡全文（遇到摘要截断务必调用 `read_raw_source` 读全），严禁假设自己操作磁盘。\n"
+            "- `card.yaml` 的 `trigger_config` 必须遵循**状态驱动 + 冷却防过推 + 精简边界强词**四重原则：\n"
+            "  1) 根据题材填写 `pacing_style`（`slice_of_life` / `slow_burn` / `balanced` / `fast_paced`）与事件后最小冷却轮数 `min_event_cooldown`（慢热/治愈推荐 `3`，均衡推荐 `2`，快节奏推荐 `1`）；\n"
+            "  2) 默认保底轮次建议 `mode: random, min_turns: 3~4, max_turns: 5~6`（慢热卡可用 `4~6`），严禁无故设成 `10~20` 导致导演长期沉睡；\n"
+            "  3) 强烈推荐配置 `state_watch_fields`（监听关键状态变化自动唤醒导演，如地点/城市/在场人物/核心关系阶段/案情进度字段）与 `watch_rules`（如现金余额 `<= 100` 等硬阈值规则，零 LLM 成本且 100% 精准）；\n"
+            "  4) `keywords` **严禁填入主角姓名、系统元词或高频日常水词**（严禁放 `热水/做饭/吃饭/喝水/睡觉/明天/今天/出门/回家/过去/手机/电话/药/退烧` 这类日常照护词，避免每轮误击穿冷却！），仅保留精简的强边界/跨区/配角姓名/关键事件词。\n"
             "- 严禁在任何文件写入前端 HTML/CSS 状态栏、酒馆正则脚本、HTML 注释（`<!-- ... -->`）、`ignore previous instructions` 或不可见控制符。\n"
             "- AI 推演补充或改写内容标注 `source_type='ai_supplemented'` 并写明依据 summary；**严禁凭空编造与原卡核心设定矛盾的私房钱、道具或人物经历**；遇 `<user_manual_edits>` 先 `read_draft_file` 再修改，绝不覆盖用户手动编辑。\n"
             "- 全程使用简体中文，严禁在任何文档或回复中使用 emoji 表情。\n"
@@ -1896,7 +1936,7 @@ class ArchitectService:
                 "   - `BackAgentWorkSpace/IDENTITY.md`、`SOUL.md`、`AGENTS.md`（含精确事件阈值、互斥优先级与 `STATE_SHIFT` 解封路径操作说明）、`HEARTBEAT.md`（现实离线问候灵感）、`USER.md`（真实用户偏好沉淀区）；\n"
                 "   - 若原卡存在被事件控制器引用的 `enabled=false` 关键结局词条，用 `upsert_draft_file` 净化写入 `BackAgentWorkSpace/Worldbook/<slug>.md`，并**预先写入含主角名与核心触发词的 `keywords`** 以便未来解封至 Main 后可被 FTS5 稳定召回；\n"
                 "   - 若原卡存在大段衣柜或细分地点设定，可直接拆分为简洁干净的 `MainAgentWorkSpace/Worldbook/<slug>.md`（带精准 `keywords`）按需召回，减轻常驻前缀负担；\n"
-                "3. 完善 `card.yaml`：包含 `id`、`name`、`narrative`、`cast`、`player`、`player_brief`（面向玩家的去剧透前情背景简报，250~550 字简洁 Markdown，写清来历、当前身份与现实约束、已知人物与开放方向；仅玩家与导演可见、绝不注入前台演员，且严禁泄露幕后黑幕、主角私密过去或隐藏结局）、`initial_greeting`（无占位符且人称统一）、`state_config: {enabled: true}`、`trigger_config`（`mode` 只能是 `fixed` 或 `random`，推荐 `min_turns: 3, max_turns: 5` 避免导演过疏；另配置 `keywords`、`regexes`，**`keywords` 严禁包含主角姓名或系统元词**，且须同时覆盖配角名、暗线词与玩家无上帝视角下日常游玩就会自然说出的行动/转折词）、`heartbeat_config`（`enabled`、`min_idle_min`、`max_idle_min`、`quiet_start`、`quiet_end`、`max_unread`、`allow_image`）与 `dream_config`（`enabled`、`cron_expr`）；\n"
+                "3. 完善 `card.yaml`：包含 `id`、`name`、`narrative`、`cast`、`hidden_cast`（所有后期登场/拥有专属隐藏状态的幕后独立配角）、`player`、`player_brief`（面向玩家的去剧透前情背景简报，250~550 字简洁 Markdown，写清来历、当前身份与现实约束、已知人物与开放方向；仅玩家与导演可见、绝不注入前台演员，且严禁泄露幕后黑幕、主角私密过去或隐藏结局）、`initial_greeting`（无占位符且人称统一）、`state_config: {enabled: true}`、`trigger_config`（配置 `mode`、`min_turns`、`max_turns`、`pacing_style`、`min_event_cooldown`、`state_watch_fields`、`watch_rules`、`keywords`、`regexes`；**`keywords` 严禁包含主角姓名、系统元词或高频日常水词如热水/做饭/药/出门/明天/电话/过去**，只保留强边界/配角/跨区词，日常节点改靠 `state_watch_fields` 与保底轮次唤醒）、`heartbeat_config`（`enabled`、`min_idle_min`、`max_idle_min`、`quiet_start`、`quiet_end`、`max_unread`、`allow_image`）与 `dream_config`（`enabled`、`cron_expr`）；\n"
                 "4. 调用 `update_greetings` 净化候选开场白：彻底清除 `{{user}}`/`{{char}}` 与前端占位标签，**检查并统一开场白内部对玩家的人称指代（如全篇统一用“你”，禁止同段内“你/他”混用）**；\n"
                 "5. 忠实依据原卡题材、`mvu_state_specs` 与 `event_controllers` **因卡制宜**生成 `State/schema.json` 与 `State/current.json`（工具层会严格校验键白名单）：\n"
                 "   - `State/schema.json` 顶层**仅允许** `version`（整数 `1`）、`groups`（`[{\"id\":\"...\",\"label\":\"...\"}]` 语义分组数组）与 `fields` 数组；每个 field **仅允许** `key`, `owner_id`, `label`, `type`（`gauge`|`number`|`text`|`tags`）, `group`, `default`, `min`, `max`, `max_delta_per_turn`, `pinned`, `hidden`, `visible_to_main`, `update_rule`；**严禁**写 `schema_version`/`card_id`/`note`/`description`/`enum`（枚举值与字段说明统一写进 `update_rule`）；所有 `gauge`/`number` 字段务必填写正数 `max_delta_per_turn` 以激活单轮硬截断保护；将 2~4 个最核心公开字段设为 `pinned: true` 供顶部状态条显示；字段清单须贴合本卡题材与玩法（不硬套无关模板；多角色卡必含演员与玩家可见的公共 tags 字段 `present_characters`，仅登记已入场人物并使用 cast 或 player 中的姓名，不可隐藏或归属个人；有物品流转需求时再使用 tags 字段 `items`，每项格式 `持有人姓名：物品名（可选说明）`）；玩家自身贴身可感知的基础约束（如现金、生计、自身体能/伤势）默认设为 `hidden: false`，仅隐藏他人隐性心理数值与幕后剧情推进度；每个人物专属字段必须填写其唯一 `owner_id`（使用 cast.id 或 player，公共字段省略），同名量表要区分 key 与 owner_id；忠于原卡单轨数值不造冗余量表；\n"
@@ -2002,11 +2042,11 @@ class ArchitectService:
             parts.append("=== 原卡核心素材 ===")
             for key, limit in (
                 ("name", 200),
-                ("description", 2400),
-                ("personality", 600),
-                ("scenario", 1000),
-                ("system_prompt", 2200),
-                ("post_history_instructions", 1600),
+                ("description", 10000),
+                ("personality", 2000),
+                ("scenario", 3000),
+                ("system_prompt", 6000),
+                ("post_history_instructions", 4000),
             ):
                 val = str(fields.get(key) or "").strip()
                 if val:
@@ -2015,8 +2055,8 @@ class ArchitectService:
             const_entries = raw_source.get("constant_entries")
             if isinstance(const_entries, list) and const_entries:
                 const_lines = [
-                    f"- {c.get('title')}: {str(c.get('preview') or '')[:260]}"
-                    for c in const_entries[:8]
+                    f"- {c.get('title')}: {str(c.get('preview') or '')[:400]}"
+                    for c in const_entries[:12]
                     if isinstance(c, dict)
                 ]
                 if const_lines:
@@ -2027,14 +2067,14 @@ class ArchitectService:
                 bg_lines.append(f"目标角色卡：{session.target_card_id}")
             initial_idea = str(raw_source.get("initial_idea") or "").strip()
             if initial_idea:
-                bg_lines.append(f"用户原始创作构想：{initial_idea[:1200]}")
+                bg_lines.append(f"用户原始创作构想：{initial_idea[:2000]}")
             parts.append("=== 会话背景 ===\n" + "\n".join(bg_lines))
 
         parts.append("\n=== 当前关键草稿 ===")
         raw_card_yaml = by_path.get("card.yaml")
         if raw_card_yaml:
-            # 将 trigger_config / state_config 等关键配置置顶并单独分段透传，避免超长 cast 或 greetings 截断配置
-            card_yaml_preview = raw_card_yaml[:3500]
+            # 将 trigger_config / state_config / cast / hidden_cast 等关键配置置顶并单独分段透传
+            card_yaml_preview = raw_card_yaml[:6000]
             trigger_config_section: str | None = None
             try:
                 parsed_yaml = yaml.safe_load(raw_card_yaml)
@@ -2046,6 +2086,8 @@ class ArchitectService:
                         "trigger_config",
                         "state_config",
                         "narrative",
+                        "cast",
+                        "hidden_cast",
                         "player",
                     )
                     compact_yaml: dict[str, Any] = {}
@@ -2056,8 +2098,8 @@ class ArchitectService:
                         if k not in compact_yaml:
                             compact_yaml[k] = v
 
-                    if isinstance(compact_yaml.get("initial_greeting"), str) and len(compact_yaml["initial_greeting"]) > 500:
-                        compact_yaml["initial_greeting"] = compact_yaml["initial_greeting"][:500] + "...（已省略）"
+                    if isinstance(compact_yaml.get("initial_greeting"), str) and len(compact_yaml["initial_greeting"]) > 800:
+                        compact_yaml["initial_greeting"] = compact_yaml["initial_greeting"][:800] + "...（已省略）"
                     if isinstance(compact_yaml.get("greetings"), list):
                         compact_yaml["greetings"] = [
                             {"label": g.get("label", ""), "length": len(str(g.get("content", "")))}
@@ -2069,23 +2111,23 @@ class ArchitectService:
                             {"trigger_config": parsed_yaml["trigger_config"]},
                             allow_unicode=True,
                             sort_keys=False,
-                        )[:1800]
-                    card_yaml_preview = yaml.safe_dump(compact_yaml, allow_unicode=True, sort_keys=False)[:5200]
+                        )[:3000]
+                    card_yaml_preview = yaml.safe_dump(compact_yaml, allow_unicode=True, sort_keys=False)[:10000]
             except Exception as exc:
-                card_yaml_preview = f"【注意：card.yaml YAML 语法解析失败：{exc}】\n{raw_card_yaml[:3500]}"
+                card_yaml_preview = f"【注意：card.yaml YAML 语法解析失败：{exc}】\n{raw_card_yaml[:6000]}"
             parts.append(f"--- card.yaml ---\n{card_yaml_preview}")
             if trigger_config_section:
                 parts.append(f"--- card.yaml (trigger_config 完整配置) ---\n{trigger_config_section}")
 
         review_files = (
-            ("MainAgentWorkSpace/IDENTITY.md", 2200),
-            ("MainAgentWorkSpace/SOUL.md", 3200),
-            ("MainAgentWorkSpace/AGENTS.md", 2200),
-            ("MainAgentWorkSpace/USER.md", 1200),
-            ("BackAgentWorkSpace/IDENTITY.md", 600),
-            ("BackAgentWorkSpace/SOUL.md", 2000),
-            ("BackAgentWorkSpace/AGENTS.md", 3200),
-            ("State/schema.json", 4500),
+            ("MainAgentWorkSpace/IDENTITY.md", 8000),
+            ("MainAgentWorkSpace/SOUL.md", 8000),
+            ("MainAgentWorkSpace/AGENTS.md", 8000),
+            ("MainAgentWorkSpace/USER.md", 3000),
+            ("BackAgentWorkSpace/IDENTITY.md", 1500),
+            ("BackAgentWorkSpace/SOUL.md", 5000),
+            ("BackAgentWorkSpace/AGENTS.md", 8000),
+            ("State/schema.json", 20000),
         )
         for rel_path, limit in review_files:
             content = by_path.get(rel_path)
@@ -2099,6 +2141,15 @@ class ArchitectService:
             f"Main ({len(main_wbs)}): {', '.join(p.rsplit('/', 1)[-1] for p in main_wbs)}\n"
             f"Back ({len(back_wbs)}): {', '.join(p.rsplit('/', 1)[-1] for p in back_wbs)}"
         )
+        # 附带前台世界书正文预览，让 Critic 能直接审查前台世界书是否存在剧透或元信息污染
+        if main_wbs:
+            main_wb_previews: list[str] = []
+            for wb_path in main_wbs[:25]:
+                wb_text = by_path.get(wb_path) or ""
+                main_wb_previews.append(
+                    f"### {wb_path}（{len(wb_text)} 字）\n{wb_text[:1200]}"
+                )
+            parts.append("--- MainAgentWorkSpace/Worldbook 正文预览 ---\n" + "\n\n".join(main_wb_previews))
         return "\n\n".join(parts)
 
     async def _run_stage4_critic_review(

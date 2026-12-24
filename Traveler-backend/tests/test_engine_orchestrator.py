@@ -412,10 +412,10 @@ async def test_full_turn_lifecycle_trigger_tiers_state_shift_and_streaming(tmp_p
     director_script: list[dict[str, Any]] = [
         # 第 2 轮触发（轮次达标）：测试 PASS 强制清空 note 与 state_changed
         {"type": "json", "payload": {"tier": "PASS", "note": "不应保留的废话", "state_changed": True}},
-        # 第 3 轮触发（force_director）：测试 VIBE 超 120 字自动截断
-        {"type": "json", "payload": {"tier": "VIBE", "note": "雨" * 160, "state_changed": False}},
-        # 第 4 轮触发（force_director）：测试 NUDGE 超 150 字自动截断
-        {"type": "json", "payload": {"tier": "NUDGE", "note": "风" * 190, "state_changed": False}},
+        # 第 3 轮触发（force_director）：测试 VIBE 超 180 字自动截断
+        {"type": "json", "payload": {"tier": "VIBE", "note": "雨" * 220, "state_changed": False}},
+        # 第 4 轮触发（force_director）：测试 NUDGE 超 240 字自动截断
+        {"type": "json", "payload": {"tier": "NUDGE", "note": "风" * 280, "state_changed": False}},
         # 第 5 轮触发（force_director）：测试 STATE_SHIFT 工具写盘解封世界书 + git commit + 不热刷前缀
         {"type": "state_shift_with_write"},
         # 第 6 轮触发（force_director）：测试模型返回非 JSON 乱码 -> 强制结构化收尾仍乱码 -> 安全降级 PASS
@@ -444,7 +444,7 @@ async def test_full_turn_lifecycle_trigger_tiers_state_shift_and_streaming(tmp_p
                 decision_json = json.dumps(
                     {
                         "tier": "STATE_SHIFT",
-                        "note": "银钟塔的秘密暗门已悄然打开，请自然引导主角注意到发光的古旧怀表。" + "！" * 200,
+                        "note": "银钟塔的秘密暗门已悄然打开，请自然引导主角注意到发光的古旧怀表。" + "！" * 360,
                         "state_changed": False,  # 故意填 False，验证写盘后自动强制置为 True
                     },
                     ensure_ascii=False,
@@ -551,20 +551,20 @@ async def test_full_turn_lifecycle_trigger_tiers_state_shift_and_streaming(tmp_p
         for m in channel.messages
     )
 
-    # 第 3 轮：VIBE 限 120 字截断
+    # 第 3 轮：VIBE 限 180 字截断
     t3 = await orchestrator.submit_user_turn("Card_001", "靠窗坐一会儿吧。", force_director=True)
     assert t3.director_tier == "VIBE"
-    assert t3.director_note is not None and len(t3.director_note) <= 120
+    assert t3.director_note is not None and len(t3.director_note) <= 180
 
-    # 第 4 轮：NUDGE 限 150 字截断
+    # 第 4 轮：NUDGE 限 240 字截断
     t4 = await orchestrator.submit_user_turn("Card_001", "外面好像起风了。", force_director=True)
     assert t4.director_tier == "NUDGE"
-    assert t4.director_note is not None and len(t4.director_note) <= 150
+    assert t4.director_note is not None and len(t4.director_note) <= 240
 
     # 第 5 轮：STATE_SHIFT 解封世界书 + git commit + 置 prefix_dirty=1 + 不热刷 Frozen Prefix
     t5 = await orchestrator.submit_user_turn("Card_001", "我注意到了古旧怀表，这是什么？", force_director=True)
     assert t5.director_tier == "STATE_SHIFT"
-    assert t5.director_note is not None and len(t5.director_note) <= 200
+    assert t5.director_note is not None and len(t5.director_note) <= 320
     assert t5.post_back_commit != t5.pre_turn_commit
     assert (settings.cards_dir / "Card_001" / "MainAgentWorkSpace" / "Worldbook" / "unlocked_watch.md").is_file()
 

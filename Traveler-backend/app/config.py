@@ -70,7 +70,11 @@ class Settings(BaseSettings):
     script_max_output_bytes: int = Field(default=16384, description="脚本 stdout/stderr 最大截断字节数")
 
     # 检索与多媒体冷却默认值
-    fts_recall_max_tokens: int = Field(default=1500, description="MainAgent 被动世界书召回 Token 上限")
+    fts_recall_max_tokens: int = Field(default=3600, description="MainAgent 被动世界书召回 Token 上限")
+    fts_recall_top_k: int = Field(default=8, description="MainAgent 被动世界书单轮最大召回条目数")
+    fts_recall_dedup_window_turns: int = Field(
+        default=8, description="MainAgent 世界书状态锚点滑动去重冷却窗口轮数"
+    )
     default_image_cooldown_turns: int = Field(default=5, description="MainAgent 自主生图软冷却最小间隔轮次")
     default_image_cooldown_minutes: int = Field(default=15, description="MainAgent 自主生图软冷却最小间隔分钟")
 

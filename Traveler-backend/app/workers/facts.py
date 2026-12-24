@@ -106,14 +106,15 @@ def verified_facts(items: list[Any], turns: list[TurnRecord], visibility: str) -
             continue
         snap = turn.role_snapshot
         roles = snap.contract
+        all_names = roles.all_names
         ids = set(f.participants)
         if (
-            not ids <= roles.names.keys()
+            not ids <= all_names.keys()
             or f.subject_id not in ids
             or (f.object_id and f.object_id not in ids)
         ):
             continue
-        subject = roles.names[f.subject_id]
+        subject = all_names[f.subject_id]
         if not f.fact.startswith((subject, "用户") if f.subject_id == "player" else subject):
             continue
         user = extract_plain_text_from_blocks(turn.user_content)
@@ -137,14 +138,14 @@ def verified_facts(items: list[Any], turns: list[TurnRecord], visibility: str) -
                 continue
         if transfer_error(snap.pending_offers, f.fact + "。" + f.action):
             continue
-        present = {roles.resolve(x) for x in [*snap.present_before, *snap.present_after]} - {None}
+        present = {roles.resolve(x, include_hidden=True) for x in [*snap.present_before, *snap.present_after]} - {None}
         # 公布一封署名外地人的信，不代表该外地人已经到场并执行了一个动作。
         if present and f.subject_id != "player" and f.subject_id not in present:
             continue
         known = present | {"player"}
         if roles.focus and not present:
             known.add(roles.focus.id)
-        for m in roles.cast:
+        for m in roles.all_cast:
             if any(name in user or name in assistant for name in [m.name, *m.aliases]):
                 known.add(m.id)
         if not ids <= known:
@@ -152,10 +153,10 @@ def verified_facts(items: list[Any], turns: list[TurnRecord], visibility: str) -
         # 不能借用同场其他人的动作证据：明确以其他人物为主语的引文不可移植。
         if any(
             m.id != f.subject_id and f.evidence.startswith(m.name) and subject not in f.evidence
-            for m in roles.cast
+            for m in roles.all_cast
         ):
             continue
-        if any(m.name in f.fact and m.id not in ids for m in roles.cast):
+        if any(m.name in f.fact and m.id not in ids for m in roles.all_cast):
             continue
         accepted[f.turn_index, f.fact] = f
     return list(accepted.values())

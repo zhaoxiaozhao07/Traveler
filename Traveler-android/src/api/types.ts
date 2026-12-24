@@ -114,12 +114,27 @@ export type WsConnectionStatus =
 // 角色卡配置与领域模型
 // =============================================================================
 
+export type PacingStyle = 'slice_of_life' | 'slow_burn' | 'balanced' | 'fast_paced';
+
+export type StateWatchOp = 'changed' | 'eq' | 'neq' | 'lte' | 'gte' | 'contains';
+
+export interface StateWatchRule {
+  field: string;
+  op: StateWatchOp;
+  value?: unknown;
+  hint?: string;
+}
+
 export interface TriggerConfig {
   mode: 'fixed' | 'random';
   min_turns: number;
   max_turns: number;
+  pacing_style?: PacingStyle;
+  min_event_cooldown?: number;
   keywords: string[];
   regexes: string[];
+  state_watch_fields?: string[];
+  watch_rules?: StateWatchRule[];
 }
 
 export interface HeartbeatConfig {
@@ -222,6 +237,7 @@ export interface RoleContract {
     allow_player_control: false;
   };
   cast: Array<{ id: string; name: string; role: 'protagonist' | 'supporting'; aliases: string[]; worldbook?: string | null }>;
+  hidden_cast?: Array<{ id: string; name: string; role: 'protagonist' | 'supporting'; aliases: string[]; worldbook?: string | null }>;
   player: { id: 'player'; name: string; identity: string };
 }
 
@@ -710,11 +726,13 @@ export interface ModelSlotsPutRequest {
 export interface RuntimeSettings {
   default_dream_cron: string;
   default_compact_ratio: number;
+  fts_recall_max_tokens?: number;
 }
 
 export interface RuntimeSettingsPatchRequest {
   default_dream_cron?: string;
   default_compact_ratio?: number;
+  fts_recall_max_tokens?: number;
 }
 
 export interface AgentPinnedPromptsResponse {

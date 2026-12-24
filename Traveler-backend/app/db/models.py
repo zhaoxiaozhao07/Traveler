@@ -76,14 +76,41 @@ def new_uuid7() -> str:
 # --- 角色卡嵌套配置模型 ---
 
 
+PacingStyle = Literal["slice_of_life", "slow_burn", "balanced", "fast_paced"]
+StateWatchOp = Literal["changed", "eq", "neq", "lte", "gte", "contains"]
+
+
+class StateWatchRule(BaseModel):
+    """状态驱动导演触发规则（零 LLM 成本、100% 确定性边沿触发）。"""
+
+    field: str = Field(min_length=1, max_length=64)
+    op: StateWatchOp = "changed"
+    value: Any = None
+    hint: str = Field(default="", max_length=240)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_note_alias(cls, data: Any) -> Any:
+        """兼容构建师或手写 YAML 中将 hint 写作 note 的常见习惯。"""
+        if isinstance(data, dict) and not data.get("hint") and data.get("note"):
+            copied = dict(data)
+            copied["hint"] = str(copied["note"]).strip()[:240]
+            return copied
+        return data
+
+
 class TriggerConfig(BaseModel):
-    """BackAgent 强确定性触发器配置。"""
+    """BackAgent 强确定性触发器配置（支持状态变化触发、事件冷却门禁与节奏档位）。"""
 
     mode: Literal["fixed", "random"] = "fixed"
     min_turns: int = Field(default=3, ge=1)
     max_turns: int = Field(default=5, ge=1)
+    pacing_style: PacingStyle = "balanced"
+    min_event_cooldown: int = Field(default=2, ge=0, le=20)
     keywords: list[str] = Field(default_factory=list)
     regexes: list[str] = Field(default_factory=list)
+    state_watch_fields: list[str] = Field(default_factory=list)
+    watch_rules: list[StateWatchRule] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_turn_bounds(self) -> TriggerConfig:

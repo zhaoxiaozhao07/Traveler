@@ -39,6 +39,7 @@ import type {
   CompactTriggerResponse,
   DreamRunResponse,
   NarrativeMode,
+  PacingStyle,
 } from '@/api/types';
 import { AuthImage } from '@/components/common/AuthImage';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
@@ -692,16 +693,51 @@ function StateTrackingSection({
 // 分组 2：导演触发策略表单
 // =============================================================================
 
+const PACING_STYLE_OPTIONS: ReadonlyArray<{
+  value: PacingStyle;
+  title: string;
+  desc: string;
+  recCooldown: number;
+}> = [
+  {
+    value: 'slice_of_life',
+    title: '纯日常陪伴',
+    desc: '不强塞外部危机，偏重 VIBE 氛围与生活层次',
+    recCooldown: 4,
+  },
+  {
+    value: 'slow_burn',
+    title: '慢热治愈',
+    desc: '冲突后充分留出治愈冷却期，错峰轻推主线',
+    recCooldown: 3,
+  },
+  {
+    value: 'balanced',
+    title: '均衡推进',
+    desc: '兼顾日常呼吸感与剧情张力推进（默认）',
+    recCooldown: 2,
+  },
+  {
+    value: 'fast_paced',
+    title: '强剧情快节奏',
+    desc: '紧凑事件链与高频场景转折，减少空转',
+    recCooldown: 1,
+  },
+];
+
 const triggerFormSchema = z
   .object({
     mode: z.enum(['fixed', 'random']),
     min_turns_text: z.string(),
     max_turns_text: z.string(),
+    pacing_style: z.enum(['slice_of_life', 'slow_burn', 'balanced', 'fast_paced']),
+    min_event_cooldown_text: z.string(),
     keywords: z.array(z.string()),
     regexes: z.array(z.string()).refine(
       (list) => list.every((pat) => validateRegexPattern(pat) === null),
       '存在语法不合法的正则表达式，请移除后重试',
     ),
+    state_watch_fields: z.array(z.string()),
     retain_director_notes: z.boolean(),
   })
   .superRefine((data, ctx) => {
@@ -729,6 +765,14 @@ const triggerFormSchema = z
         });
       }
     }
+    const cdParsed = parseStrictInt(data.min_event_cooldown_text, '事件最小冷却轮数', 0, 20);
+    if (!cdParsed.ok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: cdParsed.message,
+        path: ['min_event_cooldown_text'],
+      });
+    }
   });
 
 type TriggerFormValues = z.infer<typeof triggerFormSchema>;
@@ -738,8 +782,11 @@ function buildTriggerFormDefaults(card: CardRecord): TriggerFormValues {
     mode: card.trigger_config.mode,
     min_turns_text: String(card.trigger_config.min_turns),
     max_turns_text: String(card.trigger_config.max_turns),
+    pacing_style: card.trigger_config.pacing_style ?? 'balanced',
+    min_event_cooldown_text: String(card.trigger_config.min_event_cooldown ?? 2),
     keywords: card.trigger_config.keywords ?? [],
     regexes: card.trigger_config.regexes ?? [],
+    state_watch_fields: card.trigger_config.state_watch_fields ?? [],
     retain_director_notes: card.retain_director_notes,
   };
 }
@@ -755,8 +802,15 @@ function DirectorTriggerSection({
   const [keywordInput, setKeywordInput] = useState('');
   const [regexInput, setRegexInput] = useState('');
   const [regexError, setRegexError] = useState<string | null>(null);
+  const [watchFieldInput, setWatchFieldInput] = useState('');
   const lastCardIdRef = useRef<string>(card.id);
   const isDirtyRef = useRef<boolean>(false);
+
+  const { data: stateSchemaData } = useQuery({
+    queryKey: queryKeys.cardState(card.id, true),
+    queryFn: () => getCardState(card.id, true),
+    staleTime: 15_000,
+  });
 
   const {
     register,
@@ -787,13 +841,36 @@ function DirectorTriggerSection({
         setKeywordInput('');
         setRegexInput('');
         setRegexError(null);
+        setWatchFieldInput('');
       }
     }
   }, [card, reset]);
 
   const mode = watch('mode');
+  const pacingStyle = watch('pacing_style');
   const keywords = watch('keywords');
   const regexes = watch('regexes');
+  const stateWatchFields = watch('state_watch_fields');
+
+  const handleToggleWatchField = (fieldKey: string) => {
+    const next = stateWatchFields.includes(fieldKey)
+      ? stateWatchFields.filter((item) => item !== fieldKey)
+      : [...stateWatchFields, fieldKey];
+    setValue('state_watch_fields', next, { shouldDirty: true, shouldValidate: true });
+  };
+
+  const handleAddWatchField = () => {
+    const tokens = watchFieldInput
+      .split(/[,，\s\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (tokens.length === 0) {
+      return;
+    }
+    const merged = Array.from(new Set([...stateWatchFields, ...tokens]));
+    setValue('state_watch_fields', merged, { shouldDirty: true, shouldValidate: true });
+    setWatchFieldInput('');
+  };
 
   const handleAddKeyword = () => {
     const tokens = keywordInput
@@ -853,14 +930,19 @@ function DirectorTriggerSection({
           : Number.parseInt(values.max_turns_text.trim(), 10);
       const normalizedMax =
         values.mode === 'fixed' ? minTurns : Math.max(minTurns, parsedMax);
+      const cooldown = Number.parseInt(values.min_event_cooldown_text.trim(), 10);
 
       await patchCardConfig(card.id, {
         trigger_config: {
           mode: values.mode,
           min_turns: minTurns,
           max_turns: normalizedMax,
+          pacing_style: values.pacing_style,
+          min_event_cooldown: cooldown,
           keywords: values.keywords,
           regexes: values.regexes,
+          state_watch_fields: values.state_watch_fields,
+          watch_rules: card.trigger_config.watch_rules ?? [],
         },
         retain_director_notes: values.retain_director_notes,
       });
@@ -868,6 +950,7 @@ function DirectorTriggerSection({
         ...values,
         min_turns_text: String(minTurns),
         max_turns_text: String(normalizedMax),
+        min_event_cooldown_text: String(cooldown),
       });
       await queryClient.invalidateQueries({ queryKey: queryKeys.cards });
       toast.success('导演触发策略已保存');
@@ -876,8 +959,153 @@ function DirectorTriggerSection({
     }
   };
 
+  const schemaFields = stateSchemaData?.schema?.fields ?? [];
+
   return (
     <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+      {/* 节奏风格预设与事件冷却门禁 */}
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+        <div className="text-xs font-semibold text-[var(--text-primary)]">
+          剧情节奏档位与事件冷却（pacing_style / min_event_cooldown）
+        </div>
+        <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+          控制幕后导演的推进节奏；事件冷却期内自动抑制普通关键词与轮次连发，防止剧情推得过快。
+        </p>
+
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          {PACING_STYLE_OPTIONS.map((opt) => {
+            const active = pacingStyle === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => {
+                  setValue('pacing_style', opt.value, {
+                    shouldDirty: true,
+                    shouldValidate: true,
+                  });
+                }}
+                className={cn(
+                  'rounded-xl border p-2.5 text-left transition-all',
+                  active
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)]/35 ring-1 ring-[var(--accent)]/30'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]/50',
+                )}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    {opt.title}
+                  </span>
+                  <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+                    推荐冷却 {opt.recCooldown} 轮
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                  {opt.desc}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="mt-3.5 max-w-xs">
+          <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+            事件后最小冷却轮数（0 ~ 20，0 表示关闭冷却）
+          </label>
+          <input
+            type="text"
+            inputMode="numeric"
+            {...register('min_event_cooldown_text')}
+            placeholder="默认 2（慢热建议 3）"
+            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+          />
+          {errors.min_event_cooldown_text && (
+            <p className="mt-1 text-xs text-[var(--danger)]">
+              {errors.min_event_cooldown_text.message}
+            </p>
+          )}
+        </div>
+      </div>
+
+      {/* 状态变化触发字段 */}
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+        <div className="text-xs font-semibold text-[var(--text-primary)]">
+          状态变化自动触发字段（state_watch_fields）
+        </div>
+        <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+          当以下状态字段在上轮发生实质变更（如跨城、切场景、人物入场或关键进度推进）时，零成本确定性唤醒导演（穿透普通冷却）。
+        </p>
+
+        {schemaFields.length > 0 && (
+          <div className="mt-2.5 flex flex-wrap gap-1.5">
+            {schemaFields.map((fld) => {
+              const selected = stateWatchFields.includes(fld.key);
+              return (
+                <button
+                  key={fld.key}
+                  type="button"
+                  onClick={() => handleToggleWatchField(fld.key)}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition-colors',
+                    selected
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)]/45 font-medium text-[var(--accent)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]',
+                  )}
+                >
+                  <span>{fld.label}</span>
+                  <span className="font-mono text-[10px] opacity-75">{fld.key}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="mt-2.5 flex gap-2">
+          <input
+            type="text"
+            value={watchFieldInput}
+            onChange={(e) => setWatchFieldInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handleAddWatchField();
+              }
+            }}
+            placeholder="手动输入字段 key（如 world_city, world_scene）"
+            className="min-w-0 flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={handleAddWatchField}
+            className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            添加
+          </button>
+        </div>
+
+        {stateWatchFields.length > 0 && (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {stateWatchFields.map((fk) => (
+              <span
+                key={fk}
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)]/25 px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
+              >
+                {fk}
+                <button
+                  type="button"
+                  onClick={() => handleToggleWatchField(fk)}
+                  aria-label={`移除监控字段 ${fk}`}
+                  className="rounded-full p-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
       {/* 触发模式单选 */}
       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
         <div className="text-xs font-semibold text-[var(--text-primary)]">

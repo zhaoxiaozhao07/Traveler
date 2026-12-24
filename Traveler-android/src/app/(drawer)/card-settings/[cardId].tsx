@@ -56,6 +56,7 @@ import type {
   CompactTriggerResponse,
   DreamRunResponse,
   NarrativeMode,
+  PacingStyle,
 } from '@/api/types';
 import {
   AuthImage,
@@ -743,6 +744,17 @@ function StateTrackingSection({
 // 页签 3：导演触发策略
 // =============================================================================
 
+const ANDROID_PACING_STYLE_OPTIONS: ReadonlyArray<{
+  val: PacingStyle;
+  title: string;
+  desc: string;
+}> = [
+  { val: 'slice_of_life', title: '纯日常陪伴', desc: '偏重氛围，少硬冲突（冷却 4 轮）' },
+  { val: 'slow_burn', title: '慢热治愈', desc: '尊重冷却期，错峰轻推（冷却 3 轮）' },
+  { val: 'balanced', title: '均衡推进', desc: '日常与主线张力平衡（冷却 2 轮）' },
+  { val: 'fast_paced', title: '强剧情快节奏', desc: '紧凑事件链与快切换（冷却 1 轮）' },
+];
+
 function DirectorTriggerSection({
   card,
   onDirtyChange,
@@ -753,6 +765,12 @@ function DirectorTriggerSection({
   const { colors, radii } = useTheme();
   const queryClient = useQueryClient();
 
+  const { data: stateSchemaData } = useQuery({
+    queryKey: queryKeys.cardState(card.id, true),
+    queryFn: () => getCardState(card.id, true),
+    staleTime: 15_000,
+  });
+
   const [mode, setMode] = useState<'fixed' | 'random'>(card.trigger_config.mode);
   const [minTurnsText, setMinTurnsText] = useState(
     String(card.trigger_config.min_turns),
@@ -760,6 +778,16 @@ function DirectorTriggerSection({
   const [maxTurnsText, setMaxTurnsText] = useState(
     String(card.trigger_config.max_turns),
   );
+  const [pacingStyle, setPacingStyle] = useState<PacingStyle>(
+    card.trigger_config.pacing_style ?? 'balanced',
+  );
+  const [cooldownText, setCooldownText] = useState(
+    String(card.trigger_config.min_event_cooldown ?? 2),
+  );
+  const [stateWatchFields, setStateWatchFields] = useState<string[]>(
+    card.trigger_config.state_watch_fields ?? [],
+  );
+  const [watchFieldInput, setWatchFieldInput] = useState('');
   const [keywords, setKeywords] = useState<string[]>(
     card.trigger_config.keywords ?? [],
   );
@@ -778,6 +806,9 @@ function DirectorTriggerSection({
     setMode(card.trigger_config.mode);
     setMinTurnsText(String(card.trigger_config.min_turns));
     setMaxTurnsText(String(card.trigger_config.max_turns));
+    setPacingStyle(card.trigger_config.pacing_style ?? 'balanced');
+    setCooldownText(String(card.trigger_config.min_event_cooldown ?? 2));
+    setStateWatchFields(card.trigger_config.state_watch_fields ?? []);
     setKeywords(card.trigger_config.keywords ?? []);
     setRegexes(card.trigger_config.regexes ?? []);
     setRetainNotes(card.retain_director_notes);
@@ -790,17 +821,52 @@ function DirectorTriggerSection({
       minTurnsText.trim() !== String(card.trigger_config.min_turns) ||
       (mode === 'random' &&
         maxTurnsText.trim() !== String(card.trigger_config.max_turns)) ||
+      pacingStyle !== (card.trigger_config.pacing_style ?? 'balanced') ||
+      cooldownText.trim() !== String(card.trigger_config.min_event_cooldown ?? 2) ||
+      JSON.stringify(stateWatchFields) !==
+        JSON.stringify(card.trigger_config.state_watch_fields ?? []) ||
       JSON.stringify(keywords) !==
         JSON.stringify(card.trigger_config.keywords ?? []) ||
       JSON.stringify(regexes) !==
         JSON.stringify(card.trigger_config.regexes ?? []) ||
       retainNotes !== card.retain_director_notes
     );
-  }, [mode, minTurnsText, maxTurnsText, keywords, regexes, retainNotes, card]);
+  }, [
+    mode,
+    minTurnsText,
+    maxTurnsText,
+    pacingStyle,
+    cooldownText,
+    stateWatchFields,
+    keywords,
+    regexes,
+    retainNotes,
+    card,
+  ]);
 
   useEffect(() => {
     onDirtyChange(isDirty);
   }, [isDirty, onDirtyChange]);
+
+  const handleToggleWatchField = (fieldKey: string) => {
+    setStateWatchFields((prev) =>
+      prev.includes(fieldKey)
+        ? prev.filter((item) => item !== fieldKey)
+        : [...prev, fieldKey],
+    );
+  };
+
+  const handleAddWatchField = () => {
+    const tokens = watchFieldInput
+      .split(/[,，\s\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (tokens.length === 0) {
+      return;
+    }
+    setStateWatchFields((prev) => Array.from(new Set([...prev, ...tokens])));
+    setWatchFieldInput('');
+  };
 
   const handleAddKeyword = () => {
     const tokens = keywordInput
@@ -849,6 +915,11 @@ function DirectorTriggerSection({
       }
     }
 
+    const cdParsed = parseStrictInt(cooldownText, '事件最小冷却轮数', 0, 20);
+    if (!cdParsed.ok) {
+      nextErrors.cooldown = cdParsed.message;
+    }
+
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
       return;
@@ -862,8 +933,12 @@ function DirectorTriggerSection({
           mode,
           min_turns: minParsed.ok ? minParsed.value : 1,
           max_turns: mode === 'fixed' ? (minParsed.ok ? minParsed.value : 1) : finalMax,
+          pacing_style: pacingStyle,
+          min_event_cooldown: cdParsed.ok ? cdParsed.value : 2,
           keywords,
           regexes,
+          state_watch_fields: stateWatchFields,
+          watch_rules: card.trigger_config.watch_rules ?? [],
         },
         retain_director_notes: retainNotes,
       });
@@ -877,12 +952,141 @@ function DirectorTriggerSection({
     }
   };
 
+  const schemaFields = stateSchemaData?.schema?.fields ?? [];
+
   return (
     <ScrollView
       style={styles.tabScroll}
       contentContainerStyle={styles.tabContent}
       showsVerticalScrollIndicator={false}
     >
+      {/* 节奏风格预设与事件冷却门禁 */}
+      <SurfaceCard variant="card" style={{ gap: 12 }}>
+        <View>
+          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+            剧情节奏档位与事件冷却
+          </Text>
+          <Text style={[styles.cardDesc, { color: colors.foregroundMuted }]}>
+            控制幕后导演推进节奏；事件冷却期内自动抑制普通关键词与轮次连发
+          </Text>
+        </View>
+
+        <View style={styles.tagsWrap}>
+          {ANDROID_PACING_STYLE_OPTIONS.map((opt) => {
+            const active = pacingStyle === opt.val;
+            return (
+              <Pressable
+                key={opt.val}
+                onPress={() => setPacingStyle(opt.val)}
+                style={[
+                  styles.optionCard,
+                  {
+                    minWidth: '47%',
+                    backgroundColor: active ? colors.accentSoft : colors.background,
+                    borderColor: active ? colors.accent : colors.border,
+                    borderRadius: radii.md,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: '600',
+                    color: active ? colors.accent : colors.foreground,
+                  }}
+                >
+                  {opt.title}
+                </Text>
+                <Text
+                  style={{
+                    marginTop: 2,
+                    fontSize: 11,
+                    color: colors.foregroundMuted,
+                  }}
+                >
+                  {opt.desc}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <FormField
+          label="事件后最小冷却轮数（0 ~ 20）"
+          monospace
+          keyboardType="number-pad"
+          value={cooldownText}
+          onChangeText={setCooldownText}
+          placeholder="默认 2（慢热建议 3）"
+          error={errors.cooldown}
+        />
+      </SurfaceCard>
+
+      {/* 状态变化触发字段 */}
+      <SurfaceCard variant="card" style={{ gap: 10 }}>
+        <View>
+          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+            状态变化触发字段（state_watch_fields）
+          </Text>
+          <Text style={[styles.cardDesc, { color: colors.foregroundMuted }]}>
+            下列状态字段发生实质变更时确定性唤醒导演（穿透普通冷却）
+          </Text>
+        </View>
+
+        {schemaFields.length > 0 ? (
+          <View style={styles.tagsWrap}>
+            {schemaFields.map((fld) => {
+              const selected = stateWatchFields.includes(fld.key);
+              return (
+                <Pressable
+                  key={fld.key}
+                  onPress={() => handleToggleWatchField(fld.key)}
+                  style={[
+                    styles.removableChip,
+                    {
+                      backgroundColor: selected ? colors.accentSoft : colors.background,
+                      borderColor: selected ? colors.accent : colors.border,
+                      borderRadius: radii.pill,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      fontWeight: selected ? '600' : '400',
+                      color: selected ? colors.accent : colors.foreground,
+                    }}
+                  >
+                    {fld.label} ({fld.key})
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
+
+        <View style={styles.inlineAddRow}>
+          <View style={{ flex: 1 }}>
+            <FormField
+              monospace
+              autoCapitalize="none"
+              autoCorrect={false}
+              value={watchFieldInput}
+              onChangeText={setWatchFieldInput}
+              onSubmitEditing={handleAddWatchField}
+              placeholder="手动输入字段 key（如 world_city）"
+            />
+          </View>
+          <PrimaryButton
+            label="添加"
+            variant="secondary"
+            size="md"
+            icon={<Plus size={15} color={colors.foreground} />}
+            onPress={handleAddWatchField}
+          />
+        </View>
+      </SurfaceCard>
+
       {/* 触发模式卡片 */}
       <SurfaceCard variant="card" style={{ gap: 12 }}>
         <View>

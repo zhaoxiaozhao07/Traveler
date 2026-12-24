@@ -226,17 +226,19 @@ def apply_state_patches(
         claimed = item.owner_id if isinstance(item, StatePatchInput) else item.get("owner_id")
         if (claimed or None) != field.owner_id:
             continue
-        if roles and field.owner_id and field.owner_id not in roles.names:
+        if roles and field.owner_id and field.owner_id not in roles.all_names:
             continue
         if roles and key == "present_characters":
             values = _extract_tag_operands(raw_value)
             if values is None or field.type != "tags":
                 continue
-            ids = [roles.resolve(x) for x in values]
+            ids = [roles.resolve(x, include_hidden=True) for x in values]
             if None in ids:
                 continue
-            raw_value = [roles.names[r] for r in ids if r is not None]
-            next_values[key] = normalize_tags_list([roles.names.get(roles.resolve(x), x) for x in next_values[key]])
+            raw_value = [roles.all_names[r] for r in ids if r is not None]
+            next_values[key] = normalize_tags_list(
+                [roles.all_names.get(roles.resolve(x, include_hidden=True), x) for x in next_values[key]]
+            )
 
         before = next_values[key]
         effective_delta: int | float | None = None

@@ -41,7 +41,7 @@ def holders(schema: StateSchema, current: StateCurrent, roles: RoleContract) -> 
     for key in _inventory_keys(schema):
         for tag in current.values.get(key, []):
             parts = re.split(r"[：:]", tag, maxsplit=1)
-            owner = roles.resolve(parts[0]) if len(parts) == 2 else field_map[key].owner_id
+            owner = roles.resolve(parts[0], include_hidden=True) if len(parts) == 2 else field_map[key].owner_id
             item = re.split(r"[（(]", parts[-1], maxsplit=1)[0].strip()
             if owner and 2 <= len(item) <= 48 and not re.search(r"[<>\n]", item):
                 owners.setdefault(item, set()).add(owner)
@@ -93,8 +93,9 @@ def still_pending(pending: dict[str, str], assistant: str) -> dict[str, str]:
 def pending_note(pending: dict[str, str], roles: RoleContract) -> str:
     if not pending:
         return ""
+    all_names = roles.all_names
     labels = "；".join(
-        f"{item}仍属{roles.names[owner]}" for item, owner in pending.items() if owner in roles.names
+        f"{item}仍属{all_names[owner]}" for item, owner in pending.items() if owner in all_names
     )
     return f"交接尚未确认：{labels}。请求、推到手边不等于接收或承诺。没有明确拿取动作时，物品留在原处，不能推定被带走。"
 

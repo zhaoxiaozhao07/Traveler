@@ -60,13 +60,15 @@ STATE_AGENT_SYSTEM_PROMPT = (
     "1. 仅输出实际发生变化的字段；若无明确依据表明任何字段需要变动，必须返回 {\"patches\": []}。\n"
     "2. 严禁输出 <state_schema> 未定义的 key；所有 key 必须是一级扁平键名。\n"
     "3. 数值型字段（gauge / number）优先使用 op=\"delta\" 表达增量变动，单轮变动幅度须克制并遵守 update_rule 与 max_delta_per_turn。\n"
-    "4. 文本型字段（text）使用 op=\"set\"，简明准确不超过 200 字。\n"
+    "4. 文本型字段（text）使用 op=\"set\"，简明准确不超过 500 字。\n"
     "5. 标签列表字段（tags）使用 op=\"add\" / \"remove\" / \"set\"。\n"
-    "6. 每条补丁的 reason 简明扼要（不超过 20 字），说明本轮触发变动的具体剧情依据。\n"
+    "6. 每条补丁的 reason 简明扼要（不超过 40 字），说明本轮触发变动的具体剧情依据。\n"
     "7. 每条补丁原样返回字段的 owner_id（无归属用空字符串）。分清角色回复中的叙述、引语、玩家原话，严禁串用不同人物的量表。"
-    "present_characters 仅用契约中的人物姓名；被提及不表示在场。归属不明时不更新。\n"
+    "present_characters 仅用契约（含已登场的幕后人物）中的标准人物姓名；被提及不表示在场。归属不明时不更新。\n"
     "8. 提议、询问、打算或仅仅递出物品不是完成交接；持有人变更须有接收动作，而非事后回忆。\n"
-    "9. 最终必须且仅输出符合指定 Schema 的 JSON 对象，不要包含额外解释文本。"
+    "9. 若存在 <director_note>，它仅用于辅助判断 visible_to_main=false 的暗线/机密档案推进或核对本轮入场意图；"
+    "对于前台可见状态与关系数值，依然严格以 <transcript> 中真实演出的剧情为准，严禁把未演出来的导演建议当作已发生事实结算。\n"
+    "10. 最终必须且仅输出符合指定 Schema 的 JSON 对象，不要包含额外解释文本。"
 )
 
 PROACTIVE_STATE_CONSTRAINT = (
@@ -210,18 +212,22 @@ class StateAgentExecutor:
         user_text: str,
         assistant_text: str,
         roles: RoleContract | None = None,
+        director_note: str | None = None,
+        recent_state_history: list[dict[str, Any]] | None = None,
     ) -> str:
-        """构造低成本、防注入且支持 proactive 约束的状态结算用户输入提示词。"""
+        """构造低成本、防注入且支持 proactive 约束与暗线参考的状态结算用户输入提示词。"""
         groups = {g.id: g.label for g in schema.groups}
+        all_role_names = roles.all_names if roles else {}
         schema_fields_payload = [
             {
                 "key": f.key,
                 "group": f.group,
                 "group_label": groups.get(f.group or ""),
                 "owner_id": f.owner_id or "",
-                "owner_name": roles.names.get(f.owner_id) if roles and f.owner_id else None,
+                "owner_name": all_role_names.get(f.owner_id) if f.owner_id else None,
                 "label": f.label,
                 "type": f.type,
+                "visible_to_main": f.visible_to_main,
                 "min": f.min,
                 "max": f.max,
                 "max_delta_per_turn": f.max_delta_per_turn,
@@ -242,10 +248,23 @@ class StateAgentExecutor:
         assistant_display = safe_assistant or "（无角色回复文本）"
 
         proactive_block = f"\n{PROACTIVE_STATE_CONSTRAINT}\n" if origin == "proactive" else ""
+        director_block = (
+            f'\n<director_note note="仅辅助判断 visible_to_main=false 暗线或入场意图，禁止把未在正文发生的建议当事实">\n'
+            f"{_sanitize_transcript_text(director_note.strip())}\n"
+            "</director_note>\n"
+            if director_note and director_note.strip()
+            else ""
+        )
+        history_block = ""
+        if recent_state_history:
+            hist_json = json.dumps(recent_state_history[-3:], ensure_ascii=False, indent=2)
+            history_block = f"\n<recent_state_history>\n{hist_json}\n</recent_state_history>\n"
 
         return (
-            f"{roles.render() if roles else ''}\n<state_schema>\n{schema_json}\n</state_schema>\n\n"
+            f"{roles.render(include_hidden=True) if roles else ''}\n<state_schema>\n{schema_json}\n</state_schema>\n\n"
             f"<current_values>\n{values_json}\n</current_values>\n"
+            f"{history_block}"
+            f"{director_block}"
             f"{proactive_block}\n"
             "<transcript>\n"
             f"[轮次 #{turn_index} | 来源: {origin}]\n"
@@ -269,6 +288,8 @@ class StateAgentExecutor:
         roles: RoleContract | None = None,
         structured: bool = False,
         pending_offers: dict[str, str] | None = None,
+        director_note: str | None = None,
+        recent_state_history: list[dict[str, Any]] | None = None,
         apply_pinned_prompt: bool | None = None,
         abort_event: asyncio.Event | None = None,
         timeout_seconds: float | None = None,
@@ -318,6 +339,8 @@ class StateAgentExecutor:
             user_text=user_text,
             assistant_text=assistant_text,
             roles=roles,
+            director_note=director_note,
+            recent_state_history=recent_state_history,
         )
         if roles and pending_offers:
             user_prompt += '\n' + pending_note(pending_offers, roles)

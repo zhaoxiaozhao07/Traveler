@@ -61,8 +61,8 @@ logger = logging.getLogger(__name__)
 DREAM_ACTIVE_YIELD_SECONDS = 900
 
 # 长期记忆与用户画像默认字符上限
-DEFAULT_MEMORY_MAX_CHARS = 6000
-DEFAULT_USER_MAX_CHARS = 3000
+DEFAULT_MEMORY_MAX_CHARS = 12000
+DEFAULT_USER_MAX_CHARS = 5000
 
 # 受限只读工具循环最大步数
 # 工具单次读取文件内容最大返回字符数
@@ -482,6 +482,7 @@ class MemoryDreamer:
         self, *, plan: WorkspaceDreamPlan, card_id: str, roles: RoleContract,
         slot_name: SlotName, old_memory: str, old_user: str,
         apply_pinned_prompt: bool | None = None,
+        extra_budget_feedback: str = "",
     ) -> dict[str, Any] | None:
         """以编号而非 Markdown 作模型输出，杜绝长文复制造成的错名、错区与细微改写。"""
         visibility = 'public' if plan.workspace == 'MainAgentWorkSpace' else 'director'
@@ -511,9 +512,11 @@ class MemoryDreamer:
             '只能返回 JSON：keep_ids 为保留的清单编号整数数组（不是轮次号），summary 简述选择理由，'
             'conflicts_resolved 和 expired_items 列出冲突与过期情况。不能重写正文或改变归属。'
         )
+        feedback_block = f"\n【超预算重试要求】{extra_budget_feedback}\n" if extra_budget_feedback else ""
+        include_hidden = plan.workspace == "BackAgentWorkSpace"
         prompt = (
-            f'{roles.render()}\n事件 event 合计不超过 {self.memory_max_chars} 字；画像单独预算 '
-            f'{max(0, self.user_max_chars-len(old_user))} 字。只需选编号，程序自行分配文件。\n'
+            f'{roles.render(include_hidden=include_hidden)}\n事件 event 合计不超过 {self.memory_max_chars} 字；画像单独预算 '
+            f'{max(0, self.user_max_chars-len(old_user))} 字。只需选编号，程序自行分配文件。{feedback_block}\n'
             f'<transcript>\n{catalog}\n</transcript>\n{TRANSCRIPT_GUARD}'
         )
         reply = await self.llm_registry.complete_for_slot(
@@ -592,10 +595,41 @@ class MemoryDreamer:
         )
         if parsed is None:
             return plan
-        if (
-            len(str(parsed.get("memory_md", "")).strip()) > self.memory_max_chars
-            or len(str(parsed.get("user_md", "")).strip()) > self.user_max_chars
-        ):
+        mem_len = len(str(parsed.get("memory_md", "")).strip())
+        user_len = len(str(parsed.get("user_md", "")).strip())
+        if mem_len > self.memory_max_chars or user_len > self.user_max_chars:
+            # 超预算时带精确超额字数提示自动重试精选 1 次，避免直接卡死长期记忆整理
+            over_parts: list[str] = []
+            if mem_len > self.memory_max_chars:
+                over_parts.append(
+                    f"MEMORY.md 当前 {mem_len} 字超出上限 {self.memory_max_chars} 字（超额 {mem_len - self.memory_max_chars} 字）"
+                )
+            if user_len > self.user_max_chars:
+                over_parts.append(
+                    f"USER.md 当前 {user_len} 字超出上限 {self.user_max_chars} 字（超额 {user_len - self.user_max_chars} 字）"
+                )
+            feedback = (
+                "上一次所选事实超预算：" + "；".join(over_parts)
+                + "。请删减次要/重复编号，严格控制在字数上限以内。"
+            )
+            logger.info("Dreamer (%s) 首次精选超预算，触发 1 次精简重试: %s", workspace, feedback)
+            retry_parsed = await self._select_verified_facts(
+                plan=plan,
+                card_id=card_id,
+                roles=roles,
+                slot_name=slot_name,
+                old_memory=old_memory,
+                old_user=old_user,
+                apply_pinned_prompt=apply_pinned_prompt,
+                extra_budget_feedback=feedback,
+            )
+            if retry_parsed is None:
+                return plan
+            parsed = retry_parsed
+            mem_len = len(str(parsed.get("memory_md", "")).strip())
+            user_len = len(str(parsed.get("user_md", "")).strip())
+
+        if mem_len > self.memory_max_chars or user_len > self.user_max_chars:
             plan.rejected = True
             plan.warnings.append(f'{workspace} 所选事实超出预算，保留原件，不截断或改写')
             return plan

@@ -25,7 +25,7 @@ from app.db.models import (
     parse_optional_bool,
 )
 from app.db.repositories import Repository
-from app.engine.back_agent import BackAgentExecutor
+from app.engine.back_agent import BackAgentExecutor, save_director_ledger
 from app.engine.context_assembler import (
     assemble_main_context,
     ensure_frozen_system_prompt,
@@ -631,6 +631,21 @@ class TurnOrchestrator:
                     await vfs.read_file(AgentRole.MAIN, f'Worldbook/{member.worldbook}')
                 except FileNotFoundError as exc:
                     raise ValueError(f'缺少 {member.name} 的公开档案 {member.worldbook}') from exc
+        for member in contract.hidden_cast:
+            if member.worldbook:
+                found_hidden_wb = False
+                for role_check, wb_rel in (
+                    (AgentRole.BACK, f"BackAgentWorkSpace/Worldbook/{member.worldbook}"),
+                    (AgentRole.MAIN, f"Worldbook/{member.worldbook}"),
+                ):
+                    try:
+                        await vfs.read_file(role_check, wb_rel)
+                        found_hidden_wb = True
+                        break
+                    except FileNotFoundError:
+                        continue
+                if not found_hidden_wb:
+                    raise ValueError(f"缺少幕后人物 {member.name} 的档案 {member.worldbook}")
         error = prose_error(str(meta.get("initial_greeting") or ""), contract, user_text='')
         if error:
             raise ValueError(f"开场白：{error}")
@@ -890,6 +905,82 @@ class TurnOrchestrator:
             await tracker.ensure_repo()
         return tracker
 
+    @staticmethod
+    def _build_recent_state_history(
+        active_turns: list[TurnRecord],
+        *,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        """汇总最近若干已完成轮次的精简状态补丁历史，供 StateAgent 进行累计类判断。"""
+        items: list[dict[str, Any]] = []
+        for t in reversed(active_turns):
+            if t.status != "completed" or not t.state_patches:
+                continue
+            compact_patches = [
+                {
+                    "key": p.get("key"),
+                    "before": p.get("before"),
+                    "after": p.get("after"),
+                    "reason": p.get("reason", ""),
+                }
+                for p in t.state_patches
+                if isinstance(p, dict)
+            ]
+            if compact_patches:
+                items.append({"turn_index": t.turn_index, "patches": compact_patches})
+            if len(items) >= limit:
+                break
+        items.reverse()
+        return items
+
+    async def _compute_trigger_state_context(
+        self,
+        card: CardRecord,
+        vfs: CardVFS,
+        active_turns_before: list[TurnRecord],
+    ) -> tuple[int | None, list[dict[str, Any]], dict[str, Any] | None]:
+        """计算触发器所需的 turns_since_event、上轮补丁列表与当前状态快照值。"""
+        completed_user_turns = [
+            t for t in active_turns_before if t.status == "completed" and t.origin == "user"
+        ]
+        turns_since_event: int | None = None
+        if completed_user_turns:
+            count = 0
+            found = False
+            for t in reversed(completed_user_turns):
+                if t.director_tier in ("NUDGE", "STATE_SHIFT"):
+                    found = True
+                    break
+                count += 1
+            if found:
+                turns_since_event = count
+
+        last_state_patches: list[dict[str, Any]] = []
+        for t in reversed(active_turns_before):
+            if t.status == "completed":
+                last_state_patches = list(t.state_patches or [])
+                break
+
+        current_values: dict[str, Any] | None = None
+        if card.state_config.enabled:
+            schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir)
+            if schema is not None:
+                cur = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema)
+                current_values = dict(cur.values)
+        return turns_since_event, last_state_patches, current_values
+
+    async def _get_effective_fts_recall_max_tokens(self) -> int:
+        """读取持久化运行时召回 Token 预算（app_settings 优先，未配置时回退 settings 默认值）。"""
+        getter = getattr(self.repo, "get_fts_recall_max_tokens", None)
+        if callable(getter):
+            try:
+                val = await getter(default=self.settings.fts_recall_max_tokens)
+                if isinstance(val, int) and val > 0:
+                    return val
+            except Exception:
+                pass
+        return int(self.settings.fts_recall_max_tokens)
+
     async def _run_state_settlement_if_enabled(
         self,
         *,
@@ -900,6 +991,8 @@ class TurnOrchestrator:
         user_text: str,
         assistant_text: str,
         snapshot: RoleSnapshot,
+        director_note: str | None = None,
+        recent_state_history: list[dict[str, Any]] | None = None,
         abort_event: asyncio.Event | None = None,
     ) -> tuple[
         StateSchema | None,
@@ -930,6 +1023,8 @@ class TurnOrchestrator:
                 roles=card.role_contract,
                 structured=True,
                 pending_offers=snapshot.pending_offers,
+                director_note=director_note,
+                recent_state_history=recent_state_history,
                 apply_pinned_prompt=card.use_pinned_system_prompts,
                 abort_event=abort_event,
             )
@@ -1081,6 +1176,7 @@ class TurnOrchestrator:
 
         director_tier: DirectorTier | None = None
         director_note: str | None = None
+        forced_worldbook_paths: list[str] = []
         model_used_back: str | None = None
         back_usage: dict[str, Any] = {}
         back_tool_trace: list[dict[str, Any]] = []
@@ -1115,13 +1211,19 @@ class TurnOrchestrator:
             return aborted
 
         try:
-            # 4. 评估 BackAgent 强确定性触发器并持久化新计数器状态
+            # 4. 评估多维 BackAgent 触发器（含状态跃迁检测与事件冷却门禁）并持久化新计数器状态
+            turns_since_event, last_state_patches, current_state_values = (
+                await self._compute_trigger_state_context(card, vfs, active_turns_before)
+            )
             trigger_decision = evaluate_back_trigger(
                 user_text=user_text,
                 config=card.trigger_config,
                 turns_since_back=card.turns_since_back,
                 next_back_threshold=card.next_back_threshold,
                 force_director=force_director,
+                turns_since_event=turns_since_event,
+                last_state_patches=last_state_patches,
+                current_state_values=current_state_values,
             )
             updated_card = await self.repo.update_card_fields(
                 card_id,
@@ -1133,6 +1235,12 @@ class TurnOrchestrator:
 
             # 5. 若命中触发条件，唤醒 BackAgent 执行幕后导演决策与可选工作区解封
             if trigger_decision.should_trigger:
+                merged_hint_parts = [
+                    p.strip()
+                    for p in (trigger_decision.watcher_hint, hint or "")
+                    if p and p.strip()
+                ]
+                effective_hint = "\n".join(merged_hint_parts) if merged_hint_parts else None
                 in_back_stage = True
                 decision = await self._run_tracked_stage(
                     card_id,
@@ -1143,8 +1251,9 @@ class TurnOrchestrator:
                         user_text,
                         active_turns_before,
                         trigger_reason=trigger_decision.reason,
-                        hint=hint,
+                        hint=effective_hint,
                         turn_id=turn.id,
+                        in_cooldown=trigger_decision.in_cooldown,
                         abort_event=abort_event,
                     ),
                 )
@@ -1154,8 +1263,11 @@ class TurnOrchestrator:
                 model_used_back = decision.model_used or None
                 back_usage = decision.usage
                 back_tool_trace = list(decision.tool_trace)
+                for p in (*decision.unlocked_worldbooks, *decision.pin_worldbooks):
+                    if p and p not in forced_worldbook_paths:
+                        forced_worldbook_paths.append(p)
 
-                # 仅显式 STATE_SHIFT 允许解封；包括 NUDGE 在内的其他档位不得留有副作用。
+                # 仅显式 STATE_SHIFT 允许解封；其他档位先清除任何非法工作区改动，再由主机安全代写导演排期账本
                 if decision.tier != "STATE_SHIFT":
                     rolled_back = await self._rollback_dirty_workspace(
                         git_tracker=git_tracker,
@@ -1169,8 +1281,26 @@ class TurnOrchestrator:
                             turn_index,
                             decision.tier,
                         )
-                    post_back_commit = pre_turn_commit
+                    if decision.ledger_update:
+                        await asyncio.to_thread(
+                            save_director_ledger,
+                            vfs.card_dir,
+                            decision.ledger_update,
+                            turn_index,
+                        )
+                        post_back_commit = await git_tracker.commit_snapshot(
+                            f"chore(back): turn {turn_index} 更新导演排期账本"
+                        )
+                    else:
+                        post_back_commit = pre_turn_commit
                 else:
+                    if decision.ledger_update:
+                        await asyncio.to_thread(
+                            save_director_ledger,
+                            vfs.card_dir,
+                            decision.ledger_update,
+                            turn_index,
+                        )
                     workspace_dirty = await git_tracker.has_changes()
                     if (decision.state_changed or decision.tier == "STATE_SHIFT" or workspace_dirty) and workspace_dirty:
                         post_back_commit = await git_tracker.commit_snapshot(
@@ -1202,7 +1332,8 @@ class TurnOrchestrator:
                 if refreshed is not None:
                     card = refreshed
 
-            # 7. 拼装 MainAgent 上下文（排除当前 running turn 本身）
+            # 7. 拼装 MainAgent 上下文（排除当前 running turn 本身，透传 P0 必达世界书与滑动去重参数）
+            effective_recall_tokens = await self._get_effective_fts_recall_max_tokens()
             assembled = await assemble_main_context(
                 repo=self.repo,
                 card=card,
@@ -1213,7 +1344,10 @@ class TurnOrchestrator:
                 director_note=director_note,
                 tools=self.main_agent.build_tool_defs(vfs=vfs),
                 provider_api_map=self._build_provider_api_map(),
-                max_recall_tokens=self.settings.fts_recall_max_tokens,
+                max_recall_tokens=effective_recall_tokens,
+                recall_top_k=self.settings.fts_recall_top_k,
+                recall_dedup_window_turns=self.settings.fts_recall_dedup_window_turns,
+                forced_worldbook_paths=forced_worldbook_paths,
                 force_rebuild_prefix=force_rebuild_prefix,
                 exclude_turn_id=turn.id,
                 media_dir=self.settings.media_dir,
@@ -1289,6 +1423,8 @@ class TurnOrchestrator:
                     user_text=user_text,
                     snapshot=assembled.role_snapshot,
                     assistant_text=extract_plain_text_from_blocks(merged_assistant_content),
+                    director_note=director_note,
+                    recent_state_history=self._build_recent_state_history(active_turns_before),
                     abort_event=abort_event,
                 )
 
@@ -1512,6 +1648,7 @@ class TurnOrchestrator:
                 img_hint = "（本次主动问候已安排一张应景配图，请自然地围绕场景打招呼，不要提及任何系统或生图流程。）"
                 effective_note = f"{effective_note}\n{img_hint}" if effective_note else img_hint
 
+            effective_recall_tokens_p = await self._get_effective_fts_recall_max_tokens()
             assembled = await assemble_main_context(
                 repo=self.repo,
                 card=card,
@@ -1522,7 +1659,9 @@ class TurnOrchestrator:
                 director_note=effective_note or "请以角色自然口吻主动向用户发起一段轻松问候。",
                 tools=self.main_agent.build_tool_defs(vfs=vfs),
                 provider_api_map=self._build_provider_api_map(),
-                max_recall_tokens=self.settings.fts_recall_max_tokens,
+                max_recall_tokens=effective_recall_tokens_p,
+                recall_top_k=self.settings.fts_recall_top_k,
+                recall_dedup_window_turns=self.settings.fts_recall_dedup_window_turns,
                 force_rebuild_prefix=force_rebuild_prefix,
                 exclude_turn_id=turn.id,
                 media_dir=self.settings.media_dir,
@@ -1852,6 +1991,13 @@ class TurnOrchestrator:
                 if refreshed is not None:
                     card = refreshed
 
+            effective_recall_tokens_r = await self._get_effective_fts_recall_max_tokens()
+            # 保留本轮已解封的文件名，确保 main_only 重生成时 P0 必达语义一致
+            regen_forced_wbs = [
+                str(item["pending_unlock"]).strip()
+                for item in preserved_back_trace
+                if item.get("pending_unlock") and item.get("wrote_file")
+            ]
             assembled = await assemble_main_context(
                 repo=self.repo,
                 card=card,
@@ -1862,7 +2008,10 @@ class TurnOrchestrator:
                 director_note=last_turn.director_note,
                 tools=self.main_agent.build_tool_defs(vfs=vfs),
                 provider_api_map=self._build_provider_api_map(),
-                max_recall_tokens=self.settings.fts_recall_max_tokens,
+                max_recall_tokens=effective_recall_tokens_r,
+                recall_top_k=self.settings.fts_recall_top_k,
+                recall_dedup_window_turns=self.settings.fts_recall_dedup_window_turns,
+                forced_worldbook_paths=regen_forced_wbs,
                 force_rebuild_prefix=force_rebuild_prefix,
                 exclude_turn_id=last_turn.id,
                 media_dir=self.settings.media_dir,
@@ -1908,6 +2057,9 @@ class TurnOrchestrator:
             applied_state_patches: list[dict[str, Any]] = []
             state_usage: dict[str, Any] | None = None
             if main_result.status == "completed":
+                regen_active_before = [
+                    t for t in await self.repo.list_active_turns(card_id) if t.id != last_turn.id
+                ]
                 (
                     state_schema,
                     state_current,
@@ -1922,6 +2074,8 @@ class TurnOrchestrator:
                     user_text=extract_plain_text_from_blocks(last_turn.user_content),
                     snapshot=assembled.role_snapshot,
                     assistant_text=extract_plain_text_from_blocks(merged_assistant_content),
+                    director_note=last_turn.director_note,
+                    recent_state_history=self._build_recent_state_history(regen_active_before),
                     abort_event=abort_event,
                 )
             elif had_old_state_patches and card.state_config.enabled:

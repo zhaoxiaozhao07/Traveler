@@ -58,8 +58,8 @@ from app.db.models import (
     OptionalThinkingLevel,
     ProviderRecord,
     SlotName,
-    STCardGalleryRecord,
     StateConfig,
+    STCardGalleryRecord,
     ThinkingLevel,
     TriggerConfig,
     TurnRecord,
@@ -178,6 +178,7 @@ class RuntimeSettingsPatchRequest(BaseModel):
 
     default_dream_cron: str | None = None
     default_compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
+    fts_recall_max_tokens: int | None = Field(default=None, ge=800, le=12000)
 
 
 class AgentPinnedPromptsPatchRequest(BaseModel):
@@ -1966,9 +1967,13 @@ def build_api_router() -> APIRouter:
             if isinstance(saved_ratio, (int, float)) and 0.0 < float(saved_ratio) <= 1.0
             else 0.90
         )
+        fts_recall_max_tokens = await rt.repo.get_fts_recall_max_tokens(
+            default=rt.settings.fts_recall_max_tokens
+        )
         return {
             "default_dream_cron": default_dream_cron,
             "default_compact_ratio": default_compact_ratio,
+            "fts_recall_max_tokens": fts_recall_max_tokens,
         }
 
     @router.patch("/settings/runtime")
@@ -2000,6 +2005,13 @@ def build_api_router() -> APIRouter:
             if raw_ratio is None:
                 raise HTTPException(status_code=400, detail="default_compact_ratio 不能为空")
             await rt.repo.set_app_setting("default_compact_ratio", float(raw_ratio))
+
+        if "fts_recall_max_tokens" in updates:
+            raw_recall_tokens = updates["fts_recall_max_tokens"]
+            if raw_recall_tokens is None:
+                raise HTTPException(status_code=400, detail="fts_recall_max_tokens 不能为空")
+            await rt.repo.set_app_setting("fts_recall_max_tokens", int(raw_recall_tokens))
+            rt.settings.fts_recall_max_tokens = int(raw_recall_tokens)
 
         return await get_runtime_settings(request)
 

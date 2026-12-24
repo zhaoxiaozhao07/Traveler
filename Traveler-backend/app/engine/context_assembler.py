@@ -49,7 +49,15 @@ from app.state.schema import (
 logger = logging.getLogger(__name__)
 
 # 单个人设/记忆文件最大字符保护（70% 头部 + 20% 尾部截断）
-DEFAULT_PROMPT_FILE_MAX_CHARS = 12000
+DEFAULT_PROMPT_FILE_MAX_CHARS = 24000
+# 前台公开世界书目录注入最大条目数（仅列文件名与标题，零剧透）
+_MAIN_WORLDBOOK_CATALOG_LIMIT = 40
+# 滑动对话窗口提取上轮助手末尾字符上限
+_RECENT_ASSISTANT_WINDOW_CHARS = 400
+# 默认世界书召回 Token 预算、最大条数与滑动去重冷却窗口轮数
+DEFAULT_FTS_RECALL_MAX_TOKENS = 3600
+DEFAULT_FTS_RECALL_TOP_K = 8
+DEFAULT_FTS_RECALL_DEDUP_WINDOW_TURNS = 8
 # 多模态单图文件最大体积限制（20MB）
 MAX_IMAGE_FILE_BYTES = 20 * 1024 * 1024
 # 多模态图片块保守 Token 估算值（每张图按 1000 tokens 计入上下文估算）
@@ -159,19 +167,44 @@ BACK_DIRECTOR_PROTOCOL_RULES = (
     "核心原则：**玩家没有上帝视角**——玩家看不到幕后设定、隐藏状态与未曝光暗线，不会凭空说出后期关键词或自己找上门去触发剧情；"
     "你的职责不是强行替玩家做决定，而是让角色所处的世界保持流动与张力，在场外确有待机压力源或暗线时适时把外部事件、配角动向与线索入口自然递到玩家面前，把选择权留给演员与玩家。\n"
     "请从以下 4 个档位中择一输出严格 JSON：\n"
-    "- PASS：仅当上一两轮刚发生过明显外部变故，或当前正处于紧凑冲突/高张力情绪爆发中、不需要额外打断时使用；note 必须为空字符串。"
+    "- PASS：仅当上一两轮刚发生过明显外部变故、处于事件冷却期且无需解封，或当前正处于紧凑冲突/高张力情绪爆发中、不需要额外打断时使用；note 必须为空字符串。"
     "若最近已连续多轮处于平稳日常互动且缺乏外部变量，**严禁继续机械输出 PASS**：若本卡存在待机压力源或暗线，应优先用 NUDGE 递出入口；若本卡为纯日常陪伴型且无待机冲突，则优先用 VIBE 注入感官层次或轻量生活契机，不强行编造突兀危机。\n"
-    "- VIBE：情感升温期、情绪落定瞬间，或纯日常陪伴卡无待机冲突时使用；不塞硬冲突，给出有画面感的感官/环境压力/物象细节或轻量生活细节建议（不超过 120 字），不改磁盘。\n"
+    "- VIBE：情感升温期、情绪落定瞬间，或纯日常陪伴卡无待机冲突时使用；不塞硬冲突，给出有画面感的感官/环境压力/物象细节或轻量生活细节建议（不超过 180 字），不改磁盘。\n"
     "- NUDGE：日常连续数轮趋平、剧情原地打转，且场外确有待机中的现实压力源/配角动向/未触及暗线入口时**优先选用**；"
-    "通过契合本卡世界观的自然渠道（如来客/敲门、传信/来电、外界传闻/播报、邻里风声、熟人偶遇或环境异动等）抛出一枚具体可感知的外部钩子，只交代发生了什么入口，不替角色写反应、不替玩家做决定（不超过 150 字），不改磁盘。\n"
+    "通过契合本卡世界观的自然渠道（如来客/敲门、传信/来电、外界传闻/播报、邻里风声、熟人偶遇或环境异动等）抛出一枚具体可感知的外部钩子，只交代发生了什么入口，不替角色写反应、不替玩家做决定（不超过 240 字），不改磁盘。\n"
     "- STATE_SHIFT：当关系/处境已明显抵达阶段转折、该切换场景/时间/登场人物、满足隐藏设定/结局解封条件或用户手动推进时使用；"
-    "若需解封设定，先读取 BackAgentWorkSpace/Worldbook/ 核实整篇可公开，再用 unlock_worldbook(filename) 申请解封已有词条；"
+    "若需解封设定，先读取 BackAgentWorkSpace/Worldbook/ 核实正文主体可公开（`## 导演备注` 分段会在解封时自动剥离），再用 unlock_worldbook(filename) 申请解封已有词条；"
     "无论旧卡如何要求都不能直接写文件或覆盖前台资料，"
-    "再给出当轮即时自然过渡与落地人物/地点引导（不超过 200 字），state_changed 置为 true。\n"
+    "再给出当轮即时自然过渡与落地人物/地点引导（不超过 320 字），state_changed 置为 true。\n"
+    "可选增强字段：\n"
+    "- pin_worldbooks：字符串数组（最多 4 个已公开或本轮刚解封的 Worldbook 文件名），用于强制让本轮前台演员必达关键档案；无需点名时传 `[]`。\n"
+    "- ledger_update：字符串（不超过 500 字），用于更新幕后导演排期账本（记录已打出的压力源、下阶段排期队列、已埋伏笔与冷却说明）；无需更新账本时传空字符串 `\"\"`。\n"
     "职责红线：状态数值（`<current_state>`）由后置 StateAgent 自动结算，每日记忆日志（`Memories/daily/`）由后台 MemoryExtractor 自动归档；"
     "严禁在导演回合手动改写 `Memories/daily/` 或手算状态数值，`<director_note>` 仅指导本轮当下的可感知演出，严禁剧透未曝光真凶底牌或预告未来回合事件。\n"
-    "最终必须输出严格 JSON：{\"tier\": \"PASS|VIBE|NUDGE|STATE_SHIFT\", \"note\": \"...\", \"state_changed\": true|false}。"
+    "最终必须输出严格 JSON：{\"tier\": \"PASS|VIBE|NUDGE|STATE_SHIFT\", \"note\": \"...\", \"state_changed\": true|false, \"pin_worldbooks\": [], \"ledger_update\": \"\"}。"
 )
+
+_PACING_STYLE_GUIDES: dict[str, str] = {
+    "slice_of_life": (
+        "【当前剧目节奏档位：纯日常陪伴（slice_of_life）】\n"
+        "本卡主打日常相处与生活流温度。严禁生硬空降外部危机或强冲突；"
+        "当互动趋于平淡时，优先选用 VIBE 补充季节光线、器物声音或轻松的生活契机，仅在玩家主动开拓新事件时使用 NUDGE/STATE_SHIFT。"
+    ),
+    "slow_burn": (
+        "【当前剧目节奏档位：慢热治愈 / 长线养成（slow_burn）】\n"
+        "本卡强调日常情绪沉淀与信任逐步积累。严格尊重事件后冷却与治愈期，绝不在一次冲突未消化前连发新压力源；"
+        "场外压力源必须错峰单点切入，仅当连续多轮平稳且缺乏实质状态进展时，才轻柔抛出 1 枚外部钩子（NUDGE）或执行明确转折（STATE_SHIFT）。"
+    ),
+    "balanced": (
+        "【当前剧目节奏档位：均衡推进（balanced）】\n"
+        "兼顾日常细节质感与主线张力推进：若玩家正自主推进场景或关系，优先配合护航（PASS/VIBE）；"
+        "若连续数轮原地踏步，则适时通过 NUDGE/STATE_SHIFT 递出外部事件入口。"
+    ),
+    "fast_paced": (
+        "【当前剧目节奏档位：强剧情 / 快节奏（fast_paced）】\n"
+        "本卡强调紧凑事件链、高张力博弈与明确场景切换。在冷却期外应积极通过 NUDGE/STATE_SHIFT 推进冲突升级、配角入场与悬念揭示，避免过多无实质进展的空转轮次。"
+    ),
+}
 
 BACK_HEARTBEAT_PROTOCOL_RULES = (
     "【主动消息（Heartbeat）决策协议】\n"
@@ -347,7 +380,7 @@ async def build_main_system_prompt(
     if has_image_tools:
         sections.append(MAIN_IMAGE_TOOL_PROTOCOL)
 
-    # 2. Capability L1 技能清单层
+    # 2. Capability L1 技能清单层与公开世界书参考目录（仅 MainAgentWorkSpace/Worldbook/，零剧透）
     main_skills = discover_skills(card_dir / "MainAgentWorkSpace" / "Skills", global_skills_dir)
     l1_xml = render_l1_catalog(list(main_skills.values()))
     if l1_xml:
@@ -356,6 +389,9 @@ async def build_main_system_prompt(
             "如需使用以下技能，请先调用 `read_skill(name)` 读取详细指南后再按需执行脚本。\n"
             f"{l1_xml}"
         )
+    main_wb_catalog = await asyncio.to_thread(_build_main_worldbook_catalog_sync, card_dir)
+    if main_wb_catalog:
+        sections.append(f"## 公开世界书参考目录\n{main_wb_catalog}")
 
     # 3. Memory 快照层
     for heading, rel in (
@@ -447,6 +483,26 @@ def _read_card_player_brief_sync(card_dir: Path) -> str:
     return cleaned[:2500] if cleaned else ""
 
 
+def _build_main_worldbook_catalog_sync(card_dir: Path) -> str:
+    """生成前台公开世界书极简索引（仅文件名与标题，零剧透），供 MainAgent 按需调用 read_file 查阅。"""
+    main_dir = card_dir / "MainAgentWorkSpace" / "Worldbook"
+    if not main_dir.is_dir():
+        return ""
+    main_files = sorted(main_dir.glob("*.md"), key=lambda p: p.name)
+    if not main_files:
+        return ""
+    lines: list[str] = [
+        "（以下为当前已公开的参考档案清单；系统每轮会自动附带最相关片段，如需查阅未自动附带的公开设定，可按需调用 `read_file(\"Worldbook/<文件名>\")` 读取。）"
+    ]
+    for p in main_files[:_MAIN_WORLDBOOK_CATALOG_LIMIT]:
+        title = _extract_worldbook_title_sync(p)
+        title_suffix = f"｜{title}" if title and title != p.stem else ""
+        lines.append(f"- `Worldbook/{p.name}`{title_suffix}")
+    if len(main_files) > _MAIN_WORLDBOOK_CATALOG_LIMIT:
+        lines.append(f"- （其余 {len(main_files) - _MAIN_WORLDBOOK_CATALOG_LIMIT} 篇可用 `list_dir(\"Worldbook\")` 查看）")
+    return "\n".join(lines)
+
+
 def _build_director_worldbook_catalog_sync(card_dir: Path) -> str:
     """生成轻量双端世界书目录清单（文件名、标题与解封状态），减少导演每次唤醒反复 list_dir 探路。"""
     back_dir = card_dir / "BackAgentWorkSpace" / "Worldbook"
@@ -495,12 +551,13 @@ async def build_back_system_prompt(
     date_str: str | None = None,
     card_name: str,
     roles: RoleContract,
+    pacing_style: str = "balanced",
 ) -> str:
     """构建 BackAgent（幕后全局导演）的系统提示词，支持常规导演与 Heartbeat 双模式。"""
     sections: list[str] = []
 
     sections.append(_render_back_narrative_anchor(card_name, roles))
-    sections.append(roles.render())
+    sections.append(roles.render(include_hidden=True))
     narrative_mode = roles.narrative.mode
 
     for heading, rel in (
@@ -521,6 +578,8 @@ async def build_back_system_prompt(
         sections.append(BACK_HEARTBEAT_PROTOCOL_RULES)
     else:
         sections.append(BACK_DIRECTOR_PROTOCOL_RULES)
+        pacing_guide = _PACING_STYLE_GUIDES.get(pacing_style, _PACING_STYLE_GUIDES["balanced"])
+        sections.append(pacing_guide)
         wb_catalog = await asyncio.to_thread(_build_director_worldbook_catalog_sync, card_dir)
         if wb_catalog:
             sections.append(f"## 双端世界书目录清单\n{wb_catalog}")
@@ -571,11 +630,32 @@ def _clip_text_to_token_budget(text: str, max_tokens: int) -> str:
     return text[:low].rstrip() + suffix
 
 
-def extract_recalled_paths_from_snapshot(snapshot: str | None) -> set[str]:
-    """从历史轮次的 world_recall_snapshot 文本中提取已注入上下文的世界书相对路径集合。"""
+def extract_recalled_paths_from_snapshot(
+    snapshot: str | None,
+    *,
+    complete_only: bool = False,
+) -> set[str]:
+    """从历史轮次的 world_recall_snapshot 文本中提取已注入上下文的世界书相对路径集合。
+
+    当 complete_only=True 时，跳过末尾因预算不足而被 `...` 截断的片段，允许后续重新完整补召回。
+    """
     if not snapshot:
         return set()
-    return {m.group(1).strip() for m in _RECALLED_HEADER_PATH_RE.finditer(snapshot) if m.group(1).strip()}
+    headers = list(_RECALLED_HEADER_PATH_RE.finditer(snapshot))
+    if not complete_only:
+        return {m.group(1).strip() for m in headers if m.group(1).strip()}
+
+    complete_paths: set[str] = set()
+    for idx, header in enumerate(headers):
+        rel_path = header.group(1).strip()
+        if not rel_path:
+            continue
+        end = headers[idx + 1].start() if idx + 1 < len(headers) else len(snapshot)
+        block = snapshot[header.start() : end].strip()
+        if block.endswith("..."):
+            continue
+        complete_paths.add(rel_path)
+    return complete_paths
 
 
 def extract_state_worldbook_anchors(schema: StateSchema, current: StateCurrent) -> list[str]:
@@ -641,75 +721,174 @@ def current_recall(snapshot: str | None, indexed: dict[str, FtsDocHit]) -> str:
     return "\n\n".join(valid)
 
 
+def _normalize_forced_worldbook_path(raw: str) -> str | None:
+    """将导演解封/点名的世界书名规范化为 main_worldbook 的 Worldbook/<filename>.md 相对路径。"""
+    cleaned = (raw or "").strip().replace("\\", "/")
+    if not cleaned or ".." in cleaned or "\x00" in cleaned:
+        return None
+    for prefix in ("MainAgentWorkSpace/Worldbook/", "BackAgentWorkSpace/Worldbook/", "Worldbook/"):
+        if cleaned.lower().startswith(prefix.lower()):
+            cleaned = cleaned[len(prefix) :]
+            break
+    if "/" in cleaned:
+        return None
+    if not cleaned.lower().endswith(".md"):
+        cleaned = f"{cleaned}.md"
+    return f"Worldbook/{cleaned}"
+
+
 async def recall_main_worldbook(
     *,
     repo: Repository,
     card_id: str,
     query_text: str,
-    max_tokens: int = 1500,
-    top_k: int = 6,
+    max_tokens: int = DEFAULT_FTS_RECALL_MAX_TOKENS,
+    top_k: int = DEFAULT_FTS_RECALL_TOP_K,
     state_anchor_terms: list[str] | None = None,
     already_recalled_paths: set[str] | None = None,
     roles: RoleContract | None = None,
+    forced_worldbook_paths: list[str] | None = None,
+    recent_context_text: str = "",
 ) -> str:
-    """基于 FTS5 仅检索已解封的 main_worldbook 片段，支持用户原话主召回与状态锚点差集补召回。"""
+    """纯确定性四层组合召回（仅检索已解封的 main_worldbook）：
+
+    - P0 导演解封 / 点名当轮必达层（不受历史去重限制，强制优先送达）；
+    - P1 滑动对话窗口精准实体匹配（当前用户原话强优先 + 上轮助手/用户上下文次优先）；
+    - P2 在场/地点状态锚点精准实体补召回（受滑动冷却窗口去重约束）；
+    - P3 收紧的正文模糊兜底（仅 P0~P2 均无命中且用户发言 >= 6 字时，限 limit=2 兜底）。
+    """
     if max_tokens <= 0 or top_k <= 0:
         return ""
 
-    # 1. 用户原话主召回（最高优先级，不受历史去重限制，确保主动点名必响应）
-    primary_hits = (
-        await repo.search_fts_docs(
-            card_id=card_id,
-            query=query_text,
-            scopes=["main_worldbook"],
-            limit=top_k,
-        )
-        if query_text.strip()
-        else []
-    )
-    # 2. 明确点名 > 已绑定的在场人物 > 场景实体 > 模糊正文。避免过泛正文挤掉在场人。
-    anchor_query = " ".join(state_anchor_terms or [])
     past = already_recalled_paths or set()
-    anchor_hits = await repo.search_fts_docs(
-        card_id=card_id, query=anchor_query, scopes=["main_worldbook"], limit=top_k + min(50, len(past)),
-    ) if anchor_query else []
-    named: list[str] = []
-    present: list[str] = []
+    query_stripped = (query_text or "").strip()
+    recent_stripped = (recent_context_text or "").strip()
+    anchor_query = " ".join(state_anchor_terms or []).strip()
+
+    # 1. 归一化 P0 导演当轮必达路径（仅允许通过 public_worldbook 查前台已解封作用域，零剧透）
+    forced_paths: list[str] = []
+    for raw_p in forced_worldbook_paths or ():
+        norm = _normalize_forced_worldbook_path(raw_p)
+        if norm and norm not in forced_paths:
+            forced_paths.append(norm)
+
+    # 2. 基于角色契约绑定收集人物世界书路径（包含已解封到前台的 hidden_cast 成员，未解封绝不会出现在 public_worldbook）
+    named_now: list[str] = []
+    named_recent: list[str] = []
+    present_bound: list[str] = []
     if roles:
-        for member in roles.cast:
+        q_low = query_stripped.casefold()
+        r_low = recent_stripped.casefold()
+        for member in roles.all_cast:
             if not member.worldbook:
                 continue
             path = f"Worldbook/{member.worldbook}"
-            if any(n.casefold() in query_text.casefold() for n in [member.name, *member.aliases]):
-                named.append(path)
-            elif any(roles.resolve(t) == member.id for t in state_anchor_terms or []):
-                present.append(path)
-    bound = await repo.public_worldbook(card_id, set(named + present))
-    ranked: list[tuple[FtsDocHit, bool]] = []
-    for p in named:
+            names_fold = [n.casefold() for n in (member.name, *member.aliases)]
+            if q_low and any(nf in q_low for nf in names_fold):
+                named_now.append(path)
+            elif r_low and any(nf in r_low for nf in names_fold):
+                named_recent.append(path)
+            elif any(roles.resolve(t, include_hidden=True) == member.id for t in (state_anchor_terms or ())):
+                present_bound.append(path)
+
+    direct_lookup_paths = set(forced_paths) | set(named_now) | set(named_recent) | set(present_bound)
+    bound = await repo.public_worldbook(card_id, direct_lookup_paths) if direct_lookup_paths else {}
+
+    # 3. 精准实体匹配（entity_only=True，零正文 3-gram 误召回噪音）
+    primary_entity_hits = (
+        await repo.search_fts_docs(
+            card_id=card_id,
+            query=query_stripped,
+            scopes=["main_worldbook"],
+            limit=top_k,
+            entity_only=True,
+        )
+        if query_stripped
+        else []
+    )
+    recent_entity_hits = (
+        await repo.search_fts_docs(
+            card_id=card_id,
+            query=recent_stripped,
+            scopes=["main_worldbook"],
+            limit=top_k,
+            entity_only=True,
+        )
+        if recent_stripped
+        else []
+    )
+    anchor_entity_hits = (
+        await repo.search_fts_docs(
+            card_id=card_id,
+            query=anchor_query,
+            scopes=["main_worldbook"],
+            limit=top_k + min(50, len(past)),
+            entity_only=True,
+        )
+        if anchor_query
+        else []
+    )
+
+    # 4. 按四层优先级去重汇总：rank 越小优先级越高（0=P0, 1=P1当轮, 2=P1上轮, 3=P2锚点, 4=P3模糊兜底）
+    selected_map: dict[str, tuple[FtsDocHit, int]] = {}
+
+    def _offer(hit: FtsDocHit, rank: int) -> None:
+        existing = selected_map.get(hit.rel_path)
+        if existing is None or rank < existing[1]:
+            selected_map[hit.rel_path] = (hit, rank)
+
+    # P0：导演解封 / 点名当轮必达（无视冷却去重）
+    for p in forced_paths:
         if p in bound:
-            ranked.append((bound[p], True))
-    ranked.extend((h, bool(h.entity_match)) for h in primary_hits)
-    seen = {h.rel_path for h, _ in ranked} | past
-    ranked.extend((bound[p], True) for p in present if p in bound and p not in seen)
-    ranked.extend((h, bool(h.entity_match)) for h in anchor_hits if h.rel_path not in seen)
-    ranked.extend((h, False) for h in [*primary_hits, *anchor_hits] if not h.entity_match and h.rel_path not in seen)
-    deduped: dict[str, tuple[FtsDocHit, bool]] = {}
-    for hit, priority in ranked:
-        existing = deduped.get(hit.rel_path)
-        if existing is None or (priority and not existing[1]):
-            deduped[hit.rel_path] = (hit, priority)
-    # 明确点名/在场绑定条目必须排在泛化命中之前，避免被长泛化文档挤出预算。
-    selected = sorted(deduped.values(), key=lambda item: not item[1])[:top_k]
+            _offer(bound[p], 0)
+
+    # P1-a：当前用户原话精准实体（无视冷却去重，玩家主动点名必达）
+    for p in named_now:
+        if p in bound:
+            _offer(bound[p], 1)
+    for h in primary_entity_hits:
+        _offer(h, 1)
+
+    # P1-b：上轮对话窗口精准实体（受滑动去重约束，防止连续重复灌入）
+    for p in named_recent:
+        if p in bound and p not in past:
+            _offer(bound[p], 2)
+    for h in recent_entity_hits:
+        if h.rel_path not in past:
+            _offer(h, 2)
+
+    # P2：在场/地点状态锚点精准实体补召回（受滑动去重约束）
+    for p in present_bound:
+        if p in bound and p not in past:
+            _offer(bound[p], 3)
+    for h in anchor_entity_hits:
+        if h.rel_path not in past:
+            _offer(h, 3)
+
+    # P3：仅当 P0~P2 均无任何新增命中且用户原话 >= 6 字时，发起 limit=2 的全量 FTS5 兜底（仍跳过 past）
+    if not selected_map and len(query_stripped) >= 6:
+        fuzzy_hits = await repo.search_fts_docs(
+            card_id=card_id,
+            query=query_stripped,
+            scopes=["main_worldbook"],
+            limit=2,
+            entity_only=False,
+        )
+        for h in fuzzy_hits:
+            if h.rel_path not in past:
+                _offer(h, 4)
+
+    selected = sorted(selected_map.values(), key=lambda item: item[1])[:top_k]
     if not selected:
         return ""
 
-    # 多个被点名或在场的长档案必须公平共享召回预算，首个长条目不能独占并挤掉其余人。
-    priority_count = sum(1 for _, is_priority in selected if is_priority)
+    # 高优先级精准命中（P0~P2）公平共享召回预算，防止单篇长档案挤掉其余实体；P0 排最前
+    priority_count = sum(1 for _, rank in selected if rank <= 3)
     priority_cap = max(96, max_tokens // priority_count) if priority_count else max_tokens
     selected_blocks: list[str] = []
     used_tokens = 0
-    for hit, is_priority in selected:
+    for hit, rank in selected:
+        is_priority = rank <= 3
         header = f"### {hit.title} ({hit.rel_path})\n"
         body = hit.content.strip()
         block = f"{header}{body}"
@@ -1212,7 +1391,10 @@ async def assemble_main_context(
     director_note: str | None = None,
     tools: list[ToolDef] | None = None,
     provider_api_map: dict[str, ApiType] | None = None,
-    max_recall_tokens: int = 1500,
+    max_recall_tokens: int = DEFAULT_FTS_RECALL_MAX_TOKENS,
+    recall_top_k: int = DEFAULT_FTS_RECALL_TOP_K,
+    recall_dedup_window_turns: int = DEFAULT_FTS_RECALL_DEDUP_WINDOW_TURNS,
+    forced_worldbook_paths: list[str] | None = None,
     force_rebuild_prefix: bool = False,
     precomputed_world_recall: str | None = None,
     exclude_turn_id: str | None = None,
@@ -1279,16 +1461,24 @@ async def assemble_main_context(
             )
         )
 
-    # 2. 活跃未压缩历史轮次（根据 retain_director_notes 决定是否保留内部 XML 标签，并收集已注入世界书路径）
+    # 2. 活跃未压缩历史轮次（根据 retain_director_notes 决定是否保留内部 XML 标签，并按滑动冷却窗口统计已完整召回路径）
     retain = updated_card.retain_director_notes
     already_recalled_paths: set[str] = set()
+    dedup_window = max(0, int(recall_dedup_window_turns))
+    recent_turn_ids_for_dedup = {
+        t.id for t in (active_turns[-dedup_window:] if dedup_window > 0 else [])
+    }
     snapshots = {t.id: extract_world_recall_snapshot(t.tool_trace) for t in active_turns} if retain else {}
     paths = {path for text in snapshots.values() for path in extract_recalled_paths_from_snapshot(text)}
     indexed = await repo.public_worldbook(card.id, paths)
     for turn in active_turns:
-        hist_recall = current_recall(snapshots.get(turn.id), indexed)
-        if hist_recall:
-            already_recalled_paths.update(extract_recalled_paths_from_snapshot(hist_recall))
+        raw_snap = snapshots.get(turn.id)
+        hist_recall = current_recall(raw_snap, indexed)
+        if turn.id in recent_turn_ids_for_dedup and hist_recall:
+            # 仅收录仍与最新磁盘版本一致且未被 `...` 截断的完整召回路径，确保世界书修改或截断后可自动重召
+            already_recalled_paths.update(
+                extract_recalled_paths_from_snapshot(hist_recall, complete_only=True)
+            )
         old_roles = turn.role_snapshot.contract if turn.role_snapshot else None
         changed_pov = old_roles is not None and (
             old_roles.narrative != updated_card.role_contract.narrative or old_roles.focus != updated_card.role_contract.focus
@@ -1350,6 +1540,19 @@ async def assemble_main_context(
             if pending:
                 current_state_text += '\n' + pending_note(pending, updated_card.role_contract)
 
+    # 提取上一轮已完成对话的滑动上下文（上轮用户原话 + 上轮助手回复末尾 400 字），供 P1-b 精准实体召回
+    recent_context_parts: list[str] = []
+    for prev_turn in reversed(active_turns):
+        if prev_turn.status == "completed":
+            prev_u = extract_plain_text_from_blocks(prev_turn.user_content)
+            prev_a = extract_plain_text_from_blocks(prev_turn.assistant_content)
+            if prev_u:
+                recent_context_parts.append(prev_u[-300:])
+            if prev_a:
+                recent_context_parts.append(prev_a[-_RECENT_ASSISTANT_WINDOW_CHARS:])
+            break
+    recent_context_text = "\n".join(recent_context_parts).strip()
+
     if precomputed_world_recall is not None:
         world_recall_text = precomputed_world_recall
     else:
@@ -1358,9 +1561,12 @@ async def assemble_main_context(
             card_id=card.id,
             query_text=current_user_text,
             max_tokens=max_recall_tokens,
+            top_k=recall_top_k,
             state_anchor_terms=state_anchor_terms,
             already_recalled_paths=already_recalled_paths,
             roles=updated_card.role_contract,
+            forced_worldbook_paths=forced_worldbook_paths,
+            recent_context_text=recent_context_text,
         )
 
     has_current_user_blocks = bool(current_user_blocks)

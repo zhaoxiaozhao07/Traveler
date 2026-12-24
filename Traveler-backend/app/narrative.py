@@ -47,10 +47,11 @@ class Narrative(ContractModel):
 
 
 class RoleContract(ContractModel):
-    """只登记前台可知的信息，隐藏身份、暗线和未解封姓名不得放入阵容。"""
+    """登记角色身份与叙事契约：cast 为开局公开阵容，hidden_cast 仅幕后导演与状态/记忆系统可见。"""
 
     narrative: Narrative
     cast: list[CastMember] = Field(max_length=200)
+    hidden_cast: list[CastMember] = Field(default_factory=list, max_length=200)
     player: Player = Field(default_factory=Player)
 
     @model_validator(mode="after")
@@ -65,6 +66,17 @@ class RoleContract(ContractModel):
             keys = {x.casefold() for x in (person.id, person.name, *person.aliases)}
             if seen & keys:
                 raise ValueError(f"人物 ID、姓名或别名有歧义：{sorted(seen & keys)}")
+            seen.update(keys)
+            if person.worldbook:
+                if person.worldbook.casefold() in books:
+                    raise ValueError("不同人物不能绑定同一份人物档案")
+                books.add(person.worldbook.casefold())
+        for person in self.hidden_cast:
+            if person.role == "protagonist":
+                raise ValueError(f"幕后人物 hidden_cast 不允许声明为主角 protagonist：{person.id}")
+            keys = {x.casefold() for x in (person.id, person.name, *person.aliases)}
+            if seen & keys:
+                raise ValueError(f"幕后人物 ID、姓名或别名与已有角色冲突：{sorted(seen & keys)}")
             seen.update(keys)
             if person.worldbook:
                 if person.worldbook.casefold() in books:
@@ -88,19 +100,30 @@ class RoleContract(ContractModel):
         return next((m for m in self.cast if m.id == self.narrative.viewpoint_character_id), None)
 
     @property
+    def all_cast(self) -> list[CastMember]:
+        """返回公开 cast 与幕后 hidden_cast 合并后的全量人物列表。"""
+        return [*self.cast, *self.hidden_cast]
+
+    @property
     def names(self) -> dict[str, str]:
         return {self.player.id: self.player.name, **{m.id: m.name for m in self.cast}}
 
-    def resolve(self, token: str) -> str | None:
+    @property
+    def all_names(self) -> dict[str, str]:
+        """返回包含玩家、公开 cast 与幕后 hidden_cast 的全量 ID -> 标准姓名映射。"""
+        return {self.player.id: self.player.name, **{m.id: m.name for m in self.all_cast}}
+
+    def resolve(self, token: str, *, include_hidden: bool = False) -> str | None:
         key = token.strip().casefold()
         if key in (self.player.name.casefold(), "player", "user", "用户", "玩家"):
             return "player"
-        for m in self.cast:
+        pool = self.all_cast if include_hidden else self.cast
+        for m in pool:
             if key in (v.casefold() for v in (m.id, m.name, *m.aliases)):
                 return m.id
         return None
 
-    def render(self) -> str:
+    def render(self, *, include_hidden: bool = False) -> str:
         n = self.narrative
         player = self.player
         lines = [
@@ -126,6 +149,11 @@ class RoleContract(ContractModel):
         for m in self.cast:
             aliases = f"（又称{'、'.join(m.aliases)}）" if m.aliases else ""
             lines.append(f"- {'主角' if m.role == 'protagonist' else '配角'} [{m.id}] {m.name}{aliases}")
+        if include_hidden and self.hidden_cast:
+            lines.append("【未公开/待登场幕后人物（严禁提前剧透给前台）】")
+            for m in self.hidden_cast:
+                aliases = f"（又称{'、'.join(m.aliases)}）" if m.aliases else ""
+                lines.append(f"- 幕后配角 [{m.id}] {m.name}{aliases}")
         return "\n".join(lines)
 
 class RoleSnapshot(ContractModel):
@@ -135,11 +163,11 @@ class RoleSnapshot(ContractModel):
     pending_offers: dict[str, str] = Field(default_factory=dict)
     structured: bool = True
 
-    def render(self) -> str:
+    def render(self, *, include_hidden: bool = False) -> str:
         before = "、".join(self.present_before) or "未记录"
         after = "、".join(self.present_after) or "未记录"
         return (
-            f"{self.contract.render()}\n轮初在场：{before}；轮末在场：{after}。区分进入和离开，不要倒推说话人。"
+            f"{self.contract.render(include_hidden=include_hidden)}\n轮初在场：{before}；轮末在场：{after}。区分进入和离开，不要倒推说话人。"
             + (
                 f"\n未完成交接（物品:原持有人ID）：{self.pending_offers}，不可写成已转手。"
                 if self.pending_offers
@@ -201,6 +229,11 @@ def role_fields(meta: dict[str, Any], *, rules: str = "") -> dict[str, Any]:
     cast = meta.get("cast")
     if not isinstance(cast, list) or not cast:
         raise ValueError("card.yaml 必须提供非空 cast，不能用卡片标题代替人物")
+    hidden_cast = meta.get("hidden_cast")
+    if hidden_cast is None:
+        hidden_cast = []
+    elif not isinstance(hidden_cast, list):
+        raise ValueError("card.yaml 的 hidden_cast 必须是数组")
     player = meta.get("player")
     if not isinstance(player, dict):
         raise ValueError("card.yaml 必须提供 player 映射")
@@ -208,7 +241,9 @@ def role_fields(meta: dict[str, Any], *, rules: str = "") -> dict[str, Any]:
     hint = declared_mode(rules) if rules else None
     if hint and hint != narrative.mode:
         raise ValueError(f"AGENTS.md 声明 {hint}，与卡片 {narrative.mode} 冲突")
-    contract = RoleContract.model_validate({"narrative": narrative, "cast": cast, "player": player})
+    contract = RoleContract.model_validate(
+        {"narrative": narrative, "cast": cast, "hidden_cast": hidden_cast, "player": player}
+    )
     return {"name": name, "role_contract": contract}
 
 
@@ -239,7 +274,7 @@ _PLAYER_ACTION = re.compile(
 
 def prose_error(text: str, roles: RoleContract, *, user_text: str | None = None) -> str | None:
     # 仅“登记姓名：……”属于剧本式台词，不能连同“我说：”一类叙述一起删除。
-    speakers = {label for m in roles.cast for label in (m.name, *m.aliases)}
+    speakers = {label for m in roles.all_cast for label in (m.name, *m.aliases)}
     narration = "\n".join(
         line
         for line in unquoted(text).splitlines()
@@ -255,7 +290,21 @@ def prose_error(text: str, roles: RoleContract, *, user_text: str | None = None)
         and player not in {"用户", "玩家"}
         and player in narration
     ):
-        return f"只在旁白里用“你”指代玩家，不能改称{player}，也不能替玩家补写动作或回答"
+        # 严格禁止当前场景直称玩家姓名代替“你”（如“林灯看着顾远”“林泽站起身”），
+        # 但精准放行回忆对比、所属格、他人呼喊及证件署名等合法语境。
+        escaped_player = re.escape(player)
+        _recall_prefix_re = re.compile(
+            r"(?:过去|以前|曾经|记忆|从前|原来|当初|那个|那位|名为|叫作?|唤作?|喊着?|喊了?|叫着?|叫了?|呼喊|提及|提到|说起|谈起|念着?|念出|写着|署名|印着|属于|不像|不同于|宛如|仿佛|如同|像是)(?:的|那个|那位|一声)?\s*$"
+        )
+        _possessive_suffix_re = re.compile(
+            r"^(?:的|家|爸|妈|父|母|哥|姐|弟|妹|本人|名字|姓名|全名|证件|身份证|名下|户头|旧|以前|过去)"
+        )
+        for m in re.finditer(escaped_player, narration):
+            prefix_ctx = narration[max(0, m.start() - 12) : m.start()]
+            suffix_ctx = narration[m.end() : min(len(narration), m.end() + 8)]
+            if _recall_prefix_re.search(prefix_ctx) or _possessive_suffix_re.search(suffix_ctx):
+                continue
+            return f"只在旁白里用“你”指代玩家，不能改称{player}，也不能替玩家补写动作或回答"
     if user_text is not None:
         for match in _PLAYER_ACTION.finditer(narration):
             if match[1] not in user_text and not re.search(

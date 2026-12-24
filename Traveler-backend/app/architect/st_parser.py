@@ -1127,7 +1127,7 @@ def _extract_event_controller_info(title: str, content: str) -> dict[str, Any] |
     if referenced or (title_is_controller and (has_ejs or has_if_branch)):
         return {
             "referenced_entries": referenced,
-            "logic_text": raw[:3000],
+            "logic_text": raw[:30000],
         }
     return None
 
@@ -1151,7 +1151,7 @@ def _extract_mvu_state_spec_info(title: str, content: str) -> dict[str, Any] | N
     return {
         "name": title,
         "char_count": len(raw),
-        "content": raw[:4000],
+        "content": raw[:30000],
     }
 
 
@@ -1427,12 +1427,12 @@ def _parse_normalized_card_dict(
                     detected_wrapper_tags.append(wt)
             clues = _extract_clues_from_text(find_regex + "\n" + replace_string)
             _merge_clues(clues)
-            visible_summary = _extract_html_visible_text(replace_string, max_len=600)
+            visible_summary = _extract_html_visible_text(replace_string, max_len=3000)
             stripped_artifacts.append(
                 {
                     "kind": "regex_script",
                     "name": script_name,
-                    "find_regex": find_regex[:300],
+                    "find_regex": find_regex[:1200],
                     "placement": placement,
                     "disabled": disabled,
                     "wrapper_tags": wrappers,
@@ -1463,7 +1463,7 @@ def _parse_normalized_card_dict(
                             if ln.strip() and not ln.strip().startswith("import ")
                         ]
                         if non_import_lines and _TH_SCHEMA_CODE_HINT_RE.search(scontent):
-                            compact_snippet = "\n".join(non_import_lines).strip()[:1500]
+                            compact_snippet = "\n".join(non_import_lines).strip()[:15000]
                             if compact_snippet:
                                 th_schema_snippets.append({"name": sname, "snippet": compact_snippet})
                 elif isinstance(item, list) and item:
@@ -1627,7 +1627,7 @@ def _parse_normalized_card_dict(
                     "constant": is_constant,
                     "char_count": len(raw_content),
                     "preview": raw_content.strip()[:160],
-                    "content": raw_content.strip()[:2000],
+                    "content": raw_content.strip()[:20000],
                     "referenced_by_controller": False,
                     "source_id": source_id,
                 }
