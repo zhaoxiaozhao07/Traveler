@@ -281,6 +281,8 @@ def test_player_predictor_config_opening_and_fallback_flow(tmp_path: Path) -> No
             "```text\n林川：我接过茶杯，把那张汇款单推到她面前：“正是，我来查清这笔钱的来路。”\n```",
             "我摇了摇头，把风衣领子竖起来：“今晚风太大，明天一早我们再去码头核对账本。”",
             "我忽然笑了一声，把茶杯往桌沿一叩：“不如你先告诉我，是谁让你在这等我的？”",
+            "苏晚垂眸看着桌上的汇款单，神色微沉：“这笔账不是我经手的，你找错地方了。”",
+            '{"patches": []}',
         ]
     )
     settings = Settings(workspace_dir=workspace_dir, enable_scheduler=False)
@@ -392,6 +394,17 @@ def test_player_predictor_config_opening_and_fallback_flow(tmp_path: Path) -> No
         third_call = driver.calls[2]
         assert "<previous_suggestion_to_avoid>" in third_call["user_prompt"]
         assert expand_data["suggestion"] in third_call["user_prompt"]
+
+        # 5. 验证预测完成后直接通过 POST /turns 正式发送用户消息可正常落库完成（防 SubmitTurnRequest 字段回归）
+        send_res = client.post(
+            "/api/v1/cards/card-predict/turns",
+            json={
+                "content": [{"type": "text", "text": pred_data["suggestion"]}],
+                "force_director": False,
+            },
+        )
+        assert send_res.status_code == 200, send_res.text
+        assert send_res.json()["status"] == "completed"
 
 
 def test_player_predictor_funnel_context_and_spoiler_isolation(tmp_path: Path) -> None:

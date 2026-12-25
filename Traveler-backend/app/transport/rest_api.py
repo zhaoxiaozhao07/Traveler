@@ -234,6 +234,7 @@ class SubmitTurnRequest(BaseModel):
 
     content: str | list[dict[str, Any]]
     force_director: bool = False
+    hint: str | None = None
 
 
 class PredictPlayerInputRequest(BaseModel):
@@ -241,7 +242,6 @@ class PredictPlayerInputRequest(BaseModel):
 
     draft_hint: str | None = Field(default=None, max_length=2000)
     exclude_previous: str | None = Field(default=None, max_length=4000)
-    hint: str | None = None
 
 
 class RegenerateRequest(BaseModel):
