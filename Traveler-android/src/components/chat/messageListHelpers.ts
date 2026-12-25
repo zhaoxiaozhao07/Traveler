@@ -15,22 +15,60 @@ export const RETAINED_OLDER_TURNS_ON_BOTTOM = 30;
 export const OLDER_LOAD_COOLDOWN_MS = 600;
 
 export interface PostGenerationScrollMetrics {
-  /** 列表真实总内容高度（dp） */
+  /** ScrollView 当前上报的列表内容总高度（dp） */
   contentHeight: number;
   /** 列表可视视口高度（dp） */
   layoutHeight: number;
   /** ListFooterComponent 真实测量高度（dp） */
   footerHeight: number;
-  /** 最新一条持久化轮次（TurnRow）真实测量高度（dp） */
-  latestTurnHeight: number;
   /** FlatList contentContainerStyle.paddingBottom（dp） */
   bottomContentPadding: number;
+  /** 目标轮次 CellRenderer 在 ScrollView 内容容器中的原生实测 layout.y（dp） */
+  cellTopY: number;
+  /** 目标轮次 CellRenderer 的原生实测 layout.height（dp） */
+  cellHeight: number;
+  /** 模型回复卡片（4楼）相对于本轮 TurnRow 顶部的原生实测 layout.y（dp） */
+  assistantOffsetY: number;
+  /** 模型回复卡片（4楼）自身的原生实测 layout.height（dp） */
+  assistantHeight: number;
+  /** 定位到模型回复卡片顶部时预留的顶部呼吸间距（dp，默认 8） */
+  topMargin?: number;
 }
 
 export type PostGenerationScrollTarget =
   | { kind: 'none' }
-  | { kind: 'bottom' }
+  | { kind: 'pending' }
   | { kind: 'offset'; offset: number };
+
+export interface MainReplyStreamingCheckInput {
+  /** 当前卡片是否处于实时流式连接态 */
+  isLiveStreaming: boolean;
+  /** 当前流式阶段（如 director_thinking / main_streaming / tool_running / state_settling） */
+  liveStreamPhase: string | null;
+  /** 是否正在提交新消息请求 */
+  isSubmitting: boolean;
+  /** 是否正在重生成回复 */
+  isRegenerating: boolean;
+  /** 本轮主模型是否已经进入状态师结算阶段 */
+  hasSettledMainInCurrentRun: boolean;
+}
+
+/**
+ * 判定主模型正文是否仍处于活跃生成/准备阶段：
+ * 一旦后端广播 state_settling（主模型回复已完成、后台状态师开始写状态），
+ * 立即返回 false，使前端立刻停止贴底拉扯并跳转至模型回复开头供用户阅读正文。
+ */
+export function isMainReplyActivelyStreaming(
+  input: MainReplyStreamingCheckInput,
+): boolean {
+  if (input.isLiveStreaming) {
+    return input.liveStreamPhase !== 'state_settling';
+  }
+  return (
+    (input.isSubmitting || input.isRegenerating) &&
+    !input.hasSettledMainInCurrentRun
+  );
+}
 
 /**
  * 识别正常对话超过 PAGE_SIZE（默认 50 轮）后最新页窗口右移滑出的旧轮次：
@@ -97,10 +135,11 @@ export function mergePreservedOlderTurns(
 }
 
 /**
- * 计算流式生成完毕后的一次性精确滚动目标（完全不依赖 FlatList.scrollToIndex 估算，根治失败递归死循环）：
- * - 整页不足一屏：无需滚动；
- * - 最新一条轮次完整装入当前屏幕：平滑停靠在列表底部即可，避免多余跳动；
- * - 最新一条轮次超过一屏：基于原生实测高度精确计算其顶部偏移，一次性滚至新消息开头方便从头完整阅读。
+ * 计算主模型回复完毕后的一次性精确滚动目标（基于原生实测 Cell 坐标与回复卡片内部偏移）：
+ * - 布局尚未完成首次原生测量时返回 pending，绝不基于过期 contentHeight/footerHeight 盲目倒推回 1/2 楼；
+ * - 整页不足一屏：返回 none 无需滚动；
+ * - 模型回复卡片超过一屏：精准对齐至模型回复卡片（4楼）顶部并留出呼吸顶距，跳过用户消息气泡方便直接从头阅读；
+ * - 模型回复卡片一屏内可完整展示：自然钳制在最大可滚动偏移（列表底部），在屏幕内完整展示本轮回复并保留上方用户消息上下文。
  */
 export function computePostGenerationScrollTarget(
   metrics: PostGenerationScrollMetrics,
@@ -109,35 +148,57 @@ export function computePostGenerationScrollTarget(
     contentHeight,
     layoutHeight,
     footerHeight,
-    latestTurnHeight,
     bottomContentPadding,
+    cellTopY,
+    cellHeight,
+    assistantOffsetY,
+    assistantHeight,
+    topMargin = 8,
   } = metrics;
 
-  if (layoutHeight <= 0 || contentHeight <= layoutHeight) {
+  if (!Number.isFinite(layoutHeight) || layoutHeight <= 0) {
+    return { kind: 'pending' };
+  }
+
+  if (
+    !Number.isFinite(cellTopY) ||
+    cellTopY < 0 ||
+    !Number.isFinite(cellHeight) ||
+    cellHeight <= 0 ||
+    !Number.isFinite(assistantHeight) ||
+    assistantHeight <= 0
+  ) {
+    return { kind: 'pending' };
+  }
+
+  const safeFooter = Math.max(0, Number.isFinite(footerHeight) ? footerHeight : 0);
+  const safeBottomPadding = Math.max(
+    0,
+    Number.isFinite(bottomContentPadding) ? bottomContentPadding : 0,
+  );
+  const safeContentHeight = Number.isFinite(contentHeight) ? contentHeight : 0;
+
+  // 当 Cell.onLayout 先于 ScrollView.onContentSizeChange 到达时，使用实测几何下界防止误截断
+  const effectiveContentHeight = Math.max(
+    safeContentHeight,
+    cellTopY + cellHeight + safeFooter + safeBottomPadding,
+  );
+
+  if (effectiveContentHeight <= layoutHeight) {
     return { kind: 'none' };
   }
 
-  const maxOffset = Math.max(0, contentHeight - layoutHeight);
+  const maxOffset = Math.max(0, effectiveContentHeight - layoutHeight);
+  const safeAssistantOffsetY = Number.isFinite(assistantOffsetY)
+    ? Math.max(0, assistantOffsetY)
+    : 0;
+  const safeTopMargin = Number.isFinite(topMargin) ? Math.max(0, topMargin) : 8;
 
-  // 最新轮次尚未完成布局测量时安全贴底，绝不凭估算盲目乱跳
-  if (latestTurnHeight <= 0) {
-    return { kind: 'bottom' };
-  }
-
-  // 一屏内可以完整放下最新一条轮次（留 16dp 视觉余量）时，直接贴底展示最自然
-  if (latestTurnHeight <= layoutHeight - 16) {
-    return { kind: 'bottom' };
-  }
-
-  // 超长回复：精确扣减底部留白、Footer 高度与本轮实际高度，定位到本轮顶部并留出 8dp 顶距
-  const rawTopOffset =
-    contentHeight -
-    Math.max(0, footerHeight) -
-    Math.max(0, bottomContentPadding) -
-    latestTurnHeight -
-    8;
-
-  const clampedOffset = Math.max(0, Math.min(maxOffset, rawTopOffset));
+  const assistantStartOffset = Math.max(
+    0,
+    cellTopY + safeAssistantOffsetY - safeTopMargin,
+  );
+  const clampedOffset = Math.max(0, Math.min(maxOffset, assistantStartOffset));
   return { kind: 'offset', offset: clampedOffset };
 }
 

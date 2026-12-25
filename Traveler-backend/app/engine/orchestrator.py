@@ -1022,6 +1022,8 @@ class TurnOrchestrator:
         recent_state_history: list[dict[str, Any]] | None = None,
         hint: str | None = None,
         abort_event: asyncio.Event | None = None,
+        turn_id: str | None = None,
+        emit_phase: bool = False,
     ) -> tuple[
         StateSchema | None,
         StateCurrent | None,
@@ -1040,6 +1042,22 @@ class TurnOrchestrator:
 
         current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema)
         snapshot.pending_offers = still_pending(snapshot.pending_offers, assistant_text)
+
+        # 仅当确认存在待结算字段、未触发中断且具备可用状态槽位时广播状态师结算阶段，
+        # 让客户端在主模型正文完成后立刻定位到正文起点供用户阅读，避免干等状态师结算
+        if (
+            emit_phase
+            and turn_id
+            and schema.fields
+            and (abort_event is None or not abort_event.is_set())
+            and self.state_agent.resolve_state_slot(card.id) is not None
+        ):
+            await self.ws_manager.broadcast_transient(
+                "phase",
+                {"phase": "state_settling", "turn_id": turn_id},
+                card_id=card.id,
+            )
+
         try:
             settlement = await self.state_agent.settle_turn(
                 card_id=card.id,
@@ -1469,6 +1487,8 @@ class TurnOrchestrator:
                     director_note=director_note,
                     recent_state_history=self._build_recent_state_history(active_turns_before),
                     abort_event=abort_event,
+                    turn_id=turn.id,
+                    emit_phase=True,
                 )
                 if state_degraded_error:
                     merged_trace.append({"type": "state_error", "message": state_degraded_error})
@@ -1787,6 +1807,8 @@ class TurnOrchestrator:
                     snapshot=assembled.role_snapshot,
                     assistant_text=extract_plain_text_from_blocks(merged_assistant_blocks),
                     abort_event=abort_event,
+                    turn_id=turn.id,
+                    emit_phase=True,
                 )
                 if state_degraded_error:
                     merged_trace.append({"type": "state_error", "message": state_degraded_error})
@@ -2139,6 +2161,8 @@ class TurnOrchestrator:
                     director_note=last_turn.director_note,
                     recent_state_history=self._build_recent_state_history(regen_active_before),
                     abort_event=abort_event,
+                    turn_id=last_turn.id,
+                    emit_phase=True,
                 )
                 if state_degraded_error:
                     merged_trace.append({"type": "state_error", "message": state_degraded_error})

@@ -185,6 +185,8 @@ export const AssistantTurn = memo(function AssistantTurn({
   const [copied, setCopied] = useState(false);
 
   const isLiveStreaming = Boolean(stream?.isStreaming);
+  const isSettlingState =
+    isLiveStreaming && stream?.phase === 'state_settling';
 
   const parsedTurn = useMemo(() => {
     const thinkingBlocks: ThinkingContentBlock[] = [];
@@ -244,7 +246,7 @@ export const AssistantTurn = memo(function AssistantTurn({
   }, [turn]);
 
   const displayText = isLiveStreaming
-    ? stream?.responseText ?? ''
+    ? stream?.responseText || (isSettlingState ? parsedTurn.responseText : '') || ''
     : parsedTurn.responseText || stream?.responseText || '';
 
   const thinkingProps = useMemo(() => {
@@ -266,7 +268,8 @@ export const AssistantTurn = memo(function AssistantTurn({
         segments: liveSegments,
         isThinking: isCurrentlyThinking,
         hasResponseStarted:
-          !isCurrentlyThinking && stream.responseText.length > 0,
+          (!isCurrentlyThinking && stream.responseText.length > 0) ||
+          stream.phase === 'state_settling',
         startedAt: stream.thinkingStartedAt,
         baseElapsedMs: stream.thinkingAccumulatedMs,
         durationMs: isCurrentlyThinking ? null : stream.thinkingDurationMs,
@@ -430,7 +433,7 @@ export const AssistantTurn = memo(function AssistantTurn({
   }, [cardId, directorDebugMode, isLiveStreaming, parsedTurn, stream]);
 
   const phaseIndicator = useMemo(() => {
-    if (!isLiveStreaming || !stream) {
+    if (!isLiveStreaming || !stream || stream.phase === 'state_settling') {
       return null;
     }
     if (stream.phase === 'director_thinking') {
@@ -626,7 +629,7 @@ export const AssistantTurn = memo(function AssistantTurn({
                   color: colors.accent,
                 }}
               >
-                回应中
+                {isSettlingState ? '状态结算中' : '回应中'}
               </Text>
             </View>
           ) : turn ? (
@@ -727,7 +730,10 @@ export const AssistantTurn = memo(function AssistantTurn({
         {/* 5. 块级 Memo 富文本正文 */}
         {displayText ? (
           <View style={styles.markdownWrap}>
-            <MarkdownBlock content={displayText} isStreaming={isLiveStreaming} />
+            <MarkdownBlock
+              content={displayText}
+              isStreaming={isLiveStreaming && !isSettlingState}
+            />
           </View>
         ) : null}
 
@@ -835,7 +841,57 @@ export const AssistantTurn = memo(function AssistantTurn({
           </View>
         ) : null}
 
-        {/* 5.5 状态师重新结算进度与降级快捷重试提示 */}
+        {/* 5.5 状态师结算进度（置底显示防正文位移，结算期即可提前复制正文）与降级快捷重试提示 */}
+        {isSettlingState ? (
+          <View style={styles.stateSettlingFooter}>
+            <View
+              style={[
+                styles.phasePill,
+                { backgroundColor: colors.sidebar, borderRadius: radii.pill },
+              ]}
+            >
+              <ActivityIndicator size="small" color={colors.accent} />
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                状态师正在结算本轮状态...
+              </Text>
+            </View>
+            {displayText.trim().length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="复制正文"
+                onPress={() => void handleCopyText()}
+                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                style={({ pressed }) => [
+                  styles.quickBtn,
+                  {
+                    borderRadius: radii.pill,
+                    backgroundColor: pressed
+                      ? colors.surfaceActive
+                      : actionBtnBg,
+                  },
+                ]}
+              >
+                {copied ? (
+                  <Check size={13} color={colors.statusDotOnline} />
+                ) : (
+                  <Copy size={13} color={colors.foregroundMuted} />
+                )}
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: '500',
+                    color: copied
+                      ? colors.statusDotOnline
+                      : colors.foregroundMuted,
+                  }}
+                >
+                  {copied ? '已复制' : '复制'}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
         {!isLiveStreaming && isLatestTurn && isRegeneratingState ? (
           <View
             style={[
@@ -1151,6 +1207,14 @@ const styles = StyleSheet.create({
     gap: 7,
     paddingHorizontal: 12,
     paddingVertical: 6,
+  },
+  stateSettlingFooter: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginTop: 2,
   },
   statusPill: {
     alignSelf: 'flex-start',

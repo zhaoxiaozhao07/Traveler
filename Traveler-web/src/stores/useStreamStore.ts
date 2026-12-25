@@ -459,6 +459,16 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
 
     set((state) => {
       const prev = state.streamsByCard[cardId];
+      // 仅在已有同轮次活跃流时接受 state_settling，防止中途接入或 state_only 场景误建空正文流
+      if (phase === 'state_settling') {
+        if (!prev?.isStreaming) {
+          return state;
+        }
+        if (turnId && prev.turnId && turnId !== prev.turnId) {
+          return state;
+        }
+      }
+
       const isNewTurn =
         Boolean(turnId && prev?.turnId && turnId !== prev.turnId) ||
         (phase === 'director_thinking' && !prev?.isStreaming);
@@ -521,6 +531,22 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
         if (nextHasToolInCurrentStep) {
           nextStepIndex += 1;
           nextHasToolInCurrentStep = false;
+        }
+      } else if (phase === 'state_settling') {
+        // 主模型正文已完成、进入状态师结算：立即收口思考计时与未结束工具态，完整保留已输出正文
+        timing = settleActiveThinkingTiming(
+          timing.isActivelyThinking,
+          timing.thinkingStartedAt,
+          timing.thinkingAccumulatedMs,
+          timing.thinkingDurationMs,
+          now,
+        );
+        if (base.tools.some((item) => item.status === 'running')) {
+          nextTools = base.tools.map((item) =>
+            item.status === 'running'
+              ? { ...item, status: 'done', endedAt: now }
+              : item,
+          );
         }
       }
 

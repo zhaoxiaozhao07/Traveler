@@ -14,6 +14,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type CellRendererProps,
   type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
@@ -62,6 +63,7 @@ import { UserBubble } from './UserBubble';
 import {
   collectSlidOutTurns,
   computePostGenerationScrollTarget,
+  isMainReplyActivelyStreaming,
   mergePreservedOlderTurns,
   RETAINED_OLDER_TURNS_ON_BOTTOM,
   shouldAutoLoadOlderTurns,
@@ -80,6 +82,28 @@ export interface OptimisticUserMessage {
   content: UserContentBlock[];
   createdAt: number;
   prevMaxTurnIndex: number;
+}
+
+type MessageListItem =
+  | {
+      kind: 'persisted';
+      slotKey: string;
+      turnIndex: number;
+      turn: TurnRecord;
+    }
+  | {
+      kind: 'live_tail';
+      slotKey: string;
+      turnIndex: number;
+      optimistic: OptimisticUserMessage | null;
+      showLiveAssistant: boolean;
+    };
+
+interface SlotLayoutRecord {
+  cellTopY?: number;
+  cellHeight?: number;
+  assistantOffsetY?: number;
+  assistantHeight?: number;
 }
 
 export interface MessageListProps {
@@ -208,7 +232,63 @@ const BoundAssistantTurn = memo(function BoundAssistantTurn({
   );
 });
 
+/**
+ * 列表末尾原地活跃流式行（与落库后的持久化行共享同一 slotKey，杜绝 Footer 卸载坍缩）：
+ * 包含乐观用户气泡（3楼）与隔离高频订阅的角色流式回复卡片（4楼）。
+ */
+const LiveTailRow = memo(function LiveTailRow({
+  slotKey,
+  cardId,
+  cardName,
+  cardAvatarMediaId,
+  optimistic,
+  showLiveAssistant,
+  pendingPlaceholder,
+  onAssistantLayout,
+}: {
+  slotKey: string;
+  cardId: string;
+  cardName: string;
+  cardAvatarMediaId?: string | null;
+  optimistic: OptimisticUserMessage | null;
+  showLiveAssistant: boolean;
+  pendingPlaceholder: CardStreamState;
+  onAssistantLayout?: (slotKey: string, offsetY: number, height: number) => void;
+}) {
+  const handleAssistantLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const { y, height } = event.nativeEvent.layout;
+      onAssistantLayout?.(slotKey, y, height);
+    },
+    [onAssistantLayout, slotKey],
+  );
+
+  return (
+    <View style={styles.turnRow}>
+      {optimistic ? (
+        <UserBubble
+          content={optimistic.content}
+          createdAt={optimistic.createdAt}
+          isOptimistic
+        />
+      ) : null}
+
+      {showLiveAssistant ? (
+        <View collapsable={false} onLayout={handleAssistantLayout}>
+          <LiveTailAssistant
+            cardId={cardId}
+            cardName={cardName}
+            cardAvatarMediaId={cardAvatarMediaId}
+            pendingPlaceholder={pendingPlaceholder}
+          />
+        </View>
+      ) : null}
+    </View>
+  );
+});
+
 interface TurnRowProps {
+  slotKey: string;
   cardId: string;
   cardName: string;
   cardAvatarMediaId?: string | null;
@@ -230,13 +310,14 @@ interface TurnRowProps {
   onRequestRewindAndEdit?: (turn: TurnRecord, originalText: string) => void;
   stateChangesExpanded?: boolean;
   onStateChangesExpandedChange?: (turnId: string, expanded: boolean) => void;
-  onLatestTurnLayout?: (turnId: string, height: number) => void;
+  onAssistantLayout?: (slotKey: string, offsetY: number, height: number) => void;
 }
 
 /**
  * 记忆化单轮对话行：流式期间未绑定活跃流的历史轮次全部被 memo 冻结跳过。
  */
 const TurnRow = memo(function TurnRow({
+  slotKey,
   cardId,
   cardName,
   cardAvatarMediaId = null,
@@ -254,7 +335,7 @@ const TurnRow = memo(function TurnRow({
   onRequestRewindAndEdit,
   stateChangesExpanded,
   onStateChangesExpandedChange,
-  onLatestTurnLayout,
+  onAssistantLayout,
 }: TurnRowProps) {
   const handleUserRewindAndEdit = useCallback(
     (originalText: string) => {
@@ -263,18 +344,16 @@ const TurnRow = memo(function TurnRow({
     [onRequestRewindAndEdit, turn],
   );
 
-  const handleLayout = useCallback(
+  const handleAssistantLayout = useCallback(
     (event: LayoutChangeEvent) => {
-      onLatestTurnLayout?.(turn.id, event.nativeEvent.layout.height);
+      const { y, height } = event.nativeEvent.layout;
+      onAssistantLayout?.(slotKey, y, height);
     },
-    [onLatestTurnLayout, turn.id],
+    [onAssistantLayout, slotKey],
   );
 
   return (
-    <View
-      style={styles.turnRow}
-      onLayout={isLatestTurn && onLatestTurnLayout ? handleLayout : undefined}
-    >
+    <View style={styles.turnRow}>
       {turn.origin !== 'proactive' && turn.user_content.length > 0 ? (
         <UserBubble
           content={turn.user_content}
@@ -286,42 +365,44 @@ const TurnRow = memo(function TurnRow({
         />
       ) : null}
 
-      {isBoundToLiveStream ? (
-        <BoundAssistantTurn
-          cardId={cardId}
-          cardName={cardName}
-          cardAvatarMediaId={cardAvatarMediaId}
-          turn={turn}
-          pendingPlaceholder={pendingPlaceholder}
-          isLatestTurn={isLatestTurn}
-          isBusy={isBusy}
-          stateEnabled={stateEnabled}
-          isRegeneratingState={isRegeneratingState}
-          fallbackContextWindow={fallbackContextWindow}
-          onQuickRegenerate={onQuickRegenerate}
-          onRegenerateState={onRegenerateState}
-          onOpenActionSheet={onOpenActionSheet}
-          stateChangesExpanded={stateChangesExpanded}
-          onStateChangesExpandedChange={onStateChangesExpandedChange}
-        />
-      ) : (
-        <AssistantTurn
-          cardId={cardId}
-          cardName={cardName}
-          cardAvatarMediaId={cardAvatarMediaId}
-          turn={turn}
-          isLatestTurn={isLatestTurn}
-          isBusy={isBusy}
-          stateEnabled={stateEnabled}
-          isRegeneratingState={isRegeneratingState}
-          fallbackContextWindow={fallbackContextWindow}
-          onQuickRegenerate={onQuickRegenerate}
-          onRegenerateState={onRegenerateState}
-          onOpenActionSheet={onOpenActionSheet}
-          stateChangesExpanded={stateChangesExpanded}
-          onStateChangesExpandedChange={onStateChangesExpandedChange}
-        />
-      )}
+      <View collapsable={false} onLayout={handleAssistantLayout}>
+        {isBoundToLiveStream ? (
+          <BoundAssistantTurn
+            cardId={cardId}
+            cardName={cardName}
+            cardAvatarMediaId={cardAvatarMediaId}
+            turn={turn}
+            pendingPlaceholder={pendingPlaceholder}
+            isLatestTurn={isLatestTurn}
+            isBusy={isBusy}
+            stateEnabled={stateEnabled}
+            isRegeneratingState={isRegeneratingState}
+            fallbackContextWindow={fallbackContextWindow}
+            onQuickRegenerate={onQuickRegenerate}
+            onRegenerateState={onRegenerateState}
+            onOpenActionSheet={onOpenActionSheet}
+            stateChangesExpanded={stateChangesExpanded}
+            onStateChangesExpandedChange={onStateChangesExpandedChange}
+          />
+        ) : (
+          <AssistantTurn
+            cardId={cardId}
+            cardName={cardName}
+            cardAvatarMediaId={cardAvatarMediaId}
+            turn={turn}
+            isLatestTurn={isLatestTurn}
+            isBusy={isBusy}
+            stateEnabled={stateEnabled}
+            isRegeneratingState={isRegeneratingState}
+            fallbackContextWindow={fallbackContextWindow}
+            onQuickRegenerate={onQuickRegenerate}
+            onRegenerateState={onRegenerateState}
+            onOpenActionSheet={onOpenActionSheet}
+            stateChangesExpanded={stateChangesExpanded}
+            onStateChangesExpandedChange={onStateChangesExpandedChange}
+          />
+        )}
+      </View>
     </View>
   );
 });
@@ -349,7 +430,7 @@ export function MessageList({
   const { colors, radii, spacing } = useTheme();
   const canvasBg = colors.background;
   const queryClient = useQueryClient();
-  // 仅订阅流式开关与 turnId 标量，将 32ms 高频正文更新隔离到子组件，避免整张 FlatList 随每个 token 重渲染
+  // 仅订阅流式开关、turnId 与低频阶段标量，将 32ms 高频正文更新隔离到子组件
   const isLiveStreaming = useStreamStore((s) =>
     Boolean(s.streamsByCard[card.id]?.isStreaming),
   );
@@ -357,9 +438,13 @@ export function MessageList({
     const st = s.streamsByCard[card.id];
     return st?.isStreaming ? st.turnId : null;
   });
+  const liveStreamPhase = useStreamStore((s) => {
+    const st = s.streamsByCard[card.id];
+    return st?.isStreaming ? st.phase : null;
+  });
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
 
-  const listRef = useRef<FlatList<TurnRecord> | null>(null);
+  const listRef = useRef<FlatList<MessageListItem> | null>(null);
 
   const { data: modelsData } = useQuery({
     queryKey: queryKeys.models(),
@@ -418,10 +503,15 @@ export function MessageList({
   const isNearBottomRef = useRef(true);
   const isNearTopRef = useRef(true);
   const userDraggedAwayRef = useRef(false);
+  const userTouchSessionRef = useRef(false);
   const isUserDraggingRef = useRef(false);
   const isUserMomentumRef = useRef(false);
   const isActivelyGeneratingRef = useRef(false);
-  const wasGeneratingRef = useRef(false);
+  const isMainGeneratingRef = useRef(false);
+  const wasMainGeneratingRef = useRef(false);
+  const hasSettledMainInCurrentRunRef = useRef(false);
+  const generatingSlotKeyRef = useRef<string | null>(null);
+  const settledScrollDoneSlotRef = useRef<string | null>(null);
   const lastStreamScrollAtRef = useRef(0);
   const lastOffsetYRef = useRef(0);
   const initialScrolledCardRef = useRef<string | null>(null);
@@ -433,14 +523,18 @@ export function MessageList({
     contentHeight: 0,
     layoutHeight: 0,
   });
-  const latestTurnLayoutRef = useRef<{ turnId: string; height: number } | null>(
-    null,
-  );
+  const slotLayoutMapRef = useRef<Map<string, SlotLayoutRecord>>(new Map());
   const footerHeightRef = useRef(18);
-  const pendingPostGenTurnIdRef = useRef<string | null>(null);
+  const pendingPostGenSlotKeyRef = useRef<string | null>(null);
   const pendingScrollTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(
     new Set(),
   );
+  const performPostGenerationScrollRef = useRef<
+    (targetSlotKey: string, allowStaleContentHeight?: boolean) => boolean
+  >(() => false);
+  const scheduleScrollTaskRef = useRef<
+    (fn: () => void, delayMs: number) => ReturnType<typeof setTimeout>
+  >(() => setTimeout(() => {}, 0));
   const listContextKey = `${card.id}|${directorDebugMode ? '1' : '0'}|${rewindVersion}`;
   const prevLatestContextRef = useRef<string>(listContextKey);
   const prevLatestTurnsRef = useRef<TurnRecord[]>([]);
@@ -465,6 +559,7 @@ export function MessageList({
     },
     [],
   );
+  scheduleScrollTaskRef.current = scheduleScrollTask;
 
   // 组件卸载时彻底清理所有挂起的滚动定时器
   useEffect(() => {
@@ -488,12 +583,16 @@ export function MessageList({
     setIsConfirmingRewind(false);
     loadingOlderRef.current = false;
     lastOlderLoadDoneAtRef.current = 0;
-    wasGeneratingRef.current = false;
+    wasMainGeneratingRef.current = false;
+    hasSettledMainInCurrentRunRef.current = false;
+    generatingSlotKeyRef.current = null;
+    settledScrollDoneSlotRef.current = null;
     userDraggedAwayRef.current = false;
+    userTouchSessionRef.current = false;
     isUserDraggingRef.current = false;
     isUserMomentumRef.current = false;
-    pendingPostGenTurnIdRef.current = null;
-    latestTurnLayoutRef.current = null;
+    pendingPostGenSlotKeyRef.current = null;
+    slotLayoutMapRef.current.clear();
     prevLatestTurnsRef.current = [];
   }, [card.id, clearPendingScrollTimers, rewindVersion]);
 
@@ -506,7 +605,9 @@ export function MessageList({
     setOlderError(null);
     loadingOlderRef.current = false;
     lastOlderLoadDoneAtRef.current = 0;
-    pendingPostGenTurnIdRef.current = null;
+    pendingPostGenSlotKeyRef.current = null;
+    settledScrollDoneSlotRef.current = null;
+    slotLayoutMapRef.current.clear();
     prevLatestTurnsRef.current = [];
 
     if (!directorDebugMode) {
@@ -527,6 +628,7 @@ export function MessageList({
     isNearBottomRef.current = true;
     isNearTopRef.current = true;
     userDraggedAwayRef.current = false;
+    userTouchSessionRef.current = false;
     isUserDraggingRef.current = false;
     isUserMomentumRef.current = false;
     lastOffsetYRef.current = 0;
@@ -669,7 +771,7 @@ export function MessageList({
   const scrollToTop = useCallback(
     (animated = true) => {
       clearPendingScrollTimers();
-      pendingPostGenTurnIdRef.current = null;
+      pendingPostGenSlotKeyRef.current = null;
       userDraggedAwayRef.current = true;
       isNearTopRef.current = true;
       setIsNearTop(true);
@@ -690,7 +792,7 @@ export function MessageList({
   const scrollToBottom = useCallback(
     (animated = true) => {
       clearPendingScrollTimers();
-      pendingPostGenTurnIdRef.current = null;
+      pendingPostGenSlotKeyRef.current = null;
       userDraggedAwayRef.current = false;
       isNearBottomRef.current = true;
       setIsNearBottom(true);
@@ -706,8 +808,14 @@ export function MessageList({
       return;
     }
     clearPendingScrollTimers();
-    pendingPostGenTurnIdRef.current = null;
+    pendingPostGenSlotKeyRef.current = null;
+    settledScrollDoneSlotRef.current = null;
+    hasSettledMainInCurrentRunRef.current = false;
+    generatingSlotKeyRef.current = null;
     userDraggedAwayRef.current = false;
+    userTouchSessionRef.current = false;
+    isUserDraggingRef.current = false;
+    isUserMomentumRef.current = false;
     isNearBottomRef.current = true;
     setIsNearBottom(true);
     releaseDistantOlderTurns();
@@ -807,23 +915,33 @@ export function MessageList({
   ]);
 
   const handleScrollBeginDrag = useCallback(() => {
+    userTouchSessionRef.current = true;
     isUserDraggingRef.current = true;
     isUserMomentumRef.current = false;
     initialScrollSettlingUntilRef.current = 0;
-    pendingPostGenTurnIdRef.current = null;
+    pendingPostGenSlotKeyRef.current = null;
     clearPendingScrollTimers();
   }, [clearPendingScrollTimers]);
 
   const handleScrollEndDrag = useCallback(() => {
     isUserDraggingRef.current = false;
-  }, []);
+    scheduleScrollTask(() => {
+      if (!isUserDraggingRef.current && !isUserMomentumRef.current) {
+        userTouchSessionRef.current = false;
+      }
+    }, 120);
+  }, [scheduleScrollTask]);
 
   const handleMomentumScrollBegin = useCallback(() => {
-    isUserMomentumRef.current = true;
+    // 仅在真实触摸拖拽会话之后才视为用户惯性，屏蔽 Android 程序化滚动动画误报
+    if (userTouchSessionRef.current) {
+      isUserMomentumRef.current = true;
+    }
   }, []);
 
   const handleMomentumScrollEnd = useCallback(() => {
     isUserMomentumRef.current = false;
+    userTouchSessionRef.current = false;
   }, []);
 
   const handleScroll = useCallback(
@@ -856,8 +974,12 @@ export function MessageList({
       const isUserInitiated =
         isUserDraggingRef.current || isUserMomentumRef.current;
 
-      // 仅在用户主动拖拽或惯性上翻远离底部时记录“已上翻”，避免内容高度变化误判
-      if (isUserInitiated && !nextNearBottom) {
+      // 仅在用户主动向上滑动且远离底部时记录“已上翻”，杜绝流式内容增高引发误判
+      if (
+        isUserInitiated &&
+        !nextNearBottom &&
+        contentOffset.y < prevOffsetY - 2
+      ) {
         userDraggedAwayRef.current = true;
       } else if (nextNearBottom) {
         userDraggedAwayRef.current = false;
@@ -906,6 +1028,18 @@ export function MessageList({
         return;
       }
 
+      // 1.5 主模型回复完成后若正在等待原生 contentHeight 追上目标行尺寸，立即执行 4 楼起点精确跳转
+      if (
+        pendingPostGenSlotKeyRef.current &&
+        !isMainGeneratingRef.current &&
+        performPostGenerationScrollRef.current(
+          pendingPostGenSlotKeyRef.current,
+          false,
+        )
+      ) {
+        return;
+      }
+
       const now = Date.now();
       const inInitialSettle =
         initialScrolledCardRef.current === card.id &&
@@ -919,10 +1053,10 @@ export function MessageList({
         return;
       }
 
-      // 2. 严格仅在「流式生成 / 发送等待中」且用户未手动上翻或拖拽时节流跟底；
-      //    静态阅读时展开状态变动卡片/思考块/长文绝不抢夺滚动条！
+      // 2. 严格仅在「主模型正文生成中」且用户未手动上翻或拖拽时节流跟底；
+      //    状态师写状态阶段与静态阅读期间绝不抢夺滚动条！
       if (
-        isActivelyGeneratingRef.current &&
+        isMainGeneratingRef.current &&
         !userDraggedAwayRef.current &&
         !isUserDraggingRef.current &&
         !isUserMomentumRef.current &&
@@ -938,8 +1072,29 @@ export function MessageList({
     [card.id, isLoadingLatest, scrollToNativeBottom],
   );
 
+  // 同步记录当前运行轮次是否已进入状态师结算期，确保主模型完成后首帧立即放开贴底与触发跳转
+  if (liveStreamPhase === 'state_settling') {
+    hasSettledMainInCurrentRunRef.current = true;
+  } else if (
+    liveStreamPhase === 'director_thinking' ||
+    liveStreamPhase === 'main_streaming' ||
+    liveStreamPhase === 'tool_running' ||
+    (!isLiveStreaming && !isSubmitting && !isRegenerating)
+  ) {
+    hasSettledMainInCurrentRunRef.current = false;
+  }
+
+  const isMainGenerating = isMainReplyActivelyStreaming({
+    isLiveStreaming,
+    liveStreamPhase,
+    isSubmitting,
+    isRegenerating,
+    hasSettledMainInCurrentRun: hasSettledMainInCurrentRunRef.current,
+  });
+  isMainGeneratingRef.current = isMainGenerating;
+
   const isActivelyGenerating =
-    isSubmitting || isRegenerating || isLiveStreaming;
+    isMainGenerating || isSubmitting || isRegenerating || isLiveStreaming;
   isActivelyGeneratingRef.current = isActivelyGenerating;
 
   const matchedTurnIdInList = useMemo<string | null>(() => {
@@ -987,120 +1142,258 @@ export function MessageList({
     [card.id],
   );
 
-  const hasAnyContent =
-    mergedTurns.length > 0 ||
-    shouldRenderTailOptimistic ||
-    shouldRenderTailLiveAssistant;
+  // 将活跃流式回复与乐观用户消息直接作为 FlatList 原地尾部项，共享稳定 slotKey 彻底根除 Footer 卸载坍缩
+  const listItems = useMemo<MessageListItem[]>(() => {
+    const items: MessageListItem[] = [];
+    const usedKeys = new Set<string>();
+    const allocateSlotKey = (turnIndex: number, fallbackId: string): string => {
+      const base = `${card.id}:r${rewindVersion}:slot-${turnIndex}`;
+      if (!usedKeys.has(base)) {
+        usedKeys.add(base);
+        return base;
+      }
+      const unique = `${base}:${fallbackId}`;
+      usedKeys.add(unique);
+      return unique;
+    };
+
+    for (const turn of mergedTurns) {
+      items.push({
+        kind: 'persisted',
+        slotKey: allocateSlotKey(turn.turn_index, turn.id),
+        turnIndex: turn.turn_index,
+        turn,
+      });
+    }
+
+    if (shouldRenderTailOptimistic || shouldRenderTailLiveAssistant) {
+      const maxPersistedTurnIndex =
+        mergedTurns.length > 0
+          ? mergedTurns[mergedTurns.length - 1].turn_index
+          : 0;
+      const tailTurnIndex =
+        Math.max(
+          maxPersistedTurnIndex,
+          optimisticMessage?.prevMaxTurnIndex ?? 0,
+        ) + 1;
+      items.push({
+        kind: 'live_tail',
+        slotKey: allocateSlotKey(tailTurnIndex, 'live-tail'),
+        turnIndex: tailTurnIndex,
+        optimistic: shouldRenderTailOptimistic ? optimisticMessage : null,
+        showLiveAssistant: shouldRenderTailLiveAssistant,
+      });
+    }
+
+    return items;
+  }, [
+    card.id,
+    mergedTurns,
+    optimisticMessage,
+    rewindVersion,
+    shouldRenderTailLiveAssistant,
+    shouldRenderTailOptimistic,
+  ]);
+
+  const hasAnyContent = listItems.length > 0;
 
   const latestPersistedTurnId =
     mergedTurns.length > 0 ? mergedTurns[mergedTurns.length - 1].id : null;
-  const latestPersistedTurnStatus =
-    mergedTurns.length > 0 ? mergedTurns[mergedTurns.length - 1].status : null;
   const effectiveBusy = isBusy || isLiveStreaming;
 
+  const latestListItem =
+    listItems.length > 0 ? listItems[listItems.length - 1] : null;
+  const activeTargetSlotKey = latestListItem?.slotKey ?? null;
+  const isTargetReadyForPostGenScroll = Boolean(
+    latestListItem &&
+      (latestListItem.kind === 'live_tail'
+        ? liveStreamPhase === 'state_settling'
+        : latestListItem.turn.status !== 'running' ||
+          liveStreamPhase === 'state_settling'),
+  );
+
   /**
-   * 生成结束后的单次精确滚动执行器：
-   * 基于原生测量的 contentHeight / footerHeight / latestTurnHeight 直接计算目标偏移，
-   * 彻底告别 FlatList.scrollToIndex 与 onScrollToIndexFailed 无限递归向上跳转死循环。
+   * 主模型回复完成后的单次精确滚动执行器：
+   * 直接基于 CellRendererComponent 原生实测的 cellTopY 与 4 楼（AssistantTurn）内部偏移 assistantOffsetY
+   * 计算目标偏移，精准对齐至模型回复开头，彻底杜绝过期 contentHeight/footerHeight 倒推弹回 1/2 楼。
    */
   const performPostGenerationScroll = useCallback(
-    (targetTurnId: string): boolean => {
+    (targetSlotKey: string, allowStaleContentHeight = false): boolean => {
       if (
-        pendingPostGenTurnIdRef.current !== targetTurnId ||
+        pendingPostGenSlotKeyRef.current !== targetSlotKey ||
         userDraggedAwayRef.current ||
         isUserDraggingRef.current ||
         isUserMomentumRef.current ||
-        isActivelyGeneratingRef.current
+        isMainGeneratingRef.current
       ) {
         return false;
       }
 
-      const measured = latestTurnLayoutRef.current;
-      if (!measured || measured.turnId !== targetTurnId || measured.height <= 0) {
+      const measured = slotLayoutMapRef.current.get(targetSlotKey);
+      if (
+        !measured ||
+        measured.cellTopY === undefined ||
+        measured.cellHeight === undefined ||
+        measured.assistantHeight === undefined ||
+        measured.cellHeight <= 0 ||
+        measured.assistantHeight <= 0
+      ) {
         return false;
       }
 
-      pendingPostGenTurnIdRef.current = null;
+      const expectedBottom = measured.cellTopY + measured.cellHeight;
+      if (
+        !allowStaleContentHeight &&
+        scrollMetricsRef.current.contentHeight < expectedBottom - 4
+      ) {
+        return false;
+      }
+
       const target = computePostGenerationScrollTarget({
         contentHeight: scrollMetricsRef.current.contentHeight,
         layoutHeight: scrollMetricsRef.current.layoutHeight,
         footerHeight: footerHeightRef.current,
-        latestTurnHeight: measured.height,
         bottomContentPadding: spacing.md,
+        cellTopY: measured.cellTopY,
+        cellHeight: measured.cellHeight,
+        assistantOffsetY: measured.assistantOffsetY ?? 0,
+        assistantHeight: measured.assistantHeight,
+        topMargin: 8,
       });
 
-      if (target.kind === 'bottom') {
-        scrollToNativeBottom(true);
-      } else if (target.kind === 'offset') {
-        try {
-          listRef.current?.scrollToOffset({
-            offset: target.offset,
-            animated: true,
-          });
-        } catch {
-          scrollToNativeBottom(true);
+      if (target.kind === 'pending') {
+        return false;
+      }
+
+      pendingPostGenSlotKeyRef.current = null;
+      settledScrollDoneSlotRef.current = targetSlotKey;
+
+      if (target.kind === 'offset') {
+        if (Math.abs(scrollMetricsRef.current.offsetY - target.offset) > 4) {
+          try {
+            listRef.current?.scrollToOffset({
+              offset: target.offset,
+              animated: true,
+            });
+          } catch {
+            // 列表尚未完成初次测量时静默忽略
+          }
         }
       }
       return true;
     },
-    [scrollToNativeBottom, spacing.md],
+    [spacing.md],
   );
+  performPostGenerationScrollRef.current = performPostGenerationScroll;
 
-  const handleLatestTurnLayout = useCallback(
-    (turnId: string, height: number) => {
-      latestTurnLayoutRef.current = { turnId, height };
-      if (pendingPostGenTurnIdRef.current === turnId && height > 0) {
+  const handleAssistantLayout = useCallback(
+    (slotKey: string, offsetY: number, height: number) => {
+      const prev = slotLayoutMapRef.current.get(slotKey);
+      slotLayoutMapRef.current.set(slotKey, {
+        ...prev,
+        assistantOffsetY: offsetY,
+        assistantHeight: height,
+      });
+      if (pendingPostGenSlotKeyRef.current === slotKey && height > 0) {
         scheduleScrollTask(() => {
-          performPostGenerationScroll(turnId);
+          performPostGenerationScrollRef.current(slotKey, false);
         }, 16);
       }
     },
-    [performPostGenerationScroll, scheduleScrollTask],
+    [scheduleScrollTask],
   );
 
-  // 生成生命周期追踪：流式生成完毕后，若用户未手动翻看历史，基于真实测量高度一次性平滑定位到新消息顶部或底部
+  // 恒定引用的自定义 CellRendererComponent（空依赖数组，绝不触发 FlatList 全表重挂载），
+  // 用于直接采集每个列表项在 ScrollView 内容容器中的真实物理 layout.y 与 layout.height
+  const cellRendererComponent = useCallback(
+    (props: CellRendererProps<MessageListItem>) => {
+      const {
+        item,
+        index: _index,
+        cellKey: _cellKey,
+        onLayout,
+        children,
+        ...rest
+      } = props;
+      const slotKey = item?.slotKey;
+      const handleCellLayout = (event: LayoutChangeEvent) => {
+        onLayout?.(event);
+        if (!slotKey) {
+          return;
+        }
+        const { y, height } = event.nativeEvent.layout;
+        const prev = slotLayoutMapRef.current.get(slotKey);
+        slotLayoutMapRef.current.set(slotKey, {
+          ...prev,
+          cellTopY: y,
+          cellHeight: height,
+        });
+        if (pendingPostGenSlotKeyRef.current === slotKey && height > 0) {
+          scheduleScrollTaskRef.current(() => {
+            performPostGenerationScrollRef.current(slotKey, false);
+          }, 16);
+        }
+      };
+      return (
+        <View {...rest} onLayout={handleCellLayout}>
+          {children}
+        </View>
+      );
+    },
+    [],
+  );
+
+  // 主模型生成生命周期追踪：正文刚完成（进入 state_settling 或整轮落盘）立即精准定位至 4 楼开头，
+  // 无需等待状态师写状态；随后状态师写完原地落盘时因同 slotKey 已定位过，绝不二次跳转打断阅读
   useEffect(() => {
-    if (isActivelyGenerating) {
-      wasGeneratingRef.current = true;
-      pendingPostGenTurnIdRef.current = null;
+    if (isMainGenerating) {
+      wasMainGeneratingRef.current = true;
+      if (activeTargetSlotKey) {
+        generatingSlotKeyRef.current = activeTargetSlotKey;
+      }
+      pendingPostGenSlotKeyRef.current = null;
       return;
     }
-    if (
-      wasGeneratingRef.current &&
-      !userDraggedAwayRef.current &&
-      latestPersistedTurnId &&
-      latestPersistedTurnStatus !== 'running'
-    ) {
-      wasGeneratingRef.current = false;
-      pendingPostGenTurnIdRef.current = latestPersistedTurnId;
 
-      scheduleScrollTask(() => {
-        if (!performPostGenerationScroll(latestPersistedTurnId)) {
-          // 若 120ms 时新行尚未上报 onLayout，留待 handleLatestTurnLayout 触发并在 360ms 后兜底收口
-          scheduleScrollTask(() => {
-            if (
-              pendingPostGenTurnIdRef.current === latestPersistedTurnId &&
-              !userDraggedAwayRef.current &&
-              !isUserDraggingRef.current &&
-              !isUserMomentumRef.current &&
-              !isActivelyGeneratingRef.current
-            ) {
-              if (!performPostGenerationScroll(latestPersistedTurnId)) {
-                pendingPostGenTurnIdRef.current = null;
-                scrollToNativeBottom(true);
+    if (
+      wasMainGeneratingRef.current &&
+      !userDraggedAwayRef.current &&
+      activeTargetSlotKey &&
+      isTargetReadyForPostGenScroll &&
+      settledScrollDoneSlotRef.current !== activeTargetSlotKey &&
+      (!generatingSlotKeyRef.current ||
+        generatingSlotKeyRef.current === activeTargetSlotKey)
+    ) {
+      wasMainGeneratingRef.current = false;
+      generatingSlotKeyRef.current = null;
+      pendingPostGenSlotKeyRef.current = activeTargetSlotKey;
+
+      if (!performPostGenerationScroll(activeTargetSlotKey, false)) {
+        scheduleScrollTask(() => {
+          if (!performPostGenerationScroll(activeTargetSlotKey, false)) {
+            scheduleScrollTask(() => {
+              if (!performPostGenerationScroll(activeTargetSlotKey, false)) {
+                scheduleScrollTask(() => {
+                  if (pendingPostGenSlotKeyRef.current === activeTargetSlotKey) {
+                    if (
+                      !performPostGenerationScroll(activeTargetSlotKey, true)
+                    ) {
+                      pendingPostGenSlotKeyRef.current = null;
+                    }
+                  }
+                }, 240);
               }
-            }
-          }, 360);
-        }
-      }, 120);
+            }, 108);
+          }
+        }, 32);
+      }
     }
   }, [
-    isActivelyGenerating,
-    latestPersistedTurnId,
-    latestPersistedTurnStatus,
+    activeTargetSlotKey,
+    isMainGenerating,
+    isTargetReadyForPostGenScroll,
     performPostGenerationScroll,
     scheduleScrollTask,
-    scrollToNativeBottom,
   ]);
 
   const handleStateChangesExpandedChange = useCallback(
@@ -1202,9 +1495,27 @@ export function MessageList({
   const stateEnabled = card.state_config?.enabled !== false;
   const cardIdentityKey = `${card.id}|${card.name}|${card.avatar_media_id ?? ''}|${card.role_contract?.narrative?.mode ?? ''}|${card.role_contract?.narrative?.viewpoint_character_id ?? ''}|${stateEnabled ? '1' : '0'}`;
 
+  const defaultNarratorName = useMemo(() => narratorLabel(card), [card]);
+
   const renderItem = useCallback(
-    ({ item: turn }: { item: TurnRecord }) => {
+    ({ item }: { item: MessageListItem }) => {
       const currentCard = cardRef.current;
+      if (item.kind === 'live_tail') {
+        return (
+          <LiveTailRow
+            slotKey={item.slotKey}
+            cardId={currentCard.id}
+            cardName={defaultNarratorName}
+            cardAvatarMediaId={currentCard.avatar_media_id}
+            optimistic={item.optimistic}
+            showLiveAssistant={item.showLiveAssistant}
+            pendingPlaceholder={pendingPlaceholder}
+            onAssistantLayout={handleAssistantLayout}
+          />
+        );
+      }
+
+      const turn = item.turn;
       const isBound = matchedTurnIdInList === turn.id;
       const isLatest =
         turn.id === latestPersistedTurnId &&
@@ -1216,6 +1527,7 @@ export function MessageList({
 
       return (
         <TurnRow
+          slotKey={item.slotKey}
           cardId={currentCard.id}
           cardName={narratorLabel(currentCard, turn)}
           cardAvatarMediaId={currentCard.avatar_media_id}
@@ -1235,16 +1547,17 @@ export function MessageList({
           }
           stateChangesExpanded={expandedStateTurnIds.has(turn.id)}
           onStateChangesExpandedChange={handleStateChangesExpandedChange}
-          onLatestTurnLayout={handleLatestTurnLayout}
+          onAssistantLayout={handleAssistantLayout}
         />
       );
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       cardIdentityKey,
+      defaultNarratorName,
       effectiveBusy,
       expandedStateTurnIds,
-      handleLatestTurnLayout,
+      handleAssistantLayout,
       handleOpenActionSheet,
       handleQuickRegenerate,
       handleRegenerateState,
@@ -1411,8 +1724,6 @@ export function MessageList({
     }
   }, [card.id]);
 
-  const defaultNarratorName = useMemo(() => narratorLabel(card), [card]);
-
   const listFooter = useMemo(() => {
     const switcher = canSwitchOpening ? (
       <View
@@ -1523,51 +1834,19 @@ export function MessageList({
       </View>
     ) : null;
 
-    if (!shouldRenderTailOptimistic && !shouldRenderTailLiveAssistant) {
-      return (
-        <View onLayout={handleFooterLayout}>
-          {switcher ?? <View style={{ height: 18 }} />}
-        </View>
-      );
-    }
     return (
-      <View
-        onLayout={handleFooterLayout}
-        style={[styles.turnRow, { paddingBottom: 18 }]}
-      >
-        {shouldRenderTailOptimistic && optimisticMessage ? (
-          <UserBubble
-            content={optimisticMessage.content}
-            createdAt={optimisticMessage.createdAt}
-            isOptimistic
-          />
-        ) : null}
-
-        {shouldRenderTailLiveAssistant ? (
-          <LiveTailAssistant
-            cardId={card.id}
-            cardName={defaultNarratorName}
-            cardAvatarMediaId={card.avatar_media_id}
-            pendingPlaceholder={pendingPlaceholder}
-          />
-        ) : null}
+      <View onLayout={handleFooterLayout}>
+        {switcher ?? <View style={{ height: 18 }} />}
       </View>
     );
   }, [
     canSwitchOpening,
-    card.avatar_media_id,
-    card.id,
     colors,
-    defaultNarratorName,
     greetingOptions,
     handleFooterLayout,
     handleSelectGreetingIndex,
-    optimisticMessage,
-    pendingPlaceholder,
     radii,
     selectedGreetingIndex,
-    shouldRenderTailLiveAssistant,
-    shouldRenderTailOptimistic,
     switchGreetingMutation.isPending,
   ]);
 
@@ -1683,9 +1962,10 @@ export function MessageList({
       ) : (
         <FlatList
           ref={listRef}
-          data={mergedTurns}
-          keyExtractor={(item) => item.id}
+          data={listItems}
+          keyExtractor={(item) => item.slotKey}
           renderItem={renderItem}
+          CellRendererComponent={cellRendererComponent}
           removeClippedSubviews={false}
           initialNumToRender={10}
           maxToRenderPerBatch={8}

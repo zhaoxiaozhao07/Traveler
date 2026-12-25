@@ -187,6 +187,37 @@ describe('TR 二进制隧道分块、Zip 技能解压与核心 Zustand Stores', 
 
     store.completeCardStream('card_1', 'turn_1');
     expect(useStreamStore.getState().streamsByCard['card_1']).toBeUndefined();
+
+    // 无活跃流时收到 state_settling（例如 state_only 或中途接入）必须安全忽略，严禁创建空正文流
+    store.setPhase('card_1', 'state_settling', 'turn_orphan');
+    expect(useStreamStore.getState().streamsByCard['card_1']).toBeUndefined();
+
+    // 有活跃流时进入 state_settling：刷出缓冲增量、保留全部正文、收敛思考与运行中工具
+    store.setPhase('card_1', 'main_streaming', 'turn_2');
+    store.handleToolStart('card_1', {
+      turn_id: 'turn_2',
+      tool_call_id: 'tc_state_1',
+      tool_name: 'read_file',
+      agent: 'main',
+    });
+    store.appendThinkingDelta('card_1', '整理线索', 'turn_2', 0);
+    store.appendTextDelta('card_1', '主模型完整正文已结束。', 'turn_2', 1);
+    store.setPhase('card_1', 'state_settling', 'turn_2');
+
+    const settlingStream = useStreamStore.getState().streamsByCard['card_1'];
+    expect(settlingStream).toBeDefined();
+    expect(settlingStream.phase).toBe('state_settling');
+    expect(settlingStream.isStreaming).toBe(true);
+    expect(settlingStream.responseText).toBe('主模型完整正文已结束。');
+    expect(settlingStream.isActivelyThinking).toBe(false);
+    expect(settlingStream.tools[0]?.status).toBe('done');
+
+    // 不同 turnId 的 state_settling 必须被忽略
+    store.setPhase('card_1', 'state_settling', 'turn_other');
+    expect(useStreamStore.getState().streamsByCard['card_1'].turnId).toBe('turn_2');
+
+    store.completeCardStream('card_1', 'turn_2');
+    expect(useStreamStore.getState().streamsByCard['card_1']).toBeUndefined();
   });
 
   it('useArchitectStreamStore 流式合并、工具事件与草稿更新时间', () => {

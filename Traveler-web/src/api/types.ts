@@ -91,6 +91,7 @@ export type StreamPhase =
   | 'director_thinking'
   | 'main_streaming'
   | 'tool_running'
+  | 'state_settling'
   | 'heartbeat_checking'
   | 'idle';
 

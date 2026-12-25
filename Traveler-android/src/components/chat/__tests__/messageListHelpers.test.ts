@@ -18,6 +18,7 @@ import type { WebSocketLike } from '@/transport/types';
 import {
   collectSlidOutTurns,
   computePostGenerationScrollTarget,
+  isMainReplyActivelyStreaming,
   MAX_PRESERVED_OLDER_TURNS,
   mergePreservedOlderTurns,
   OLDER_LOAD_COOLDOWN_MS,
@@ -90,53 +91,192 @@ describe('MessageList 长对话防跳动与滚动定位辅助逻辑', () => {
     expect(capped[capped.length - 1].turn_index).toBe(150);
   });
 
-  it('computePostGenerationScrollTarget 精准计算单次定位目标且不依赖估算递归', () => {
+  it('computePostGenerationScrollTarget 基于原生实测坐标精准定位至 4 楼模型回复开头，杜绝弹回 1/2 楼', () => {
     // 整页不足一屏无需滚动
     expect(
       computePostGenerationScrollTarget({
         contentHeight: 500,
         layoutHeight: 700,
         footerHeight: 18,
-        latestTurnHeight: 320,
         bottomContentPadding: 16,
+        cellTopY: 160,
+        cellHeight: 300,
+        assistantOffsetY: 80,
+        assistantHeight: 202,
       }),
     ).toEqual({ kind: 'none' });
 
-    // 最新轮次装得进当前屏幕，直接停靠底部避免无意义上跳
-    expect(
-      computePostGenerationScrollTarget({
-        contentHeight: 12000,
-        layoutHeight: 720,
-        footerHeight: 18,
-        latestTurnHeight: 540,
-        bottomContentPadding: 16,
-      }),
-    ).toEqual({ kind: 'bottom' });
-
-    // 超长回复（1400dp > 视口 720dp）精准回落至本轮顶部并留出 8dp 顶距
-    expect(
-      computePostGenerationScrollTarget({
-        contentHeight: 15000,
-        layoutHeight: 720,
-        footerHeight: 18,
-        latestTurnHeight: 1400,
-        bottomContentPadding: 16,
-      }),
-    ).toEqual({
-      kind: 'offset',
-      offset: 15000 - 18 - 16 - 1400 - 8,
-    });
-
-    // 最新轮次尚未完成测量时安全贴底
+    // 目标行或 4 楼回复尚未完成原生测量时返回 pending，绝不误算出 offset=0 弹回 1 楼
     expect(
       computePostGenerationScrollTarget({
         contentHeight: 8000,
         layoutHeight: 720,
         footerHeight: 18,
-        latestTurnHeight: 0,
         bottomContentPadding: 16,
+        cellTopY: 6000,
+        cellHeight: 0,
+        assistantOffsetY: 0,
+        assistantHeight: 0,
       }),
-    ).toEqual({ kind: 'bottom' });
+    ).toEqual({ kind: 'pending' });
+    expect(
+      computePostGenerationScrollTarget({
+        contentHeight: 8000,
+        layoutHeight: 720,
+        footerHeight: 18,
+        bottomContentPadding: 16,
+        cellTopY: 6000,
+        cellHeight: 1500,
+        assistantOffsetY: 120,
+        assistantHeight: 0,
+      }),
+    ).toEqual({ kind: 'pending' });
+
+    // 3 楼用户气泡（高 120dp + gap 12dp = 132dp）+ 4 楼超长回复（1400dp > 视口 720dp）：
+    // 必须精准跳到 4 楼（AssistantTurn）顶部留 8dp，而不是 1/2 楼或 3 楼用户气泡顶部
+    expect(
+      computePostGenerationScrollTarget({
+        contentHeight: 3500,
+        layoutHeight: 720,
+        footerHeight: 18,
+        bottomContentPadding: 16,
+        cellTopY: 1880,
+        cellHeight: 1550,
+        assistantOffsetY: 132,
+        assistantHeight: 1400,
+      }),
+    ).toEqual({
+      kind: 'offset',
+      offset: 1880 + 132 - 8,
+    });
+
+    // 3 楼用户发大图或长文（assistantOffsetY = 520dp）+ 4 楼中等回复（480dp < 视口 720dp）：
+    // 仍能自然钳制在最大可滚动偏移（底部），在视口内完整展示 4 楼全文
+    expect(
+      computePostGenerationScrollTarget({
+        contentHeight: 3052,
+        layoutHeight: 720,
+        footerHeight: 18,
+        bottomContentPadding: 16,
+        cellTopY: 2000,
+        cellHeight: 1018,
+        assistantOffsetY: 520,
+        assistantHeight: 480,
+      }),
+    ).toEqual({
+      kind: 'offset',
+      offset: 3052 - 720,
+    });
+
+    // 4 楼短回复（280dp）：自然停靠底部完整展示 4 楼并保留上方 3 楼上下文
+    expect(
+      computePostGenerationScrollTarget({
+        contentHeight: 2400,
+        layoutHeight: 720,
+        footerHeight: 18,
+        bottomContentPadding: 16,
+        cellTopY: 1960,
+        cellHeight: 406,
+        assistantOffsetY: 108,
+        assistantHeight: 280,
+      }),
+    ).toEqual({
+      kind: 'offset',
+      offset: 2400 - 720,
+    });
+
+    // 当 Cell.onLayout 先于 ScrollView.onContentSizeChange 到达导致 contentHeight 暂时偏小时，
+    // 必须按 cellTopY + cellHeight + footerHeight + bottomContentPadding 下界保护，绝不误跳 1/2 楼
+    expect(
+      computePostGenerationScrollTarget({
+        contentHeight: 1920,
+        layoutHeight: 720,
+        footerHeight: 18,
+        bottomContentPadding: 16,
+        cellTopY: 1880,
+        cellHeight: 1550,
+        assistantOffsetY: 132,
+        assistantHeight: 1400,
+      }),
+    ).toEqual({
+      kind: 'offset',
+      offset: 1880 + 132 - 8,
+    });
+  });
+
+  it('isMainReplyActivelyStreaming 在进入 state_settling 瞬间立即收口主回复态以便提前阅读正文', () => {
+    // 导演思考 / 工具执行 / 主模型吐字阶段均属于主模型生成中
+    expect(
+      isMainReplyActivelyStreaming({
+        isLiveStreaming: true,
+        liveStreamPhase: 'director_thinking',
+        isSubmitting: true,
+        isRegenerating: false,
+        hasSettledMainInCurrentRun: false,
+      }),
+    ).toBe(true);
+    expect(
+      isMainReplyActivelyStreaming({
+        isLiveStreaming: true,
+        liveStreamPhase: 'main_streaming',
+        isSubmitting: true,
+        isRegenerating: false,
+        hasSettledMainInCurrentRun: false,
+      }),
+    ).toBe(true);
+
+    // 主模型回复完毕、进入状态师写状态（state_settling）后必须立即返回 false
+    expect(
+      isMainReplyActivelyStreaming({
+        isLiveStreaming: true,
+        liveStreamPhase: 'state_settling',
+        isSubmitting: true,
+        isRegenerating: false,
+        hasSettledMainInCurrentRun: true,
+      }),
+    ).toBe(false);
+
+    // 刚结束流式瞬态（isSubmitting 尚未微任务清零但本轮已结算主回复）不回弹为 true
+    expect(
+      isMainReplyActivelyStreaming({
+        isLiveStreaming: false,
+        liveStreamPhase: null,
+        isSubmitting: true,
+        isRegenerating: false,
+        hasSettledMainInCurrentRun: true,
+      }),
+    ).toBe(false);
+
+    // 刚按下发送或重生成尚未收到首个流帧时为 true
+    expect(
+      isMainReplyActivelyStreaming({
+        isLiveStreaming: false,
+        liveStreamPhase: null,
+        isSubmitting: true,
+        isRegenerating: false,
+        hasSettledMainInCurrentRun: false,
+      }),
+    ).toBe(true);
+    expect(
+      isMainReplyActivelyStreaming({
+        isLiveStreaming: false,
+        liveStreamPhase: null,
+        isSubmitting: false,
+        isRegenerating: true,
+        hasSettledMainInCurrentRun: false,
+      }),
+    ).toBe(true);
+
+    // 空闲态为 false
+    expect(
+      isMainReplyActivelyStreaming({
+        isLiveStreaming: false,
+        liveStreamPhase: null,
+        isSubmitting: false,
+        isRegenerating: false,
+        hasSettledMainInCurrentRun: false,
+      }),
+    ).toBe(false);
   });
 
   it('shouldAutoLoadOlderTurns 严格拦截非用户交互、入场收敛、流式期间及冷却期内误触', () => {

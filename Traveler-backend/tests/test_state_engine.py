@@ -1053,6 +1053,39 @@ async def test_orchestrator_three_paths_regen_soft_degrade_and_rewind_greeting(t
         assert t1.usage["state"]["total_tokens"] == 50
         assert t1.usage["total_tokens"] >= 180
 
+        # 验证 WS 广播瞬态阶段顺序：text_delta 之后、state_updated 与 turn_completed 之前广播 state_settling
+        text_delta_indices = [
+            idx
+            for idx, m in enumerate(channel.messages)
+            if m.get("kind") == "transient"
+            and m.get("event_type") == "text_delta"
+            and m.get("payload", {}).get("turn_id") == t1.id
+        ]
+        settling_indices = [
+            idx
+            for idx, m in enumerate(channel.messages)
+            if m.get("kind") == "transient"
+            and m.get("event_type") == "phase"
+            and m.get("payload", {}).get("phase") == "state_settling"
+            and m.get("payload", {}).get("turn_id") == t1.id
+        ]
+        state_updated_indices = [
+            idx
+            for idx, m in enumerate(channel.messages)
+            if m.get("kind") == "sync" and m.get("event_type") == "state_updated"
+        ]
+        turn_completed_indices = [
+            idx
+            for idx, m in enumerate(channel.messages)
+            if m.get("kind") == "sync"
+            and m.get("event_type") == "turn_completed"
+            and m.get("payload", {}).get("turn_id") == t1.id
+        ]
+        assert len(settling_indices) == 1
+        assert text_delta_indices and text_delta_indices[-1] < settling_indices[0]
+        assert state_updated_indices and settling_indices[0] < state_updated_indices[0]
+        assert turn_completed_indices and settling_indices[0] < turn_completed_indices[0]
+
         # 验证 WS 广播 state_updated 严禁泄露 hidden 字段
         state_events = [
             m for m in channel.messages if m.get("kind") == "sync" and m.get("event_type") == "state_updated"
@@ -1075,6 +1108,15 @@ async def test_orchestrator_three_paths_regen_soft_degrade_and_rewind_greeting(t
         cur_after_regen = load_card_state_current(card_dir, schema)
         assert cur_after_regen.values["affection"] == 40
         assert cur_after_regen.values["suspicion"] == 15
+        regen_settling_events = [
+            m
+            for m in channel.messages
+            if m.get("kind") == "transient"
+            and m.get("event_type") == "phase"
+            and m.get("payload", {}).get("phase") == "state_settling"
+            and m.get("payload", {}).get("turn_id") == t1_regen.id
+        ]
+        assert len(regen_settling_events) == 1
         regen_state_events = [
             m for m in channel.messages if m.get("kind") == "sync" and m.get("event_type") == "state_updated"
         ]
@@ -1097,13 +1139,34 @@ async def test_orchestrator_three_paths_regen_soft_degrade_and_rewind_greeting(t
             {"key": "affection", "op": "delta", "value": 5, "reason": "单方面问候企图加好感"},
             {"key": "location", "op": "set", "value": "学校图书馆二楼", "reason": "自己去了图书馆"},
         ]
+        channel.messages.clear()
         t2_pro = await orchestrator.run_proactive_turn("Card_001", director_note=hb_decision.note)
         assert t2_pro.status == "completed"
         assert t2_pro.origin == "proactive"
         assert [p["key"] for p in t2_pro.state_patches] == ["location"]
+        pro_settling_events = [
+            m
+            for m in channel.messages
+            if m.get("kind") == "transient"
+            and m.get("event_type") == "phase"
+            and m.get("payload", {}).get("phase") == "state_settling"
+            and m.get("payload", {}).get("turn_id") == t2_pro.id
+        ]
+        assert len(pro_settling_events) == 1
         cur_after_pro = load_card_state_current(card_dir, schema)
         assert cur_after_pro.values["affection"] == 40  # gauge 严格未被改动
         assert cur_after_pro.values["location"] == "学校图书馆二楼"
+
+        # 3.5) 单独重跑状态师（state_only）严禁广播 state_settling 瞬态帧（避免激活空流式状态）
+        channel.messages.clear()
+        t2_state_only = await orchestrator.regenerate_last_turn("Card_001", mode="state_only")
+        assert t2_state_only.status == "completed"
+        assert not any(
+            m.get("kind") == "transient"
+            and m.get("event_type") == "phase"
+            and m.get("payload", {}).get("phase") == "state_settling"
+            for m in channel.messages
+        )
 
         # 4) StateAgent 抛异常时软降级，主对话轮次仍为 completed
         state_plan["fail"] = True

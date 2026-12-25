@@ -445,6 +445,8 @@ export const AssistantTurn = memo(function AssistantTurn({
   const [directorDetailsOpen, setDirectorDetailsOpen] = useState(false);
 
   const isLiveStreaming = Boolean(stream?.isStreaming);
+  const isSettlingState =
+    isLiveStreaming && stream?.phase === 'state_settling';
 
   // 1. 提取持久化记录中的思考块、正文文本、媒体引用、工具调用、生图错误与常规错误
   const parsedTurn = useMemo(() => {
@@ -516,7 +518,7 @@ export const AssistantTurn = memo(function AssistantTurn({
 
   // 2. 合并最终正文文本（流式态优先流式文本，历史态使用持久化文本）
   const displayText = isLiveStreaming
-    ? stream?.responseText ?? ''
+    ? stream?.responseText || (isSettlingState ? parsedTurn.responseText : '') || ''
     : parsedTurn.responseText || stream?.responseText || '';
 
   // 3. 统一构造 ThinkingBlock 属性，保持组件实例稳定不随流式结束销毁重挂载
@@ -541,7 +543,8 @@ export const AssistantTurn = memo(function AssistantTurn({
         segments: liveSegments,
         isThinking: isCurrentlyThinking,
         hasResponseStarted:
-          !isCurrentlyThinking && stream.responseText.length > 0,
+          (!isCurrentlyThinking && stream.responseText.length > 0) ||
+          stream.phase === 'state_settling',
         startedAt: stream.thinkingStartedAt,
         baseElapsedMs: stream.thinkingAccumulatedMs,
         durationMs: isCurrentlyThinking ? null : stream.thinkingDurationMs,
@@ -708,7 +711,7 @@ export const AssistantTurn = memo(function AssistantTurn({
 
   // 5. 阶段指示器展示逻辑
   const phaseIndicator = useMemo(() => {
-    if (!isLiveStreaming || !stream) {
+    if (!isLiveStreaming || !stream || stream.phase === 'state_settling') {
       return null;
     }
 
@@ -945,7 +948,7 @@ export const AssistantTurn = memo(function AssistantTurn({
         {displayText ? (
           <MarkdownBlock
             content={displayText}
-            isStreaming={isLiveStreaming}
+            isStreaming={isLiveStreaming && !isSettlingState}
             className="mt-1.5"
           />
         ) : null}
@@ -996,7 +999,14 @@ export const AssistantTurn = memo(function AssistantTurn({
           </div>
         )}
 
-        {/* 5.5) 状态师降级提醒与重新结算进度提示 */}
+        {/* 5.5) 状态师降级提醒与结算进度提示（置底显示避免正文位移） */}
+        {isSettlingState && (
+          <div className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-xs text-[var(--text-secondary)]">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+            <span>状态师正在结算本轮状态…</span>
+          </div>
+        )}
+
         {!isLiveStreaming && isLatestTurn && isRegeneratingState && (
           <div className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-xs text-[var(--text-secondary)]">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
