@@ -1033,30 +1033,48 @@ class TurnOrchestrator:
         str | None,
     ]:
         """在开启状态引擎且存在合法 State/schema.json 时执行状态结算并原子落盘，异常严格软降级。"""
+        can_emit_phase = bool(
+            emit_phase
+            and turn_id
+            and (abort_event is None or not abort_event.is_set())
+        )
         if not card.state_config.enabled:
+            if can_emit_phase:
+                await self.ws_manager.broadcast_transient(
+                    "phase",
+                    {"phase": "main_completed", "turn_id": turn_id},
+                    card_id=card.id,
+                )
             return None, None, [], None, False, None
 
         schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir)
         if schema is None:
+            if can_emit_phase:
+                await self.ws_manager.broadcast_transient(
+                    "phase",
+                    {"phase": "main_completed", "turn_id": turn_id},
+                    card_id=card.id,
+                )
             return None, None, [], None, False, None
 
         current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema)
         snapshot.pending_offers = still_pending(snapshot.pending_offers, assistant_text)
 
-        # 仅当确认存在待结算字段、未触发中断且具备可用状态槽位时广播状态师结算阶段，
-        # 让客户端在主模型正文完成后立刻定位到正文起点供用户阅读，避免干等状态师结算
-        if (
-            emit_phase
-            and turn_id
-            and schema.fields
-            and (abort_event is None or not abort_event.is_set())
-            and self.state_agent.resolve_state_slot(card.id) is not None
-        ):
-            await self.ws_manager.broadcast_transient(
-                "phase",
-                {"phase": "state_settling", "turn_id": turn_id},
-                card_id=card.id,
-            )
+        # 主模型正文已定稿：有待结算状态且存在可用槽位时广播 state_settling，否则广播 main_completed，
+        # 让客户端无需等待状态师或 git commit 即可在 0ms 内精准跳转至本轮正文开头
+        if can_emit_phase:
+            if schema.fields and self.state_agent.resolve_state_slot(card.id) is not None:
+                await self.ws_manager.broadcast_transient(
+                    "phase",
+                    {"phase": "state_settling", "turn_id": turn_id},
+                    card_id=card.id,
+                )
+            else:
+                await self.ws_manager.broadcast_transient(
+                    "phase",
+                    {"phase": "main_completed", "turn_id": turn_id},
+                    card_id=card.id,
+                )
 
         try:
             settlement = await self.state_agent.settle_turn(
@@ -1469,6 +1487,14 @@ class TurnOrchestrator:
             state_usage: dict[str, Any] | None = None
             state_degraded_error: str | None = None
             if main_result.status == "completed":
+                # 先将主模型已定稿正文与轨迹预落盘（保持 running 至状态结算与快照收尾），避免等待状态师期间重连丢正文
+                await self.repo.update_turn(
+                    turn.id,
+                    assistant_content=merged_assistant_content,
+                    tool_trace=merged_trace,
+                    model_used_main=main_result.model_used or None,
+                    api_type_used_main=main_result.api_type_used,
+                )
                 (
                     state_schema,
                     state_current,
@@ -1791,6 +1817,13 @@ class TurnOrchestrator:
             state_usage: dict[str, Any] | None = None
             state_degraded_error: str | None = None
             if main_result.status == "completed":
+                await self.repo.update_turn(
+                    turn.id,
+                    assistant_content=merged_assistant_blocks,
+                    tool_trace=merged_trace,
+                    model_used_main=main_result.model_used or None,
+                    api_type_used_main=main_result.api_type_used,
+                )
                 (
                     state_schema,
                     state_current,
@@ -2140,6 +2173,13 @@ class TurnOrchestrator:
             state_usage: dict[str, Any] | None = None
             state_degraded_error: str | None = None
             if main_result.status == "completed":
+                await self.repo.update_turn(
+                    last_turn.id,
+                    assistant_content=merged_assistant_content,
+                    tool_trace=merged_trace,
+                    model_used_main=main_result.model_used or None,
+                    api_type_used_main=main_result.api_type_used,
+                )
                 regen_active_before = [
                     t for t in await self.repo.list_active_turns(card_id) if t.id != last_turn.id
                 ]

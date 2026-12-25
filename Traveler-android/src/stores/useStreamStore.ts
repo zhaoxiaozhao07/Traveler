@@ -59,6 +59,10 @@ export interface CardStreamState {
   tools: StreamToolItem[];
   /** tools 的同步别名 */
   activeTools: StreamToolItem[];
+  /** 当前后端是否显式声明支持 state_settling / main_completed 阶段广播 */
+  supportsStatePhase: boolean;
+  /** 最近一次收到正文 text_delta 刷盘的毫秒时间戳（用于兼容旧版后端判断正文结束） */
+  lastTextDeltaAt: number | null;
   isStreaming: boolean;
   updatedAt: number;
 }
@@ -87,6 +91,7 @@ export interface StreamStoreState {
     turnId?: string | null,
     toolNames?: string[],
     mode?: string,
+    supportsStatePhase?: boolean,
   ) => void;
   appendThinkingDelta: (
     cardId: string,
@@ -142,6 +147,8 @@ export function createEmptyCardStream(cardId: string): CardStreamState {
     thinkingDurationMs: null,
     tools: emptyTools,
     activeTools: emptyTools,
+    supportsStatePhase: false,
+    lastTextDeltaAt: null,
     isStreaming: false,
     updatedAt: Date.now(),
   };
@@ -327,6 +334,7 @@ function applyBufferedDeltaToCard(
   let thinkingAccumulatedMs = base.thinkingAccumulatedMs;
   let thinkingDurationMs = base.thinkingDurationMs;
   let nextPhase = base.phase;
+  let lastTextDeltaAt = base.lastTextDeltaAt;
 
   if (hasToolInCurrentStep && buf.items.length > 0) {
     stepIndex += 1;
@@ -374,6 +382,7 @@ function applyBufferedDeltaToCard(
       thinkingAccumulatedMs = settled.thinkingAccumulatedMs;
       thinkingDurationMs = settled.thinkingDurationMs;
       nextPhase = 'main_streaming';
+      lastTextDeltaAt = now;
     }
   }
 
@@ -395,6 +404,7 @@ function applyBufferedDeltaToCard(
     thinkingStartedAt,
     thinkingAccumulatedMs,
     thinkingDurationMs,
+    lastTextDeltaAt,
     isStreaming: true,
     updatedAt: now,
   };
@@ -471,7 +481,7 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
     set({ wsStatus });
   },
 
-  setPhase: (cardId, phase, turnId = null, toolNames, mode) => {
+  setPhase: (cardId, phase, turnId = null, toolNames, mode, supportsStatePhase) => {
     if (shouldIgnorePhaseEvent(phase, mode)) {
       return;
     }
@@ -481,8 +491,10 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
 
     set((state) => {
       const prev = state.streamsByCard[cardId];
-      // 仅在已有同轮次活跃流时接受 state_settling，防止中途接入或 state_only 场景误建空正文流
-      if (phase === 'state_settling') {
+      const isMainSettledPhase =
+        phase === 'state_settling' || phase === 'main_completed';
+      // 仅在已有同轮次活跃流时接受 state_settling / main_completed，防止中途接入或 state_only 场景误建空正文流
+      if (isMainSettledPhase) {
         if (!prev?.isStreaming) {
           return state;
         }
@@ -551,8 +563,8 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
           nextStepIndex += 1;
           nextHasToolInCurrentStep = false;
         }
-      } else if (phase === 'state_settling') {
-        // 主模型正文已完成、进入状态师结算：立即收口思考计时与未结束工具态，完整保留已输出正文
+      } else if (isMainSettledPhase) {
+        // 主模型正文已完成（进入状态师结算或无状态收尾）：立即收口思考计时与未结束工具态，完整保留已输出正文
         timing = settleActiveThinkingTiming(
           timing.isActivelyThinking,
           timing.thinkingStartedAt,
@@ -584,6 +596,9 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
             thinkingDurationMs: timing.thinkingDurationMs,
             tools: nextTools,
             activeTools: nextTools,
+            supportsStatePhase: Boolean(
+              supportsStatePhase || base.supportsStatePhase,
+            ),
             isStreaming: phase !== null,
             updatedAt: now,
           },
@@ -827,6 +842,7 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
           frame.payload.turn_id ?? null,
           frame.payload.tools,
           frame.payload.mode,
+          frame.payload.supports_state_phase,
         );
         break;
       case 'thinking_delta':

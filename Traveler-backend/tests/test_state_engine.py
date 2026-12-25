@@ -1053,7 +1053,16 @@ async def test_orchestrator_three_paths_regen_soft_degrade_and_rewind_greeting(t
         assert t1.usage["state"]["total_tokens"] == 50
         assert t1.usage["total_tokens"] >= 180
 
-        # 验证 WS 广播瞬态阶段顺序：text_delta 之后、state_updated 与 turn_completed 之前广播 state_settling
+        # 验证 main_streaming 附带 supports_state_phase 能力标识，
+        # 且 WS 广播瞬态阶段顺序满足：text_delta 之后、state_updated 与 turn_completed 之前广播 state_settling
+        assert any(
+            m.get("kind") == "transient"
+            and m.get("event_type") == "phase"
+            and m.get("payload", {}).get("phase") == "main_streaming"
+            and m.get("payload", {}).get("turn_id") == t1.id
+            and m.get("payload", {}).get("supports_state_phase") is True
+            for m in channel.messages
+        )
         text_delta_indices = [
             idx
             for idx, m in enumerate(channel.messages)
@@ -1173,6 +1182,27 @@ async def test_orchestrator_three_paths_regen_soft_degrade_and_rewind_greeting(t
         t3_degraded = await orchestrator.submit_user_turn("Card_001", "你在图书馆哪一排？")
         assert t3_degraded.status == "completed"
         assert t3_degraded.state_patches == []
+
+        # 4.5) 关闭状态追踪后发言不发 state_settling，而是广播 main_completed 通知前端正文已完成
+        await repo.update_card_fields("Card_001", state_config=StateConfig(enabled=False))
+        channel.messages.clear()
+        state_plan["fail"] = False
+        t4_no_state = await orchestrator.submit_user_turn("Card_001", "关闭状态追踪后的普通对话")
+        assert t4_no_state.status == "completed"
+        assert any(
+            m.get("kind") == "transient"
+            and m.get("event_type") == "phase"
+            and m.get("payload", {}).get("phase") == "main_completed"
+            and m.get("payload", {}).get("turn_id") == t4_no_state.id
+            for m in channel.messages
+        )
+        assert not any(
+            m.get("kind") == "transient"
+            and m.get("event_type") == "phase"
+            and m.get("payload", {}).get("phase") == "state_settling"
+            for m in channel.messages
+        )
+        await repo.update_card_fields("Card_001", state_config=StateConfig(enabled=True))
 
         # 5) Rewind(1) 回退状态至第 1 轮，再 Rewind(0) 恢复基线并自动重插 initial_greeting
         await orchestrator.rewind_to_turn("Card_001", 1)

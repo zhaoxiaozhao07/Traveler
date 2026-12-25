@@ -193,7 +193,17 @@ describe('TR 二进制隧道分块、Zip 技能解压与核心 Zustand Stores', 
     expect(useStreamStore.getState().streamsByCard['card_1']).toBeUndefined();
 
     // 有活跃流时进入 state_settling：刷出缓冲增量、保留全部正文、收敛思考与运行中工具
-    store.setPhase('card_1', 'main_streaming', 'turn_2');
+    store.handleTransientFrame({
+      kind: 'transient',
+      card_id: 'card_1',
+      event_type: 'phase',
+      payload: {
+        phase: 'main_streaming',
+        turn_id: 'turn_2',
+        supports_state_phase: true,
+      },
+      ts: Date.now(),
+    });
     store.handleToolStart('card_1', {
       turn_id: 'turn_2',
       tool_call_id: 'tc_state_1',
@@ -208,6 +218,8 @@ describe('TR 二进制隧道分块、Zip 技能解压与核心 Zustand Stores', 
     expect(settlingStream).toBeDefined();
     expect(settlingStream.phase).toBe('state_settling');
     expect(settlingStream.isStreaming).toBe(true);
+    expect(settlingStream.supportsStatePhase).toBe(true);
+    expect(settlingStream.lastTextDeltaAt).not.toBeNull();
     expect(settlingStream.responseText).toBe('主模型完整正文已结束。');
     expect(settlingStream.isActivelyThinking).toBe(false);
     expect(settlingStream.tools[0]?.status).toBe('done');
@@ -217,6 +229,20 @@ describe('TR 二进制隧道分块、Zip 技能解压与核心 Zustand Stores', 
     expect(useStreamStore.getState().streamsByCard['card_1'].turnId).toBe('turn_2');
 
     store.completeCardStream('card_1', 'turn_2');
+    expect(useStreamStore.getState().streamsByCard['card_1']).toBeUndefined();
+
+    // main_completed 阶段同样需已有活跃流并正确收口思考与正文
+    store.setPhase('card_1', 'main_completed', 'turn_orphan_done');
+    expect(useStreamStore.getState().streamsByCard['card_1']).toBeUndefined();
+
+    store.setPhase('card_1', 'main_streaming', 'turn_3', undefined, undefined, true);
+    store.appendTextDelta('card_1', '无状态卡正文完结。', 'turn_3', 0);
+    store.setPhase('card_1', 'main_completed', 'turn_3');
+    const doneStream = useStreamStore.getState().streamsByCard['card_1'];
+    expect(doneStream.phase).toBe('main_completed');
+    expect(doneStream.supportsStatePhase).toBe(true);
+    expect(doneStream.responseText).toBe('无状态卡正文完结。');
+    store.completeCardStream('card_1', 'turn_3');
     expect(useStreamStore.getState().streamsByCard['card_1']).toBeUndefined();
   });
 

@@ -447,6 +447,9 @@ export const AssistantTurn = memo(function AssistantTurn({
   const isLiveStreaming = Boolean(stream?.isStreaming);
   const isSettlingState =
     isLiveStreaming && stream?.phase === 'state_settling';
+  const isMainTextSettled =
+    isLiveStreaming &&
+    (stream?.phase === 'state_settling' || stream?.phase === 'main_completed');
 
   // 1. 提取持久化记录中的思考块、正文文本、媒体引用、工具调用、生图错误与常规错误
   const parsedTurn = useMemo(() => {
@@ -518,7 +521,7 @@ export const AssistantTurn = memo(function AssistantTurn({
 
   // 2. 合并最终正文文本（流式态优先流式文本，历史态使用持久化文本）
   const displayText = isLiveStreaming
-    ? stream?.responseText || (isSettlingState ? parsedTurn.responseText : '') || ''
+    ? stream?.responseText || (isMainTextSettled ? parsedTurn.responseText : '') || ''
     : parsedTurn.responseText || stream?.responseText || '';
 
   // 3. 统一构造 ThinkingBlock 属性，保持组件实例稳定不随流式结束销毁重挂载
@@ -544,7 +547,8 @@ export const AssistantTurn = memo(function AssistantTurn({
         isThinking: isCurrentlyThinking,
         hasResponseStarted:
           (!isCurrentlyThinking && stream.responseText.length > 0) ||
-          stream.phase === 'state_settling',
+          stream.phase === 'state_settling' ||
+          stream.phase === 'main_completed',
         startedAt: stream.thinkingStartedAt,
         baseElapsedMs: stream.thinkingAccumulatedMs,
         durationMs: isCurrentlyThinking ? null : stream.thinkingDurationMs,
@@ -711,7 +715,12 @@ export const AssistantTurn = memo(function AssistantTurn({
 
   // 5. 阶段指示器展示逻辑
   const phaseIndicator = useMemo(() => {
-    if (!isLiveStreaming || !stream || stream.phase === 'state_settling') {
+    if (
+      !isLiveStreaming ||
+      !stream ||
+      stream.phase === 'state_settling' ||
+      stream.phase === 'main_completed'
+    ) {
       return null;
     }
 
@@ -948,7 +957,7 @@ export const AssistantTurn = memo(function AssistantTurn({
         {displayText ? (
           <MarkdownBlock
             content={displayText}
-            isStreaming={isLiveStreaming && !isSettlingState}
+            isStreaming={isLiveStreaming && !isMainTextSettled}
             className="mt-1.5"
           />
         ) : null}

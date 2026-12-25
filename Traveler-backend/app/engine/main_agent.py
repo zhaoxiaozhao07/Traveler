@@ -871,7 +871,11 @@ class MainAgentExecutor:
 
             await self.ws_manager.broadcast_transient(
                 "phase",
-                {"phase": "main_streaming", "turn_id": turn_id},
+                {
+                    "phase": "main_streaming",
+                    "turn_id": turn_id,
+                    "supports_state_phase": True,
+                },
                 card_id=card.id,
             )
 

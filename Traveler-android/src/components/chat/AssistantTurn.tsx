@@ -187,6 +187,9 @@ export const AssistantTurn = memo(function AssistantTurn({
   const isLiveStreaming = Boolean(stream?.isStreaming);
   const isSettlingState =
     isLiveStreaming && stream?.phase === 'state_settling';
+  const isMainTextSettled =
+    isLiveStreaming &&
+    (stream?.phase === 'state_settling' || stream?.phase === 'main_completed');
 
   const parsedTurn = useMemo(() => {
     const thinkingBlocks: ThinkingContentBlock[] = [];
@@ -246,7 +249,7 @@ export const AssistantTurn = memo(function AssistantTurn({
   }, [turn]);
 
   const displayText = isLiveStreaming
-    ? stream?.responseText || (isSettlingState ? parsedTurn.responseText : '') || ''
+    ? stream?.responseText || (isMainTextSettled ? parsedTurn.responseText : '') || ''
     : parsedTurn.responseText || stream?.responseText || '';
 
   const thinkingProps = useMemo(() => {
@@ -269,7 +272,8 @@ export const AssistantTurn = memo(function AssistantTurn({
         isThinking: isCurrentlyThinking,
         hasResponseStarted:
           (!isCurrentlyThinking && stream.responseText.length > 0) ||
-          stream.phase === 'state_settling',
+          stream.phase === 'state_settling' ||
+          stream.phase === 'main_completed',
         startedAt: stream.thinkingStartedAt,
         baseElapsedMs: stream.thinkingAccumulatedMs,
         durationMs: isCurrentlyThinking ? null : stream.thinkingDurationMs,
@@ -433,7 +437,12 @@ export const AssistantTurn = memo(function AssistantTurn({
   }, [cardId, directorDebugMode, isLiveStreaming, parsedTurn, stream]);
 
   const phaseIndicator = useMemo(() => {
-    if (!isLiveStreaming || !stream || stream.phase === 'state_settling') {
+    if (
+      !isLiveStreaming ||
+      !stream ||
+      stream.phase === 'state_settling' ||
+      stream.phase === 'main_completed'
+    ) {
       return null;
     }
     if (stream.phase === 'director_thinking') {
@@ -732,7 +741,7 @@ export const AssistantTurn = memo(function AssistantTurn({
           <View style={styles.markdownWrap}>
             <MarkdownBlock
               content={displayText}
-              isStreaming={isLiveStreaming && !isSettlingState}
+              isStreaming={isLiveStreaming && !isMainTextSettled}
             />
           </View>
         ) : null}

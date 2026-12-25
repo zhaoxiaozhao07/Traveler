@@ -24,6 +24,8 @@ import {
   OLDER_LOAD_COOLDOWN_MS,
   RETAINED_OLDER_TURNS_ON_BOTTOM,
   shouldAutoLoadOlderTurns,
+  shouldInferLegacyStateSettling,
+  shouldSkipPostGenerationScrollToStart,
 } from '../messageListHelpers';
 
 function makeTurn(turnIndex: number, id = `turn-${turnIndex}`): TurnRecord {
@@ -225,11 +227,20 @@ describe('MessageList 长对话防跳动与滚动定位辅助逻辑', () => {
       }),
     ).toBe(true);
 
-    // 主模型回复完毕、进入状态师写状态（state_settling）后必须立即返回 false
+    // 主模型回复完毕、进入状态师写状态（state_settling）或无状态卡收尾（main_completed）后必须立即返回 false
     expect(
       isMainReplyActivelyStreaming({
         isLiveStreaming: true,
         liveStreamPhase: 'state_settling',
+        isSubmitting: true,
+        isRegenerating: false,
+        hasSettledMainInCurrentRun: true,
+      }),
+    ).toBe(false);
+    expect(
+      isMainReplyActivelyStreaming({
+        isLiveStreaming: true,
+        liveStreamPhase: 'main_completed',
         isSubmitting: true,
         isRegenerating: false,
         hasSettledMainInCurrentRun: true,
@@ -276,6 +287,98 @@ describe('MessageList 长对话防跳动与滚动定位辅助逻辑', () => {
         isRegenerating: false,
         hasSettledMainInCurrentRun: false,
       }),
+    ).toBe(false);
+  });
+
+  it('shouldSkipPostGenerationScrollToStart 精准区分翻看前序历史与停留在 4 楼中下部', () => {
+    // 1. 全程未手动上滑：必须跳回 4 楼开头
+    expect(
+      shouldSkipPostGenerationScrollToStart({
+        userManuallyScrolledUp: false,
+        currentOffsetY: 2600,
+        layoutHeight: 700,
+        assistantTopY: 2012,
+        targetOffset: 2004,
+      }),
+    ).toBe(false);
+
+    // 2. 流式期间轻触微滑仍停在 4 楼中下部（4 楼开头仍在屏幕上方不可见）：照常跳回 4 楼开头
+    expect(
+      shouldSkipPostGenerationScrollToStart({
+        userManuallyScrolledUp: true,
+        currentOffsetY: 2350,
+        layoutHeight: 700,
+        assistantTopY: 2012,
+        targetOffset: 2004,
+      }),
+    ).toBe(false);
+
+    // 3. 用户已自己滑到 4 楼开头附近阅读：跳过避免微颤
+    expect(
+      shouldSkipPostGenerationScrollToStart({
+        userManuallyScrolledUp: true,
+        currentOffsetY: 2018,
+        layoutHeight: 700,
+        assistantTopY: 2012,
+        targetOffset: 2004,
+      }),
+    ).toBe(true);
+
+    // 4. 用户已主动上翻至 1/2 楼历史区：尊重用户翻历史，不强拉回来
+    expect(
+      shouldSkipPostGenerationScrollToStart({
+        userManuallyScrolledUp: true,
+        currentOffsetY: 400,
+        layoutHeight: 700,
+        assistantTopY: 2012,
+        targetOffset: 2004,
+      }),
+    ).toBe(true);
+  });
+
+  it('shouldInferLegacyStateSettling 仅在未升级旧后端正文静默期触发，绝不误判思考或工具衔接期', () => {
+    const base = {
+      supportsStatePhase: false,
+      stateEnabled: true,
+      isWaitingTurnResponse: true,
+      isStreaming: true,
+      phase: 'main_streaming',
+      isActivelyThinking: false,
+      hasToolInCurrentStep: false,
+      hasRunningTool: false,
+      responseTextLength: 180,
+      lastTextDeltaAt: 10_000,
+      nowMs: 10_800,
+    };
+
+    // 旧后端正文停止 >= 750ms 且仍在等待响应 -> 自动识别进入状态师结算期
+    expect(shouldInferLegacyStateSettling(base)).toBe(true);
+
+    // 尚未达到静默阈值 -> 不触发
+    expect(
+      shouldInferLegacyStateSettling({ ...base, nowMs: 10_500 }),
+    ).toBe(false);
+
+    // 新版后端已显式声明 supportsStatePhase -> 由事件精确驱动，不走静默推断
+    expect(
+      shouldInferLegacyStateSettling({ ...base, supportsStatePhase: true }),
+    ).toBe(false);
+
+    // 正在思考、刚调完工具等下一步模型输出、有运行中工具或尚无正文 -> 严禁误判
+    expect(
+      shouldInferLegacyStateSettling({ ...base, isActivelyThinking: true }),
+    ).toBe(false);
+    expect(
+      shouldInferLegacyStateSettling({ ...base, hasToolInCurrentStep: true }),
+    ).toBe(false);
+    expect(
+      shouldInferLegacyStateSettling({ ...base, hasRunningTool: true }),
+    ).toBe(false);
+    expect(
+      shouldInferLegacyStateSettling({ ...base, responseTextLength: 0 }),
+    ).toBe(false);
+    expect(
+      shouldInferLegacyStateSettling({ ...base, stateEnabled: false }),
     ).toBe(false);
   });
 

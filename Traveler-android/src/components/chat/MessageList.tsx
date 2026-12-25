@@ -67,6 +67,8 @@ import {
   mergePreservedOlderTurns,
   RETAINED_OLDER_TURNS_ON_BOTTOM,
   shouldAutoLoadOlderTurns,
+  shouldInferLegacyStateSettling,
+  shouldSkipPostGenerationScrollToStart,
 } from './messageListHelpers';
 
 const PAGE_SIZE = 50;
@@ -245,6 +247,7 @@ const LiveTailRow = memo(function LiveTailRow({
   showLiveAssistant,
   pendingPlaceholder,
   onAssistantLayout,
+  onAssistantRef,
 }: {
   slotKey: string;
   cardId: string;
@@ -254,6 +257,7 @@ const LiveTailRow = memo(function LiveTailRow({
   showLiveAssistant: boolean;
   pendingPlaceholder: CardStreamState;
   onAssistantLayout?: (slotKey: string, offsetY: number, height: number) => void;
+  onAssistantRef?: (slotKey: string, node: View | null) => void;
 }) {
   const handleAssistantLayout = useCallback(
     (event: LayoutChangeEvent) => {
@@ -261,6 +265,13 @@ const LiveTailRow = memo(function LiveTailRow({
       onAssistantLayout?.(slotKey, y, height);
     },
     [onAssistantLayout, slotKey],
+  );
+
+  const handleAssistantRef = useCallback(
+    (node: View | null) => {
+      onAssistantRef?.(slotKey, node);
+    },
+    [onAssistantRef, slotKey],
   );
 
   return (
@@ -274,7 +285,11 @@ const LiveTailRow = memo(function LiveTailRow({
       ) : null}
 
       {showLiveAssistant ? (
-        <View collapsable={false} onLayout={handleAssistantLayout}>
+        <View
+          ref={handleAssistantRef}
+          collapsable={false}
+          onLayout={handleAssistantLayout}
+        >
           <LiveTailAssistant
             cardId={cardId}
             cardName={cardName}
@@ -311,6 +326,7 @@ interface TurnRowProps {
   stateChangesExpanded?: boolean;
   onStateChangesExpandedChange?: (turnId: string, expanded: boolean) => void;
   onAssistantLayout?: (slotKey: string, offsetY: number, height: number) => void;
+  onAssistantRef?: (slotKey: string, node: View | null) => void;
 }
 
 /**
@@ -336,6 +352,7 @@ const TurnRow = memo(function TurnRow({
   stateChangesExpanded,
   onStateChangesExpandedChange,
   onAssistantLayout,
+  onAssistantRef,
 }: TurnRowProps) {
   const handleUserRewindAndEdit = useCallback(
     (originalText: string) => {
@@ -352,6 +369,13 @@ const TurnRow = memo(function TurnRow({
     [onAssistantLayout, slotKey],
   );
 
+  const handleAssistantRef = useCallback(
+    (node: View | null) => {
+      onAssistantRef?.(slotKey, node);
+    },
+    [onAssistantRef, slotKey],
+  );
+
   return (
     <View style={styles.turnRow}>
       {turn.origin !== 'proactive' && turn.user_content.length > 0 ? (
@@ -365,7 +389,11 @@ const TurnRow = memo(function TurnRow({
         />
       ) : null}
 
-      <View collapsable={false} onLayout={handleAssistantLayout}>
+      <View
+        ref={handleAssistantRef}
+        collapsable={false}
+        onLayout={handleAssistantLayout}
+      >
         {isBoundToLiveStream ? (
           <BoundAssistantTurn
             cardId={cardId}
@@ -442,6 +470,10 @@ export function MessageList({
     const st = s.streamsByCard[card.id];
     return st?.isStreaming ? st.phase : null;
   });
+  const supportsStatePhase = useStreamStore((s) => {
+    const st = s.streamsByCard[card.id];
+    return Boolean(st?.isStreaming && st.supportsStatePhase);
+  });
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
 
   const listRef = useRef<FlatList<MessageListItem> | null>(null);
@@ -504,6 +536,7 @@ export function MessageList({
   const isNearTopRef = useRef(true);
   const userDraggedAwayRef = useRef(false);
   const userTouchSessionRef = useRef(false);
+  const userTouchedAfterSettleRef = useRef(false);
   const isUserDraggingRef = useRef(false);
   const isUserMomentumRef = useRef(false);
   const isActivelyGeneratingRef = useRef(false);
@@ -524,13 +557,17 @@ export function MessageList({
     layoutHeight: 0,
   });
   const slotLayoutMapRef = useRef<Map<string, SlotLayoutRecord>>(new Map());
+  const assistantViewRefsMapRef = useRef<Map<string, View>>(new Map());
   const footerHeightRef = useRef(18);
   const pendingPostGenSlotKeyRef = useRef<string | null>(null);
   const pendingScrollTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(
     new Set(),
   );
   const performPostGenerationScrollRef = useRef<
-    (targetSlotKey: string, allowStaleContentHeight?: boolean) => boolean
+    (
+      targetSlotKey: string,
+      options?: { allowStaleContentHeight?: boolean; isVerification?: boolean },
+    ) => boolean
   >(() => false);
   const scheduleScrollTaskRef = useRef<
     (fn: () => void, delayMs: number) => ReturnType<typeof setTimeout>
@@ -589,10 +626,12 @@ export function MessageList({
     settledScrollDoneSlotRef.current = null;
     userDraggedAwayRef.current = false;
     userTouchSessionRef.current = false;
+    userTouchedAfterSettleRef.current = false;
     isUserDraggingRef.current = false;
     isUserMomentumRef.current = false;
     pendingPostGenSlotKeyRef.current = null;
     slotLayoutMapRef.current.clear();
+    assistantViewRefsMapRef.current.clear();
     prevLatestTurnsRef.current = [];
   }, [card.id, clearPendingScrollTimers, rewindVersion]);
 
@@ -607,7 +646,9 @@ export function MessageList({
     lastOlderLoadDoneAtRef.current = 0;
     pendingPostGenSlotKeyRef.current = null;
     settledScrollDoneSlotRef.current = null;
+    userTouchedAfterSettleRef.current = false;
     slotLayoutMapRef.current.clear();
+    assistantViewRefsMapRef.current.clear();
     prevLatestTurnsRef.current = [];
 
     if (!directorDebugMode) {
@@ -733,12 +774,21 @@ export function MessageList({
 
   /**
    * 优先直调原生 ScrollView.scrollToEnd，规避 FlatList.scrollToEnd 基于未测高估算偏移回跳的问题。
+   * 当非强制调用（force=false）且本轮主模型已进入状态师结算/待跳开头阶段时严格拦截，杜绝迟到贴底反扑。
    */
-  const scrollToNativeBottom = useCallback((animated = false) => {
+  const scrollToNativeBottom = useCallback((animated = false, force = false) => {
     const list = listRef.current;
     if (!list) {
       return;
     }
+    if (
+      !force &&
+      (hasSettledMainInCurrentRunRef.current ||
+        pendingPostGenSlotKeyRef.current !== null)
+    ) {
+      return;
+    }
+    isUserMomentumRef.current = false;
     try {
       const { contentHeight, layoutHeight } = scrollMetricsRef.current;
       if (layoutHeight > 0 && contentHeight > layoutHeight + NEAR_TOP_THRESHOLD) {
@@ -797,7 +847,7 @@ export function MessageList({
       isNearBottomRef.current = true;
       setIsNearBottom(true);
       releaseDistantOlderTurns();
-      scrollToNativeBottom(animated);
+      scrollToNativeBottom(animated, true);
     },
     [clearPendingScrollTimers, releaseDistantOlderTurns, scrollToNativeBottom],
   );
@@ -814,13 +864,14 @@ export function MessageList({
     generatingSlotKeyRef.current = null;
     userDraggedAwayRef.current = false;
     userTouchSessionRef.current = false;
+    userTouchedAfterSettleRef.current = false;
     isUserDraggingRef.current = false;
     isUserMomentumRef.current = false;
     isNearBottomRef.current = true;
     setIsNearBottom(true);
     releaseDistantOlderTurns();
     scheduleScrollTask(() => {
-      scrollToNativeBottom(true);
+      scrollToNativeBottom(true, true);
     }, 60);
   }, [
     clearPendingScrollTimers,
@@ -916,6 +967,7 @@ export function MessageList({
 
   const handleScrollBeginDrag = useCallback(() => {
     userTouchSessionRef.current = true;
+    userTouchedAfterSettleRef.current = true;
     isUserDraggingRef.current = true;
     isUserMomentumRef.current = false;
     initialScrollSettlingUntilRef.current = 0;
@@ -1024,19 +1076,7 @@ export function MessageList({
         initialScrolledCardRef.current = card.id;
         initialScrollSettlingUntilRef.current =
           Date.now() + INITIAL_SCROLL_SETTLE_WINDOW_MS;
-        scrollToNativeBottom(false);
-        return;
-      }
-
-      // 1.5 主模型回复完成后若正在等待原生 contentHeight 追上目标行尺寸，立即执行 4 楼起点精确跳转
-      if (
-        pendingPostGenSlotKeyRef.current &&
-        !isMainGeneratingRef.current &&
-        performPostGenerationScrollRef.current(
-          pendingPostGenSlotKeyRef.current,
-          false,
-        )
-      ) {
+        scrollToNativeBottom(false, true);
         return;
       }
 
@@ -1049,7 +1089,7 @@ export function MessageList({
         !isUserMomentumRef.current;
 
       if (inInitialSettle && height > prevHeight + 2) {
-        scrollToNativeBottom(false);
+        scrollToNativeBottom(false, true);
         return;
       }
 
@@ -1057,6 +1097,8 @@ export function MessageList({
       //    状态师写状态阶段与静态阅读期间绝不抢夺滚动条！
       if (
         isMainGeneratingRef.current &&
+        !hasSettledMainInCurrentRunRef.current &&
+        pendingPostGenSlotKeyRef.current === null &&
         !userDraggedAwayRef.current &&
         !isUserDraggingRef.current &&
         !isUserMomentumRef.current &&
@@ -1065,15 +1107,18 @@ export function MessageList({
       ) {
         if (now - lastStreamScrollAtRef.current >= STREAM_SCROLL_THROTTLE_MS) {
           lastStreamScrollAtRef.current = now;
-          scrollToNativeBottom(false);
+          scrollToNativeBottom(false, false);
         }
       }
     },
     [card.id, isLoadingLatest, scrollToNativeBottom],
   );
 
-  // 同步记录当前运行轮次是否已进入状态师结算期，确保主模型完成后首帧立即放开贴底与触发跳转
-  if (liveStreamPhase === 'state_settling') {
+  // 同步记录当前运行轮次是否已进入状态师结算或主回复完结期，确保首帧立即放开贴底与触发跳转
+  if (
+    liveStreamPhase === 'state_settling' ||
+    liveStreamPhase === 'main_completed'
+  ) {
     hasSettledMainInCurrentRunRef.current = true;
   } else if (
     liveStreamPhase === 'director_thinking' ||
@@ -1083,6 +1128,58 @@ export function MessageList({
   ) {
     hasSettledMainInCurrentRunRef.current = false;
   }
+
+  const stateEnabled = card.state_config?.enabled !== false;
+
+  // 兼容尚未升级的旧版后端：若后端未声明 supports_state_phase，在主模型吐字静默达到阈值后
+  // 自动识别已进入状态师生成阶段，立刻切换到 state_settling 并触发跳到 4 楼开头
+  useEffect(() => {
+    if (
+      supportsStatePhase ||
+      !stateEnabled ||
+      !isLiveStreaming ||
+      liveStreamPhase !== 'main_streaming' ||
+      (!isSubmitting && !isRegenerating)
+    ) {
+      return;
+    }
+    const timer = setInterval(() => {
+      const st = useStreamStore.getState().streamsByCard[card.id];
+      if (!st) {
+        return;
+      }
+      if (
+        shouldInferLegacyStateSettling({
+          supportsStatePhase: st.supportsStatePhase,
+          stateEnabled,
+          isWaitingTurnResponse: true,
+          isStreaming: st.isStreaming,
+          phase: st.phase,
+          isActivelyThinking: st.isActivelyThinking,
+          hasToolInCurrentStep: st.hasToolInCurrentStep,
+          hasRunningTool: st.tools.some((t) => t.status === 'running'),
+          responseTextLength: st.responseText.trim().length,
+          lastTextDeltaAt: st.lastTextDeltaAt,
+          nowMs: Date.now(),
+        })
+      ) {
+        useStreamStore
+          .getState()
+          .setPhase(card.id, 'state_settling', st.turnId);
+      }
+    }, 250);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [
+    card.id,
+    isLiveStreaming,
+    isRegenerating,
+    isSubmitting,
+    liveStreamPhase,
+    stateEnabled,
+    supportsStatePhase,
+  ]);
 
   const isMainGenerating = isMainReplyActivelyStreaming({
     isLiveStreaming,
@@ -1204,48 +1301,35 @@ export function MessageList({
   const latestListItem =
     listItems.length > 0 ? listItems[listItems.length - 1] : null;
   const activeTargetSlotKey = latestListItem?.slotKey ?? null;
+  const isPhaseMainDone =
+    liveStreamPhase === 'state_settling' ||
+    liveStreamPhase === 'main_completed';
   const isTargetReadyForPostGenScroll = Boolean(
     latestListItem &&
       (latestListItem.kind === 'live_tail'
-        ? liveStreamPhase === 'state_settling'
-        : latestListItem.turn.status !== 'running' ||
-          liveStreamPhase === 'state_settling'),
+        ? isPhaseMainDone
+        : latestListItem.turn.status !== 'running' || isPhaseMainDone),
   );
 
-  /**
-   * 主模型回复完成后的单次精确滚动执行器：
-   * 直接基于 CellRendererComponent 原生实测的 cellTopY 与 4 楼（AssistantTurn）内部偏移 assistantOffsetY
-   * 计算目标偏移，精准对齐至模型回复开头，彻底杜绝过期 contentHeight/footerHeight 倒推弹回 1/2 楼。
-   */
-  const performPostGenerationScroll = useCallback(
-    (targetSlotKey: string, allowStaleContentHeight = false): boolean => {
+  const applyMeasuredPostGenScroll = useCallback(
+    (
+      targetSlotKey: string,
+      geometry: {
+        cellTopY: number;
+        cellHeight: number;
+        assistantOffsetY: number;
+        assistantHeight: number;
+      },
+      isVerification: boolean,
+    ): boolean => {
       if (
-        pendingPostGenSlotKeyRef.current !== targetSlotKey ||
-        userDraggedAwayRef.current ||
         isUserDraggingRef.current ||
-        isUserMomentumRef.current ||
+        userTouchedAfterSettleRef.current ||
         isMainGeneratingRef.current
       ) {
         return false;
       }
-
-      const measured = slotLayoutMapRef.current.get(targetSlotKey);
-      if (
-        !measured ||
-        measured.cellTopY === undefined ||
-        measured.cellHeight === undefined ||
-        measured.assistantHeight === undefined ||
-        measured.cellHeight <= 0 ||
-        measured.assistantHeight <= 0
-      ) {
-        return false;
-      }
-
-      const expectedBottom = measured.cellTopY + measured.cellHeight;
-      if (
-        !allowStaleContentHeight &&
-        scrollMetricsRef.current.contentHeight < expectedBottom - 4
-      ) {
+      if (!isVerification && pendingPostGenSlotKeyRef.current !== targetSlotKey) {
         return false;
       }
 
@@ -1254,10 +1338,10 @@ export function MessageList({
         layoutHeight: scrollMetricsRef.current.layoutHeight,
         footerHeight: footerHeightRef.current,
         bottomContentPadding: spacing.md,
-        cellTopY: measured.cellTopY,
-        cellHeight: measured.cellHeight,
-        assistantOffsetY: measured.assistantOffsetY ?? 0,
-        assistantHeight: measured.assistantHeight,
+        cellTopY: geometry.cellTopY,
+        cellHeight: geometry.cellHeight,
+        assistantOffsetY: geometry.assistantOffsetY,
+        assistantHeight: geometry.assistantHeight,
         topMargin: 8,
       });
 
@@ -1265,24 +1349,162 @@ export function MessageList({
         return false;
       }
 
-      pendingPostGenSlotKeyRef.current = null;
       settledScrollDoneSlotRef.current = targetSlotKey;
 
-      if (target.kind === 'offset') {
-        if (Math.abs(scrollMetricsRef.current.offsetY - target.offset) > 4) {
-          try {
-            listRef.current?.scrollToOffset({
-              offset: target.offset,
-              animated: true,
-            });
-          } catch {
-            // 列表尚未完成初次测量时静默忽略
-          }
+      if (target.kind === 'none') {
+        if (isVerification) {
+          pendingPostGenSlotKeyRef.current = null;
         }
+        return true;
+      }
+
+      const assistantTopY =
+        geometry.cellTopY + Math.max(0, geometry.assistantOffsetY);
+      if (
+        !isVerification &&
+        shouldSkipPostGenerationScrollToStart({
+          userManuallyScrolledUp: userDraggedAwayRef.current,
+          currentOffsetY: scrollMetricsRef.current.offsetY,
+          layoutHeight: scrollMetricsRef.current.layoutHeight,
+          assistantTopY,
+          targetOffset: target.offset,
+        })
+      ) {
+        pendingPostGenSlotKeyRef.current = null;
+        return true;
+      }
+
+      const delta = Math.abs(scrollMetricsRef.current.offsetY - target.offset);
+      const threshold = isVerification ? 18 : 2;
+      if (delta > threshold) {
+        // 程序化跳转至 4 楼开头，同步清零可能卡死的 Android 假惯性状态
+        isUserMomentumRef.current = false;
+        try {
+          listRef.current?.scrollToOffset({
+            offset: target.offset,
+            animated: true,
+          });
+        } catch {
+          // 列表尚未完成初次测量时静默忽略
+        }
+      }
+
+      if (isVerification) {
+        pendingPostGenSlotKeyRef.current = null;
       }
       return true;
     },
     [spacing.md],
+  );
+
+  /**
+   * 主模型回复完成后的精确滚动执行器：
+   * 优先通过原生 measureLayout 直接查询 4 楼卡片在 ScrollView 内容容器中的实时绝对纵坐标，
+   * 并在不支持或异常时无缝回退至 CellRendererComponent 实测缓存；移除 Android 假惯性阻塞。
+   */
+  const performPostGenerationScroll = useCallback(
+    (
+      targetSlotKey: string,
+      options?: { allowStaleContentHeight?: boolean; isVerification?: boolean },
+    ): boolean => {
+      const allowStaleContentHeight = Boolean(options?.allowStaleContentHeight);
+      const isVerification = Boolean(options?.isVerification);
+
+      if (
+        isUserDraggingRef.current ||
+        userTouchedAfterSettleRef.current ||
+        isMainGeneratingRef.current
+      ) {
+        return false;
+      }
+      if (!isVerification && pendingPostGenSlotKeyRef.current !== targetSlotKey) {
+        return false;
+      }
+
+      const fallbackWithCachedLayout = (): boolean => {
+        const measured = slotLayoutMapRef.current.get(targetSlotKey);
+        if (
+          !measured ||
+          measured.cellTopY === undefined ||
+          measured.cellHeight === undefined ||
+          measured.assistantHeight === undefined ||
+          measured.cellHeight <= 0 ||
+          measured.assistantHeight <= 0
+        ) {
+          return false;
+        }
+
+        const expectedBottom = measured.cellTopY + measured.cellHeight;
+        if (
+          !allowStaleContentHeight &&
+          !isVerification &&
+          scrollMetricsRef.current.contentHeight < expectedBottom - 4
+        ) {
+          return false;
+        }
+
+        return applyMeasuredPostGenScroll(
+          targetSlotKey,
+          {
+            cellTopY: measured.cellTopY,
+            cellHeight: measured.cellHeight,
+            assistantOffsetY: measured.assistantOffsetY ?? 0,
+            assistantHeight: measured.assistantHeight,
+          },
+          isVerification,
+        );
+      };
+
+      const assistantView = assistantViewRefsMapRef.current.get(targetSlotKey);
+      const responder = listRef.current?.getScrollResponder?.() as
+        | {
+            getInnerViewRef?: () => unknown;
+            getInnerViewNode?: () => number | null;
+          }
+        | null
+        | undefined;
+      const innerViewTarget =
+        responder?.getInnerViewRef?.() ?? responder?.getInnerViewNode?.();
+
+      if (
+        assistantView &&
+        innerViewTarget &&
+        typeof assistantView.measureLayout === 'function'
+      ) {
+        try {
+          assistantView.measureLayout(
+            innerViewTarget as never,
+            (_x: number, y: number, _w: number, h: number) => {
+              if (Number.isFinite(y) && y >= 0 && Number.isFinite(h) && h > 0) {
+                // y 已是 4 楼（AssistantTurn）在 ScrollView 内容中的绝对顶坐标，
+                // 因此从 y 往下至行底的高度为 h + turnRow.paddingBottom(18)
+                applyMeasuredPostGenScroll(
+                  targetSlotKey,
+                  {
+                    cellTopY: y,
+                    cellHeight: h + 18,
+                    assistantOffsetY: 0,
+                    assistantHeight: h,
+                  },
+                  isVerification,
+                );
+              } else {
+                fallbackWithCachedLayout();
+              }
+            },
+            () => {
+              fallbackWithCachedLayout();
+            },
+          );
+          return true;
+        } catch {
+          // measureLayout 异常时降级至实测缓存
+        }
+      }
+
+      return fallbackWithCachedLayout();
+    },
+    [applyMeasuredPostGenScroll],
   );
   performPostGenerationScrollRef.current = performPostGenerationScroll;
 
@@ -1294,13 +1516,19 @@ export function MessageList({
         assistantOffsetY: offsetY,
         assistantHeight: height,
       });
-      if (pendingPostGenSlotKeyRef.current === slotKey && height > 0) {
-        scheduleScrollTask(() => {
-          performPostGenerationScrollRef.current(slotKey, false);
-        }, 16);
+    },
+    [],
+  );
+
+  const handleAssistantRef = useCallback(
+    (slotKey: string, node: View | null) => {
+      if (node) {
+        assistantViewRefsMapRef.current.set(slotKey, node);
+      } else {
+        assistantViewRefsMapRef.current.delete(slotKey);
       }
     },
-    [scheduleScrollTask],
+    [],
   );
 
   // 恒定引用的自定义 CellRendererComponent（空依赖数组，绝不触发 FlatList 全表重挂载），
@@ -1328,11 +1556,6 @@ export function MessageList({
           cellTopY: y,
           cellHeight: height,
         });
-        if (pendingPostGenSlotKeyRef.current === slotKey && height > 0) {
-          scheduleScrollTaskRef.current(() => {
-            performPostGenerationScrollRef.current(slotKey, false);
-          }, 16);
-        }
       };
       return (
         <View {...rest} onLayout={handleCellLayout}>
@@ -1343,8 +1566,8 @@ export function MessageList({
     [],
   );
 
-  // 主模型生成生命周期追踪：正文刚完成（进入 state_settling 或整轮落盘）立即精准定位至 4 楼开头，
-  // 无需等待状态师写状态；随后状态师写完原地落盘时因同 slotKey 已定位过，绝不二次跳转打断阅读
+  // 主模型生成生命周期追踪：正文刚完成（状态师开始生成 state_settling / main_completed 或整轮落盘）
+  // 延迟 48ms 等末帧原生排版完成后精准定位至 4 楼开头，并在 280ms 后执行一次到位复核
   useEffect(() => {
     if (isMainGenerating) {
       wasMainGeneratingRef.current = true;
@@ -1352,12 +1575,12 @@ export function MessageList({
         generatingSlotKeyRef.current = activeTargetSlotKey;
       }
       pendingPostGenSlotKeyRef.current = null;
+      userTouchedAfterSettleRef.current = false;
       return;
     }
 
     if (
       wasMainGeneratingRef.current &&
-      !userDraggedAwayRef.current &&
       activeTargetSlotKey &&
       isTargetReadyForPostGenScroll &&
       settledScrollDoneSlotRef.current !== activeTargetSlotKey &&
@@ -1366,27 +1589,40 @@ export function MessageList({
     ) {
       wasMainGeneratingRef.current = false;
       generatingSlotKeyRef.current = null;
+      userTouchedAfterSettleRef.current = false;
       pendingPostGenSlotKeyRef.current = activeTargetSlotKey;
 
-      if (!performPostGenerationScroll(activeTargetSlotKey, false)) {
+      scheduleScrollTask(() => {
+        const dispatched = performPostGenerationScroll(activeTargetSlotKey, {
+          allowStaleContentHeight: false,
+          isVerification: false,
+        });
+        if (!dispatched) {
+          scheduleScrollTask(() => {
+            performPostGenerationScroll(activeTargetSlotKey, {
+              allowStaleContentHeight: true,
+              isVerification: false,
+            });
+          }, 92);
+        }
+
+        // 280ms 后执行到位复核，防止首次动画被原生排版覆盖或吞掉
         scheduleScrollTask(() => {
-          if (!performPostGenerationScroll(activeTargetSlotKey, false)) {
-            scheduleScrollTask(() => {
-              if (!performPostGenerationScroll(activeTargetSlotKey, false)) {
-                scheduleScrollTask(() => {
-                  if (pendingPostGenSlotKeyRef.current === activeTargetSlotKey) {
-                    if (
-                      !performPostGenerationScroll(activeTargetSlotKey, true)
-                    ) {
-                      pendingPostGenSlotKeyRef.current = null;
-                    }
-                  }
-                }, 240);
-              }
-            }, 108);
+          if (
+            pendingPostGenSlotKeyRef.current === activeTargetSlotKey &&
+            !userTouchedAfterSettleRef.current &&
+            !isUserDraggingRef.current &&
+            !isMainGeneratingRef.current
+          ) {
+            performPostGenerationScroll(activeTargetSlotKey, {
+              allowStaleContentHeight: true,
+              isVerification: true,
+            });
+          } else if (pendingPostGenSlotKeyRef.current === activeTargetSlotKey) {
+            pendingPostGenSlotKeyRef.current = null;
           }
-        }, 32);
-      }
+        }, 232);
+      }, 48);
     }
   }, [
     activeTargetSlotKey,
@@ -1492,7 +1728,6 @@ export function MessageList({
 
   const cardRef = useRef(card);
   cardRef.current = card;
-  const stateEnabled = card.state_config?.enabled !== false;
   const cardIdentityKey = `${card.id}|${card.name}|${card.avatar_media_id ?? ''}|${card.role_contract?.narrative?.mode ?? ''}|${card.role_contract?.narrative?.viewpoint_character_id ?? ''}|${stateEnabled ? '1' : '0'}`;
 
   const defaultNarratorName = useMemo(() => narratorLabel(card), [card]);
@@ -1511,6 +1746,7 @@ export function MessageList({
             showLiveAssistant={item.showLiveAssistant}
             pendingPlaceholder={pendingPlaceholder}
             onAssistantLayout={handleAssistantLayout}
+            onAssistantRef={handleAssistantRef}
           />
         );
       }
@@ -1548,6 +1784,7 @@ export function MessageList({
           stateChangesExpanded={expandedStateTurnIds.has(turn.id)}
           onStateChangesExpandedChange={handleStateChangesExpandedChange}
           onAssistantLayout={handleAssistantLayout}
+          onAssistantRef={handleAssistantRef}
         />
       );
     },
@@ -1558,6 +1795,7 @@ export function MessageList({
       effectiveBusy,
       expandedStateTurnIds,
       handleAssistantLayout,
+      handleAssistantRef,
       handleOpenActionSheet,
       handleQuickRegenerate,
       handleRegenerateState,

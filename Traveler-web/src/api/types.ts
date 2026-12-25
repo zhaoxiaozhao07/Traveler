@@ -92,6 +92,7 @@ export type StreamPhase =
   | 'main_streaming'
   | 'tool_running'
   | 'state_settling'
+  | 'main_completed'
   | 'heartbeat_checking'
   | 'idle';
 
@@ -1074,6 +1075,8 @@ export interface WsPhasePayload {
   tools?: string[];
   /** 可选运行模式（如 'heartbeat'），用于区分后台心跳与前台对话流 */
   mode?: string;
+  /** 后端是否支持在主模型正文结束后主动发送 state_settling / main_completed 阶段事件 */
+  supports_state_phase?: boolean;
 }
 
 export interface WsDeltaPayload {

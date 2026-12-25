@@ -55,19 +55,116 @@ export interface MainReplyStreamingCheckInput {
 
 /**
  * 判定主模型正文是否仍处于活跃生成/准备阶段：
- * 一旦后端广播 state_settling（主模型回复已完成、后台状态师开始写状态），
+ * 一旦后端广播 state_settling 或 main_completed（主模型回复已完成），
  * 立即返回 false，使前端立刻停止贴底拉扯并跳转至模型回复开头供用户阅读正文。
  */
 export function isMainReplyActivelyStreaming(
   input: MainReplyStreamingCheckInput,
 ): boolean {
   if (input.isLiveStreaming) {
-    return input.liveStreamPhase !== 'state_settling';
+    return (
+      input.liveStreamPhase !== 'state_settling' &&
+      input.liveStreamPhase !== 'main_completed'
+    );
   }
   return (
     (input.isSubmitting || input.isRegenerating) &&
     !input.hasSettledMainInCurrentRun
   );
+}
+
+export interface SkipPostGenScrollCheckInput {
+  /** 用户在本轮流式期间是否曾手动向上滑动离开底部 */
+  userManuallyScrolledUp: boolean;
+  /** 当前 ScrollView 纵向偏移（dp） */
+  currentOffsetY: number;
+  /** 列表可视视口高度（dp） */
+  layoutHeight: number;
+  /** 4 楼（AssistantTurn）在 ScrollView 内容中的顶部纵坐标（dp） */
+  assistantTopY: number;
+  /** 计算得出的目标滚动偏移（dp） */
+  targetOffset: number;
+}
+
+/**
+ * 判定正文生成完毕（进入状态师结算或落盘）时是否应跳过“跳转到 4 楼开头”：
+ * - 未手动上滑过：必须执行跳转；
+ * - 曾手动上滑过且已翻回前序历史楼层（1/2 楼）：尊重用户翻历史，不强拉回来；
+ * - 曾手动上滑过且已停在 4 楼开头附近：避免多余微颤；
+ * - 仅是收键盘轻触或仍停在 4 楼中下部（4 楼开头仍在视口上方）：照常平滑跳回 4 楼开头。
+ */
+export function shouldSkipPostGenerationScrollToStart(
+  input: SkipPostGenScrollCheckInput,
+): boolean {
+  if (!input.userManuallyScrolledUp) {
+    return false;
+  }
+  if (
+    input.layoutHeight > 0 &&
+    input.currentOffsetY + input.layoutHeight * 0.5 < input.assistantTopY
+  ) {
+    return true;
+  }
+  if (Math.abs(input.currentOffsetY - input.targetOffset) <= 32) {
+    return true;
+  }
+  return false;
+}
+
+export interface LegacyStateSettlingCheckInput {
+  /** 当前后端是否显式声明支持 state_settling / main_completed 阶段广播 */
+  supportsStatePhase: boolean;
+  /** 当前角色卡是否启用了结构化状态追踪 */
+  stateEnabled: boolean;
+  /** 本机请求（发送或重生成）是否仍在等待后端响应返回 */
+  isWaitingTurnResponse: boolean;
+  /** 当前卡片是否处于实时流式态 */
+  isStreaming: boolean;
+  /** 当前流式阶段 */
+  phase: string | null;
+  /** 是否仍在输出思考链 */
+  isActivelyThinking: boolean;
+  /** 当前步是否刚经历工具调用（正等待下一步模型输出） */
+  hasToolInCurrentStep: boolean;
+  /** 是否仍有运行中的工具 */
+  hasRunningTool: boolean;
+  /** 已收到的正文字符长度 */
+  responseTextLength: number;
+  /** 最近一次收到正文 text_delta 的毫秒时间戳 */
+  lastTextDeltaAt: number | null;
+  /** 当前毫秒时间戳 */
+  nowMs: number;
+  /** 判定正文静默完毕的毫秒阈值（默认 750ms） */
+  quietThresholdMs?: number;
+}
+
+/**
+ * 兼容尚未升级的旧版后端：当后端未声明 supports_state_phase、本机仍在等待状态师结算返回、
+ * 且主模型已产出正文（严格排除思考期与工具调用衔接期）后静默达到阈值，自动识别进入状态结算阶段。
+ */
+export function shouldInferLegacyStateSettling(
+  input: LegacyStateSettlingCheckInput,
+): boolean {
+  if (
+    input.supportsStatePhase ||
+    !input.stateEnabled ||
+    !input.isWaitingTurnResponse ||
+    !input.isStreaming ||
+    input.phase !== 'main_streaming' ||
+    input.isActivelyThinking ||
+    input.hasToolInCurrentStep ||
+    input.hasRunningTool ||
+    input.responseTextLength <= 0 ||
+    input.lastTextDeltaAt === null
+  ) {
+    return false;
+  }
+  const threshold =
+    input.quietThresholdMs !== undefined &&
+    Number.isFinite(input.quietThresholdMs)
+      ? Math.max(200, input.quietThresholdMs)
+      : 750;
+  return input.nowMs - input.lastTextDeltaAt >= threshold;
 }
 
 /**
