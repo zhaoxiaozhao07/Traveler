@@ -92,7 +92,7 @@ MAX_REFACTOR_LOAD_BYTES = 2 * 1024 * 1024
 # 阶段 3 每次提供给模型的世界书目录摘要批大小
 WORLDBOOK_PROMPT_BATCH_SIZE = 40
 # 阶段 4 独立只读 Critic 审查超时（秒）与最多保留条数（兼容深度思考模型审查大卡所需时间）
-STAGE4_CRITIC_TIMEOUT_SECONDS = 150.0
+STAGE4_CRITIC_TIMEOUT_SECONDS = 300.0
 MAX_STAGE4_CRITIC_FINDINGS = 8
 
 STAGE4_CRITIC_JSON_SCHEMA: dict[str, Any] = {
@@ -2432,7 +2432,7 @@ class ArchitectService:
                         thinking_level=resolved.thinking_level,
                         prompt_agent="architect",
                         abort_event=abort_event,
-                        timeout=180.0,
+                        timeout=max(300.0, float(getattr(self.llm_registry, "default_timeout_seconds", 300.0))),
                     )
 
                     step_msg: AssistantMessage | None = None

@@ -15,12 +15,14 @@ import asyncio
 import json
 import logging
 import re
+import time
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from app.llm.registry import LLMRegistry, SlotResolutionError
 from app.llm.types import (
+    AssistantMessage,
     LLMContext,
     SlotName,
     StreamOptions,
@@ -35,11 +37,17 @@ from app.state.validator import apply_state_patches
 
 logger = logging.getLogger(__name__)
 
-# StateAgent 默认独立超时时间（秒），兼顾多字段 Schema 与推理/远程网关延迟
-DEFAULT_STATE_AGENT_TIMEOUT_SECONDS = 30.0
+# StateAgent 默认独立超时时间（秒），充分兼容深度思考与慢速模型
+DEFAULT_STATE_AGENT_TIMEOUT_SECONDS = 120.0
 
 # 槽位回退顺序：state -> memory -> main
 STATE_SLOT_PRIORITY: tuple[SlotName, ...] = ("state", "memory", "main")
+
+# 畸形输出二次纠错重试所需的最小剩余超时时间（秒）
+STATE_FORMAT_RETRY_MIN_REMAINING_SECONDS = 8.0
+
+# 顶层补丁数组兼容键名（按优先级顺序查找）
+_PATCH_LIST_KEYS: tuple[str, ...] = ("patches", "state_patches", "updates", "changes", "patch")
 
 # 防对话内闭合 </transcript> 标签逃逸
 _TRANSCRIPT_TAG_RE = re.compile(r"<(?=\s*/?\s*transcript\b)", re.IGNORECASE)
@@ -140,8 +148,8 @@ def _extract_text_from_blocks(blocks: list[Any]) -> str:
     return "\n".join(parts).strip()
 
 
-def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
-    """从模型输出中容错提取 JSON 对象（支持 Markdown 代码块与 parse_json_with_repair 修复）。"""
+def _extract_patches_list(raw_text: str) -> list[Any] | None:
+    """从模型输出中容错提取补丁数组（兼容 Markdown 代码块、未转义引号修复、顶层别名键与裸数组）。"""
     text = (raw_text or "").strip()
     if not text:
         return None
@@ -163,13 +171,25 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
         if sliced not in candidates:
             candidates.append(sliced)
 
+    first_bracket = text.find("[")
+    last_bracket = text.rfind("]")
+    if first_bracket != -1 and last_bracket > first_bracket:
+        sliced_arr = text[first_bracket : last_bracket + 1]
+        if sliced_arr not in candidates:
+            candidates.append(sliced_arr)
+
     for candidate in candidates:
         try:
             parsed = parse_json_with_repair(candidate)
-            if isinstance(parsed, dict):
-                return parsed
         except Exception:
             continue
+        if isinstance(parsed, dict):
+            for key_name in _PATCH_LIST_KEYS:
+                val = parsed.get(key_name)
+                if isinstance(val, list):
+                    return val
+        elif isinstance(parsed, list):
+            return parsed
     return None
 
 
@@ -214,6 +234,7 @@ class StateAgentExecutor:
         roles: RoleContract | None = None,
         director_note: str | None = None,
         recent_state_history: list[dict[str, Any]] | None = None,
+        hint: str | None = None,
     ) -> str:
         """构造低成本、防注入且支持 proactive 约束与暗线参考的状态结算用户输入提示词。"""
         groups = {g.id: g.label for g in schema.groups}
@@ -260,6 +281,12 @@ class StateAgentExecutor:
             hist_json = json.dumps(recent_state_history[-3:], ensure_ascii=False, indent=2)
             history_block = f"\n<recent_state_history>\n{hist_json}\n</recent_state_history>\n"
 
+        hint_block = (
+            f"\n<settlement_hint>\n{_sanitize_transcript_text(hint.strip())}\n</settlement_hint>\n"
+            if hint and hint.strip()
+            else ""
+        )
+
         return (
             f"{roles.render(include_hidden=True) if roles else ''}\n<state_schema>\n{schema_json}\n</state_schema>\n\n"
             f"<current_values>\n{values_json}\n</current_values>\n"
@@ -270,9 +297,11 @@ class StateAgentExecutor:
             f"[轮次 #{turn_index} | 来源: {origin}]\n"
             f"[用户原话]\n{user_display}\n\n"
             f"[角色回复]\n{assistant_display}\n"
-            "</transcript>\n\n"
+            "</transcript>\n"
+            f"{hint_block}\n"
             f"{TRANSCRIPT_GUARD}\n\n"
-            '请严格输出 JSON：{"patches": [{"key": "...", "owner_id": "...", "op": "delta|set|add|remove", "value": ..., "reason": "..."}]}。'
+            '请严格输出合法 JSON（字符串内部若出现双引号请务必转义或改用中文引号）：'
+            '{"patches": [{"key": "...", "owner_id": "...", "op": "delta|set|add|remove", "value": ..., "reason": "..."}]}。'
         )
 
     async def settle_turn(
@@ -290,6 +319,7 @@ class StateAgentExecutor:
         pending_offers: dict[str, str] | None = None,
         director_note: str | None = None,
         recent_state_history: list[dict[str, Any]] | None = None,
+        hint: str | None = None,
         apply_pinned_prompt: bool | None = None,
         abort_event: asyncio.Event | None = None,
         timeout_seconds: float | None = None,
@@ -341,6 +371,7 @@ class StateAgentExecutor:
             roles=roles,
             director_note=director_note,
             recent_state_history=recent_state_history,
+            hint=hint,
         )
         if roles and pending_offers:
             user_prompt += '\n' + pending_note(pending_offers, roles)
@@ -349,7 +380,7 @@ class StateAgentExecutor:
             messages=[UserMessage(content=user_prompt)],
             tools=[],
         )
-        # 若槽位未显式指定思考档位，纯 JSON 状态结算默认关闭思考以降低延迟；若已显式配置则尊重槽位设置
+        # 若槽位未显式指定思考档位则默认关闭思考以降低延迟；若已显式配置（如 high/xhigh/max）则尊重槽位设置
         slot_thinking_override: str | None = None
         try:
             resolved_slot = self.llm_registry.resolve_slot(card_id, slot_name)
@@ -368,12 +399,13 @@ class StateAgentExecutor:
             apply_pinned_prompt=apply_pinned_prompt,
             abort_event=abort_event,
             timeout=eff_timeout,
-            max_retries=0,
+            max_retries=1,
             session_id=f"{card_id}:state",
         )
 
         usage_dict: dict[str, Any] = {}
         model_used: str | None = None
+        started_monotonic = time.monotonic()
 
         try:
             reply = await asyncio.wait_for(
@@ -471,8 +503,66 @@ class StateAgentExecutor:
             )
 
         raw_text = _extract_text_from_blocks(reply.content)
-        parsed = _extract_json_object(raw_text)
-        if parsed is None or not isinstance(parsed.get("patches"), list):
+        raw_patches = _extract_patches_list(raw_text)
+
+        # 若首次返回畸形 JSON 且剩余超时预算充裕、未被中断，自动附加纠错提示重试 1 次
+        if raw_patches is None and (abort_event is None or not abort_event.is_set()):
+            elapsed = time.monotonic() - started_monotonic
+            remaining = eff_timeout - elapsed
+            if remaining >= STATE_FORMAT_RETRY_MIN_REMAINING_SECONDS:
+                logger.warning(
+                    "角色卡 %s 第 %d 轮 StateAgent 首次输出 JSON 解析失败（slot=%s），尝试自动纠错重试一次（剩余 %.1fs）",
+                    card_id,
+                    turn_index,
+                    slot_name,
+                    remaining,
+                )
+                retry_ctx = LLMContext(
+                    system_prompt=STATE_AGENT_SYSTEM_PROMPT,
+                    messages=[
+                        UserMessage(content=user_prompt),
+                        AssistantMessage(
+                            content=[TextBlock(text=raw_text[:2000] if raw_text else "{}")],
+                            provider_id=reply.provider_id,
+                            api_type=reply.api_type,
+                            model_name=reply.model_name,
+                        ),
+                        UserMessage(
+                            content=(
+                                '你刚才的输出未能解析为合法的 {"patches": [...]} JSON。'
+                                "请立即重新仅输出一个严格的 JSON 对象，所有字符串内部的引号必须使用中文引号或转义为 \\\"，"
+                                "不要包含任何额外解释文字。"
+                            )
+                        ),
+                    ],
+                    tools=[],
+                )
+                retry_opts = opts.model_copy(update={"timeout": remaining, "max_retries": 0})
+                try:
+                    retry_reply = await asyncio.wait_for(
+                        self.llm_registry.complete_for_slot(card_id, slot_name, retry_ctx, retry_opts),
+                        timeout=remaining,
+                    )
+                    if retry_reply.usage is not None:
+                        retry_usage = retry_reply.usage.model_dump()
+                        for k in ("input", "output", "cache_read", "cache_write", "cache_write_1h", "reasoning", "total_tokens"):
+                            usage_dict[k] = int(usage_dict.get(k, 0) or 0) + int(retry_usage.get(k, 0) or 0)
+                        usage_dict["cost"] = round(
+                            float(usage_dict.get("cost", 0.0) or 0.0) + float(retry_usage.get("cost", 0.0) or 0.0),
+                            8,
+                        )
+                    if retry_reply.stop_reason not in ("error", "aborted"):
+                        raw_patches = _extract_patches_list(_extract_text_from_blocks(retry_reply.content))
+                except Exception as retry_exc:
+                    logger.warning(
+                        "角色卡 %s 第 %d 轮 StateAgent JSON 纠错重试异常（slot=%s）: %s",
+                        card_id,
+                        turn_index,
+                        slot_name,
+                        retry_exc,
+                    )
+
+        if raw_patches is None:
             logger.warning(
                 "角色卡 %s 第 %d 轮 StateAgent 输出 JSON 解析失败或缺少 patches 数组（slot=%s），已软降级为空补丁",
                 card_id,
@@ -494,7 +584,7 @@ class StateAgentExecutor:
             new_current, applied_patches = apply_state_patches(
                 schema,
                 current,
-                parsed["patches"],
+                raw_patches,
                 roles=roles if structured else None,
                 turn_index=turn_index,
                 origin=origin,

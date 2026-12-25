@@ -14,6 +14,7 @@ import {
 } from '@/api/endpoints';
 import type {
   CardRecord,
+  RegenerateMode,
   TurnRecord,
   UserContentBlock,
 } from '@/api/types';
@@ -144,6 +145,9 @@ export default function ChatScreen() {
   const [regeneratingByCard, setRegeneratingByCard] = useState<
     Record<string, string | null>
   >({});
+  const [stateSettlingByCard, setStateSettlingByCard] = useState<
+    Record<string, string | null>
+  >({});
   const [rewindingCardIds, setRewindingCardIds] = useState<Set<string>>(
     () => new Set(),
   );
@@ -161,6 +165,8 @@ export default function ChatScreen() {
   submittingRef.current = submittingCardIds;
   const regeneratingRef = useRef(regeneratingByCard);
   regeneratingRef.current = regeneratingByCard;
+  const stateSettlingRef = useRef(stateSettlingByCard);
+  stateSettlingRef.current = stateSettlingByCard;
   const rewindingRef = useRef(rewindingCardIds);
   rewindingRef.current = rewindingCardIds;
 
@@ -171,12 +177,13 @@ export default function ChatScreen() {
   const optimisticMessage = cardId ? optimisticByCard[cardId] ?? null : null;
   const isSubmitting = Boolean(cardId && submittingCardIds.has(cardId));
   const isRegenerating = Boolean(cardId && cardId in regeneratingByCard);
+  const isRegeneratingState = Boolean(cardId && cardId in stateSettlingByCard);
   const regeneratingTurnId =
     cardId && cardId in regeneratingByCard ? regeneratingByCard[cardId] : null;
   const isRewinding = Boolean(cardId && rewindingCardIds.has(cardId));
   const rewindVersion = cardId ? rewindVersionByCard[cardId] ?? 0 : 0;
   const isStreaming = Boolean(stream?.isStreaming);
-  const isBusy = isSubmitting || isRegenerating || isRewinding;
+  const isBusy = isSubmitting || isRegenerating || isRegeneratingState || isRewinding;
 
   const handleOpenDrawer = useCallback(() => {
     navigation.dispatch(DrawerActions.openDrawer());
@@ -221,6 +228,7 @@ export default function ChatScreen() {
       if (
         submittingRef.current.has(targetCardId) ||
         targetCardId in regeneratingRef.current ||
+        targetCardId in stateSettlingRef.current ||
         rewindingRef.current.has(targetCardId)
       ) {
         return false;
@@ -358,9 +366,9 @@ export default function ChatScreen() {
     }
   }, [activeCard, queryClient]);
 
-  // 3. 重生成最新一轮
+  // 3. 重生成最新一轮（支持 main_only / full_turn / state_only）
   const handleRegenerate = useCallback(
-    async (mode: 'main_only' | 'full_turn', hint?: string | null) => {
+    async (mode: RegenerateMode, hint?: string | null) => {
       if (!activeCard) {
         return;
       }
@@ -368,6 +376,7 @@ export default function ChatScreen() {
       if (
         submittingRef.current.has(targetCardId) ||
         targetCardId in regeneratingRef.current ||
+        targetCardId in stateSettlingRef.current ||
         rewindingRef.current.has(targetCardId)
       ) {
         return;
@@ -381,6 +390,75 @@ export default function ChatScreen() {
         cachedTurns && cachedTurns.length > 0
           ? cachedTurns[cachedTurns.length - 1].id
           : null;
+
+      // state_only 模式保留当前角色回复正文不变，不重置流式缓存与滚动位置
+      if (mode === 'state_only') {
+        setStateSettlingByCard((prev) => ({
+          ...prev,
+          [targetCardId]: latestTurnId,
+        }));
+        try {
+          const regenerated = await regenerateTurn(
+            targetCardId,
+            {
+              mode,
+              hint: hint ?? null,
+            },
+            undefined,
+            { debug: debugMode },
+          );
+          const activeDebugMode = useUIStore.getState().directorDebugMode;
+          queryClient.setQueryData<TurnRecord[]>(
+            queryKeys.turns(targetCardId, debugMode),
+            (prev) => upsertTurnInCache(prev, regenerated),
+          );
+          if (activeDebugMode === debugMode) {
+            markTurnSettledLocally(targetCardId, regenerated.id);
+          }
+          if (activeDebugMode !== debugMode) {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.turns(targetCardId, activeDebugMode),
+            });
+          } else {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.turns(targetCardId, !debugMode),
+              refetchType: 'none',
+            });
+          }
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.cardStatePrefix(targetCardId),
+          });
+          const hasStateError = (regenerated.tool_trace ?? []).some(
+            (entry) =>
+              typeof entry === 'object' &&
+              entry !== null &&
+              'type' in entry &&
+              entry.type === 'state_error',
+          );
+          if (hasStateError) {
+            toast.error('状态师重新结算失败，请检查状态槽位模型或稍后重试');
+          } else {
+            const count = regenerated.state_patches?.length ?? 0;
+            toast.success(
+              count > 0
+                ? `状态师已重新结算（更新 ${count} 项状态）`
+                : '状态师已完成复核（本轮无状态变动）',
+            );
+          }
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : '重跑状态师失败');
+        } finally {
+          setStateSettlingByCard((prev) => {
+            if (!(targetCardId in prev)) {
+              return prev;
+            }
+            const next = { ...prev };
+            delete next[targetCardId];
+            return next;
+          });
+        }
+        return;
+      }
 
       useStreamStore.getState().resetCardStream(targetCardId);
       setRegeneratingByCard((prev) => ({
@@ -610,6 +688,7 @@ export default function ChatScreen() {
               optimisticMessage={optimisticMessage}
               isSubmitting={isSubmitting}
               isRegenerating={isRegenerating}
+              isRegeneratingState={isRegeneratingState}
               regeneratingTurnId={regeneratingTurnId}
               isBusy={isBusy}
               rewindVersion={rewindVersion}
@@ -627,7 +706,7 @@ export default function ChatScreen() {
                 )?.name ?? activeCard.name
               }
               isStreaming={isStreaming || isSubmitting || isRegenerating}
-              isBusy={isRewinding}
+              isBusy={isRewinding || isRegeneratingState}
               focusTrigger={composerFocusTrigger}
               onSubmit={handleSubmit}
               onAbort={handleAbort}

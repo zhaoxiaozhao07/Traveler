@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import {
   editTurnAssistantText,
+  listModels,
   listTurns,
   queryKeys,
   selectCardGreeting,
@@ -32,6 +33,7 @@ import {
 import { toast } from '@/components/common/Toast';
 import type {
   CardRecord,
+  RegenerateMode,
   TurnRecord,
   UserContentBlock,
 } from '@/api/types';
@@ -51,6 +53,8 @@ import { PlayerBriefCard } from './PlayerBriefCard';
 import { UserBubble } from './UserBubble';
 
 const PAGE_SIZE = 50;
+const RETAINED_OLDER_TURNS_ON_BOTTOM = 30;
+const BOTTOM_TRIM_DEBOUNCE_MS = 500;
 const EMPTY_TURNS: TurnRecord[] = [];
 
 export interface OptimisticUserMessage {
@@ -70,6 +74,8 @@ export interface MessageListProps {
   isSubmitting: boolean;
   /** 是否正处于重生成执行中 */
   isRegenerating: boolean;
+  /** 是否正处于单独重跑状态师结算中 */
+  isRegeneratingState?: boolean;
   /** 正在原地重生成的目标轮次 ID */
   regeneratingTurnId?: string | null;
   /** 当前卡是否忙碌（发送/重生成/回退中） */
@@ -80,7 +86,7 @@ export interface MessageListProps {
   scrollTrigger: number;
   /** 重生成回调 */
   onRegenerate: (
-    mode: 'main_only' | 'full_turn',
+    mode: RegenerateMode,
     hint?: string | null,
   ) => Promise<void>;
   /** 回退回调 */
@@ -93,10 +99,16 @@ export interface MessageListProps {
   className?: string;
 }
 
-interface PendingScrollAnchor {
-  prevScrollHeight: number;
-  prevScrollTop: number;
-}
+type PendingScrollAnchor =
+  | {
+      kind: 'prepend';
+      prevScrollHeight: number;
+      prevScrollTop: number;
+    }
+  | {
+      kind: 'trim_top';
+      distFromBottom: number;
+    };
 
 function createPendingStreamPlaceholder(cardId: string): CardStreamState {
   return {
@@ -113,8 +125,12 @@ interface TurnRowProps {
   stream?: CardStreamState;
   isLatestTurn: boolean;
   isBusy: boolean;
+  stateEnabled: boolean;
+  isRegeneratingState: boolean;
+  fallbackContextWindow?: number | null;
+  virtualize?: boolean;
   onRegenerate: (
-    mode: 'main_only' | 'full_turn',
+    mode: RegenerateMode,
     hint?: string | null,
   ) => Promise<void>;
   onRequestFullRegenerate: (turn: TurnRecord) => void;
@@ -135,6 +151,10 @@ const TurnRow = memo(function TurnRow({
   stream,
   isLatestTurn,
   isBusy,
+  stateEnabled,
+  isRegeneratingState,
+  fallbackContextWindow = null,
+  virtualize = false,
   onRegenerate,
   onRequestFullRegenerate,
   onRequestRewind,
@@ -149,7 +169,13 @@ const TurnRow = memo(function TurnRow({
   );
 
   return (
-    <div data-turn-index={turn.turn_index} className="flex flex-col gap-3.5">
+    <div
+      data-turn-index={turn.turn_index}
+      className={cn(
+        'flex flex-col gap-3.5',
+        virtualize && 'chat-turn-virtual-item',
+      )}
+    >
       {/* 主动消息（proactive）不展示用户气泡 */}
       {turn.origin !== 'proactive' && turn.user_content.length > 0 && (
         <UserBubble
@@ -170,6 +196,9 @@ const TurnRow = memo(function TurnRow({
         stream={stream}
         isLatestTurn={isLatestTurn}
         isBusy={isBusy}
+        stateEnabled={stateEnabled}
+        isRegeneratingState={isRegeneratingState}
+        fallbackContextWindow={fallbackContextWindow}
         onRegenerate={onRegenerate}
         onRequestFullRegenerate={onRequestFullRegenerate}
         onRequestRewind={onRequestRewind}
@@ -191,6 +220,7 @@ export function MessageList({
   optimisticMessage,
   isSubmitting,
   isRegenerating,
+  isRegeneratingState = false,
   regeneratingTurnId = null,
   isBusy,
   rewindVersion,
@@ -203,6 +233,22 @@ export function MessageList({
   const queryClient = useQueryClient();
   const stream = useStreamStore((s) => s.streamsByCard[card.id]);
   const directorDebugMode = useUIStore((s) => s.directorDebugMode);
+
+  const { data: modelsData } = useQuery({
+    queryKey: queryKeys.models(),
+    queryFn: () => listModels(),
+    staleTime: 60_000,
+  });
+
+  const modelContextWindowMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const m of modelsData ?? []) {
+      if (m.id && m.context_window > 0) {
+        map.set(m.id, m.context_window);
+      }
+    }
+    return map;
+  }, [modelsData]);
 
   // 拉取最新一页（50 条）持久化对话轮次（按 directorDebugMode 分 key，切换视角无需刷新即可即时重拉）
   const {
@@ -355,28 +401,78 @@ export function MessageList({
     scrollToBottom('auto');
   }, [card.id, isLoadingLatest, latestTurns.length, scrollToBottom]);
 
-  // 用户主动发送新消息时，平滑滚回底部
+  // 释放回到底部时超出近期缓冲的远端早期分页，并通过底部距离同步补偿实现零像素跳动
+  const trimOlderTurnsForBottom = useCallback(() => {
+    setOlderTurns((prev) => {
+      if (prev.length <= RETAINED_OLDER_TURNS_ON_BOTTOM) {
+        return prev;
+      }
+      const el = containerRef.current;
+      if (el) {
+        const distFromBottom = Math.max(
+          0,
+          el.scrollHeight - el.scrollTop - el.clientHeight,
+        );
+        pendingAnchorRef.current = {
+          kind: 'trim_top',
+          distFromBottom,
+        };
+      }
+      setHasMoreOlder(true);
+      return prev.slice(prev.length - RETAINED_OLDER_TURNS_ON_BOTTOM);
+    });
+  }, [containerRef]);
+
+  // 稳定停留在底部时，延迟释放超量远端早期分页保持长期对话低内存与流畅度
+  useEffect(() => {
+    if (
+      !isNearBottom ||
+      isLoadingOlder ||
+      loadingOlderRef.current ||
+      olderTurns.length <= RETAINED_OLDER_TURNS_ON_BOTTOM
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (!loadingOlderRef.current) {
+        trimOlderTurnsForBottom();
+      }
+    }, BOTTOM_TRIM_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [isLoadingOlder, isNearBottom, olderTurns.length, trimOlderTurnsForBottom]);
+
+  // 用户主动发送新消息时，释放远端超量旧分页并平滑滚回底部
   useEffect(() => {
     if (scrollTrigger <= 0) {
       return;
     }
+    trimOlderTurnsForBottom();
     const rafId = window.requestAnimationFrame(() => {
       scrollToBottom('smooth');
     });
     return () => {
       window.cancelAnimationFrame(rafId);
     };
-  }, [scrollTrigger, scrollToBottom]);
+  }, [scrollTrigger, scrollToBottom, trimOlderTurnsForBottom]);
 
-  // 更早历史插入 DOM 后，同步执行 scrollHeight 增量补偿，严格锁定滚动锚点不跳动
+  // 更早历史插入或回底释放 DOM 后，同步执行像素级锚点补偿，严格锁定当前视野不跳动
   useLayoutEffect(() => {
     const anchor = pendingAnchorRef.current;
     const el = containerRef.current;
     if (!anchor || !el) {
       return;
     }
-    const delta = el.scrollHeight - anchor.prevScrollHeight;
-    el.scrollTop = anchor.prevScrollTop + Math.max(0, delta);
+    if (anchor.kind === 'prepend') {
+      const delta = el.scrollHeight - anchor.prevScrollHeight;
+      el.scrollTop = anchor.prevScrollTop + Math.max(0, delta);
+    } else {
+      el.scrollTop = Math.max(
+        0,
+        el.scrollHeight - el.clientHeight - anchor.distFromBottom,
+      );
+    }
     pendingAnchorRef.current = null;
   }, [olderTurns, containerRef]);
 
@@ -425,6 +521,7 @@ export function MessageList({
       const el = containerRef.current;
       if (el) {
         pendingAnchorRef.current = {
+          kind: 'prepend',
           prevScrollHeight: el.scrollHeight,
           prevScrollTop: el.scrollTop,
         };
@@ -799,7 +896,7 @@ export function MessageList({
           {/* 历史与活跃对话流 */}
           {hasAnyContent && (
             <div className="flex flex-col gap-5 pb-4">
-              {mergedTurns.map((turn) => {
+              {mergedTurns.map((turn, idx) => {
                 const isBoundToLiveStream = matchedTurnIdInList === turn.id;
                 const boundStream = isBoundToLiveStream
                   ? activeLiveStream ?? pendingPlaceholder
@@ -808,6 +905,11 @@ export function MessageList({
                   turn.id === latestPersistedTurnId &&
                   !shouldRenderTailOptimistic &&
                   !shouldRenderTailLiveAssistant;
+                const shouldVirtualize =
+                  !isBoundToLiveStream && idx < mergedTurns.length - 3;
+                const fallbackContextWindow = turn.model_used_main
+                  ? modelContextWindowMap.get(turn.model_used_main) ?? null
+                  : null;
 
                 return (
                   <TurnRow
@@ -819,6 +921,10 @@ export function MessageList({
                     stream={boundStream}
                     isLatestTurn={isLatest}
                     isBusy={effectiveBusy}
+                    stateEnabled={card.state_config?.enabled !== false}
+                    isRegeneratingState={isLatest && isRegeneratingState}
+                    fallbackContextWindow={fallbackContextWindow}
+                    virtualize={shouldVirtualize}
                     onRegenerate={onRegenerate}
                     onRequestFullRegenerate={handleRequestFullRegenerate}
                     onRequestRewind={handleRequestRewind}
@@ -932,7 +1038,10 @@ export function MessageList({
         <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
           <button
             type="button"
-            onClick={() => scrollToBottom('smooth')}
+            onClick={() => {
+              trimOlderTurnsForBottom();
+              scrollToBottom('smooth');
+            }}
             aria-label="回到底部"
             className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] shadow-[var(--shadow-floating)] backdrop-blur-xs transition-all hover:bg-[var(--bg-hover)]"
           >

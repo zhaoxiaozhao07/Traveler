@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -32,6 +33,56 @@ from app.state.schema import (
 )
 
 _VALID_OPS: frozenset[str] = frozenset({"delta", "set", "add", "remove"})
+_EMPTY_OWNER_TOKENS: frozenset[str] = frozenset({"", "null", "none"})
+_PUBLIC_OWNER_TOKENS: frozenset[str] = frozenset({"public", "global", "common", "shared"})
+
+
+def _coerce_numeric_operand(raw_value: Any) -> int | float | None:
+    """容错解析数值补丁操作数：除有限数字外，兼容模型输出的 \"+2\"、\"-5\"、\"12.5\" 等数字字符串。"""
+    if is_finite_number(raw_value):
+        return raw_value
+    if not isinstance(raw_value, str):
+        return None
+    text = raw_value.strip()
+    if not text:
+        return None
+    # 先尝试按纯整数解析（兼容前导 + / -）
+    unsigned = text[1:] if text[0] in "+-" else text
+    if unsigned.isdigit():
+        return int(text)
+    try:
+        parsed = float(text)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _is_owner_compatible(
+    *,
+    field: StateField,
+    raw_claimed: Any,
+    roles: RoleContract | None,
+) -> bool:
+    """校验补丁声明的 owner_id 是否与 Schema 字段归属兼容。
+
+    - field.key 在 StateSchema 内严格全局唯一：模型漏填或填 null/none 时自动对齐 field.owner_id；
+    - 模型将 owner_id 误写为该人物标准姓名或别名时，通过 roles.resolve 对齐放行；
+    - 指向其他人物或公共字段被错误绑定具体人物时依然严格拦截，严防多角色串台。
+    """
+    claimed_str = raw_claimed.strip() if isinstance(raw_claimed, str) else ""
+    claimed_lower = claimed_str.lower()
+    claimed: str | None = None if claimed_lower in _EMPTY_OWNER_TOKENS else claimed_str
+
+    if field.owner_id is None:
+        return claimed is None or claimed_lower in _PUBLIC_OWNER_TOKENS
+
+    if claimed is None or claimed == field.owner_id:
+        return True
+    if roles is not None:
+        resolved = roles.resolve(claimed, include_hidden=True)
+        if resolved == field.owner_id:
+            return True
+    return False
 
 
 def _sanitize_reason(raw_reason: Any) -> str:
@@ -84,7 +135,8 @@ def _apply_numeric_patch(
         return None
     if op not in ("delta", "set"):
         return None
-    if not is_finite_number(raw_value):
+    numeric_value = _coerce_numeric_operand(raw_value)
+    if numeric_value is None:
         return None
 
     prefer_int = (
@@ -92,8 +144,8 @@ def _apply_numeric_patch(
         and not isinstance(field.default, bool)
         and isinstance(before, int)
         and not isinstance(before, bool)
-        and isinstance(raw_value, int)
-        and not isinstance(raw_value, bool)
+        and isinstance(numeric_value, int)
+        and not isinstance(numeric_value, bool)
         and (
             field.max_delta_per_turn is None
             or (
@@ -104,9 +156,9 @@ def _apply_numeric_patch(
     )
 
     if op == "set":
-        raw_delta = float(raw_value) - float(before)
+        raw_delta = float(numeric_value) - float(before)
     else:
-        raw_delta = float(raw_value)
+        raw_delta = float(numeric_value)
 
     if field.max_delta_per_turn is not None:
         max_step = float(field.max_delta_per_turn)
@@ -166,9 +218,12 @@ def _apply_tags_patch(
             return None
         after = [tag for tag in before if tag not in to_remove]
     elif op == "set":
-        if not isinstance(raw_value, list) or not all(isinstance(x, str) for x in raw_value):
+        if isinstance(raw_value, str):
+            after = normalize_tags_list([raw_value], max_items=MAX_TAGS_PER_FIELD) if raw_value.strip() else []
+        elif isinstance(raw_value, list) and all(isinstance(x, str) for x in raw_value):
+            after = normalize_tags_list(raw_value, max_items=MAX_TAGS_PER_FIELD)
+        else:
             return None
-        after = normalize_tags_list(raw_value, max_items=MAX_TAGS_PER_FIELD)
     else:
         return None
 
@@ -224,7 +279,7 @@ def apply_state_patches(
         if field is None:
             continue
         claimed = item.owner_id if isinstance(item, StatePatchInput) else item.get("owner_id")
-        if (claimed or None) != field.owner_id:
+        if not _is_owner_compatible(field=field, raw_claimed=claimed, roles=roles):
             continue
         if roles and field.owner_id and field.owner_id not in roles.all_names:
             continue

@@ -27,6 +27,7 @@ import type {
   MediaErrorTraceEntry,
   MediaRefContentBlock,
   MediaStatus,
+  RegenerateMode,
   ThinkingContentBlock,
   ToolTraceEntry,
   TurnRecord,
@@ -42,6 +43,7 @@ import {
   formatCostUsd,
   formatTimestamp,
   formatTokenCount,
+  formatTurnFooterMetrics,
   getInitials,
 } from '@/lib/utils';
 import type { CardStreamState } from '@/stores/useStreamStore';
@@ -130,6 +132,19 @@ function isErrorTrace(
     entry !== null &&
     'type' in entry &&
     entry.type === 'error' &&
+    'message' in entry &&
+    typeof entry.message === 'string'
+  );
+}
+
+function isStateErrorTrace(
+  entry: ToolTraceEntry,
+): entry is { type: 'state_error'; message: string } {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'type' in entry &&
+    entry.type === 'state_error' &&
     'message' in entry &&
     typeof entry.message === 'string'
   );
@@ -374,9 +389,15 @@ export interface AssistantTurnProps {
   isLatestTurn?: boolean;
   /** 当前角色卡是否正处于生成/重生成/回退忙碌态 */
   isBusy?: boolean;
-  /** 直接触发重生成回调（用于仅重生成回复） */
+  /** 当前角色卡是否启用了结构化状态追踪 */
+  stateEnabled?: boolean;
+  /** 是否正在单独重跑状态师 */
+  isRegeneratingState?: boolean;
+  /** 模型上下文总长度兜底值（供未持久化 context_window 的旧轮次补全 /总长度） */
+  fallbackContextWindow?: number | null;
+  /** 直接触发重生成回调（支持 main_only / full_turn / state_only） */
   onRegenerate?: (
-    mode: 'main_only' | 'full_turn',
+    mode: RegenerateMode,
     hint?: string | null,
   ) => Promise<void> | void;
   /** 请求父级打开单例「连同导演重生成」弹窗 */
@@ -407,6 +428,9 @@ export const AssistantTurn = memo(function AssistantTurn({
   stream,
   isLatestTurn = false,
   isBusy = false,
+  stateEnabled = true,
+  isRegeneratingState = false,
+  fallbackContextWindow = null,
   onRegenerate,
   onRequestFullRegenerate,
   onRewind,
@@ -433,6 +457,7 @@ export const AssistantTurn = memo(function AssistantTurn({
     const proactiveMedias: Array<{ media_id: string; status?: MediaStatus }> = [];
     const worldRecallSnapshots: string[] = [];
     const errorMessages: string[] = [];
+    const stateErrorMessages: string[] = [];
 
     if (turn?.assistant_content) {
       for (const block of turn.assistant_content) {
@@ -463,6 +488,10 @@ export const AssistantTurn = memo(function AssistantTurn({
           if (entry.content.trim()) {
             worldRecallSnapshots.push(entry.content.trim());
           }
+        } else if (isStateErrorTrace(entry)) {
+          if (entry.message.trim()) {
+            stateErrorMessages.push(entry.message.trim());
+          }
         } else if (isErrorTrace(entry)) {
           if (entry.message.trim()) {
             errorMessages.push(entry.message.trim());
@@ -481,6 +510,7 @@ export const AssistantTurn = memo(function AssistantTurn({
       proactiveMedias,
       worldRecallSnapshots,
       errorMessages,
+      stateErrorMessages,
     };
   }, [turn]);
 
@@ -788,14 +818,10 @@ export const AssistantTurn = memo(function AssistantTurn({
     void onRewind?.(turn.turn_index);
   }, [onRequestRewind, onRewind, turn]);
 
-  const shortModelUsed = useMemo(() => {
-    const raw = turn?.model_used_main;
-    if (!raw) {
-      return null;
-    }
-    const slashIdx = raw.indexOf('/');
-    return slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
-  }, [turn?.model_used_main]);
+  const footerMetricsText = useMemo(
+    () => formatTurnFooterMetrics(turn?.usage, fallbackContextWindow),
+    [fallbackContextWindow, turn?.usage],
+  );
 
   const isProactive = turn?.origin === 'proactive';
   const isOpeningGreeting = Boolean(
@@ -970,6 +996,37 @@ export const AssistantTurn = memo(function AssistantTurn({
           </div>
         )}
 
+        {/* 5.5) 状态师降级提醒与重新结算进度提示 */}
+        {!isLiveStreaming && isLatestTurn && isRegeneratingState && (
+          <div className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-xs text-[var(--text-secondary)]">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+            <span>状态师正在重新结算本轮状态…</span>
+          </div>
+        )}
+
+        {!isLiveStreaming &&
+          !(isLatestTurn && isRegeneratingState) &&
+          parsedTurn.stateErrorMessages.length > 0 && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[color-mix(in_srgb,var(--director-warn)_38%,var(--border-subtle))] bg-[var(--director-warn-bg)]/45 px-3 py-2 text-xs text-[var(--director-warn)]">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span className="break-words leading-relaxed">
+                  {parsedTurn.stateErrorMessages.join('；')}
+                </span>
+              </div>
+              {canRegenerate && stateEnabled && (
+                <button
+                  type="button"
+                  onClick={() => void onRegenerate?.('state_only')}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--director-warn)] shadow-2xs ring-1 ring-[var(--director-warn)]/35 transition-colors hover:bg-[var(--director-warn-bg)]"
+                >
+                  <RotateCw className="h-3 w-3" />
+                  <span>重跑状态师</span>
+                </button>
+              )}
+            </div>
+          )}
+
         {/* 6) 本轮状态变动结构化可折叠卡片（参考移动端，默认折叠、展开严格对齐） */}
         {visibleStatePatches.length > 0 && (
           <StateChangesCard
@@ -1071,6 +1128,20 @@ export const AssistantTurn = memo(function AssistantTurn({
                             回档本轮导演状态，可附带临时剧情引导
                           </span>
                         </DropdownMenu.Item>
+
+                        {stateEnabled && (
+                          <DropdownMenu.Item
+                            onSelect={() => void onRegenerate?.('state_only')}
+                            className="mt-0.5 flex cursor-pointer flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                          >
+                            <span className="text-xs font-medium text-[var(--text-primary)]">
+                              仅重生成状态（状态师）
+                            </span>
+                            <span className="text-[11px] text-[var(--text-secondary)]">
+                              保留当前回复正文，重新核算本轮状态变动
+                            </span>
+                          </DropdownMenu.Item>
+                        )}
                       </DropdownMenu.Content>
                     </DropdownMenu.Portal>
                   </DropdownMenu.Root>
@@ -1113,12 +1184,9 @@ export const AssistantTurn = memo(function AssistantTurn({
               )}
             </div>
 
-            {shortModelUsed && (
-              <span
-                title={turn.model_used_main || shortModelUsed}
-                className="max-w-[180px] truncate font-mono text-[11px] text-[var(--text-secondary)]/70"
-              >
-                {shortModelUsed}
+            {footerMetricsText && (
+              <span className="font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]/80">
+                {footerMetricsText}
               </span>
             )}
           </div>

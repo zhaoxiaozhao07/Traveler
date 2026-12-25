@@ -824,6 +824,8 @@ def test_rest_api_patch_endpoints_and_runtime_settings_persistence(
             "default_dream_cron": "0 2 * * *",
             "default_compact_ratio": 0.90,
             "fts_recall_max_tokens": 3600,
+            "llm_timeout_seconds": 300,
+            "state_agent_timeout_seconds": 120,
         }
 
         # 非法 Cron 应返回 400
@@ -857,6 +859,8 @@ def test_rest_api_patch_endpoints_and_runtime_settings_persistence(
             "default_dream_cron": "15 3 * * *",
             "default_compact_ratio": 0.82,
             "fts_recall_max_tokens": 4800,
+            "llm_timeout_seconds": 300,
+            "state_agent_timeout_seconds": 120,
         }
 
         # Card_A 未覆写单卡 cron -> 已刷新为 15 3 * * *；Card_B 单卡覆写 45 5 * * * -> 保持不变

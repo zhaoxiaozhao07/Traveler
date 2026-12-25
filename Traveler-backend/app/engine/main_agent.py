@@ -97,6 +97,47 @@ def _accumulate_usage(acc: dict[str, Any], usage: Usage | dict[str, Any] | None)
     acc["cost"] = round(float(acc.get("cost", 0.0)) + float(data.get("cost", 0.0) or 0.0), 8)
 
 
+def _step_context_tokens(usage: Usage | dict[str, Any] | None) -> int:
+    """计算单次主模型调用占用的当前完整上下文长度（非缓存输入 + 缓存读写 + 本步输出）。"""
+    if usage is None:
+        return 0
+    data = usage.model_dump() if isinstance(usage, Usage) else dict(usage)
+    return (
+        int(data.get("input", 0) or 0)
+        + int(data.get("cache_read", 0) or 0)
+        + int(data.get("cache_write", 0) or 0)
+        + int(data.get("output", 0) or 0)
+    )
+
+
+def _attach_main_telemetry_metrics(
+    total_usage: dict[str, Any],
+    *,
+    elapsed_seconds: float,
+    last_context_tokens: int,
+    context_window: int | None,
+    has_visible_text: bool,
+) -> None:
+    """将正文 Token、生成速度（tok/s）、当前上下文长度与窗口上限附加到 MainAgent usage 字典中。"""
+    raw_out = int(total_usage.get("output", 0) or 0)
+    raw_reason = int(total_usage.get("reasoning", 0) or 0)
+    if raw_reason > 0 and raw_out >= raw_reason:
+        candidate = raw_out - raw_reason
+        text_output = raw_out if (candidate == 0 and has_visible_text) else candidate
+    else:
+        text_output = raw_out
+    total_usage["text_output"] = max(0, text_output)
+
+    if elapsed_seconds > 0:
+        total_usage["duration_ms"] = max(1, int(round(elapsed_seconds * 1000)))
+    if raw_out > 0 and elapsed_seconds >= 0.05:
+        total_usage["tps"] = round(raw_out / elapsed_seconds, 1)
+    if last_context_tokens > 0:
+        total_usage["context_tokens"] = int(last_context_tokens)
+    if context_window is not None and context_window > 0:
+        total_usage["context_window"] = int(context_window)
+
+
 def _usage_is_nonzero(usage: Usage | None) -> bool:
     """判断 Usage 对象是否包含任意非零计数或费用。"""
     if usage is None:
@@ -759,12 +800,18 @@ class MainAgentExecutor:
         resolved_provider_id = ""
         resolved_api_type: ApiType = "openai-completions"
         resolved_model_name = ""
+        resolved_context_window: int | None = None
         model_used = ""
         try:
             resolved = self.llm_registry.resolve_slot(card.id, "main")
             resolved_provider_id = resolved.provider.id
             resolved_api_type = resolved.provider.api_type
             resolved_model_name = resolved.model.model_name
+            resolved_context_window = (
+                int(resolved.model.context_window)
+                if resolved.model.context_window and resolved.model.context_window > 0
+                else None
+            )
             model_used = resolved.model.id
         except Exception:
             pass
@@ -774,6 +821,8 @@ class MainAgentExecutor:
         working_messages: list[Message] = list(context.messages)
 
         total_usage = _empty_usage_dict()
+        llm_elapsed_seconds = 0.0
+        last_step_context_tokens = 0
         tool_trace: list[dict[str, Any]] = []
         media_refs: list[dict[str, Any]] = []
         activated_skills: list[SkillMeta] = []
@@ -917,6 +966,7 @@ class MainAgentExecutor:
                 ):
                     await _flush_pending_delta()
 
+            step_started_at = time.monotonic()
             try:
                 async for event in self.llm_registry.stream_for_slot(
                     card.id,
@@ -973,6 +1023,8 @@ class MainAgentExecutor:
                     extra_blocks=partial_blocks,
                     err_msg=str(exc) or "生成已被中断",
                 )
+            finally:
+                llm_elapsed_seconds += max(0.0, time.monotonic() - step_started_at)
 
             if step_error is not None:
                 err_msg_obj = step_error.message
@@ -1049,6 +1101,9 @@ class MainAgentExecutor:
 
             usage_to_add = step_done.usage if _usage_is_nonzero(step_done.usage) else step_msg.usage
             _accumulate_usage(total_usage, usage_to_add)
+            step_ctx = _step_context_tokens(usage_to_add)
+            if step_ctx > 0:
+                last_step_context_tokens = step_ctx
 
             tool_calls = [b for b in step_msg.content if isinstance(b, ToolCallBlock)]
             non_tool_blocks = [b for b in step_msg.content if not isinstance(b, ToolCallBlock)]
@@ -1064,6 +1119,7 @@ class MainAgentExecutor:
 
                 issue = review(visible)
                 if issue:
+                    corr_started_at = time.monotonic()
                     correction = await self.llm_registry.complete_for_slot(
                         card.id, "main", LLMContext(
                             system_prompt=context.system_prompt,
@@ -1072,7 +1128,11 @@ class MainAgentExecutor:
                             tools=[],
                         ), opts,
                     )
+                    llm_elapsed_seconds += max(0.0, time.monotonic() - corr_started_at)
                     _accumulate_usage(total_usage, correction.usage)
+                    corr_ctx = _step_context_tokens(correction.usage)
+                    if corr_ctx > 0:
+                        last_step_context_tokens = corr_ctx
                     fixed = [b for b in correction.content if isinstance(b, TextBlock)]
                     fixed_text = "\n".join(b.text for b in fixed).strip()
                     if correction.stop_reason == "aborted":
@@ -1080,6 +1140,13 @@ class MainAgentExecutor:
                     failed = correction.stop_reason != "stop" or not fixed_text or review(fixed_text)
                     tool_trace.append({"type": "narrative_review", "reason": issue, "corrected": not failed})
                     if failed:
+                        _attach_main_telemetry_metrics(
+                            total_usage,
+                            elapsed_seconds=llm_elapsed_seconds,
+                            last_context_tokens=last_step_context_tokens,
+                            context_window=resolved_context_window,
+                            has_visible_text=False,
+                        )
                         return MainAgentResult(
                             assistant_message=correction.model_copy(update={"content": [], "stop_reason": "error"}),
                             assistant_content_dicts=[], status="error", error_message=f"叙事校验未通过：{issue}",
@@ -1089,6 +1156,17 @@ class MainAgentExecutor:
                     step_msg = correction
                 final_msg = step_msg.model_copy(
                     update={"content": list(accumulated_non_tool_blocks)}
+                )
+                has_visible = any(
+                    isinstance(b, TextBlock) and bool(b.text.strip())
+                    for b in accumulated_non_tool_blocks
+                )
+                _attach_main_telemetry_metrics(
+                    total_usage,
+                    elapsed_seconds=llm_elapsed_seconds,
+                    last_context_tokens=last_step_context_tokens,
+                    context_window=resolved_context_window,
+                    has_visible_text=has_visible,
                 )
                 return MainAgentResult(
                     assistant_message=final_msg,

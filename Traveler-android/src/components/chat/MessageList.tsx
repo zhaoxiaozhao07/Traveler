@@ -22,16 +22,23 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   ArrowDown,
+  ArrowUp,
   ChevronLeft,
   ChevronRight,
   MessageSquare,
   RefreshCw,
   Sparkles,
 } from 'lucide-react-native';
-import { listTurns, queryKeys, selectCardGreeting } from '@/api/endpoints';
+import {
+  listModels,
+  listTurns,
+  queryKeys,
+  selectCardGreeting,
+} from '@/api/endpoints';
 import { toast } from '@/components/common';
 import type {
   CardRecord,
+  RegenerateMode,
   TurnRecord,
   UserContentBlock,
 } from '@/api/types';
@@ -56,11 +63,13 @@ import {
   collectSlidOutTurns,
   computePostGenerationScrollTarget,
   mergePreservedOlderTurns,
+  RETAINED_OLDER_TURNS_ON_BOTTOM,
   shouldAutoLoadOlderTurns,
 } from './messageListHelpers';
 
 const PAGE_SIZE = 50;
 const NEAR_BOTTOM_THRESHOLD = 80;
+const NEAR_TOP_THRESHOLD = 160;
 const INITIAL_SCROLL_SETTLE_WINDOW_MS = 650;
 const STREAM_SCROLL_THROTTLE_MS = 100;
 const MAINTAIN_VISIBLE_POSITION_CONFIG = { minIndexForVisible: 0 } as const;
@@ -78,12 +87,13 @@ export interface MessageListProps {
   optimisticMessage: OptimisticUserMessage | null;
   isSubmitting: boolean;
   isRegenerating: boolean;
+  isRegeneratingState?: boolean;
   regeneratingTurnId?: string | null;
   isBusy: boolean;
   rewindVersion: number;
   scrollTrigger: number;
   onRegenerate: (
-    mode: 'main_only' | 'full_turn',
+    mode: RegenerateMode,
     hint?: string | null,
   ) => Promise<void>;
   onRewind: (turnIndex: number) => Promise<void>;
@@ -145,7 +155,11 @@ const BoundAssistantTurn = memo(function BoundAssistantTurn({
   pendingPlaceholder,
   isLatestTurn,
   isBusy,
+  stateEnabled,
+  isRegeneratingState,
+  fallbackContextWindow,
   onQuickRegenerate,
+  onRegenerateState,
   onOpenActionSheet,
   stateChangesExpanded,
   onStateChangesExpandedChange,
@@ -157,7 +171,11 @@ const BoundAssistantTurn = memo(function BoundAssistantTurn({
   pendingPlaceholder: CardStreamState;
   isLatestTurn: boolean;
   isBusy: boolean;
+  stateEnabled: boolean;
+  isRegeneratingState: boolean;
+  fallbackContextWindow?: number | null;
   onQuickRegenerate: () => void;
+  onRegenerateState: () => void;
   onOpenActionSheet: (
     turn: TurnRecord,
     isLatest: boolean,
@@ -178,7 +196,11 @@ const BoundAssistantTurn = memo(function BoundAssistantTurn({
       stream={boundStream}
       isLatestTurn={isLatestTurn}
       isBusy={isBusy}
+      stateEnabled={stateEnabled}
+      isRegeneratingState={isRegeneratingState}
+      fallbackContextWindow={fallbackContextWindow}
       onQuickRegenerate={onQuickRegenerate}
+      onRegenerateState={onRegenerateState}
       onOpenActionSheet={onOpenActionSheet}
       stateChangesExpanded={stateChangesExpanded}
       onStateChangesExpandedChange={onStateChangesExpandedChange}
@@ -195,7 +217,11 @@ interface TurnRowProps {
   pendingPlaceholder: CardStreamState;
   isLatestTurn: boolean;
   isBusy: boolean;
+  stateEnabled: boolean;
+  isRegeneratingState: boolean;
+  fallbackContextWindow?: number | null;
   onQuickRegenerate: () => void;
+  onRegenerateState: () => void;
   onOpenActionSheet: (
     turn: TurnRecord,
     isLatest: boolean,
@@ -219,7 +245,11 @@ const TurnRow = memo(function TurnRow({
   pendingPlaceholder,
   isLatestTurn,
   isBusy,
+  stateEnabled,
+  isRegeneratingState,
+  fallbackContextWindow = null,
   onQuickRegenerate,
+  onRegenerateState,
   onOpenActionSheet,
   onRequestRewindAndEdit,
   stateChangesExpanded,
@@ -265,7 +295,11 @@ const TurnRow = memo(function TurnRow({
           pendingPlaceholder={pendingPlaceholder}
           isLatestTurn={isLatestTurn}
           isBusy={isBusy}
+          stateEnabled={stateEnabled}
+          isRegeneratingState={isRegeneratingState}
+          fallbackContextWindow={fallbackContextWindow}
           onQuickRegenerate={onQuickRegenerate}
+          onRegenerateState={onRegenerateState}
           onOpenActionSheet={onOpenActionSheet}
           stateChangesExpanded={stateChangesExpanded}
           onStateChangesExpandedChange={onStateChangesExpandedChange}
@@ -278,7 +312,11 @@ const TurnRow = memo(function TurnRow({
           turn={turn}
           isLatestTurn={isLatestTurn}
           isBusy={isBusy}
+          stateEnabled={stateEnabled}
+          isRegeneratingState={isRegeneratingState}
+          fallbackContextWindow={fallbackContextWindow}
           onQuickRegenerate={onQuickRegenerate}
+          onRegenerateState={onRegenerateState}
           onOpenActionSheet={onOpenActionSheet}
           stateChangesExpanded={stateChangesExpanded}
           onStateChangesExpandedChange={onStateChangesExpandedChange}
@@ -299,6 +337,7 @@ export function MessageList({
   optimisticMessage,
   isSubmitting,
   isRegenerating,
+  isRegeneratingState = false,
   regeneratingTurnId = null,
   isBusy,
   rewindVersion,
@@ -322,6 +361,22 @@ export function MessageList({
 
   const listRef = useRef<FlatList<TurnRecord> | null>(null);
 
+  const { data: modelsData } = useQuery({
+    queryKey: queryKeys.models(),
+    queryFn: () => listModels(),
+    staleTime: 60_000,
+  });
+
+  const modelContextWindowMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const m of modelsData ?? []) {
+      if (m.id && m.context_window > 0) {
+        map.set(m.id, m.context_window);
+      }
+    }
+    return map;
+  }, [modelsData]);
+
   const {
     data: latestTurnsData,
     isLoading: isLoadingLatest,
@@ -339,8 +394,10 @@ export function MessageList({
   const [olderTurns, setOlderTurns] = useState<TurnRecord[]>([]);
   const [hasMoreOlder, setHasMoreOlder] = useState(true);
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  const [holdOlderScrollAnchor, setHoldOlderScrollAnchor] = useState(false);
   const [olderError, setOlderError] = useState<string | null>(null);
   const [isNearBottom, setIsNearBottom] = useState(true);
+  const [isNearTop, setIsNearTop] = useState(true);
   const [expandedStateTurnIds, setExpandedStateTurnIds] = useState<Set<string>>(
     () => new Set(),
   );
@@ -359,6 +416,7 @@ export function MessageList({
   const [isConfirmingRewind, setIsConfirmingRewind] = useState(false);
 
   const isNearBottomRef = useRef(true);
+  const isNearTopRef = useRef(true);
   const userDraggedAwayRef = useRef(false);
   const isUserDraggingRef = useRef(false);
   const isUserMomentumRef = useRef(false);
@@ -421,6 +479,7 @@ export function MessageList({
     setOlderTurns([]);
     setHasMoreOlder(true);
     setIsLoadingOlder(false);
+    setHoldOlderScrollAnchor(false);
     setOlderError(null);
     setExpandedStateTurnIds(new Set());
     setActionSheetState(null);
@@ -466,12 +525,14 @@ export function MessageList({
     initialScrolledCardRef.current = null;
     initialScrollSettlingUntilRef.current = 0;
     isNearBottomRef.current = true;
+    isNearTopRef.current = true;
     userDraggedAwayRef.current = false;
     isUserDraggingRef.current = false;
     isUserMomentumRef.current = false;
     lastOffsetYRef.current = 0;
     scrollMetricsRef.current = { offsetY: 0, contentHeight: 0, layoutHeight: 0 };
     setIsNearBottom(true);
+    setIsNearTop(true);
   }, [card.id]);
 
   // 同步捕捉超 50 轮最新页滑动窗口右移被挤出的头部旧轮次，零帧丢失并防止 FlatList 全表索引错位
@@ -557,6 +618,17 @@ export function MessageList({
     }
   }, [earliestTurnIndex, isLoadingLatest, latestTurns.length, olderTurns.length]);
 
+  // 释放超出近期缓冲的远端早期分页（仅在主动回底或发新消息时调用，避免静态阅读中途改写 FlatList 索引）
+  const releaseDistantOlderTurns = useCallback(() => {
+    setOlderTurns((prev) => {
+      if (prev.length <= RETAINED_OLDER_TURNS_ON_BOTTOM) {
+        return prev;
+      }
+      setHasMoreOlder(true);
+      return prev.slice(prev.length - RETAINED_OLDER_TURNS_ON_BOTTOM);
+    });
+  }, []);
+
   /**
    * 优先直调原生 ScrollView.scrollToEnd，规避 FlatList.scrollToEnd 基于未测高估算偏移回跳的问题。
    */
@@ -566,6 +638,13 @@ export function MessageList({
       return;
     }
     try {
+      const { contentHeight, layoutHeight } = scrollMetricsRef.current;
+      if (layoutHeight > 0 && contentHeight > layoutHeight + NEAR_TOP_THRESHOLD) {
+        if (isNearTopRef.current) {
+          isNearTopRef.current = false;
+          setIsNearTop(false);
+        }
+      }
       const responder = list.getScrollResponder?.() as
         | { scrollToEnd?: (options?: { animated?: boolean }) => void }
         | null
@@ -574,7 +653,6 @@ export function MessageList({
         responder.scrollToEnd({ animated });
         return;
       }
-      const { contentHeight, layoutHeight } = scrollMetricsRef.current;
       if (layoutHeight > 0 && contentHeight > layoutHeight) {
         list.scrollToOffset({
           offset: Math.max(0, contentHeight - layoutHeight),
@@ -588,6 +666,27 @@ export function MessageList({
     }
   }, []);
 
+  const scrollToTop = useCallback(
+    (animated = true) => {
+      clearPendingScrollTimers();
+      pendingPostGenTurnIdRef.current = null;
+      userDraggedAwayRef.current = true;
+      isNearTopRef.current = true;
+      setIsNearTop(true);
+      const { contentHeight, layoutHeight } = scrollMetricsRef.current;
+      if (layoutHeight > 0 && contentHeight > layoutHeight + NEAR_BOTTOM_THRESHOLD) {
+        isNearBottomRef.current = false;
+        setIsNearBottom(false);
+      }
+      try {
+        listRef.current?.scrollToOffset({ offset: 0, animated });
+      } catch {
+        // 列表尚未完成初次测量时静默忽略
+      }
+    },
+    [clearPendingScrollTimers],
+  );
+
   const scrollToBottom = useCallback(
     (animated = true) => {
       clearPendingScrollTimers();
@@ -595,9 +694,10 @@ export function MessageList({
       userDraggedAwayRef.current = false;
       isNearBottomRef.current = true;
       setIsNearBottom(true);
+      releaseDistantOlderTurns();
       scrollToNativeBottom(animated);
     },
-    [clearPendingScrollTimers, scrollToNativeBottom],
+    [clearPendingScrollTimers, releaseDistantOlderTurns, scrollToNativeBottom],
   );
 
   // 用户发送新消息或触发重生成时主动平滑滚到底部，展示最新输入与实时流式卡片
@@ -610,10 +710,17 @@ export function MessageList({
     userDraggedAwayRef.current = false;
     isNearBottomRef.current = true;
     setIsNearBottom(true);
+    releaseDistantOlderTurns();
     scheduleScrollTask(() => {
       scrollToNativeBottom(true);
     }, 60);
-  }, [clearPendingScrollTimers, scheduleScrollTask, scrollToNativeBottom, scrollTrigger]);
+  }, [
+    clearPendingScrollTimers,
+    releaseDistantOlderTurns,
+    scheduleScrollTask,
+    scrollToNativeBottom,
+    scrollTrigger,
+  ]);
 
   // 软键盘弹出导致视口缩小时，若原本在底部则自动顺滑贴底，确保页面内容随输入框一起顶上去
   useEffect(() => {
@@ -629,7 +736,7 @@ export function MessageList({
     };
   }, [scheduleScrollTask, scrollToNativeBottom]);
 
-  // 拉取更早一页历史记录（由 Android Fabric 原生 maintainVisibleContentPosition 自动稳住阅读位置）
+  // 拉取更早一页历史记录（仅在补拉分页期间按需开启 maintainVisibleContentPosition 稳住阅读位置）
   const loadOlderTurns = useCallback(async () => {
     if (
       loadingOlderRef.current ||
@@ -646,9 +753,11 @@ export function MessageList({
 
     loadingOlderRef.current = true;
     setIsLoadingOlder(true);
+    setHoldOlderScrollAnchor(true);
     setOlderError(null);
     const targetCardId = card.id;
     const targetDebugMode = directorDebugMode;
+    let prepended = false;
 
     try {
       const olderBatch = await listTurns(targetCardId, {
@@ -669,6 +778,7 @@ export function MessageList({
         setHasMoreOlder(false);
       }
 
+      prepended = true;
       setOlderTurns((prev) =>
         mergePreservedOlderTurns(prev, olderBatch, Number.MAX_SAFE_INTEGER),
       );
@@ -678,8 +788,23 @@ export function MessageList({
       loadingOlderRef.current = false;
       lastOlderLoadDoneAtRef.current = Date.now();
       setIsLoadingOlder(false);
+      if (prepended) {
+        // 等待原生完成新增分页的布局锚定补偿后释放，避免常态下干扰顶部前情背景展开
+        scheduleScrollTask(() => {
+          setHoldOlderScrollAnchor(false);
+        }, 150);
+      } else {
+        setHoldOlderScrollAnchor(false);
+      }
     }
-  }, [card.id, directorDebugMode, earliestTurnIndex, hasMoreOlder, isLoadingLatest]);
+  }, [
+    card.id,
+    directorDebugMode,
+    earliestTurnIndex,
+    hasMoreOlder,
+    isLoadingLatest,
+    scheduleScrollTask,
+  ]);
 
   const handleScrollBeginDrag = useCallback(() => {
     isUserDraggingRef.current = true;
@@ -720,6 +845,12 @@ export function MessageList({
       if (nextNearBottom !== isNearBottomRef.current) {
         isNearBottomRef.current = nextNearBottom;
         setIsNearBottom(nextNearBottom);
+      }
+
+      const nextNearTop = contentOffset.y <= NEAR_TOP_THRESHOLD;
+      if (nextNearTop !== isNearTopRef.current) {
+        isNearTopRef.current = nextNearTop;
+        setIsNearTop(nextNearTop);
       }
 
       const isUserInitiated =
@@ -1004,6 +1135,22 @@ export function MessageList({
     void onRegenerate('main_only', null);
   }, [onRegenerate]);
 
+  const handleRegenerateState = useCallback(() => {
+    void onRegenerate('state_only', null);
+  }, [onRegenerate]);
+
+  const handleBriefExpandedChange = useCallback(
+    (expanded: boolean) => {
+      if (expanded) {
+        // 展开置顶「前情背景」时将列表平滑对齐至顶部，确保从背景第一句开始阅读
+        scheduleScrollTask(() => {
+          scrollToTop(true);
+        }, 40);
+      }
+    },
+    [scheduleScrollTask, scrollToTop],
+  );
+
   const handleOpenActionSheet = useCallback(
     (
       turn: TurnRecord,
@@ -1052,7 +1199,8 @@ export function MessageList({
 
   const cardRef = useRef(card);
   cardRef.current = card;
-  const cardIdentityKey = `${card.id}|${card.name}|${card.avatar_media_id ?? ''}|${card.role_contract?.narrative?.mode ?? ''}|${card.role_contract?.narrative?.viewpoint_character_id ?? ''}`;
+  const stateEnabled = card.state_config?.enabled !== false;
+  const cardIdentityKey = `${card.id}|${card.name}|${card.avatar_media_id ?? ''}|${card.role_contract?.narrative?.mode ?? ''}|${card.role_contract?.narrative?.viewpoint_character_id ?? ''}|${stateEnabled ? '1' : '0'}`;
 
   const renderItem = useCallback(
     ({ item: turn }: { item: TurnRecord }) => {
@@ -1062,6 +1210,9 @@ export function MessageList({
         turn.id === latestPersistedTurnId &&
         !shouldRenderTailOptimistic &&
         !shouldRenderTailLiveAssistant;
+      const fallbackContextWindow = turn.model_used_main
+        ? modelContextWindowMap.get(turn.model_used_main) ?? null
+        : null;
 
       return (
         <TurnRow
@@ -1073,7 +1224,11 @@ export function MessageList({
           pendingPlaceholder={pendingPlaceholder}
           isLatestTurn={isLatest}
           isBusy={effectiveBusy}
+          stateEnabled={currentCard.state_config?.enabled !== false}
+          isRegeneratingState={isLatest && isRegeneratingState}
+          fallbackContextWindow={fallbackContextWindow}
           onQuickRegenerate={handleQuickRegenerate}
+          onRegenerateState={handleRegenerateState}
           onOpenActionSheet={handleOpenActionSheet}
           onRequestRewindAndEdit={
             onRewindAndEdit ? handleRequestRewindAndEdit : undefined
@@ -1092,10 +1247,13 @@ export function MessageList({
       handleLatestTurnLayout,
       handleOpenActionSheet,
       handleQuickRegenerate,
+      handleRegenerateState,
       handleRequestRewindAndEdit,
       handleStateChangesExpandedChange,
+      isRegeneratingState,
       latestPersistedTurnId,
       matchedTurnIdInList,
+      modelContextWindowMap,
       onRewindAndEdit,
       pendingPlaceholder,
       shouldRenderTailLiveAssistant,
@@ -1171,6 +1329,7 @@ export function MessageList({
             cardId={card.id}
             brief={card.player_brief}
             isFreshOpening={!hasUserTurn}
+            onExpandedChange={handleBriefExpandedChange}
           />
         ) : null}
       </View>
@@ -1180,6 +1339,7 @@ export function MessageList({
     card.player_brief,
     colors,
     earliestTurnIndex,
+    handleBriefExpandedChange,
     hasMoreOlder,
     hasUserTurn,
     isLoadingOlder,
@@ -1236,6 +1396,20 @@ export function MessageList({
   const handleFooterLayout = useCallback((event: LayoutChangeEvent) => {
     footerHeightRef.current = event.nativeEvent.layout.height;
   }, []);
+
+  const handleListLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextHeight = event.nativeEvent.layout.height;
+    scrollMetricsRef.current.layoutHeight = nextHeight;
+    if (
+      initialScrolledCardRef.current === card.id &&
+      isNearBottomRef.current &&
+      scrollMetricsRef.current.contentHeight > nextHeight + NEAR_TOP_THRESHOLD &&
+      isNearTopRef.current
+    ) {
+      isNearTopRef.current = false;
+      setIsNearTop(false);
+    }
+  }, [card.id]);
 
   const defaultNarratorName = useMemo(() => narratorLabel(card), [card]);
 
@@ -1513,12 +1687,18 @@ export function MessageList({
           keyExtractor={(item) => item.id}
           renderItem={renderItem}
           removeClippedSubviews={false}
-          initialNumToRender={15}
-          maxToRenderPerBatch={10}
-          windowSize={15}
-          maintainVisibleContentPosition={MAINTAIN_VISIBLE_POSITION_CONFIG}
+          initialNumToRender={10}
+          maxToRenderPerBatch={8}
+          windowSize={7}
+          updateCellsBatchingPeriod={40}
+          maintainVisibleContentPosition={
+            isLoadingOlder || holdOlderScrollAnchor
+              ? MAINTAIN_VISIBLE_POSITION_CONFIG
+              : undefined
+          }
           ListHeaderComponent={listHeader}
           ListFooterComponent={listFooter}
+          onLayout={handleListLayout}
           onScroll={handleScroll}
           onScrollBeginDrag={handleScrollBeginDrag}
           onScrollEndDrag={handleScrollEndDrag}
@@ -1538,25 +1718,49 @@ export function MessageList({
         />
       )}
 
-      {/* 右下角「回到底部」悬浮圆钮 */}
-      {!isNearBottom && hasAnyContent ? (
-        <Pressable
-          testID="chat-scroll-to-bottom-btn"
-          accessibilityRole="button"
-          accessibilityLabel="回到底部"
-          onPress={() => scrollToBottom(true)}
-          style={({ pressed }) => [
-            styles.scrollBottomBtn,
-            {
-              backgroundColor: colors.background,
-              borderColor: colors.border,
-              borderRadius: radii.pill,
-              opacity: pressed ? 0.85 : 1,
-            },
-          ]}
-        >
-          <ArrowDown size={19} color={colors.accent} />
-        </Pressable>
+      {/* 右下角快捷滚动悬浮按钮组：「回到顶部」与「回到底部」 */}
+      {hasAnyContent && (!isNearTop || !isNearBottom) ? (
+        <View pointerEvents="box-none" style={styles.floatingScrollGroup}>
+          {!isNearTop ? (
+            <Pressable
+              testID="chat-scroll-to-top-btn"
+              accessibilityRole="button"
+              accessibilityLabel="回到顶部"
+              onPress={() => scrollToTop(true)}
+              style={({ pressed }) => [
+                styles.scrollFabBtn,
+                {
+                  backgroundColor: colors.background,
+                  borderColor: colors.border,
+                  borderRadius: radii.pill,
+                  opacity: pressed ? 0.85 : 1,
+                },
+              ]}
+            >
+              <ArrowUp size={19} color={colors.accent} />
+            </Pressable>
+          ) : null}
+
+          {!isNearBottom ? (
+            <Pressable
+              testID="chat-scroll-to-bottom-btn"
+              accessibilityRole="button"
+              accessibilityLabel="回到底部"
+              onPress={() => scrollToBottom(true)}
+              style={({ pressed }) => [
+                styles.scrollFabBtn,
+                {
+                  backgroundColor: colors.background,
+                  borderColor: colors.border,
+                  borderRadius: radii.pill,
+                  opacity: pressed ? 0.85 : 1,
+                },
+              ]}
+            >
+              <ArrowDown size={19} color={colors.accent} />
+            </Pressable>
+          ) : null}
+        </View>
       ) : null}
 
       {/* 单例消息轮次操作抽屉 */}
@@ -1565,6 +1769,7 @@ export function MessageList({
         turn={actionSheetState?.turn ?? null}
         isLatestTurn={Boolean(actionSheetState?.isLatest)}
         isBusy={effectiveBusy}
+        stateEnabled={stateEnabled}
         directorDebugMode={directorDebugMode}
         initialPanel={actionSheetState?.initialPanel ?? 'menu'}
         onClose={() => setActionSheetState(null)}
@@ -1667,10 +1872,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 6,
   },
-  scrollBottomBtn: {
+  floatingScrollGroup: {
     position: 'absolute',
     right: 14,
     bottom: 12,
+    alignItems: 'center',
+    gap: 10,
+  },
+  scrollFabBtn: {
     width: 44,
     height: 44,
     borderWidth: StyleSheet.hairlineWidth * 2,

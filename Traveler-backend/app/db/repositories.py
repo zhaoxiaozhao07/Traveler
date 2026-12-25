@@ -1054,6 +1054,21 @@ class Repository:
             await conn.execute('DELETE FROM turn_memory_facts WHERE turn_id = ?', (turn_id,))
             await conn.execute("UPDATE turns SET status='running', role_snapshot_json=NULL WHERE id=?", (turn_id,))
 
+    async def rebind_turn_facts_commit(
+        self,
+        turn_id: str,
+        old_commit: str,
+        new_commit: str,
+    ) -> int:
+        """当 state_only 仅重跑状态师更新 post_turn_commit 时，同步重绑该轮已提取记忆事实的 source_commit。"""
+        if not old_commit or not new_commit or old_commit == new_commit:
+            return 0
+        cursor = await self.db.execute_write(
+            "UPDATE turn_memory_facts SET source_commit = ? WHERE turn_id = ? AND source_commit = ?",
+            (new_commit, turn_id, old_commit),
+        )
+        return int(cursor.rowcount or 0)
+
     async def delete_turn(self, turn_id: str) -> bool:
         """删除单条对话轮次（用于 full_turn 重生成）。"""
         cursor = await self.db.execute_write("DELETE FROM turns WHERE id = ?", (turn_id,))

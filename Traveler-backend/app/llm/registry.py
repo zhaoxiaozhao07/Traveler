@@ -311,9 +311,11 @@ class LLMRegistry:
         config_loader: Callable[[], Awaitable[tuple[Sequence[Any], Sequence[Any], Sequence[Any]]]]
         | None = None,
         environ: Mapping[str, str] | None = None,
+        default_timeout_seconds: float = 300.0,
     ) -> None:
         self._external_client = http_client is not None
         self._http_client = http_client
+        self.default_timeout_seconds = max(5.0, float(default_timeout_seconds))
         self._fernet = fernet or (build_fernet_from_secret(secret_key) if secret_key else None)
         self._drivers: dict[ApiType, BaseDriver] = create_default_drivers()
         if drivers:
@@ -379,11 +381,19 @@ class LLMRegistry:
         self._http_client = client
         self._external_client = client is not None
 
+    def set_default_timeout_seconds(self, seconds: float) -> float:
+        """动态更新全局 LLM 默认单次请求超时时间（秒）并同步更新共享 HTTP 客户端超时。"""
+        safe = max(5.0, float(seconds))
+        self.default_timeout_seconds = safe
+        if self._http_client is not None and not self._external_client:
+            self._http_client.timeout = httpx.Timeout(max(120.0, safe), connect=30.0)
+        return safe
+
     def _get_or_create_client(self) -> httpx.AsyncClient:
         """延迟初始化共享 httpx.AsyncClient 连接池。"""
         if self._http_client is None:
             self._http_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(120.0, connect=20.0),
+                timeout=httpx.Timeout(max(120.0, self.default_timeout_seconds), connect=30.0),
                 limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
                 verify=get_default_ssl_context(),
             )
@@ -683,7 +693,7 @@ class LLMRegistry:
         provider_id: str,
         *,
         existing_model_names: set[str] | None = None,
-        timeout_seconds: float = 20.0,
+        timeout_seconds: float = 30.0,
     ) -> dict[str, Any]:
         """通过上游供应商的 /models（或对应协议端点）拉取远端可用模型清单。"""
         provider = self._providers.get(provider_id)
@@ -938,12 +948,19 @@ class LLMRegistry:
             if effective_prompt != context.system_prompt:
                 effective_context = context.model_copy(update={"system_prompt": effective_prompt})
 
+        # 若调用方未显式传入 timeout，则自动应用全局运行时默认超时时间
+        effective_opts = (
+            opts
+            if (options is not None and "timeout" in options.model_fields_set)
+            else opts.model_copy(update={"timeout": self.default_timeout_seconds})
+        )
+
         client = self._get_or_create_client()
         async for event in driver.stream(
             runtime_provider,
             model,
             effective_context,
-            opts,
+            effective_opts,
             client=client,
         ):
             yield event
@@ -1106,7 +1123,7 @@ class LLMRegistry:
         provider_id: str,
         model_name: str,
         *,
-        timeout_seconds: float = 35.0,
+        timeout_seconds: float = 90.0,
     ) -> dict[str, Any]:
         """分级实测模型在当前协议下对强化 JSON 输出（json_schema / tool_forcing / json_object / prompt）的真实支持度。"""
         provider = self._providers.get(provider_id)

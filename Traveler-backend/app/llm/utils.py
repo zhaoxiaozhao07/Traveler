@@ -325,25 +325,124 @@ def _escape_control_char(ch: str) -> str:
     return f"\\u{ord(ch):04x}"
 
 
+def _is_valid_closing_quote(
+    raw: str,
+    quote_idx: int,
+    *,
+    is_object_key: bool,
+    containers: list[str],
+) -> bool:
+    """启发式判断 JSON 字符串内遇到的双引号是否为合法闭合引号，避免台词内未转义引号截断字符串。"""
+    length = len(raw)
+    j = quote_idx + 1
+    while j < length and raw[j] in " \t\r\n":
+        j += 1
+    if j >= length:
+        return True
+
+    nxt = raw[j]
+    if is_object_key:
+        return nxt == ":"
+
+    current_container = containers[-1] if containers else None
+    if nxt == "}":
+        return current_container == "{" or current_container is None
+    if nxt == "]":
+        return current_container == "[" or current_container is None
+    if nxt == ",":
+        k = j + 1
+        while k < length and raw[k] in " \t\r\n":
+            k += 1
+        if k >= length:
+            return True
+        after_comma = raw[k]
+        if current_container == "{":
+            if after_comma == "}":
+                return True
+            if after_comma != '"':
+                return False
+            # 进一步确认逗号后的引号确实开启了一个 "key": 形态，防止台词中出现 `", "xxx"` 误闭合
+            scan = k + 1
+            while scan < length:
+                c = raw[scan]
+                if c == "\\":
+                    scan += 2
+                    continue
+                if c == '"':
+                    m = scan + 1
+                    while m < length and raw[m] in " \t\r\n":
+                        m += 1
+                    return m < length and raw[m] == ":"
+                if c in "\r\n":
+                    return False
+                scan += 1
+            return False
+        if current_container == "[":
+            return after_comma in '"{[-0123456789tfn]'
+        return True
+
+    return False
+
+
 def repair_json(raw: str) -> str:
-    """修复畸形 JSON 字符串字面量：转义原始控制字符并为非法转义序列补全反斜杠。"""
+    """修复畸形 JSON：转义控制字符、补全非法反斜杠、修复字符串内未转义双引号并清理尾随逗号。"""
     out: list[str] = []
+    containers: list[str] = []
+    last_struct_char = ""
     in_string = False
+    is_object_key = False
     idx = 0
     length = len(raw)
 
     while idx < length:
         ch = raw[idx]
         if not in_string:
+            if ch == ",":
+                # 清理对象或数组闭合前的多余尾随逗号
+                look = idx + 1
+                while look < length and raw[look] in " \t\r\n":
+                    look += 1
+                if look < length and raw[look] in "}]":
+                    idx += 1
+                    continue
+                out.append(ch)
+                last_struct_char = ch
+                idx += 1
+                continue
+
             out.append(ch)
             if ch == '"':
                 in_string = True
+                is_object_key = bool(
+                    containers and containers[-1] == "{" and last_struct_char in ("{", ",")
+                )
+            elif ch in "{[":
+                containers.append(ch)
+                last_struct_char = ch
+            elif ch in "}]":
+                if containers:
+                    containers.pop()
+                last_struct_char = ch
+            elif ch == ":":
+                last_struct_char = ch
+            elif ch not in " \t\r\n":
+                last_struct_char = ch
             idx += 1
             continue
 
         if ch == '"':
-            out.append(ch)
-            in_string = False
+            if _is_valid_closing_quote(
+                raw,
+                idx,
+                is_object_key=is_object_key,
+                containers=containers,
+            ):
+                out.append(ch)
+                in_string = False
+                is_object_key = False
+                last_struct_char = '"'
+            else:
+                out.append('\\"')
             idx += 1
             continue
 

@@ -477,7 +477,7 @@ class MediaWorker:
                     res = await self.mcp_hub.call_exposed_tool(
                         exposed_tool_name,
                         arguments,
-                        timeout=180.0,
+                        timeout=300.0,
                     )
                     if res.is_error:
                         raise RuntimeError(res.text or "生图 MCP 工具返回错误")

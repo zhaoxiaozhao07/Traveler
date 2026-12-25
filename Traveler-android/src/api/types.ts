@@ -437,12 +437,17 @@ export type AssistantContentBlock =
 export interface UsageDetail {
   input?: number;
   output?: number;
+  text_output?: number;
   cache_read?: number;
   cache_write?: number;
   cache_write_1h?: number;
   reasoning?: number;
   total_tokens?: number;
   cost?: number;
+  duration_ms?: number;
+  tps?: number;
+  context_tokens?: number;
+  context_window?: number;
 }
 
 export interface TurnUsage extends UsageDetail {
@@ -495,12 +500,18 @@ export interface ErrorTraceEntry {
   message: string;
 }
 
+export interface StateErrorTraceEntry {
+  type: 'state_error';
+  message: string;
+}
+
 export type ToolTraceEntry =
   | AgentToolTraceEntry
   | WorldRecallSnapshotTraceEntry
   | MediaBackfillTraceEntry
   | ProactiveMediaTraceEntry
   | MediaErrorTraceEntry
+  | StateErrorTraceEntry
   | ErrorTraceEntry
   | Record<string, unknown>;
 
@@ -546,8 +557,10 @@ export interface AbortTurnResponse {
   aborted: boolean;
 }
 
+export type RegenerateMode = 'main_only' | 'full_turn' | 'state_only';
+
 export interface RegenerateRequest {
-  mode: 'main_only' | 'full_turn';
+  mode: RegenerateMode;
   hint?: string | null;
 }
 
@@ -736,12 +749,16 @@ export interface RuntimeSettings {
   default_dream_cron: string;
   default_compact_ratio: number;
   fts_recall_max_tokens?: number;
+  llm_timeout_seconds?: number;
+  state_agent_timeout_seconds?: number;
 }
 
 export interface RuntimeSettingsPatchRequest {
   default_dream_cron?: string;
   default_compact_ratio?: number;
   fts_recall_max_tokens?: number;
+  llm_timeout_seconds?: number;
+  state_agent_timeout_seconds?: number;
 }
 
 export interface AgentPinnedPromptsResponse {

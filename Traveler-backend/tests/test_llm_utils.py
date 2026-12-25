@@ -355,3 +355,26 @@ async def test_retry_async_respects_should_retry_header_http_date_and_max_retry_
 
     assert await retry_async(past_http_date_then_ok, max_retries=2) == "recovered"
     assert past_calls == 2
+
+
+def test_repair_json_handles_unescaped_inner_quotes_and_trailing_commas() -> None:
+    """验证 repair_json 可修复中文台词中未转义的英文双引号及对象/数组尾随逗号。"""
+    # 场景 1：中文台词内包含未转义英文双引号 + 中文标点 + 英文逗号 + 尾随逗号
+    malformed = (
+        '{"patches": ['
+        '{"key": "ruanning_thoughts", "owner_id": "ruan_ning", "op": "set", '
+        '"value": "他醒了，还说"我来做"，她把"水"端起来, 心里发慌", '
+        '"reason": "她听见"我来做"三个字",},'
+        "],}"
+    )
+    parsed = parse_json_with_repair(malformed)
+    assert isinstance(parsed, dict)
+    assert len(parsed["patches"]) == 1
+    patch = parsed["patches"][0]
+    assert patch["key"] == "ruanning_thoughts"
+    assert patch["value"] == '他醒了，还说"我来做"，她把"水"端起来, 心里发慌'
+    assert patch["reason"] == '她听见"我来做"三个字'
+
+    # 场景 2：带合法冒号的台词内容不误闭合
+    malformed_colon = '{"note": "时间停在"23:15"，外面下着雨"}'
+    assert parse_json_with_repair(malformed_colon) == {"note": '时间停在"23:15"，外面下着雨'}

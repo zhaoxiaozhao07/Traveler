@@ -1142,9 +1142,12 @@ function RuntimeSettingsTab({
   const [cronText, setCronText] = useState('0 2 * * *');
   const [dreamTimeText, setDreamTimeText] = useState('02:00');
   const [ratioPercentText, setRatioPercentText] = useState('90');
+  const [llmTimeoutText, setLlmTimeoutText] = useState('300');
+  const [stateTimeoutText, setStateTimeoutText] = useState('120');
   const [showRawCron, setShowRawCron] = useState(false);
   const [cronError, setCronError] = useState<string | null>(null);
   const [ratioError, setRatioError] = useState<string | null>(null);
+  const [timeoutError, setTimeoutError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!runtimeSettings) {
@@ -1161,6 +1164,8 @@ function RuntimeSettingsTab({
         ? runtimeSettings.default_compact_ratio
         : 0.9;
     setRatioPercentText(String(Number((safeRatio * 100).toFixed(1))));
+    setLlmTimeoutText(String(runtimeSettings.llm_timeout_seconds ?? 300));
+    setStateTimeoutText(String(runtimeSettings.state_agent_timeout_seconds ?? 120));
   }, [runtimeSettings]);
 
   const isDirty = useMemo(() => {
@@ -1176,12 +1181,18 @@ function RuntimeSettingsTab({
       ).toFixed(1),
     );
     const currentPct = Number(ratioPercentText.trim());
+    const baselineLlmTimeout = runtimeSettings.llm_timeout_seconds ?? 300;
+    const baselineStateTimeout = runtimeSettings.state_agent_timeout_seconds ?? 120;
+    const currentLlmTimeout = Number(llmTimeoutText.trim());
+    const currentStateTimeout = Number(stateTimeoutText.trim());
     return (
       cronText.trim() !== baselineCron ||
       !Number.isFinite(currentPct) ||
-      Math.abs(currentPct - baselinePct) > 0.05
+      Math.abs(currentPct - baselinePct) > 0.05 ||
+      currentLlmTimeout !== baselineLlmTimeout ||
+      currentStateTimeout !== baselineStateTimeout
     );
-  }, [cronText, ratioPercentText, runtimeSettings]);
+  }, [cronText, llmTimeoutText, ratioPercentText, runtimeSettings, stateTimeoutText]);
 
   useEffect(() => {
     onDirtyChange?.(isDirty);
@@ -1245,6 +1256,28 @@ function RuntimeSettingsTab({
       setRatioError(null);
     }
 
+    const trimmedLlmTimeout = llmTimeoutText.trim();
+    const llmTimeoutNum = Number.parseInt(trimmedLlmTimeout, 10);
+    const trimmedStateTimeout = stateTimeoutText.trim();
+    const stateTimeoutNum = Number.parseInt(trimmedStateTimeout, 10);
+    if (
+      !/^\d+$/.test(trimmedLlmTimeout) ||
+      llmTimeoutNum < 30 ||
+      llmTimeoutNum > 1800
+    ) {
+      setTimeoutError('模型单次请求超时需在 30 ~ 1800 秒之间');
+      valid = false;
+    } else if (
+      !/^\d+$/.test(trimmedStateTimeout) ||
+      stateTimeoutNum < 15 ||
+      stateTimeoutNum > 600
+    ) {
+      setTimeoutError('状态师结算超时需在 15 ~ 600 秒之间');
+      valid = false;
+    } else {
+      setTimeoutError(null);
+    }
+
     if (!valid) {
       return;
     }
@@ -1252,6 +1285,8 @@ function RuntimeSettingsTab({
     saveMutation.mutate({
       default_dream_cron: trimmedCron,
       default_compact_ratio: Number((pctNum / 100).toFixed(4)),
+      llm_timeout_seconds: llmTimeoutNum,
+      state_agent_timeout_seconds: stateTimeoutNum,
     });
   };
 
@@ -1506,6 +1541,126 @@ function RuntimeSettingsTab({
 
         {ratioError ? (
           <Text style={{ fontSize: 12, color: colors.danger }}>{ratioError}</Text>
+        ) : null}
+      </SurfaceCard>
+
+      {/* 卡片三：模型与状态师请求超时时长 */}
+      <SurfaceCard variant="card" style={{ gap: 12 }}>
+        <View style={styles.cardHeaderRow}>
+          <View
+            style={[
+              styles.cardIconBox,
+              { backgroundColor: colors.accentSoft, borderRadius: radii.md },
+            ]}
+          >
+            <Clock size={17} color={colors.accent} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.cardTitle, { color: colors.foreground }]}>
+              模型与状态师超时时长
+            </Text>
+            <Text style={[styles.cardDesc, { color: colors.foregroundMuted }]}>
+              适配深度思考或响应较慢的模型，保存后立即生效。
+            </Text>
+          </View>
+        </View>
+
+        <FormField
+          testID="settings-llm-timeout-input"
+          label="模型单次请求超时（秒，30 ~ 1800）"
+          keyboardType="number-pad"
+          value={llmTimeoutText}
+          onChangeText={(val) => {
+            setLlmTimeoutText(val);
+            setTimeoutError(null);
+          }}
+          placeholder="300"
+        />
+        <View style={styles.presetRow}>
+          {[180, 300, 600, 900].map((sec) => {
+            const active = llmTimeoutText.trim() === String(sec);
+            return (
+              <Pressable
+                key={sec}
+                onPress={() => {
+                  setLlmTimeoutText(String(sec));
+                  setTimeoutError(null);
+                }}
+                style={[
+                  styles.presetChip,
+                  {
+                    backgroundColor: active
+                      ? colors.accentSoft
+                      : colors.background,
+                    borderColor: active ? colors.accent : colors.border,
+                    borderRadius: radii.pill,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontFamily: 'monospace',
+                    fontWeight: active ? '600' : '500',
+                    color: active ? colors.accent : colors.foregroundMuted,
+                  }}
+                >
+                  {sec}s
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <FormField
+          testID="settings-state-timeout-input"
+          label="状态师结算超时（秒，15 ~ 600）"
+          keyboardType="number-pad"
+          value={stateTimeoutText}
+          onChangeText={(val) => {
+            setStateTimeoutText(val);
+            setTimeoutError(null);
+          }}
+          placeholder="120"
+        />
+        <View style={styles.presetRow}>
+          {[60, 120, 240, 360].map((sec) => {
+            const active = stateTimeoutText.trim() === String(sec);
+            return (
+              <Pressable
+                key={sec}
+                onPress={() => {
+                  setStateTimeoutText(String(sec));
+                  setTimeoutError(null);
+                }}
+                style={[
+                  styles.presetChip,
+                  {
+                    backgroundColor: active
+                      ? colors.accentSoft
+                      : colors.background,
+                    borderColor: active ? colors.accent : colors.border,
+                    borderRadius: radii.pill,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontFamily: 'monospace',
+                    fontWeight: active ? '600' : '500',
+                    color: active ? colors.accent : colors.foregroundMuted,
+                  }}
+                >
+                  {sec}s
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        {timeoutError ? (
+          <Text style={{ fontSize: 12, color: colors.danger }}>{timeoutError}</Text>
         ) : null}
       </SurfaceCard>
 

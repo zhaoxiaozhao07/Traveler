@@ -3211,6 +3211,22 @@ const runtimeSettingsFormSchema = z.object({
       const n = Number(val);
       return Number.isFinite(n) && n > 0 && n <= 100;
     }, '压缩比例必须大于 0 且不超过 100%（建议设置在 10%–100% 之间）'),
+  llm_timeout_seconds: z
+    .string()
+    .trim()
+    .refine((val) => /^\d+$/.test(val), '请输入整数秒数（30–1800）')
+    .refine((val) => {
+      const n = Number(val);
+      return Number.isInteger(n) && n >= 30 && n <= 1800;
+    }, '模型单次请求超时需在 30 到 1800 秒之间'),
+  state_agent_timeout_seconds: z
+    .string()
+    .trim()
+    .refine((val) => /^\d+$/.test(val), '请输入整数秒数（15–600）')
+    .refine((val) => {
+      const n = Number(val);
+      return Number.isInteger(n) && n >= 15 && n <= 600;
+    }, '状态师结算超时需在 15 到 600 秒之间'),
 });
 
 type RuntimeSettingsFormValues = z.infer<typeof runtimeSettingsFormSchema>;
@@ -3254,6 +3270,8 @@ function RuntimeSettingsTab({
     defaultValues: {
       default_dream_cron: '0 2 * * *',
       compact_ratio_percent: '90',
+      llm_timeout_seconds: '300',
+      state_agent_timeout_seconds: '120',
     },
   });
 
@@ -3272,9 +3290,13 @@ function RuntimeSettingsTab({
     }
     const cron = runtimeSettings.default_dream_cron || '0 2 * * *';
     const pctStr = ratioToPercentString(runtimeSettings.default_compact_ratio);
+    const llmTimeoutStr = String(runtimeSettings.llm_timeout_seconds ?? 300);
+    const stateTimeoutStr = String(runtimeSettings.state_agent_timeout_seconds ?? 120);
     reset({
       default_dream_cron: cron,
       compact_ratio_percent: pctStr,
+      llm_timeout_seconds: llmTimeoutStr,
+      state_agent_timeout_seconds: stateTimeoutStr,
     });
     setDreamTime(cronToTime(cron, '02:00'));
     if (!isStandardDailyCron(cron)) {
@@ -3307,6 +3329,11 @@ function RuntimeSettingsTab({
       return patchRuntimeSettings({
         default_dream_cron: values.default_dream_cron.trim(),
         default_compact_ratio: ratio,
+        llm_timeout_seconds: Number.parseInt(values.llm_timeout_seconds.trim(), 10),
+        state_agent_timeout_seconds: Number.parseInt(
+          values.state_agent_timeout_seconds.trim(),
+          10,
+        ),
       });
     },
     onSuccess: (updated) => {
@@ -3315,6 +3342,8 @@ function RuntimeSettingsTab({
       reset({
         default_dream_cron: nextCron,
         compact_ratio_percent: nextPctStr,
+        llm_timeout_seconds: String(updated.llm_timeout_seconds ?? 300),
+        state_agent_timeout_seconds: String(updated.state_agent_timeout_seconds ?? 120),
       });
       setDreamTime(cronToTime(nextCron, '02:00'));
       queryClient.setQueryData(queryKeys.runtimeSettings, updated);
@@ -3544,6 +3573,111 @@ function RuntimeSettingsTab({
         </div>
       </div>
 
+      {/* 3. 模型与状态师请求超时时长 */}
+      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 sm:p-5">
+        <div className="flex items-start gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+            <Clock className="h-4.5 w-4.5" />
+          </div>
+          <div className="min-w-0 flex-1 space-y-4">
+            <div>
+              <div className="text-sm font-semibold text-[var(--text-primary)]">
+                模型与状态师请求超时时长
+              </div>
+              <p className="mt-0.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                当使用深度思考或响应较慢的模型时，可适当调高超时阈值，避免尚未思考完毕即提前超时中断（保存后立即生效）。
+              </p>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                <label
+                  htmlFor="global-llm-timeout"
+                  className="block text-xs font-medium text-[var(--text-primary)]"
+                >
+                  模型单次请求超时（秒）
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="global-llm-timeout"
+                    type="text"
+                    inputMode="numeric"
+                    {...register('llm_timeout_seconds')}
+                    placeholder="300"
+                    className="w-24 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 font-mono text-sm font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                  <span className="text-xs text-[var(--text-secondary)]">秒（30–1800）</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[180, 300, 600, 900].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() =>
+                        setValue('llm_timeout_seconds', String(sec), {
+                          shouldDirty: true,
+                          shouldValidate: true,
+                        })
+                      }
+                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+                {errors.llm_timeout_seconds && (
+                  <p className="text-xs text-[var(--danger)]">
+                    {errors.llm_timeout_seconds.message}
+                  </p>
+                )}
+              </div>
+
+              <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                <label
+                  htmlFor="global-state-timeout"
+                  className="block text-xs font-medium text-[var(--text-primary)]"
+                >
+                  状态师结算超时（秒）
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="global-state-timeout"
+                    type="text"
+                    inputMode="numeric"
+                    {...register('state_agent_timeout_seconds')}
+                    placeholder="120"
+                    className="w-24 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 font-mono text-sm font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                  <span className="text-xs text-[var(--text-secondary)]">秒（15–600）</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[60, 120, 240, 360].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() =>
+                        setValue('state_agent_timeout_seconds', String(sec), {
+                          shouldDirty: true,
+                          shouldValidate: true,
+                        })
+                      }
+                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+                {errors.state_agent_timeout_seconds && (
+                  <p className="text-xs text-[var(--danger)]">
+                    {errors.state_agent_timeout_seconds.message}
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div className="flex items-center justify-end gap-2">
         {isDirty && runtimeSettings && (
           <button
@@ -3555,6 +3689,12 @@ function RuntimeSettingsTab({
                 default_dream_cron: cron,
                 compact_ratio_percent: ratioToPercentString(
                   runtimeSettings.default_compact_ratio,
+                ),
+                llm_timeout_seconds: String(
+                  runtimeSettings.llm_timeout_seconds ?? 300,
+                ),
+                state_agent_timeout_seconds: String(
+                  runtimeSettings.state_agent_timeout_seconds ?? 120,
                 ),
               });
               setDreamTime(cronToTime(cron, '02:00'));

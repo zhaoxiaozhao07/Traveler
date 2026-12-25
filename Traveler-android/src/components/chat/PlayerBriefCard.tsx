@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { BookOpen, ChevronDown, ChevronUp } from 'lucide-react-native';
 import { BottomSheetModal } from '@/components/ui';
@@ -12,6 +12,8 @@ export interface PlayerBriefCardProps {
   brief: string;
   /** 是否尚未发送首条用户消息 */
   isFreshOpening?: boolean;
+  /** 展开/收起状态切换回调（供外层列表对齐卡片顶部） */
+  onExpandedChange?: (expanded: boolean) => void;
 }
 
 /**
@@ -23,6 +25,7 @@ export function PlayerBriefCard({
   cardId,
   brief,
   isFreshOpening = false,
+  onExpandedChange,
 }: PlayerBriefCardProps) {
   const { colors, radii } = useTheme();
   const [expanded, setExpanded] = useState(false);
@@ -35,6 +38,14 @@ export function PlayerBriefCard({
   if (!trimmed) {
     return null;
   }
+
+  const handleToggle = () => {
+    setExpanded((prev) => {
+      const next = !prev;
+      onExpandedChange?.(next);
+      return next;
+    });
+  };
 
   return (
     <View
@@ -52,7 +63,7 @@ export function PlayerBriefCard({
         testID="player-brief-toggle"
         accessibilityRole="button"
         accessibilityState={{ expanded }}
-        onPress={() => setExpanded((prev) => !prev)}
+        onPress={handleToggle}
         style={({ pressed }) => [
           styles.header,
           {
@@ -179,7 +190,20 @@ export function PlayerBriefSheet({
   cardName,
   brief,
 }: PlayerBriefSheetProps) {
+  const scrollViewRef = useRef<ScrollView | null>(null);
   const trimmed = brief.trim();
+
+  // 每次打开抽屉时强制复位滚动位置至开头第一行
+  useEffect(() => {
+    if (!visible) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      scrollViewRef.current?.scrollTo({ y: 0, animated: false });
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [visible]);
+
   if (!trimmed) {
     return null;
   }
@@ -189,11 +213,13 @@ export function PlayerBriefSheet({
       testID="player-brief-sheet"
       visible={visible}
       onClose={onClose}
+      scrollable={false}
       title={`前情背景 · ${cardName}`}
       subtitle="仅向你与幕后导演展示，前台角色不知晓其中未公开的前提"
     >
       <ScrollView
-        style={{ maxHeight: 460 }}
+        ref={scrollViewRef}
+        style={{ maxHeight: 480 }}
         showsVerticalScrollIndicator={false}
       >
         <MarkdownBlock content={trimmed} />

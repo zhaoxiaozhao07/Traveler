@@ -3,6 +3,7 @@ import { createScopedStorage, kvStorage } from '@/lib/storage';
 import {
   cronToTime,
   encodePathSegments,
+  formatCompactTokens,
   formatCountdown,
   formatDurationMs,
   formatFileSize,
@@ -10,6 +11,7 @@ import {
   formatTime,
   formatTokenCount,
   formatTokens,
+  formatTurnFooterMetrics,
   generateUuid,
   isValidHHMM,
   normalizeBaseUrl,
@@ -78,6 +80,34 @@ describe('foundation: utils 与 textDiff', () => {
   it('正确格式化 Token、文件大小、耗时、倒计时与时间戳', () => {
     expect(formatTokenCount(1250)).toBe('1.3K');
     expect(formatTokens(1_500_000)).toBe('1.50M');
+    expect(formatCompactTokens(1_000_000)).toBe('1M');
+    expect(formatCompactTokens(1_500_000)).toBe('1.5M');
+    expect(formatCompactTokens(128_000)).toBe('128K');
+    expect(formatCompactTokens(12_430)).toBe('12.4K');
+    expect(formatCompactTokens(684)).toBe('684');
+    expect(
+      formatTurnFooterMetrics({
+        main: {
+          input: 2000,
+          cache_read: 8000,
+          output: 1200,
+          reasoning: 520,
+          text_output: 680,
+          tps: 54.2,
+          context_tokens: 12400,
+          context_window: 1_000_000,
+        },
+      }),
+    ).toBe('正文 680 · 54.2 tok/s · 上下文 12.4K/1M · 缓存 80%');
+    // 旧历史轮次兼容：使用 fallbackContextWindow 补齐总长度并自动扣除思考 Token
+    expect(
+      formatTurnFooterMetrics(
+        { main: { input: 1000, cache_read: 9000, output: 1500, reasoning: 900 } },
+        128_000,
+      ),
+    ).toBe('正文 600 · 上下文 11.5K/128K · 缓存 90%');
+    // 无用量开场白不显示全 0 指标
+    expect(formatTurnFooterMetrics({})).toBeNull();
     expect(formatFileSize(2048)).toBe('2.0 KB');
     expect(formatDurationMs(2350)).toBe('2.4 秒');
     expect(formatCountdown(1000 + 125, 1000)).toBe('3 分钟后');

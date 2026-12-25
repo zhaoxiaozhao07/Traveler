@@ -205,6 +205,133 @@ export function formatTokenCount(count: number | null | undefined): string {
 }
 
 /**
+ * 紧凑格式化 Token 长度（使用 M / K 度量并自动去除多余尾随零，例如 1M、1.5M、128K、12.4K、684）。
+ */
+export function formatCompactTokens(count: number | null | undefined): string {
+  if (count === null || count === undefined || !Number.isFinite(count)) {
+    return '0';
+  }
+  const abs = Math.abs(count);
+  if (abs >= 1_000_000) {
+    const val = count / 1_000_000;
+    const formatted = (abs >= 10_000_000 ? val.toFixed(1) : val.toFixed(2)).replace(
+      /\.?0+$/,
+      '',
+    );
+    return `${formatted}M`;
+  }
+  if (abs >= 1_000) {
+    const val = count / 1_000;
+    const formatted =
+      abs >= 100_000
+        ? String(Math.round(val))
+        : val.toFixed(1).replace(/\.0$/, '');
+    return `${formatted}K`;
+  }
+  return String(Math.round(count));
+}
+
+export interface TurnUsageMetricsLike {
+  input?: number;
+  output?: number;
+  text_output?: number;
+  cache_read?: number;
+  cache_write?: number;
+  reasoning?: number;
+  duration_ms?: number;
+  tps?: number;
+  context_tokens?: number;
+  context_window?: number;
+  main?: {
+    input?: number;
+    output?: number;
+    text_output?: number;
+    cache_read?: number;
+    cache_write?: number;
+    reasoning?: number;
+    duration_ms?: number;
+    tps?: number;
+    context_tokens?: number;
+    context_window?: number;
+  };
+}
+
+/**
+ * 构造聊天回复底部的用量与速率摘要文本（不显示模型名）：
+ * 正文 Token 消耗 · 生成速度 · 目前上下文长/总长度（M/K） · 缓存率。
+ */
+export function formatTurnFooterMetrics(
+  usage: TurnUsageMetricsLike | null | undefined,
+  fallbackContextWindow?: number | null,
+): string | null {
+  const detail = usage?.main ?? usage;
+  if (!detail) {
+    return null;
+  }
+
+  const input = Math.max(0, Number(detail.input ?? 0) || 0);
+  const cacheRead = Math.max(0, Number(detail.cache_read ?? 0) || 0);
+  const cacheWrite = Math.max(0, Number(detail.cache_write ?? 0) || 0);
+  const output = Math.max(0, Number(detail.output ?? 0) || 0);
+  const reasoning = Math.max(0, Number(detail.reasoning ?? 0) || 0);
+  const totalPrompt = input + cacheRead + cacheWrite;
+  const hasExplicitTextOut =
+    typeof detail.text_output === 'number' && Number.isFinite(detail.text_output);
+
+  // 静态开场白或尚未产生真实 LLM 调用的轮次不显示指标
+  if (totalPrompt <= 0 && output <= 0 && (!hasExplicitTextOut || (detail.text_output ?? 0) <= 0)) {
+    return null;
+  }
+
+  const textTokens = hasExplicitTextOut
+    ? Math.max(0, Math.round(detail.text_output as number))
+    : reasoning > 0 && output > reasoning
+      ? output - reasoning
+      : output;
+
+  const explicitTps =
+    typeof detail.tps === 'number' && Number.isFinite(detail.tps) && detail.tps > 0
+      ? detail.tps
+      : null;
+  const derivedTps =
+    explicitTps === null &&
+    typeof detail.duration_ms === 'number' &&
+    detail.duration_ms >= 50 &&
+    output > 0
+      ? Number((output / (detail.duration_ms / 1000)).toFixed(1))
+      : null;
+  const effectiveTps = explicitTps ?? derivedTps;
+
+  const ctxTokens =
+    typeof detail.context_tokens === 'number' && detail.context_tokens > 0
+      ? detail.context_tokens
+      : totalPrompt + output;
+  const ctxWindow =
+    typeof detail.context_window === 'number' && detail.context_window > 0
+      ? detail.context_window
+      : fallbackContextWindow && fallbackContextWindow > 0
+        ? fallbackContextWindow
+        : null;
+
+  const cacheRate =
+    totalPrompt > 0 ? Math.min(100, Math.round((cacheRead / totalPrompt) * 100)) : 0;
+
+  const segments: string[] = [`正文 ${formatCompactTokens(textTokens)}`];
+  if (effectiveTps !== null && effectiveTps > 0) {
+    segments.push(`${effectiveTps.toFixed(1)} tok/s`);
+  }
+  if (ctxTokens > 0) {
+    segments.push(
+      ctxWindow
+        ? `上下文 ${formatCompactTokens(ctxTokens)}/${formatCompactTokens(ctxWindow)}`
+        : `上下文 ${formatCompactTokens(ctxTokens)}`,
+    );
+  }
+  segments.push(`缓存 ${cacheRate}%`);
+  return segments.join(' · ');
+}
+
+/**
  * 使用千分位格式化普通整数或小数。
  */
 export function formatNumber(num: number | null | undefined): string {

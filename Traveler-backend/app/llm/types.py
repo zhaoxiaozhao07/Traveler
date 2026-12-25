@@ -375,6 +375,10 @@ class ResolvedSlot(BaseModel):
 # --- 单次流式调用参数 ---
 
 
+# LLM 单次流式/补全请求默认超时时间（秒），兼顾深度思考与慢速模型
+DEFAULT_LLM_TIMEOUT_SECONDS = 300.0
+
+
 class StreamOptions(BaseModel):
     """单次 LLM 流式调用的可选运行参数。"""
 
@@ -395,7 +399,7 @@ class StreamOptions(BaseModel):
     prompt_agent: SlotName | None = None
     apply_pinned_prompt: bool | None = None
     abort_event: asyncio.Event | None = None
-    timeout: float = 120.0
+    timeout: float = DEFAULT_LLM_TIMEOUT_SECONDS
     max_retries: int = 2
 
 

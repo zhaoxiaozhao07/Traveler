@@ -6,7 +6,10 @@
 import type { TurnRecord } from '@/api/types';
 
 /** 单次会话在内存中自动保留的已展示旧轮次软上限（兼顾长对话零偏移与内存安全） */
-export const MAX_PRESERVED_OLDER_TURNS = 300;
+export const MAX_PRESERVED_OLDER_TURNS = 120;
+
+/** 主动回到底部或发送新消息后，内存中保留的近期旧轮次缓冲数（超出部分释放以防高楼层卡顿） */
+export const RETAINED_OLDER_TURNS_ON_BOTTOM = 30;
 
 /** 触顶自动加载历史分页的最短冷却间隔（毫秒），防止单次触顶引发雪崩式连拉 */
 export const OLDER_LOAD_COOLDOWN_MS = 600;

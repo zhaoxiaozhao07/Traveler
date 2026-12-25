@@ -18,8 +18,10 @@ import type { WebSocketLike } from '@/transport/types';
 import {
   collectSlidOutTurns,
   computePostGenerationScrollTarget,
+  MAX_PRESERVED_OLDER_TURNS,
   mergePreservedOlderTurns,
   OLDER_LOAD_COOLDOWN_MS,
+  RETAINED_OLDER_TURNS_ON_BOTTOM,
   shouldAutoLoadOlderTurns,
 } from '../messageListHelpers';
 
@@ -77,6 +79,15 @@ describe('MessageList 长对话防跳动与滚动定位辅助逻辑', () => {
     const incoming = [makeTurn(2), makeTurn(3), makeTurn(4)];
     const merged = mergePreservedOlderTurns(existing, incoming, 3);
     expect(merged.map((t) => t.turn_index)).toEqual([2, 3, 4]);
+
+    // 验证默认保留上限与回底释放缓冲阈值合理（防止高楼层无限堆积内存）
+    expect(MAX_PRESERVED_OLDER_TURNS).toBe(120);
+    expect(RETAINED_OLDER_TURNS_ON_BOTTOM).toBe(30);
+    const largeBatch = Array.from({ length: 150 }, (_, idx) => makeTurn(idx + 1));
+    const capped = mergePreservedOlderTurns([], largeBatch);
+    expect(capped).toHaveLength(MAX_PRESERVED_OLDER_TURNS);
+    expect(capped[0].turn_index).toBe(31);
+    expect(capped[capped.length - 1].turn_index).toBe(150);
   });
 
   it('computePostGenerationScrollTarget 精准计算单次定位目标且不依赖估算递归', () => {

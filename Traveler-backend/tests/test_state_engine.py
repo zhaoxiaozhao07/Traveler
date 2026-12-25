@@ -1335,3 +1335,179 @@ def test_rest_api_state_visibility_and_file_security_boundaries(tmp_path: Path) 
         assert patch_off.status_code == 200
         assert patch_off.json()["state_config"]["enabled"] is False
         assert client.get("/api/v1/cards/Card_REST/state").json()["enabled"] is False
+
+
+def test_validator_owner_alignment_and_numeric_string_coercion() -> None:
+    """验证 owner_id 漏填/人物姓名别名对齐放行、串人拦截与数值字符串操作数兼容。"""
+    contract = make_role_contract(
+        cast=[
+            {"id": "ruan_ning", "name": "阮宁", "role": "protagonist", "aliases": ["小宁"]},
+            {"id": "li_man", "name": "黎曼", "role": "supporting", "aliases": ["曼曼"]},
+        ]
+    )
+    schema = StateSchema.model_validate(
+        {
+            "version": 1,
+            "fields": [
+                {
+                    "key": "ruanning_trust",
+                    "label": "信任度",
+                    "owner_id": "ruan_ning",
+                    "type": "gauge",
+                    "default": 20,
+                    "min": 0,
+                    "max": 100,
+                    "max_delta_per_turn": 5,
+                },
+                {
+                    "key": "ruanning_thoughts",
+                    "label": "念头",
+                    "owner_id": "ruan_ning",
+                    "type": "text",
+                    "default": "平静",
+                },
+                {
+                    "key": "liman_trust",
+                    "label": "黎曼信任",
+                    "owner_id": "li_man",
+                    "type": "number",
+                    "default": 10,
+                    "max_delta_per_turn": 5,
+                },
+                {
+                    "key": "location",
+                    "label": "地点",
+                    "type": "text",
+                    "default": "客厅",
+                },
+            ],
+        }
+    )
+    current = build_initial_state_current(schema)
+
+    new_cur, applied = apply_state_patches(
+        schema,
+        current,
+        [
+            # 1) 人物姓名别名 + 带前导正号的数值字符串 -> 应放行并受 max_delta_per_turn=5 钳位
+            {"key": "ruanning_trust", "owner_id": "小宁", "op": "delta", "value": "+8", "reason": "递热水"},
+            # 2) 漏填 owner_id（空串） -> 因 key 唯一应自动对齐 ruan_ning 放行
+            {"key": "ruanning_thoughts", "owner_id": "", "op": "set", "value": "稍微安心了些", "reason": "缓和"},
+            # 3) 错填成其他人物（串人） -> 必须严格拦截
+            {"key": "liman_trust", "owner_id": "阮宁", "op": "delta", "value": 2, "reason": "串人测试"},
+            # 4) 公共字段写 public -> 放行
+            {"key": "location", "owner_id": "public", "op": "set", "value": "厨房", "reason": "移动"},
+        ],
+        turn_index=2,
+        roles=contract,
+    )
+
+    assert new_cur.values["ruanning_trust"] == 25
+    assert new_cur.values["ruanning_thoughts"] == "稍微安心了些"
+    assert new_cur.values["liman_trust"] == 10
+    assert new_cur.values["location"] == "厨房"
+    assert [p["key"] for p in applied] == ["ruanning_trust", "ruanning_thoughts", "location"]
+
+
+async def test_state_agent_extracts_alias_key_and_repairs_inner_quotes() -> None:
+    """验证 StateAgentExecutor 可容错提取带未转义引号与顶层别名键的状态补丁，并钳位极高思考预算。"""
+    captured_options: list[StreamOptions] = []
+
+    async def _handler(
+        provider: ProviderConfig,
+        model: ModelConfig,
+        context: LLMContext,
+        options: StreamOptions,
+    ) -> AsyncIterator[StreamEvent]:
+        _ = context
+        captured_options.append(options)
+        # 故意使用顶层别名 state_patches + 字符串内未转义英文双引号 + 尾随逗号
+        malformed_json = (
+            '{"state_patches": ['
+            '{"key": "location", "owner_id": "", "op": "set", '
+            '"value": "她说"去厨房吧"，两人走进小厨房", "reason": "移动场景",},'
+            "]}"
+        )
+        async for ev in _emit_text_stream(provider, model, malformed_json):
+            yield ev
+
+    driver = _ScriptedDriver("openai-completions", _handler)
+    registry = LLMRegistry(drivers={"openai-completions": driver})
+    registry.reload_from_records(
+        providers=[
+            ProviderConfig(
+                id="mock_p",
+                display_name="Mock",
+                api_type="openai-completions",
+                base_url="https://mock.local/v1",
+                api_key_enc="plain:test",
+            )
+        ],
+        models=[
+            ModelConfig(
+                id="mock_p/fast",
+                provider_id="mock_p",
+                model_name="fast",
+                context_window=128000,
+                max_output_tokens=8192,
+                supports_reasoning=True,
+                json_output_mode="json_object",
+            )
+        ],
+        slots=[
+            ModelSlotRecord(
+                scope_id="__global__",
+                slot_name="state",
+                model_id="mock_p/fast",
+                temperature=0.2,
+                thinking_level="xhigh",
+            )
+        ],
+    )
+
+    schema = StateSchema.model_validate(_sample_schema_dict())
+    current = build_initial_state_current(schema)
+    executor = StateAgentExecutor(llm_registry=registry, timeout_seconds=15.0)
+    res = await executor.settle_turn(
+        card_id="Card_Alias",
+        schema=schema,
+        current=current,
+        turn_index=3,
+        user_text="去厨房吧",
+        assistant_text="她走进厨房。",
+    )
+
+    assert res.degraded is False
+    assert len(res.patches) == 1
+    assert res.current.values["location"] == '她说"去厨房吧"，两人走进小厨房'
+    # 槽位显式配置了 xhigh 时完整尊重模型思考档位，不再强制降档截断
+    assert captured_options[0].thinking_level == "xhigh"
+
+
+def test_runtime_timeout_settings_api_persistence_and_hot_reload(tmp_path: Path) -> None:
+    """验证 /api/v1/settings/runtime 支持读取、更新并热生效 llm_timeout_seconds 与 state_agent_timeout_seconds。"""
+    settings = Settings(
+        workspace_dir=tmp_path / "ws_runtime_timeout",
+        enable_scheduler=False,
+        auth_token="",
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        r0 = client.get("/api/v1/settings/runtime")
+        assert r0.status_code == 200
+        d0 = r0.json()
+        assert d0["llm_timeout_seconds"] == 300
+        assert d0["state_agent_timeout_seconds"] == 120
+
+        r1 = client.patch(
+            "/api/v1/settings/runtime",
+            json={"llm_timeout_seconds": 600, "state_agent_timeout_seconds": 240},
+        )
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["llm_timeout_seconds"] == 600
+        assert d1["state_agent_timeout_seconds"] == 240
+
+        rt = app.state.runtime
+        assert rt.llm_registry.default_timeout_seconds == 600.0
+        assert rt.orchestrator.state_agent.timeout_seconds == 240.0

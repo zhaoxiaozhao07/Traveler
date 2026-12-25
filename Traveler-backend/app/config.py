@@ -66,7 +66,7 @@ class Settings(BaseSettings):
     )
 
     # 脚本沙箱与工具护栏默认值
-    script_timeout_seconds: int = Field(default=45, description="Skill 脚本默认执行超时时间（秒）")
+    script_timeout_seconds: int = Field(default=90, description="Skill 脚本默认执行超时时间（秒）")
     script_max_output_bytes: int = Field(default=16384, description="脚本 stdout/stderr 最大截断字节数")
 
     # 检索与多媒体冷却默认值
@@ -78,10 +78,15 @@ class Settings(BaseSettings):
     default_image_cooldown_turns: int = Field(default=5, description="MainAgent 自主生图软冷却最小间隔轮次")
     default_image_cooldown_minutes: int = Field(default=15, description="MainAgent 自主生图软冷却最小间隔分钟")
 
-    # 离线做梦与调度默认配置
+    # 离线做梦、请求超时与调度默认配置
     default_dream_cron: str = Field(default="0 2 * * *", description="全局默认 Dreamer 每日执行 Cron")
     scheduler_poll_interval_seconds: float = Field(default=5.0, description="调度器轮询数据库间隔（秒）")
-    state_agent_timeout_seconds: float = Field(default=30.0, description="独立状态结算器 StateAgent 单轮超时时间（秒）")
+    llm_timeout_seconds: float = Field(
+        default=300.0, description="LLM 单次流式/补全请求默认超时时间（秒）"
+    )
+    state_agent_timeout_seconds: float = Field(
+        default=120.0, description="独立状态结算器 StateAgent 单轮超时时间（秒）"
+    )
 
     @property
     def resolved_workspace_dir(self) -> Path:

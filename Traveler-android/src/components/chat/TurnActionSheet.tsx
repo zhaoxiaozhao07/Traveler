@@ -23,6 +23,7 @@ import {
 import { editTurnAssistantText, queryKeys } from '@/api/endpoints';
 import type {
   DirectorTier,
+  RegenerateMode,
   ToolTraceEntry,
   TurnRecord,
   TurnUsage,
@@ -202,11 +203,13 @@ export interface TurnActionSheetProps {
   /** 是否为最新一轮（决定重生成操作是否可用） */
   isLatestTurn: boolean;
   isBusy: boolean;
+  /** 当前角色卡是否启用了结构化状态追踪 */
+  stateEnabled?: boolean;
   directorDebugMode: boolean;
   initialPanel?: TurnActionSheetInitialPanel;
   onClose: () => void;
   onRegenerate: (
-    mode: 'main_only' | 'full_turn',
+    mode: RegenerateMode,
     hint?: string | null,
   ) => Promise<void> | void;
   onRequestRewind: (turn: TurnRecord) => void;
@@ -225,6 +228,7 @@ export function TurnActionSheet({
   turn,
   isLatestTurn,
   isBusy,
+  stateEnabled = true,
   directorDebugMode,
   initialPanel = 'menu',
   onClose,
@@ -411,6 +415,18 @@ export function TurnActionSheet({
                 description="回档本轮导演工作区变动，可填写临时剧情引导词"
                 onPress={() => setPanel('full_regen')}
               />
+              {stateEnabled ? (
+                <ActionRow
+                  testID="turn-action-regen-state"
+                  icon={<SlidersHorizontal size={17} color={colors.accent} />}
+                  title="仅重生成状态（状态师）"
+                  description="保留本轮角色回复正文，仅重新结算结构化状态"
+                  onPress={() => {
+                    onClose();
+                    void onRegenerate('state_only', null);
+                  }}
+                />
+              ) : null}
             </>
           ) : null}
 

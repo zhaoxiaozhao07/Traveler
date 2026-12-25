@@ -42,8 +42,9 @@ from app.sandbox.mcp_hub import MCPHub
 from app.sandbox.script_runner import ScriptRunner
 from app.sandbox.skill_loader import sync_shared_symlinks
 from app.sandbox.vfs import AgentRole, CardVFS
-from app.state.ownership import still_pending
+from app.state.ownership import holders, pending_offers, still_pending
 from app.state.schema import (
+    STATE_CURRENT_REL_PATH,
     StateCurrent,
     StateSchema,
     filter_state_for_view,
@@ -67,7 +68,7 @@ _REWIND_CANCEL_JOB_TYPES: list[JobType] = ["memory_extract", "compact", "heartbe
 # main_only 重生成时取消关联影子任务
 _MAIN_ONLY_CANCEL_JOB_TYPES: list[JobType] = ["memory_extract", "compact"]
 # 单卡互斥租约锁默认获取超时时间（秒）
-DEFAULT_CARD_LOCK_TIMEOUT_SECONDS = 30.0
+DEFAULT_CARD_LOCK_TIMEOUT_SECONDS = 90.0
 
 
 class OrchestratorError(RuntimeError):
@@ -283,6 +284,32 @@ def _merge_db_media_ref_statuses(
     return merged
 
 
+def _format_state_degraded_message(error: str | None) -> str:
+    """将状态师内部降级错误码转换为面向用户的中文简短说明。"""
+    code = (error or "").strip()
+    if code == "timeout":
+        return "状态师结算超时，未更新本轮状态"
+    if code == "invalid_json_output":
+        return "状态师输出格式解析失败，未更新本轮状态"
+    if code:
+        return f"状态师结算异常（{code[:80]}），未更新本轮状态"
+    return "状态师结算异常，未更新本轮状态"
+
+
+def _extract_preserved_agent_usage(
+    usage: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """从已有轮次 usage 字典中提取保留的 main 与 back 用量明细。"""
+    if not isinstance(usage, dict) or not usage:
+        return None, None
+    main_u = dict(usage["main"]) if isinstance(usage.get("main"), dict) else None
+    back_u = dict(usage["back"]) if isinstance(usage.get("back"), dict) else None
+    if main_u is None and back_u is None and not isinstance(usage.get("state"), dict):
+        # 兼容未分角色嵌套（如早期无状态结算的 proactive 轮次）的顶层主模型用量
+        main_u = {k: v for k, v in usage.items() if k not in ("main", "back", "state")}
+    return main_u, back_u
+
+
 class TurnOrchestrator:
     """单用户多工作区双 Agent 编排核心状态机与并发控制中枢。"""
 
@@ -336,7 +363,7 @@ class TurnOrchestrator:
         )
         self.state_agent = state_agent or StateAgentExecutor(
             llm_registry=llm_registry,
-            timeout_seconds=float(getattr(settings, "state_agent_timeout_seconds", 30.0)),
+            timeout_seconds=float(getattr(settings, "state_agent_timeout_seconds", 120.0)),
         )
 
         # 单卡运行时状态缓存
@@ -993,6 +1020,7 @@ class TurnOrchestrator:
         snapshot: RoleSnapshot,
         director_note: str | None = None,
         recent_state_history: list[dict[str, Any]] | None = None,
+        hint: str | None = None,
         abort_event: asyncio.Event | None = None,
     ) -> tuple[
         StateSchema | None,
@@ -1000,14 +1028,15 @@ class TurnOrchestrator:
         list[dict[str, Any]],
         dict[str, Any] | None,
         bool,
+        str | None,
     ]:
         """在开启状态引擎且存在合法 State/schema.json 时执行状态结算并原子落盘，异常严格软降级。"""
         if not card.state_config.enabled:
-            return None, None, [], None, False
+            return None, None, [], None, False, None
 
         schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir)
         if schema is None:
-            return None, None, [], None, False
+            return None, None, [], None, False, None
 
         current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema)
         snapshot.pending_offers = still_pending(snapshot.pending_offers, assistant_text)
@@ -1025,6 +1054,7 @@ class TurnOrchestrator:
                 pending_offers=snapshot.pending_offers,
                 director_note=director_note,
                 recent_state_history=recent_state_history,
+                hint=hint,
                 apply_pinned_prompt=card.use_pinned_system_prompts,
                 abort_event=abort_event,
             )
@@ -1035,7 +1065,11 @@ class TurnOrchestrator:
                 turn_index,
                 exc,
             )
-            return schema, current, [], None, False
+            return schema, current, [], None, False, _format_state_degraded_message(str(exc))
+
+        degraded_error: str | None = None
+        if settlement.degraded and settlement.error not in ("aborted", "no_available_slot"):
+            degraded_error = _format_state_degraded_message(settlement.error)
 
         applied_patches = list(settlement.patches)
         state_usage = dict(settlement.usage) if settlement.usage else None
@@ -1051,9 +1085,16 @@ class TurnOrchestrator:
                     turn_index,
                     exc,
                 )
-                return schema, current, [], state_usage, False
+                return (
+                    schema,
+                    current,
+                    [],
+                    state_usage,
+                    False,
+                    _format_state_degraded_message(f"状态文件写入失败: {exc}"),
+                )
 
-        return schema, settlement.current, applied_patches, state_usage, wrote_file
+        return schema, settlement.current, applied_patches, state_usage, wrote_file, degraded_error
 
     async def _emit_state_updated(
         self,
@@ -1408,6 +1449,7 @@ class TurnOrchestrator:
             state_current: StateCurrent | None = None
             applied_state_patches: list[dict[str, Any]] = []
             state_usage: dict[str, Any] | None = None
+            state_degraded_error: str | None = None
             if main_result.status == "completed":
                 (
                     state_schema,
@@ -1415,6 +1457,7 @@ class TurnOrchestrator:
                     applied_state_patches,
                     state_usage,
                     _wrote_state,
+                    state_degraded_error,
                 ) = await self._run_state_settlement_if_enabled(
                     card=card,
                     vfs=vfs,
@@ -1427,6 +1470,8 @@ class TurnOrchestrator:
                     recent_state_history=self._build_recent_state_history(active_turns_before),
                     abort_event=abort_event,
                 )
+                if state_degraded_error:
+                    merged_trace.append({"type": "state_error", "message": state_degraded_error})
 
             combined_usage = _combine_usage(main_result.usage, back_usage, state_usage)
 
@@ -1724,6 +1769,7 @@ class TurnOrchestrator:
             state_current: StateCurrent | None = None
             applied_state_patches: list[dict[str, Any]] = []
             state_usage: dict[str, Any] | None = None
+            state_degraded_error: str | None = None
             if main_result.status == "completed":
                 (
                     state_schema,
@@ -1731,6 +1777,7 @@ class TurnOrchestrator:
                     applied_state_patches,
                     state_usage,
                     _wrote_state,
+                    state_degraded_error,
                 ) = await self._run_state_settlement_if_enabled(
                     card=card,
                     vfs=vfs,
@@ -1741,6 +1788,8 @@ class TurnOrchestrator:
                     assistant_text=extract_plain_text_from_blocks(merged_assistant_blocks),
                     abort_event=abort_event,
                 )
+                if state_degraded_error:
+                    merged_trace.append({"type": "state_error", "message": state_degraded_error})
 
             proactive_usage = (
                 _combine_usage(main_result.usage, None, state_usage)
@@ -1810,27 +1859,29 @@ class TurnOrchestrator:
                 self._active_turn_tasks.pop(card_id, None)
 
     # =========================================================================
-    # 双模式重生成（Regenerate：main_only / full_turn）
+    # 多模式重生成（Regenerate：main_only / full_turn / state_only）
     # =========================================================================
 
     async def regenerate_last_turn(
         self,
         card_id: str,
         *,
-        mode: Literal["main_only", "full_turn"] = "main_only",
+        mode: Literal["main_only", "full_turn", "state_only"] = "main_only",
         hint: str | None = None,
     ) -> TurnRecord:
-        """按规格书 6.4 节执行最新一轮的双模式重生成。
+        """执行最新一轮的多模式重生成。
 
         - main_only：递增代际号并取消排队中的 memory_extract/compact，回档至 post_back_commit，
-          保留原 director_note 与 user_content，仅重跑 MainAgent；
+          保留原 director_note 与 user_content，仅重跑 MainAgent 与 StateAgent；
         - full_turn：递增代际号、取消 memory_extract/compact/heartbeat（绝不取消 dream）、
-          回档至 pre_turn_commit、删最后轮次并重建 FTS5；
-          普通用户轮次携带原 user_content 与可选 hint 从 BackAgent 完整重跑；
-          proactive 轮次严格保留 proactive 语义重跑，绝不误改为 user 轮次。
+          回档至 pre_turn_commit、删最后轮次并重建 FTS5，从 BackAgent 完整重跑；
+        - state_only：保留本轮已生成的角色回复正文、导演判定与其他工作区文件，
+          仅将 State/current.json 还原至 post_back_commit 基线并重新运行 StateAgent 结算状态。
         """
-        if mode not in ("main_only", "full_turn"):
-            raise ValueError(f"不支持的重生成模式: {mode!r}（仅支持 'main_only' 或 'full_turn'）")
+        if mode not in ("main_only", "full_turn", "state_only"):
+            raise ValueError(
+                f"不支持的重生成模式: {mode!r}（仅支持 'main_only'、'full_turn' 或 'state_only'）"
+            )
 
         cid = _validate_card_id(card_id)
         card = await self.repo.get_card(cid)
@@ -1867,6 +1918,15 @@ class TurnOrchestrator:
                 await self.repo.record_user_activity(cid)
 
             git_tracker = await self._ensure_card_git_ready(cid)
+
+            if mode == "state_only":
+                return await self._regenerate_state_only_locked(
+                    cid,
+                    last_turn=last_turn,
+                    vfs=vfs,
+                    git_tracker=git_tracker,
+                    hint=hint,
+                )
 
             if mode == "full_turn":
                 orig_user_content = list(last_turn.user_content)
@@ -2056,6 +2116,7 @@ class TurnOrchestrator:
             state_current: StateCurrent | None = None
             applied_state_patches: list[dict[str, Any]] = []
             state_usage: dict[str, Any] | None = None
+            state_degraded_error: str | None = None
             if main_result.status == "completed":
                 regen_active_before = [
                     t for t in await self.repo.list_active_turns(card_id) if t.id != last_turn.id
@@ -2066,6 +2127,7 @@ class TurnOrchestrator:
                     applied_state_patches,
                     state_usage,
                     _wrote_state,
+                    state_degraded_error,
                 ) = await self._run_state_settlement_if_enabled(
                     card=card,
                     vfs=vfs,
@@ -2078,6 +2140,8 @@ class TurnOrchestrator:
                     recent_state_history=self._build_recent_state_history(regen_active_before),
                     abort_event=abort_event,
                 )
+                if state_degraded_error:
+                    merged_trace.append({"type": "state_error", "message": state_degraded_error})
             elif had_old_state_patches and card.state_config.enabled:
                 state_schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir)
                 if state_schema is not None:
@@ -2142,6 +2206,184 @@ class TurnOrchestrator:
             await self._safe_emit_turn_completed(
                 err_turn,
                 extra_payload={"regenerated": True, "mode": "main_only"},
+            )
+            raise
+
+        finally:
+            if self._abort_events.get(card_id) is abort_event:
+                self._abort_events.pop(card_id, None)
+            if current_task is not None and self._active_turn_tasks.get(card_id) is current_task:
+                self._active_turn_tasks.pop(card_id, None)
+
+    async def _regenerate_state_only_locked(
+        self,
+        card_id: str,
+        *,
+        last_turn: TurnRecord,
+        vfs: CardVFS,
+        git_tracker: GitTracker,
+        hint: str | None = None,
+    ) -> TurnRecord:
+        """在单卡锁保护下仅重跑 StateAgent：保留正文与其他工作区文件，仅将状态还原至本轮前基线后重新结算。"""
+        assistant_text = extract_plain_text_from_blocks(last_turn.assistant_content or [])
+        if last_turn.status != "completed" or not assistant_text.strip():
+            raise ValueError("当前轮次尚未完成有效回复，无法单独重新结算状态")
+
+        card = await self.repo.get_card(card_id)
+        if card is None:
+            raise CardNotFoundError(f"角色卡不存在: {card_id}")
+        if not card.state_config.enabled:
+            raise ValueError("当前角色卡未启用状态追踪")
+
+        schema_check = await asyncio.to_thread(load_card_state_schema, vfs.card_dir)
+        if schema_check is None:
+            raise ValueError("当前角色卡缺少有效的 State/schema.json 状态模板")
+
+        user_text = extract_plain_text_from_blocks(last_turn.user_content)
+        abort_event = asyncio.Event()
+        self._abort_events[card_id] = abort_event
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_turn_tasks[card_id] = current_task
+
+        try:
+            # 1. 仅将 State/current.json 恢复至本轮 StateAgent 结算前的 post_back_commit 快照
+            await git_tracker.restore_file_from_commit(
+                last_turn.post_back_commit,
+                STATE_CURRENT_REL_PATH,
+            )
+
+            # 2. 基于恢复后的本轮前状态重构角色与交接快照
+            regen_active_before = [
+                t for t in await self.repo.list_active_turns(card_id) if t.id != last_turn.id
+            ]
+            pre_current = await asyncio.to_thread(load_card_state_current, vfs.card_dir, schema_check)
+            prev_turn = regen_active_before[-1] if regen_active_before else None
+            prev_snapshot = prev_turn.role_snapshot if prev_turn is not None else None
+            prev_user_text = (
+                extract_plain_text_from_blocks(prev_turn.user_content) if prev_turn is not None else ""
+            )
+            rebuilt_pending = pending_offers(
+                holders(schema_check, pre_current, card.role_contract),
+                prev_snapshot,
+                prev_user_text,
+                user_text,
+            )
+            if last_turn.role_snapshot is not None:
+                base_snapshot = last_turn.role_snapshot.model_copy(
+                    update={
+                        "present_after": list(last_turn.role_snapshot.present_before),
+                        "pending_offers": rebuilt_pending,
+                    }
+                )
+            else:
+                present_before = get_present_characters(schema_check, pre_current)
+                base_snapshot = RoleSnapshot(
+                    contract=card.role_contract,
+                    present_before=present_before,
+                    present_after=list(present_before),
+                    pending_offers=rebuilt_pending,
+                    structured=True,
+                )
+
+            # 3. 执行独立状态结算（支持 abort_turn 中断）
+            (
+                state_schema,
+                state_current,
+                applied_state_patches,
+                state_usage,
+                _wrote_state,
+                state_degraded_error,
+            ) = await self._run_tracked_stage(
+                card_id,
+                abort_event,
+                self._run_state_settlement_if_enabled(
+                    card=card,
+                    vfs=vfs,
+                    turn_index=last_turn.turn_index,
+                    origin=last_turn.origin,
+                    user_text=user_text,
+                    assistant_text=assistant_text,
+                    snapshot=base_snapshot,
+                    director_note=last_turn.director_note,
+                    recent_state_history=self._build_recent_state_history(regen_active_before),
+                    hint=hint,
+                    abort_event=abort_event,
+                ),
+            )
+
+            # 4. 清理旧 state_error 并保留数据库最新异步媒体回填记录
+            db_turn_snapshot = await self.repo.get_turn(last_turn.id)
+            base_trace = [
+                item
+                for item in (last_turn.tool_trace or [])
+                if not (isinstance(item, dict) and item.get("type") == "state_error")
+            ]
+            merged_trace = _merge_db_media_backfills(
+                base_trace,
+                db_turn_snapshot.tool_trace if db_turn_snapshot is not None else None,
+            )
+            if state_degraded_error:
+                merged_trace.append({"type": "state_error", "message": state_degraded_error})
+
+            # 5. 保留原有 main/back 用量并替换本轮 state 用量
+            preserved_main_usage, preserved_back_usage = _extract_preserved_agent_usage(last_turn.usage)
+            combined_usage = _combine_usage(preserved_main_usage, preserved_back_usage, state_usage)
+
+            # 6. 提交新的 Git 快照并同步重绑该轮已提取的记忆事实 source_commit
+            new_post_turn_commit = await git_tracker.commit_snapshot(
+                f"feat(regen): turn {last_turn.turn_index} state_only settled"
+            )
+            if new_post_turn_commit != last_turn.post_turn_commit:
+                await self.repo.rebind_turn_facts_commit(
+                    last_turn.id,
+                    last_turn.post_turn_commit,
+                    new_post_turn_commit,
+                )
+
+            updated_turn = await self.repo.update_turn(
+                last_turn.id,
+                tool_trace=merged_trace,
+                post_turn_commit=new_post_turn_commit,
+                usage=combined_usage,
+                state_patches=applied_state_patches,
+                role_snapshot=self._finish_snapshot(base_snapshot, state_schema, state_current),
+            )
+            assert updated_turn is not None
+
+            # 7. 广播最新公开状态与轮次更新同步事件
+            if state_schema is not None and state_current is not None:
+                await self._emit_state_updated(
+                    card_id=card_id,
+                    turn_id=updated_turn.id,
+                    turn_index=updated_turn.turn_index,
+                    schema=state_schema,
+                    current=state_current,
+                    applied_patches=applied_state_patches,
+                    extra_payload={"regenerated": True, "mode": "state_only"},
+                )
+
+            await self._emit_turn_completed(
+                updated_turn,
+                extra_payload={"regenerated": True, "mode": "state_only"},
+            )
+            return updated_turn
+
+        except AbortError:
+            # 用户中途取消时恢复原 State/current.json 保持无损幂等
+            await git_tracker.restore_file_from_commit(
+                last_turn.post_turn_commit,
+                STATE_CURRENT_REL_PATH,
+            )
+            latest_ref = await self.repo.get_turn(last_turn.id)
+            return latest_ref or last_turn
+
+        except asyncio.CancelledError:
+            await asyncio.shield(
+                git_tracker.restore_file_from_commit(
+                    last_turn.post_turn_commit,
+                    STATE_CURRENT_REL_PATH,
+                )
             )
             raise
 

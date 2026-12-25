@@ -31,7 +31,7 @@ import type {
 } from '@/api/types';
 import { AuthImage, toast } from '@/components/common';
 import { formatStatePatch } from '@/lib/stateFormat';
-import { formatTimestamp } from '@/lib/utils';
+import { formatTimestamp, formatTurnFooterMetrics } from '@/lib/utils';
 import { useUIStore, type CardStreamState } from '@/stores';
 import { useTheme } from '@/theme';
 import { MarkdownBlock } from './MarkdownBlock';
@@ -107,6 +107,19 @@ function isErrorTrace(
   );
 }
 
+function isStateErrorTrace(
+  entry: ToolTraceEntry,
+): entry is { type: 'state_error'; message: string } {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'type' in entry &&
+    entry.type === 'state_error' &&
+    'message' in entry &&
+    typeof entry.message === 'string'
+  );
+}
+
 function normalizeRawMediaStatus(raw?: string | null): MediaStatus | undefined {
   if (raw === 'ready' || raw === 'failed' || raw === 'pending') {
     return raw;
@@ -125,7 +138,11 @@ export interface AssistantTurnProps {
   stream?: CardStreamState;
   isLatestTurn?: boolean;
   isBusy?: boolean;
+  stateEnabled?: boolean;
+  isRegeneratingState?: boolean;
+  fallbackContextWindow?: number | null;
   onQuickRegenerate?: () => void;
+  onRegenerateState?: () => void;
   onOpenActionSheet?: (
     turn: TurnRecord,
     isLatest: boolean,
@@ -154,7 +171,11 @@ export const AssistantTurn = memo(function AssistantTurn({
   stream,
   isLatestTurn = false,
   isBusy = false,
+  stateEnabled = true,
+  isRegeneratingState = false,
+  fallbackContextWindow = null,
   onQuickRegenerate,
+  onRegenerateState,
   onOpenActionSheet,
   stateChangesExpanded,
   onStateChangesExpandedChange,
@@ -174,6 +195,7 @@ export const AssistantTurn = memo(function AssistantTurn({
     const mediaErrorMap = new Map<string, string>();
     const proactiveMedias: Array<{ media_id: string; status?: MediaStatus }> = [];
     const errorMessages: string[] = [];
+    const stateErrorMessages: string[] = [];
 
     if (turn?.assistant_content) {
       for (const block of turn.assistant_content) {
@@ -200,6 +222,8 @@ export const AssistantTurn = memo(function AssistantTurn({
           );
         } else if (isProactiveMediaTrace(entry)) {
           proactiveMedias.push(entry);
+        } else if (isStateErrorTrace(entry) && entry.message.trim()) {
+          stateErrorMessages.push(entry.message.trim());
         } else if (isErrorTrace(entry) && entry.message.trim()) {
           errorMessages.push(entry.message.trim());
         }
@@ -215,6 +239,7 @@ export const AssistantTurn = memo(function AssistantTurn({
       mediaErrorMap,
       proactiveMedias,
       errorMessages,
+      stateErrorMessages,
     };
   }, [turn]);
 
@@ -485,14 +510,10 @@ export const AssistantTurn = memo(function AssistantTurn({
     isLatestTurn && !isBusy && !isOpeningGreeting && onQuickRegenerate,
   );
   const showActions = !isLiveStreaming && Boolean(turn) && turn?.status !== 'running';
-  const shortModelUsed = useMemo(() => {
-    const raw = turn?.model_used_main;
-    if (!raw) {
-      return null;
-    }
-    const slashIdx = raw.indexOf('/');
-    return slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
-  }, [turn?.model_used_main]);
+  const footerMetricsText = useMemo(
+    () => formatTurnFooterMetrics(turn?.usage, fallbackContextWindow),
+    [fallbackContextWindow, turn?.usage],
+  );
 
   const turnCardBg = colors.background;
   const turnCardBorder = colors.border;
@@ -814,6 +835,80 @@ export const AssistantTurn = memo(function AssistantTurn({
           </View>
         ) : null}
 
+        {/* 5.5 状态师重新结算进度与降级快捷重试提示 */}
+        {!isLiveStreaming && isLatestTurn && isRegeneratingState ? (
+          <View
+            style={[
+              styles.phasePill,
+              { backgroundColor: colors.sidebar, borderRadius: radii.pill },
+            ]}
+          >
+            <ActivityIndicator size="small" color={colors.accent} />
+            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+              状态师正在重新结算本轮状态...
+            </Text>
+          </View>
+        ) : null}
+
+        {!isLiveStreaming &&
+        !(isLatestTurn && isRegeneratingState) &&
+        parsedTurn.stateErrorMessages.length > 0 ? (
+          <View
+            style={[
+              styles.errorBox,
+              {
+                backgroundColor: colors.warnSoft,
+                borderColor: colors.directorWarn,
+                borderRadius: radii.card,
+              },
+            ]}
+          >
+            <AlertCircle size={15} color={colors.directorWarn} />
+            <View style={{ flex: 1 }}>
+              <Text
+                style={{
+                  fontSize: 12,
+                  lineHeight: 17,
+                  color: colors.directorWarn,
+                  fontWeight: '600',
+                }}
+              >
+                {parsedTurn.stateErrorMessages.join('；')}
+              </Text>
+            </View>
+            {isLatestTurn && !isBusy && !isOpeningGreeting && stateEnabled && onRegenerateState ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="重跑状态师"
+                onPress={onRegenerateState}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: radii.sm,
+                  backgroundColor: colors.background,
+                  borderWidth: StyleSheet.hairlineWidth * 2,
+                  borderColor: colors.directorWarn,
+                  opacity: pressed ? 0.78 : 1,
+                })}
+              >
+                <RotateCw size={12} color={colors.directorWarn} />
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: '700',
+                    color: colors.directorWarn,
+                  }}
+                >
+                  重跑状态师
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
         {/* 6. 本轮状态变动结构化卡片（整齐左右对齐，支持持久化展开态与底部展开跟进） */}
         {visibleStatePatches.length > 0 ? (
           <StateChangesCard
@@ -962,17 +1057,17 @@ export const AssistantTurn = memo(function AssistantTurn({
               </Pressable>
             </View>
 
-            {shortModelUsed ? (
+            {footerMetricsText ? (
               <Text
-                numberOfLines={1}
                 style={{
                   fontSize: 10.5,
-                  color: colors.foregroundExtraMuted,
-                  maxWidth: 118,
+                  lineHeight: 15,
+                  fontFamily: 'monospace',
+                  color: colors.foregroundMuted,
                   flexShrink: 1,
                 }}
               >
-                {shortModelUsed}
+                {footerMetricsText}
               </Text>
             ) : null}
           </View>
@@ -1075,6 +1170,7 @@ const styles = StyleSheet.create({
   },
   actionBar: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,

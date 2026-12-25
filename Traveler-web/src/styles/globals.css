@@ -384,3 +384,9 @@ body,
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
+/* 高楼层多轮聊天零跳动 CSS 原生虚拟化（自动跳过屏外排版绘制并记忆实测高度） */
+.chat-turn-virtual-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
+}

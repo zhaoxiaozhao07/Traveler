@@ -192,6 +192,8 @@ class RuntimeSettingsPatchRequest(BaseModel):
     default_dream_cron: str | None = None
     default_compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     fts_recall_max_tokens: int | None = Field(default=None, ge=800, le=12000)
+    llm_timeout_seconds: int | None = Field(default=None, ge=30, le=1800)
+    state_agent_timeout_seconds: int | None = Field(default=None, ge=15, le=600)
 
 
 class AgentPinnedPromptsPatchRequest(BaseModel):
@@ -230,9 +232,9 @@ class SubmitTurnRequest(BaseModel):
 
 
 class RegenerateRequest(BaseModel):
-    """双模式重生成请求体。"""
+    """多模式重生成请求体（支持 main_only / full_turn / state_only）。"""
 
-    mode: Literal["main_only", "full_turn"] = "main_only"
+    mode: Literal["main_only", "full_turn", "state_only"] = "main_only"
     hint: str | None = None
 
 
@@ -2407,10 +2409,24 @@ def build_api_router() -> APIRouter:
         fts_recall_max_tokens = await rt.repo.get_fts_recall_max_tokens(
             default=rt.settings.fts_recall_max_tokens
         )
+        saved_llm_timeout = await rt.repo.get_app_setting("llm_timeout_seconds")
+        llm_timeout_seconds = (
+            int(saved_llm_timeout)
+            if isinstance(saved_llm_timeout, (int, float)) and 30 <= float(saved_llm_timeout) <= 1800
+            else int(round(rt.settings.llm_timeout_seconds))
+        )
+        saved_state_timeout = await rt.repo.get_app_setting("state_agent_timeout_seconds")
+        state_agent_timeout_seconds = (
+            int(saved_state_timeout)
+            if isinstance(saved_state_timeout, (int, float)) and 15 <= float(saved_state_timeout) <= 600
+            else int(round(rt.settings.state_agent_timeout_seconds))
+        )
         return {
             "default_dream_cron": default_dream_cron,
             "default_compact_ratio": default_compact_ratio,
             "fts_recall_max_tokens": fts_recall_max_tokens,
+            "llm_timeout_seconds": llm_timeout_seconds,
+            "state_agent_timeout_seconds": state_agent_timeout_seconds,
         }
 
     @router.patch("/settings/runtime")
@@ -2449,6 +2465,27 @@ def build_api_router() -> APIRouter:
                 raise HTTPException(status_code=400, detail="fts_recall_max_tokens 不能为空")
             await rt.repo.set_app_setting("fts_recall_max_tokens", int(raw_recall_tokens))
             rt.settings.fts_recall_max_tokens = int(raw_recall_tokens)
+
+        if "llm_timeout_seconds" in updates:
+            raw_llm_timeout = updates["llm_timeout_seconds"]
+            if raw_llm_timeout is None:
+                raise HTTPException(status_code=400, detail="llm_timeout_seconds 不能为空")
+            val_llm = int(raw_llm_timeout)
+            await rt.repo.set_app_setting("llm_timeout_seconds", val_llm)
+            rt.settings.llm_timeout_seconds = float(val_llm)
+            setter = getattr(rt.llm_registry, "set_default_timeout_seconds", None)
+            if callable(setter):
+                setter(float(val_llm))
+
+        if "state_agent_timeout_seconds" in updates:
+            raw_state_timeout = updates["state_agent_timeout_seconds"]
+            if raw_state_timeout is None:
+                raise HTTPException(status_code=400, detail="state_agent_timeout_seconds 不能为空")
+            val_state = int(raw_state_timeout)
+            await rt.repo.set_app_setting("state_agent_timeout_seconds", val_state)
+            rt.settings.state_agent_timeout_seconds = float(val_state)
+            if hasattr(rt.orchestrator, "state_agent") and rt.orchestrator.state_agent is not None:
+                rt.orchestrator.state_agent.timeout_seconds = float(val_state)
 
         return await get_runtime_settings(request)
 

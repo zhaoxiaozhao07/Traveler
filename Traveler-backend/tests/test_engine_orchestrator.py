@@ -1578,4 +1578,197 @@ async def test_main_agent_coalesces_high_frequency_deltas_without_loss(tmp_path:
         await db.close()
 
 
+async def test_regenerate_state_only_rebuilds_state_preserves_prose_and_rebinds_facts(
+    tmp_path: Path,
+) -> None:
+    """验证 state_only 重生成：保留正文与其他工作区文件，仅重跑状态师、清除 state_error 并重绑记忆事实提交。"""
+    state_attempt = {"n": 0}
+
+    async def _handler(
+        provider: ProviderConfig,
+        model: ModelConfig,
+        context: LLMContext,
+        options: StreamOptions,
+    ) -> AsyncIterator[StreamEvent]:
+        _ = (context, options)
+        if options.prompt_agent == "state":
+            state_attempt["n"] += 1
+            if state_attempt["n"] <= 2:
+                # 首次结算（含一次自动纠错重试）故意输出非法非 JSON，触发 state_error 降级落库
+                async for ev in _emit_simple_response(provider, model, text="无法输出JSON"):
+                    yield ev
+                return
+            payload = {
+                "patches": [
+                    {
+                        "key": "affection",
+                        "owner_id": "",
+                        "op": "delta",
+                        "value": 4,
+                        "reason": "重跑状态师后正确结算好感提升",
+                    }
+                ]
+            }
+            async for ev in _emit_simple_response(
+                provider,
+                model,
+                text=json.dumps(payload, ensure_ascii=False),
+            ):
+                yield ev
+            return
+        async for ev in _emit_simple_response(
+            provider,
+            model,
+            text="她轻轻接过温水，低声道谢。",
+        ):
+            yield ev
+
+    settings, db, repo, _, _, channel, _, orchestrator, _ = await _setup_test_env(tmp_path, _handler)
+    try:
+        card_dir = settings.cards_dir / "Card_001"
+        state_dir = card_dir / "State"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "schema.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "fields": [
+                        {
+                            "key": "affection",
+                            "label": "好感度",
+                            "type": "gauge",
+                            "default": 30,
+                            "min": 0,
+                            "max": 100,
+                            "max_delta_per_turn": 5,
+                            "pinned": True,
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        await orchestrator.rescan_cards()
+        await repo.update_card_fields(
+            "Card_001",
+            trigger_config=TriggerConfig(mode="fixed", min_turns=10, max_turns=10),
+            next_back_threshold=10,
+        )
+
+        # 1) 正常对话：首次 StateAgent 降级失败，正文完成但 tool_trace 携带 state_error
+        turn1 = await orchestrator.submit_user_turn("Card_001", "喝点热水吧。")
+        assert turn1.status == "completed"
+        assert turn1.state_patches == []
+        assert any(
+            isinstance(item, dict) and item.get("type") == "state_error"
+            for item in turn1.tool_trace
+        )
+        orig_text = turn1.assistant_content
+        orig_commit = turn1.post_turn_commit
+
+        # 2) 模拟后台 MemoryExtractor 已经为该轮绑定了结构化事实，并在工作区存在本轮额外文件
+        await repo.store_turn_facts(
+            turn1,
+            [{"visibility": "main", "fact": "玩家递给了她一杯热水"}],
+        )
+        extra_note = card_dir / "MainAgentWorkSpace" / "Memories" / "keep_me.md"
+        extra_note.parent.mkdir(parents=True, exist_ok=True)
+        extra_note.write_text("不可被 state_only 回滚丢失的笔记", encoding="utf-8")
+
+        # 3) 执行 state_only 仅重跑状态师
+        settled = await orchestrator.regenerate_last_turn("Card_001", mode="state_only")
+        assert settled.id == turn1.id
+        assert settled.status == "completed"
+        # 角色正文完全保留不变
+        assert settled.assistant_content == orig_text
+        # 其他工作区文件毫发无损
+        assert extra_note.read_text(encoding="utf-8") == "不可被 state_only 回滚丢失的笔记"
+        # 旧 state_error 被清除，新补丁成功落盘
+        assert not any(
+            isinstance(item, dict) and item.get("type") == "state_error"
+            for item in settled.tool_trace
+        )
+        assert len(settled.state_patches) == 1
+        assert settled.state_patches[0]["key"] == "affection"
+        assert settled.state_patches[0]["after"] == 34
+        assert settled.post_turn_commit != orig_commit
+        assert isinstance(settled.usage.get("main"), dict)
+        assert isinstance(settled.usage.get("state"), dict)
+
+        # 4) 验证已提取记忆事实已自动重绑到新 post_turn_commit，查询绝不丢失
+        records = await repo.verified_records("Card_001", "main", {turn1.turn_index})
+        assert len(records) == 1
+        assert records[0]["fact"] == "玩家递给了她一杯热水"
+
+        # 5) 验证全端收到 mode="state_only" 的 state_updated 与 turn_completed 同步事件
+        assert any(
+            m.get("kind") == "sync"
+            and m.get("event_type") == "state_updated"
+            and m.get("payload", {}).get("mode") == "state_only"
+            for m in channel.messages
+        )
+    finally:
+        await db.close()
+
+
+async def test_main_agent_telemetry_metrics_and_default_timeout_propagation(tmp_path: Path) -> None:
+    """验证 MainAgent 精确采集正文 Token、速度、末步上下文长度与窗口总长，并应用全局默认超时。"""
+    step_counter = {"n": 0}
+    seen_timeouts: list[float] = []
+
+    async def _handler(
+        provider: ProviderConfig,
+        model: ModelConfig,
+        context: LLMContext,
+        options: StreamOptions,
+    ) -> AsyncIterator[StreamEvent]:
+        _ = context
+        seen_timeouts.append(options.timeout)
+        step_counter["n"] += 1
+        await asyncio.sleep(0.08)
+        if step_counter["n"] == 1:
+            # 第 1 步调用工具（累计输入 10000，输出 200）
+            tc = ToolCallBlock(id="tc_ls", name="list_dir", arguments={"path": "."})
+            u1 = Usage(input=2000, cache_read=8000, output=200, reasoning=120, total_tokens=10200)
+            async for ev in _emit_simple_response(provider, model, tool_calls=[tc], usage=u1):
+                yield ev
+            return
+        # 第 2 步产出最终正文（末步上下文 3000 + 8000 + 1000 = 12000，其中思考 400、正文 600）
+        u2 = Usage(input=3000, cache_read=8000, output=1000, reasoning=400, total_tokens=12000)
+        async for ev in _emit_simple_response(
+            provider,
+            model,
+            text="这是经过工具查阅后的完整正文回复。",
+            usage=u2,
+        ):
+            yield ev
+
+    _, db, repo, llm_registry, _, _, _, orchestrator, _ = await _setup_test_env(tmp_path, _handler)
+    try:
+        llm_registry.set_default_timeout_seconds(480.0)
+        await orchestrator.rescan_cards()
+        await repo.update_card_fields(
+            "Card_001",
+            trigger_config=TriggerConfig(mode="fixed", min_turns=10, max_turns=10),
+            next_back_threshold=10,
+        )
+
+        turn = await orchestrator.submit_user_turn("Card_001", "帮我看看工作区里有什么。")
+        assert turn.status == "completed"
+        main_usage = turn.usage.get("main")
+        assert isinstance(main_usage, dict)
+        # 总输出 200 + 1000 = 1200，总思考 120 + 400 = 520 -> 正文 Token = 680
+        assert main_usage["text_output"] == 680
+        # 多步工具调用时，当前上下文长度取末步真实值 12000 而非两步累加 22200
+        assert main_usage["context_tokens"] == 12000
+        assert main_usage["context_window"] == 128000
+        assert main_usage["duration_ms"] >= 100
+        assert main_usage["tps"] > 0
+        # 未显式指定 timeout 的主对话调用自动继承全局 480s 超时
+        assert seen_timeouts == [480.0, 480.0]
+    finally:
+        await db.close()
+
+
 

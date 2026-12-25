@@ -307,12 +307,12 @@ export function truncateUtf8Bytes(input: string, maxBytes = 120): string {
   return result;
 }
 
-/** 默认普通 REST 请求超时时间（60 秒） */
-export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
-/** 长耗时接口（模型探测/拉取、回退、提交落盘、技能导入等）超时时间（180 秒） */
-export const LONG_REQUEST_TIMEOUT_MS = 180_000;
-/** 多轮 Agent 自主工具循环与同步执行接口（构建师对话、主对话发送/重生成、做梦、压缩、同步心跳与任务立即重试）超时时间（600 秒） */
-export const AGENT_LOOP_TIMEOUT_MS = 600_000;
+/** 默认普通 REST 请求超时时间（120 秒） */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+/** 长耗时接口（模型探测/拉取、回退、提交落盘、技能导入等）超时时间（300 秒） */
+export const LONG_REQUEST_TIMEOUT_MS = 300_000;
+/** 多轮 Agent 自主工具循环与同步执行接口（构建师对话、主对话发送/重生成、做梦、压缩、同步心跳与任务立即重试）超时时间（1200 秒） */
+export const AGENT_LOOP_TIMEOUT_MS = 1_200_000;
 
 const AGENT_LOOP_WRITE_PATTERNS = [
   '/architect/session/chat',

@@ -97,8 +97,19 @@ def create_app(
             else:
                 logger.warning("忽略 app_settings 中非法的 default_dream_cron: %r", candidate_cron)
 
-        # 2. 初始化多供应商 LLM 注册表并从数据库热加载
-        registry = llm_registry or LLMRegistry(fernet=cfg.get_fernet())
+        # 2. 初始化多供应商 LLM 注册表并从数据库热加载（同步恢复持久化超时配置）
+        saved_llm_timeout = await repo.get_app_setting("llm_timeout_seconds")
+        if isinstance(saved_llm_timeout, (int, float)) and 30 <= float(saved_llm_timeout) <= 1800:
+            cfg.llm_timeout_seconds = float(saved_llm_timeout)
+        saved_state_timeout = await repo.get_app_setting("state_agent_timeout_seconds")
+        if isinstance(saved_state_timeout, (int, float)) and 15 <= float(saved_state_timeout) <= 600:
+            cfg.state_agent_timeout_seconds = float(saved_state_timeout)
+
+        registry = llm_registry or LLMRegistry(
+            fernet=cfg.get_fernet(),
+            default_timeout_seconds=cfg.llm_timeout_seconds,
+        )
+        registry.set_default_timeout_seconds(cfg.llm_timeout_seconds)
         await registry.reload_from_db(db)
 
         # 3. 初始化传输层（Relay 静态身份 / WSManager / ASGI 隧道 / 统一会话分发器 / RelayAdapter）

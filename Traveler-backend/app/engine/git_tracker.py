@@ -216,6 +216,28 @@ class GitTracker:
             _, sha, _ = await self._run_git("rev-parse", "HEAD")
             return sha
 
+    async def restore_file_from_commit(self, commit_sha: str, rel_path: str) -> bool:
+        """仅将单个受控文件恢复至指定 commit 快照，不影响工作区其他文件。
+
+        - 若目标 commit 包含该文件，则通过 git checkout 精确还原并返回 True；
+        - 若目标 commit 不包含该文件（如首轮尚未创建），则删除磁盘现有文件并返回 False。
+        """
+        normalized = (rel_path or "").replace("\\", "/").strip().lstrip("/")
+        if not normalized or ".." in Path(normalized).parts:
+            raise ValueError(f"非法的仓库相对路径: {rel_path!r}")
+        target_path = (self.card_dir / normalized).resolve()
+        target_path.relative_to(self.card_dir)
+
+        async with self._lock:
+            await self._run_git("rev-parse", "--verify", f"{commit_sha}^{{commit}}")
+            rc, _, _ = await self._run_git("cat-file", "-e", f"{commit_sha}:{normalized}", check=False)
+            if rc == 0:
+                await self._run_git("checkout", commit_sha, "--", normalized)
+                return True
+            if target_path.is_file():
+                target_path.unlink(missing_ok=True)
+            return False
+
     async def list_changed_files(self, from_sha: str, to_sha: str) -> list[str]:
         """列出两个快照之间变更的相对文件路径列表。"""
         async with self._lock:
