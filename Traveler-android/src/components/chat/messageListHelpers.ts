@@ -370,3 +370,160 @@ export function shouldAutoLoadOlderTurns(
 
   return true;
 }
+
+export interface BottomSeekStepInput {
+  /** 列表当前总项数 */
+  itemCount: number;
+  /** ScrollView 可视视口高度（dp） */
+  layoutHeight: number;
+  /** ScrollView 当前上报的内容总高度（dp） */
+  contentHeight: number;
+  /** ScrollView 当前纵向偏移（dp） */
+  offsetY: number;
+  /** 最新楼层（最后一项）是否已完成原生 CellRenderer 测量 */
+  isLastItemMeasured: boolean;
+  /** 最新楼层的实测顶部纵坐标（dp，未测出时为 null） */
+  lastItemTopY: number | null;
+  /** 最新楼层的实测高度（dp，未测出时为 null） */
+  lastItemHeight: number | null;
+  /** 首次到位且尾项已测高时是否优先使用平滑滚动动画 */
+  preferAnimated: boolean;
+  /** 距最近一次 contentHeight 增长已过去的毫秒数 */
+  msSinceLastHeightGrowth: number;
+  /** 本次寻底会话已运行的毫秒数 */
+  elapsedMs: number;
+  /** 本次寻底会话已执行的滚动推进次数 */
+  attempts: number;
+  /** 判定已贴底的距离阈值（dp，默认 24） */
+  bottomThreshold?: number;
+  /** 尾部测高完成后等待排版高度稳定的静默期（ms，默认 160） */
+  settleQuietMs?: number;
+  /** 最大允许寻底总时长（ms，默认 2800） */
+  maxDurationMs?: number;
+  /** 最大允许推进步数（默认 32） */
+  maxAttempts?: number;
+}
+
+export type BottomSeekStepDecision =
+  | { kind: 'wait_layout' }
+  | { kind: 'scroll'; animated: boolean; targetOffset: number }
+  | { kind: 'hold_settle' }
+  | { kind: 'done' };
+
+/**
+ * 评估「直达最新楼层（BottomSeek）」单步推进决策：
+ * - 视口尚未完成首次 onLayout（layoutHeight <= 0）或内容尚未就绪时等待布局，绝不提前结束导致停在第一楼；
+ * - 最新楼层尚未被 VirtualizedList 挂载测量（尾部占位被 constrainToMeasured 截断为 0）时，
+ *   强制无动画高速推进至当前末尾以触发高优渲染下一批，直至最新楼层真实挂载；
+ * - 最新楼层已测高后精确滚至 maxOffset，并在短暂高度稳定静默期后安全收口，附带时长与步数双重熔断防死循环。
+ */
+export function evaluateBottomSeekStep(
+  input: BottomSeekStepInput,
+): BottomSeekStepDecision {
+  if (input.itemCount <= 0) {
+    return { kind: 'done' };
+  }
+
+  const bottomThreshold =
+    input.bottomThreshold !== undefined && Number.isFinite(input.bottomThreshold)
+      ? Math.max(0, input.bottomThreshold)
+      : 24;
+  const settleQuietMs =
+    input.settleQuietMs !== undefined && Number.isFinite(input.settleQuietMs)
+      ? Math.max(0, input.settleQuietMs)
+      : 160;
+  const maxDurationMs =
+    input.maxDurationMs !== undefined && Number.isFinite(input.maxDurationMs)
+      ? Math.max(200, input.maxDurationMs)
+      : 2800;
+  const maxAttempts =
+    input.maxAttempts !== undefined && Number.isFinite(input.maxAttempts)
+      ? Math.max(1, Math.floor(input.maxAttempts))
+      : 32;
+
+  if (input.elapsedMs >= maxDurationMs || input.attempts >= maxAttempts) {
+    return { kind: 'done' };
+  }
+
+  if (
+    !Number.isFinite(input.layoutHeight) ||
+    input.layoutHeight <= 0 ||
+    !Number.isFinite(input.contentHeight) ||
+    input.contentHeight <= 0
+  ) {
+    return { kind: 'wait_layout' };
+  }
+
+  const safeOffsetY = Number.isFinite(input.offsetY) ? Math.max(0, input.offsetY) : 0;
+  const safeQuietElapsed = Number.isFinite(input.msSinceLastHeightGrowth)
+    ? Math.max(0, input.msSinceLastHeightGrowth)
+    : 0;
+
+  const hasValidLastLayout =
+    input.isLastItemMeasured &&
+    input.lastItemTopY !== null &&
+    Number.isFinite(input.lastItemTopY) &&
+    input.lastItemTopY >= 0 &&
+    input.lastItemHeight !== null &&
+    Number.isFinite(input.lastItemHeight) &&
+    input.lastItemHeight > 0;
+
+  if (!hasValidLastLayout) {
+    const targetOffset = Math.max(
+      0,
+      input.contentHeight - input.layoutHeight,
+      input.contentHeight,
+    );
+    return { kind: 'scroll', animated: false, targetOffset };
+  }
+
+  const expectedBottom =
+    (input.lastItemTopY as number) + (input.lastItemHeight as number);
+  const effectiveContentHeight = Math.max(input.contentHeight, expectedBottom);
+
+  if (effectiveContentHeight <= input.layoutHeight) {
+    return safeQuietElapsed < settleQuietMs
+      ? { kind: 'hold_settle' }
+      : { kind: 'done' };
+  }
+
+  const maxOffset = Math.max(0, effectiveContentHeight - input.layoutHeight);
+  const distanceFromBottom = maxOffset - safeOffsetY;
+
+  if (
+    input.contentHeight < expectedBottom - 4 ||
+    distanceFromBottom > bottomThreshold
+  ) {
+    const useAnimated = Boolean(input.preferAnimated && input.attempts === 0);
+    return { kind: 'scroll', animated: useAnimated, targetOffset: maxOffset };
+  }
+
+  return safeQuietElapsed < settleQuietMs
+    ? { kind: 'hold_settle' }
+    : { kind: 'done' };
+}
+
+export interface ScrollFabVisibilityInput {
+  /** 列表是否有任意对话内容 */
+  hasAnyContent: boolean;
+  /** 当前是否处于用户主动滑动或停滑后的短暂可点击窗口期 */
+  isUserScrollActive: boolean;
+  /** 当前是否位于列表顶部附近 */
+  isNearTop: boolean;
+  /** 当前是否位于列表底部附近 */
+  isNearBottom: boolean;
+}
+
+/**
+ * 判定右下角「回到顶部 / 到最新楼层」悬浮按钮组是否应当展示：
+ * 仅在有对话内容、用户正在滑动（含短暂停滑留存窗口）且列表未同时处于顶部和底部时显示；
+ * 静止阅读或程序化自动滚屏期间一律隐藏，避免遮挡正文。
+ */
+export function shouldShowScrollFabGroup(
+  input: ScrollFabVisibilityInput,
+): boolean {
+  if (!input.hasAnyContent || !input.isUserScrollActive) {
+    return false;
+  }
+  return !input.isNearTop || !input.isNearBottom;
+}

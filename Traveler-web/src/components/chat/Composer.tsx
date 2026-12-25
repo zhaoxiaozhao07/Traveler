@@ -17,6 +17,7 @@ import {
   Check,
   ChevronDown,
   Cpu,
+  Dices,
   Eye,
   Loader2,
   Plus,
@@ -31,6 +32,7 @@ import {
   getModelSlots,
   listModels,
   listProviders,
+  predictPlayerInput,
   putModelSlots,
   queryKeys,
   uploadMedia,
@@ -87,6 +89,45 @@ function getShortModelLabel(
   return slashIdx >= 0 ? modelId.slice(slashIdx + 1) : modelId;
 }
 
+function resolveWebPlayerAssistAction(
+  currentText: string,
+  lastPredictedText: string | null,
+): {
+  mode: 'predict' | 'expand' | 'reroll';
+  label: '帮写' | '扩写' | '换一句';
+  draftHint: string | null;
+  excludePrevious: string | null;
+  shouldBackupDraft: boolean;
+} {
+  const trimmed = currentText.trim();
+  const lastTrimmed = lastPredictedText?.trim() ?? '';
+  if (!trimmed) {
+    return {
+      mode: 'predict',
+      label: '帮写',
+      draftHint: null,
+      excludePrevious: null,
+      shouldBackupDraft: false,
+    };
+  }
+  if (lastTrimmed.length > 0 && trimmed === lastTrimmed) {
+    return {
+      mode: 'reroll',
+      label: '换一句',
+      draftHint: null,
+      excludePrevious: trimmed,
+      shouldBackupDraft: false,
+    };
+  }
+  return {
+    mode: 'expand',
+    label: '扩写',
+    draftHint: trimmed,
+    excludePrevious: null,
+    shouldBackupDraft: true,
+  };
+}
+
 // =============================================================================
 // Composer 主组件
 // =============================================================================
@@ -100,6 +141,8 @@ export interface ComposerProps {
   isStreaming: boolean;
   /** 是否处于任意忙碌态（发送/重生成/回退中） */
   isBusy: boolean;
+  /** 当前角色卡是否启用玩家输入预测（输入框骰子代笔按钮） */
+  playerAssistEnabled?: boolean;
   /** 外部触发聚焦输入框的递增版本号（如回退并编辑回填草稿后） */
   focusTrigger?: number;
   /** 提交用户消息回调 */
@@ -124,6 +167,7 @@ export function Composer({
   cardName,
   isStreaming,
   isBusy,
+  playerAssistEnabled = false,
   focusTrigger = 0,
   onSubmit,
   onAbort,
@@ -142,6 +186,11 @@ export function Composer({
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [isAborting, setIsAborting] = useState(false);
+  const [isPredicting, setIsPredicting] = useState(false);
+  const [lastPredictedText, setLastPredictedText] = useState<string | null>(
+    null,
+  );
+  const [backupUserDraft, setBackupUserDraft] = useState<string | null>(null);
   const [isDesktopEnterSend, setIsDesktopEnterSend] = useState<boolean>(() =>
     isDesktopEnterSendEnv(),
   );
@@ -162,6 +211,7 @@ export function Composer({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const predictAbortRef = useRef<AbortController | null>(null);
   const isComposingRef = useRef(false);
   const dragCounterRef = useRef(0);
   const activeCardIdRef = useRef(cardId);
@@ -278,9 +328,21 @@ export function Composer({
     },
   });
 
+  const cancelPredict = useCallback(() => {
+    if (predictAbortRef.current) {
+      predictAbortRef.current.abort();
+      predictAbortRef.current = null;
+    }
+    setIsPredicting(false);
+  }, []);
+
   // 切换角色卡时清理局部附件并恢复目标卡草稿与单轮开关（不再清空未发送的草稿）
   useEffect(() => {
     return () => {
+      if (predictAbortRef.current) {
+        predictAbortRef.current.abort();
+        predictAbortRef.current = null;
+      }
       for (const att of attachmentsRef.current) {
         URL.revokeObjectURL(att.previewUrl);
       }
@@ -288,6 +350,7 @@ export function Composer({
   }, []);
 
   useEffect(() => {
+    cancelPredict();
     setAttachments((prev) => {
       for (const att of prev) {
         URL.revokeObjectURL(att.previewUrl);
@@ -297,9 +360,11 @@ export function Composer({
     const nextDraft = useUIStore.getState().draftsByCard[cardId];
     setText(nextDraft?.text ?? '');
     setForceDirector(nextDraft?.forceDirector ?? false);
+    setLastPredictedText(null);
+    setBackupUserDraft(null);
     setIsDragOver(false);
     dragCounterRef.current = 0;
-  }, [cardId]);
+  }, [cancelPredict, cardId]);
 
   // 外部写入草稿并触发聚焦（如用户气泡「回退并编辑」）时同步回填并把光标移至末尾
   useEffect(() => {
@@ -323,10 +388,20 @@ export function Composer({
 
   const handleTextChange = useCallback(
     (nextValue: string) => {
+      if (isPredicting) {
+        cancelPredict();
+      }
       setText(nextValue);
       setCardDraft(cardId, { text: nextValue });
+      if (
+        lastPredictedText !== null &&
+        nextValue.trim() !== lastPredictedText.trim()
+      ) {
+        setLastPredictedText(null);
+        setBackupUserDraft(null);
+      }
     },
-    [cardId, setCardDraft],
+    [cancelPredict, cardId, isPredicting, lastPredictedText, setCardDraft],
   );
 
   const handleToggleForceDirector = useCallback(() => {
@@ -574,10 +649,13 @@ export function Composer({
     const prevText = text;
     const prevAttachments = attachments;
 
-    // 乐观清空输入区与已保存草稿，并单轮复位「推进剧情」开关
+    // 乐观清空输入区与已保存草稿，中止挂起预测并单轮复位「推进剧情」开关
+    cancelPredict();
     setText('');
     setForceDirector(false);
     setAttachments([]);
+    setLastPredictedText(null);
+    setBackupUserDraft(null);
     clearCardDraft(submitCardId);
 
     const accepted = await onSubmit({
@@ -610,6 +688,7 @@ export function Composer({
     }
   }, [
     attachments,
+    cancelPredict,
     cardId,
     clearCardDraft,
     forceDirector,
@@ -621,6 +700,110 @@ export function Composer({
     setCardDraft,
     text,
   ]);
+
+  const assistAction = useMemo(
+    () => resolveWebPlayerAssistAction(text, lastPredictedText),
+    [lastPredictedText, text],
+  );
+
+  const handlePredictInput = useCallback(async () => {
+    if (isPredicting) {
+      cancelPredict();
+      return;
+    }
+    if (!playerAssistEnabled || isStreaming || isBusy) {
+      return;
+    }
+    const targetCardId = cardId;
+    const action = resolveWebPlayerAssistAction(text, lastPredictedText);
+    const prevManualDraft = action.shouldBackupDraft ? text : null;
+
+    const controller = new AbortController();
+    predictAbortRef.current = controller;
+    setIsPredicting(true);
+    try {
+      const res = await predictPlayerInput(
+        targetCardId,
+        {
+          draft_hint: action.draftHint,
+          exclude_previous: action.excludePrevious,
+        },
+        { signal: controller.signal },
+      );
+      if (
+        controller.signal.aborted ||
+        activeCardIdRef.current !== targetCardId
+      ) {
+        return;
+      }
+      const nextSuggestion = res.suggestion.trim();
+      if (!nextSuggestion) {
+        toast.info('未生成有效回复建议，请重试');
+        return;
+      }
+      if (prevManualDraft !== null) {
+        setBackupUserDraft(prevManualDraft);
+      }
+      setLastPredictedText(nextSuggestion);
+      setText(nextSuggestion);
+      setCardDraft(targetCardId, { text: nextSuggestion });
+      window.requestAnimationFrame(() => {
+        adjustTextareaHeight();
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const len = nextSuggestion.length;
+          el.setSelectionRange(len, len);
+        }
+      });
+    } catch (err) {
+      const isAbortedErr =
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError');
+      if (!isAbortedErr && activeCardIdRef.current === targetCardId) {
+        toast.error(
+          err instanceof Error ? err.message : '生成玩家回复建议失败',
+        );
+      }
+    } finally {
+      if (predictAbortRef.current === controller) {
+        predictAbortRef.current = null;
+        setIsPredicting(false);
+      }
+    }
+  }, [
+    adjustTextareaHeight,
+    cancelPredict,
+    cardId,
+    isBusy,
+    isPredicting,
+    isStreaming,
+    lastPredictedText,
+    playerAssistEnabled,
+    setCardDraft,
+    text,
+  ]);
+
+  const handleUndoPredictedDraft = useCallback(() => {
+    if (backupUserDraft === null) {
+      return;
+    }
+    const restored = backupUserDraft;
+    setBackupUserDraft(null);
+    setLastPredictedText(null);
+    setText(restored);
+    setCardDraft(cardId, { text: restored });
+    window.requestAnimationFrame(() => {
+      adjustTextareaHeight();
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        const len = restored.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+  }, [adjustTextareaHeight, backupUserDraft, cardId, setCardDraft]);
 
   const handleAbortClick = useCallback(async () => {
     if (isAborting) {
@@ -824,7 +1007,7 @@ export function Composer({
               </button>
             </div>
 
-            {/* 右侧：推进剧情单轮开关 + 快捷模型下拉胶囊 + 发送/中断按钮 */}
+            {/* 右侧：推进剧情单轮开关 + 可选骰子帮写钮 + 快捷模型下拉胶囊 + 发送/中断按钮 */}
             <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
               {/* 「推进剧情」单轮切换开关 */}
               <button
@@ -843,6 +1026,52 @@ export function Composer({
                 <Sparkles className="h-3.5 w-3.5 shrink-0" />
                 <span className="whitespace-nowrap">推进剧情</span>
               </button>
+
+              {playerAssistEnabled && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handlePredictInput()}
+                    disabled={!isPredicting && (isStreaming || isBusy)}
+                    title={
+                      isPredicting
+                        ? '点击取消生成玩家回复建议'
+                        : assistAction.mode === 'expand'
+                          ? '按当前输入的意图草稿，以玩家视角润色扩写'
+                          : assistAction.mode === 'reroll'
+                            ? '不满意当前建议？点击换一个新方向重摇'
+                            : '以玩家已知视角帮你预测并填写下一句回复'
+                    }
+                    className={cn(
+                      'inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-45',
+                      isPredicting
+                        ? 'border-[var(--accent)]/45 bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {isPredicting ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    ) : (
+                      <Dices className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                    )}
+                    <span className="whitespace-nowrap">
+                      {isPredicting ? '取消' : assistAction.label}
+                    </span>
+                  </button>
+
+                  {backupUserDraft !== null && !isPredicting && (
+                    <button
+                      type="button"
+                      onClick={handleUndoPredictedDraft}
+                      title="恢复扩写前的原草稿"
+                      aria-label="恢复原草稿"
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </>
+              )}
 
               {/* 快捷模型下拉胶囊 */}
               <DropdownMenu.Root>

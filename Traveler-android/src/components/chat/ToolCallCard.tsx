@@ -352,15 +352,17 @@ function AsyncImageCard({
         style,
       ]}
     >
-      <AuthImage
-        mediaId={mediaId}
-        fallbackText="配图"
-        showLoadingIndicator
-        contentFit="cover"
-        borderRadius={0}
-        style={styles.readyImage}
-        onPress={() => void handleOpenLightbox()}
-      />
+      <View style={styles.imageStage}>
+        <AuthImage
+          mediaId={mediaId}
+          fallbackText="配图"
+          showLoadingIndicator
+          contentFit="cover"
+          borderRadius={0}
+          style={styles.readyImage}
+          onPress={() => void handleOpenLightbox()}
+        />
+      </View>
 
       {promptText || hasToolDetails ? (
         <View
@@ -820,6 +822,13 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth * 2,
     overflow: 'hidden',
     width: '100%',
+    maxWidth: 440,
+    alignSelf: 'center',
+  },
+  imageStage: {
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   skeletonCanvas: {
     width: '100%',
@@ -847,13 +856,18 @@ const styles = StyleSheet.create({
     gap: 10,
     padding: 12,
     borderWidth: StyleSheet.hairlineWidth * 2,
+    width: '100%',
+    maxWidth: 440,
+    alignSelf: 'center',
   },
   readyImage: {
     width: '100%',
     aspectRatio: 4 / 3,
     maxHeight: 340,
+    alignSelf: 'center',
   },
   imageCaptionBar: {
+    width: '100%',
     borderTopWidth: StyleSheet.hairlineWidth * 2,
     paddingHorizontal: 10,
     paddingVertical: 8,

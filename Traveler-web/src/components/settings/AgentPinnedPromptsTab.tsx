@@ -30,6 +30,7 @@ const AGENT_SCOPE_HINTS: Record<SlotName, string> = {
   compact: '作用于历史轮次接近上下文水位时的摘要压缩调用（ContextCompactor）。',
   heartbeat: '作用于空闲时段主动消息决策（即便回退使用 back 模型槽位，仍优先使用此处置顶提示词）。',
   state: '作用于每轮对话后的结构化状态结算（即便回退使用其他模型槽位，仍优先使用此处置顶提示词）。',
+  player: '作用于输入框「骰子」玩家视角代笔与草稿扩写调用（即便回退使用 main 模型槽位，仍优先使用此处置顶提示词）。',
   architect: '作用于角色卡构建师全部四阶段对话与工具循环调用。',
 };
 
@@ -41,6 +42,7 @@ function createEmptyPrompts(): Record<SlotName, string> {
     compact: '',
     heartbeat: '',
     state: '',
+    player: '',
     architect: '',
   };
 }

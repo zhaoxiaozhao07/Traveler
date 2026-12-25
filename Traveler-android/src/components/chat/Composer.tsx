@@ -20,8 +20,10 @@ import {
   Camera,
   ChevronDown,
   Cpu,
+  Dices,
   Image as ImageIcon,
   Plus,
+  RotateCcw,
   Sparkles,
   Square,
   X,
@@ -29,6 +31,7 @@ import {
 import {
   getModelSlots,
   listModels,
+  predictPlayerInput,
   queryKeys,
   uploadMedia,
 } from '@/api/endpoints';
@@ -37,6 +40,7 @@ import { BottomSheetModal } from '@/components/ui';
 import { toast } from '@/components/common';
 import { useUIStore } from '@/stores';
 import { useTheme } from '@/theme';
+import { resolvePlayerAssistAction } from './composerHelpers';
 import { getShortModelLabel } from './ModelQuickPickerSheet';
 
 interface MobileAttachmentItem {
@@ -58,6 +62,8 @@ export interface ComposerProps {
   cardName?: string;
   isStreaming: boolean;
   isBusy: boolean;
+  /** 当前角色卡是否启用玩家输入预测（输入框骰子代笔按钮） */
+  playerAssistEnabled?: boolean;
   /** 外部触发聚焦并同步草稿的版本号（如用户气泡回退并编辑） */
   focusTrigger?: number;
   onSubmit: (payload: {
@@ -80,6 +86,7 @@ export function Composer({
   cardName,
   isStreaming,
   isBusy,
+  playerAssistEnabled = false,
   focusTrigger = 0,
   onSubmit,
   onAbort,
@@ -100,18 +107,45 @@ export function Composer({
   const [attachments, setAttachments] = useState<MobileAttachmentItem[]>([]);
   const [attachSheetOpen, setAttachSheetOpen] = useState(false);
   const [isAborting, setIsAborting] = useState(false);
+  const [isPredicting, setIsPredicting] = useState(false);
+  const [lastPredictedText, setLastPredictedText] = useState<string | null>(
+    null,
+  );
+  const [backupUserDraft, setBackupUserDraft] = useState<string | null>(null);
 
   const inputRef = useRef<TextInput | null>(null);
+  const predictAbortRef = useRef<AbortController | null>(null);
   const activeCardIdRef = useRef(cardId);
   activeCardIdRef.current = cardId;
 
-  // 切换角色卡时清理局部附件并恢复目标卡已保留的草稿与单轮开关
+  const cancelPredict = useCallback(() => {
+    if (predictAbortRef.current) {
+      predictAbortRef.current.abort();
+      predictAbortRef.current = null;
+    }
+    setIsPredicting(false);
+  }, []);
+
+  // 组件卸载时中止尚未完成的预测请求
   useEffect(() => {
+    return () => {
+      if (predictAbortRef.current) {
+        predictAbortRef.current.abort();
+        predictAbortRef.current = null;
+      }
+    };
+  }, []);
+
+  // 切换角色卡时清理局部附件、中止预测状态并恢复目标卡已保留的草稿与单轮开关
+  useEffect(() => {
+    cancelPredict();
     const nextDraft = useUIStore.getState().draftsByCard[cardId];
     setText(nextDraft?.text ?? '');
     setForceDirector(nextDraft?.forceDirector ?? false);
     setAttachments([]);
-  }, [cardId]);
+    setLastPredictedText(null);
+    setBackupUserDraft(null);
+  }, [cancelPredict, cardId]);
 
   // 外部回填草稿后自动同步文本并聚焦输入框（如回退并编辑）
   useEffect(() => {
@@ -358,6 +392,7 @@ export function Composer({
     }
 
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    cancelPredict();
 
     const submitCardId = cardId;
     const prevText = text;
@@ -367,6 +402,8 @@ export function Composer({
     setText('');
     setForceDirector(false);
     setAttachments([]);
+    setLastPredictedText(null);
+    setBackupUserDraft(null);
     clearCardDraft(submitCardId);
 
     const accepted = await onSubmit({
@@ -387,6 +424,7 @@ export function Composer({
     }
   }, [
     attachments,
+    cancelPredict,
     cardId,
     clearCardDraft,
     forceDirector,
@@ -420,6 +458,108 @@ export function Composer({
       return next;
     });
   };
+
+  const assistAction = useMemo(
+    () =>
+      resolvePlayerAssistAction({
+        currentText: text,
+        lastPredictedText,
+      }),
+    [lastPredictedText, text],
+  );
+
+  const handlePredictInput = useCallback(async () => {
+    if (isPredicting) {
+      cancelPredict();
+      return;
+    }
+    if (!playerAssistEnabled || isStreaming || isBusy) {
+      return;
+    }
+    void Haptics.selectionAsync().catch(() => {});
+    const targetCardId = cardId;
+    const action = resolvePlayerAssistAction({
+      currentText: text,
+      lastPredictedText,
+    });
+    const prevManualDraft = action.shouldBackupDraft ? text : null;
+
+    const controller = new AbortController();
+    predictAbortRef.current = controller;
+    setIsPredicting(true);
+    try {
+      const res = await predictPlayerInput(
+        targetCardId,
+        {
+          draft_hint: action.draftHint,
+          exclude_previous: action.excludePrevious,
+        },
+        { signal: controller.signal },
+      );
+      if (
+        controller.signal.aborted ||
+        activeCardIdRef.current !== targetCardId
+      ) {
+        return;
+      }
+      const nextSuggestion = res.suggestion.trim();
+      if (!nextSuggestion) {
+        toast.warn('未生成有效回复建议，请重试');
+        return;
+      }
+      if (prevManualDraft !== null) {
+        setBackupUserDraft(prevManualDraft);
+      }
+      setLastPredictedText(nextSuggestion);
+      setText(nextSuggestion);
+      setCardDraft(targetCardId, { text: nextSuggestion });
+      if (nextSuggestion.includes('\n') || nextSuggestion.length >= 24) {
+        setIsMultilineInput(true);
+      }
+      void Haptics.selectionAsync().catch(() => {});
+    } catch (err) {
+      const isAbortedErr =
+        controller.signal.aborted ||
+        (err instanceof Error &&
+          (err.name === 'AbortError' ||
+            (err as { code?: string }).code === 'ABORTED'));
+      if (!isAbortedErr && activeCardIdRef.current === targetCardId) {
+        toast.error(
+          err instanceof Error ? err.message : '生成玩家回复建议失败',
+        );
+      }
+    } finally {
+      if (predictAbortRef.current === controller) {
+        predictAbortRef.current = null;
+        setIsPredicting(false);
+      }
+    }
+  }, [
+    cancelPredict,
+    cardId,
+    isBusy,
+    isPredicting,
+    isStreaming,
+    lastPredictedText,
+    playerAssistEnabled,
+    setCardDraft,
+    text,
+  ]);
+
+  const handleUndoPredictedDraft = useCallback(() => {
+    if (backupUserDraft === null) {
+      return;
+    }
+    void Haptics.selectionAsync().catch(() => {});
+    const restored = backupUserDraft;
+    setBackupUserDraft(null);
+    setLastPredictedText(null);
+    setText(restored);
+    setCardDraft(cardId, { text: restored });
+    if (!restored.includes('\n') && restored.length < 24) {
+      setIsMultilineInput(false);
+    }
+  }, [backupUserDraft, cardId, setCardDraft]);
 
   const showMissingModelHint =
     isGlobalSlotsLoaded && isCardSlotsLoaded && !effectiveModelId;
@@ -490,44 +630,115 @@ export function Composer({
           </Pressable>
         ) : null}
 
-        {/* 1. 顶部单手紧凑控制条：推进剧情单轮开关 + main 模型快切胶囊 */}
+        {/* 1. 顶部单手紧凑控制条：推进剧情单轮开关 + 可选骰子帮写钮 + main 模型快切胶囊 */}
         <View style={styles.controlsBar}>
-          <Pressable
-            testID="chat-force-director-btn"
-            accessibilityRole="switch"
-            accessibilityState={{ checked: forceDirector }}
-            accessibilityLabel="本轮推进剧情"
-            disabled={isStreaming}
-            hitSlop={{ top: 7, bottom: 7, left: 4, right: 4 }}
-            onPress={handleToggleForceDirector}
-            style={({ pressed }) => [
-              styles.controlPill,
-              {
-                backgroundColor: forceDirector
-                  ? colors.accentSoft
-                  : pressed
-                    ? colors.surfaceActive
-                    : capsuleSurfaceBg,
-                borderColor: forceDirector ? colors.accent : colors.border,
-                borderRadius: radii.pill,
-                opacity: isStreaming ? 0.5 : 1,
-              },
-            ]}
-          >
-            <Sparkles
-              size={13}
-              color={forceDirector ? colors.accent : colors.foregroundMuted}
-            />
-            <Text
-              style={{
-                fontSize: 12,
-                fontWeight: '600',
-                color: forceDirector ? colors.accent : colors.foregroundMuted,
-              }}
+          <View style={styles.controlsLeft}>
+            <Pressable
+              testID="chat-force-director-btn"
+              accessibilityRole="switch"
+              accessibilityState={{ checked: forceDirector }}
+              accessibilityLabel="本轮推进剧情"
+              disabled={isStreaming}
+              hitSlop={{ top: 7, bottom: 7, left: 4, right: 4 }}
+              onPress={handleToggleForceDirector}
+              style={({ pressed }) => [
+                styles.controlPill,
+                {
+                  backgroundColor: forceDirector
+                    ? colors.accentSoft
+                    : pressed
+                      ? colors.surfaceActive
+                      : capsuleSurfaceBg,
+                  borderColor: forceDirector ? colors.accent : colors.border,
+                  borderRadius: radii.pill,
+                  opacity: isStreaming ? 0.5 : 1,
+                },
+              ]}
             >
-              推进剧情
-            </Text>
-          </Pressable>
+              <Sparkles
+                size={13}
+                color={forceDirector ? colors.accent : colors.foregroundMuted}
+              />
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: '600',
+                  color: forceDirector ? colors.accent : colors.foregroundMuted,
+                }}
+              >
+                推进剧情
+              </Text>
+            </Pressable>
+
+            {playerAssistEnabled ? (
+              <>
+                <Pressable
+                  testID="chat-predict-input-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    isPredicting
+                      ? '取消生成玩家回复建议'
+                      : `玩家视角${assistAction.label}`
+                  }
+                  disabled={!isPredicting && (isStreaming || isBusy)}
+                  hitSlop={{ top: 7, bottom: 7, left: 4, right: 4 }}
+                  onPress={() => void handlePredictInput()}
+                  style={({ pressed }) => [
+                    styles.controlPill,
+                    {
+                      backgroundColor: isPredicting
+                        ? colors.accentSoft
+                        : pressed
+                          ? colors.surfaceActive
+                          : capsuleSurfaceBg,
+                      borderColor: isPredicting ? colors.accent : colors.border,
+                      borderRadius: radii.pill,
+                      opacity: !isPredicting && (isStreaming || isBusy) ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  {isPredicting ? (
+                    <ActivityIndicator size={12} color={colors.accent} />
+                  ) : (
+                    <Dices size={13} color={colors.accent} />
+                  )}
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      fontWeight: '600',
+                      color: isPredicting
+                        ? colors.accent
+                        : colors.foregroundMuted,
+                    }}
+                  >
+                    {isPredicting ? '取消' : assistAction.label}
+                  </Text>
+                </Pressable>
+
+                {backupUserDraft !== null && !isPredicting ? (
+                  <Pressable
+                    testID="chat-predict-undo-btn"
+                    accessibilityRole="button"
+                    accessibilityLabel="恢复原草稿"
+                    hitSlop={{ top: 7, bottom: 7, left: 4, right: 4 }}
+                    onPress={handleUndoPredictedDraft}
+                    style={({ pressed }) => [
+                      styles.undoAssistBtn,
+                      {
+                        backgroundColor: pressed
+                          ? colors.surfaceActive
+                          : capsuleSurfaceBg,
+                        borderColor: colors.border,
+                        borderRadius: radii.pill,
+                      },
+                    ]}
+                  >
+                    <RotateCcw size={12.5} color={colors.foregroundMuted} />
+                  </Pressable>
+                ) : null}
+              </>
+            ) : null}
+          </View>
 
           <Pressable
             testID="chat-model-picker-btn"
@@ -674,8 +885,18 @@ export function Composer({
             accessibilityLabel="对话消息输入框"
             value={text}
             onChangeText={(next) => {
+              if (isPredicting) {
+                cancelPredict();
+              }
               setText(next);
               setCardDraft(cardId, { text: next });
+              if (
+                lastPredictedText !== null &&
+                next.trim() !== lastPredictedText.trim()
+              ) {
+                setLastPredictedText(null);
+                setBackupUserDraft(null);
+              }
               if (!next.includes('\n') && next.length < 24) {
                 setIsMultilineInput(false);
               }
@@ -840,17 +1061,32 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
   },
+  controlsLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
   controlPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 11,
+    paddingHorizontal: 10,
     paddingVertical: 5,
     minHeight: 30,
     borderWidth: StyleSheet.hairlineWidth * 2,
   },
+  undoAssistBtn: {
+    width: 30,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth * 2,
+  },
   modelPill: {
-    maxWidth: '58%',
+    flexShrink: 1,
+    minWidth: 72,
+    maxWidth: '48%',
   },
   overrideDot: {
     width: 6,

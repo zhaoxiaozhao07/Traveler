@@ -49,7 +49,7 @@ AGENT_PINNED_SYSTEM_PROMPTS_SETTING_KEY = "agent_pinned_system_prompts"
 
 
 def normalize_pinned_system_prompts(raw: Mapping[str, Any] | None) -> dict[SlotName, str]:
-    """规范化各 Agent 置顶系统提示词映射，确保始终包含全部 7 个标准 Agent 键。"""
+    """规范化各 Agent 置顶系统提示词映射，确保始终包含全部标准 Agent 键。"""
     normalized: dict[SlotName, str] = {slot: "" for slot in ALL_SLOT_NAMES}
     if not isinstance(raw, Mapping):
         return normalized

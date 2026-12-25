@@ -707,6 +707,9 @@ export default function ChatScreen() {
               }
               isStreaming={isStreaming || isSubmitting || isRegenerating}
               isBusy={isRewinding || isRegeneratingState}
+              playerAssistEnabled={Boolean(
+                activeCard.player_assist_config?.enabled,
+              )}
               focusTrigger={composerFocusTrigger}
               onSubmit={handleSubmit}
               onAbort={handleAbort}

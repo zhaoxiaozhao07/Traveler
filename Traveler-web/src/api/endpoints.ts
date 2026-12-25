@@ -53,6 +53,8 @@ import type {
   ModelRecord,
   ModelSlotItemRequest,
   ModelSlotRecord,
+  PredictPlayerInputRequest,
+  PredictPlayerInputResponse,
   ProbeJsonResponse,
   ProviderCreateRequest,
   ProviderPatchRequest,
@@ -251,6 +253,21 @@ export function writeCardFile(
 // =============================================================================
 // 2. 对话、重生成、中断与时空回溯
 // =============================================================================
+
+export function predictPlayerInput(
+  cardId: string,
+  body: PredictPlayerInputRequest = {},
+  options?: { signal?: AbortSignal },
+): Promise<PredictPlayerInputResponse> {
+  return apiRequest<PredictPlayerInputResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/predict-input`,
+    {
+      method: 'POST',
+      body,
+      signal: options?.signal,
+    },
+  );
+}
 
 export function listTurns(
   cardId: string,

@@ -653,15 +653,15 @@ function createMarkdownComponents(isStreamingChunk: boolean): Components {
     img({ alt, src, ...props }) {
       const localAuthMedia = parseLocalAuthMedia(src);
       if (localAuthMedia) {
-        // 同源受鉴权保护的 /api/v1/media/ 图片自动转交 AuthImage 加载，防止 401 裂图
+        // 同源受鉴权保护的 /api/v1/media/ 图片自动转交 AuthImage 加载，防止 401 裂图并居中展示
         return (
           <AuthImage
             mediaId={localAuthMedia.mediaId}
             src={localAuthMedia.mediaId ? undefined : localAuthMedia.localSrc}
             alt={alt ?? '插图'}
             zoomable
-            className="my-2 inline-block max-w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]"
-            imgClassName="max-h-[420px] w-auto max-w-full object-contain"
+            className="mx-auto my-2.5 block w-fit max-w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]"
+            imgClassName="mx-auto block max-h-[420px] w-auto max-w-full object-contain"
           />
         );
       }
@@ -671,7 +671,7 @@ function createMarkdownComponents(isStreamingChunk: boolean): Components {
           src={src}
           alt={alt ?? '插图'}
           loading="lazy"
-          className="my-2 max-h-[420px] max-w-full rounded-xl border border-[var(--border-subtle)] object-contain"
+          className="mx-auto my-2.5 block max-h-[420px] max-w-full rounded-xl border border-[var(--border-subtle)] object-contain"
           {...props}
         />
       );

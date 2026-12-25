@@ -63,19 +63,25 @@ import { UserBubble } from './UserBubble';
 import {
   collectSlidOutTurns,
   computePostGenerationScrollTarget,
+  evaluateBottomSeekStep,
   isMainReplyActivelyStreaming,
   mergePreservedOlderTurns,
   RETAINED_OLDER_TURNS_ON_BOTTOM,
   shouldAutoLoadOlderTurns,
   shouldInferLegacyStateSettling,
+  shouldShowScrollFabGroup,
   shouldSkipPostGenerationScrollToStart,
 } from './messageListHelpers';
 
 const PAGE_SIZE = 50;
 const NEAR_BOTTOM_THRESHOLD = 80;
 const NEAR_TOP_THRESHOLD = 160;
-const INITIAL_SCROLL_SETTLE_WINDOW_MS = 650;
 const STREAM_SCROLL_THROTTLE_MS = 100;
+const SCROLL_FAB_HIDE_DELAY_MS = 1000;
+const SCROLL_FAB_MOMENTUM_END_DELAY_MS = 800;
+const BOTTOM_SEEK_POLL_INTERVAL_MS = 56;
+const BOTTOM_SEEK_ANIMATION_HOLD_MS = 280;
+const BOTTOM_SEEK_MAX_DURATION_MS = 2800;
 const MAINTAIN_VISIBLE_POSITION_CONFIG = { minIndexForVisible: 0 } as const;
 const EMPTY_TURNS: TurnRecord[] = [];
 
@@ -515,6 +521,7 @@ export function MessageList({
   const [olderError, setOlderError] = useState<string | null>(null);
   const [isNearBottom, setIsNearBottom] = useState(true);
   const [isNearTop, setIsNearTop] = useState(true);
+  const [isScrollFabVisible, setIsScrollFabVisible] = useState(false);
   const [expandedStateTurnIds, setExpandedStateTurnIds] = useState<Set<string>>(
     () => new Set(),
   );
@@ -534,6 +541,36 @@ export function MessageList({
 
   const isNearBottomRef = useRef(true);
   const isNearTopRef = useRef(true);
+  const isScrollFabVisibleRef = useRef(false);
+  const scrollFabHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const listItemsRef = useRef<MessageListItem[]>([]);
+  const bottomSeekTimerRef = useRef<ReturnType<typeof setInterval> | null>(
+    null,
+  );
+  const bottomSeekRef = useRef<{
+    active: boolean;
+    cardId: string;
+    reason: 'initial' | 'manual' | 'trigger';
+    preferAnimated: boolean;
+    startedAt: number;
+    lastHeightGrowthAt: number;
+    attempts: number;
+    animatingUntil: number;
+    lastDispatchedOffset: number | null;
+  }>({
+    active: false,
+    cardId: '',
+    reason: 'initial',
+    preferAnimated: false,
+    startedAt: 0,
+    lastHeightGrowthAt: 0,
+    attempts: 0,
+    animatingUntil: 0,
+    lastDispatchedOffset: null,
+  });
+  const driveBottomSeekRef = useRef<() => void>(() => {});
   const userDraggedAwayRef = useRef(false);
   const userTouchSessionRef = useRef(false);
   const userTouchedAfterSettleRef = useRef(false);
@@ -585,6 +622,64 @@ export function MessageList({
     pendingScrollTimersRef.current.clear();
   }, []);
 
+  const clearScrollFabHideTimer = useCallback(() => {
+    if (scrollFabHideTimerRef.current !== null) {
+      clearTimeout(scrollFabHideTimerRef.current);
+      scrollFabHideTimerRef.current = null;
+    }
+  }, []);
+
+  const hideScrollFabImmediate = useCallback(() => {
+    clearScrollFabHideTimer();
+    if (isScrollFabVisibleRef.current) {
+      isScrollFabVisibleRef.current = false;
+      setIsScrollFabVisible(false);
+    }
+  }, [clearScrollFabHideTimer]);
+
+  const showScrollFab = useCallback(() => {
+    clearScrollFabHideTimer();
+    const { contentHeight, layoutHeight } = scrollMetricsRef.current;
+    const isScrollable =
+      (layoutHeight > 0 && contentHeight > layoutHeight + 24) ||
+      !isNearTopRef.current ||
+      !isNearBottomRef.current;
+    if (isScrollable && !isScrollFabVisibleRef.current) {
+      isScrollFabVisibleRef.current = true;
+      setIsScrollFabVisible(true);
+    }
+  }, [clearScrollFabHideTimer]);
+
+  const scheduleHideScrollFab = useCallback(
+    (delayMs: number = SCROLL_FAB_HIDE_DELAY_MS) => {
+      clearScrollFabHideTimer();
+      scrollFabHideTimerRef.current = setTimeout(() => {
+        scrollFabHideTimerRef.current = null;
+        if (!isUserDraggingRef.current && isScrollFabVisibleRef.current) {
+          isScrollFabVisibleRef.current = false;
+          setIsScrollFabVisible(false);
+        }
+      }, delayMs);
+    },
+    [clearScrollFabHideTimer],
+  );
+
+  const stopBottomSeek = useCallback(() => {
+    if (bottomSeekTimerRef.current !== null) {
+      clearInterval(bottomSeekTimerRef.current);
+      bottomSeekTimerRef.current = null;
+    }
+    if (
+      bottomSeekRef.current.active &&
+      bottomSeekRef.current.reason === 'initial'
+    ) {
+      initialScrollSettlingUntilRef.current = 0;
+    }
+    bottomSeekRef.current.active = false;
+    bottomSeekRef.current.animatingUntil = 0;
+    bottomSeekRef.current.lastDispatchedOffset = null;
+  }, []);
+
   const scheduleScrollTask = useCallback(
     (fn: () => void, delayMs: number): ReturnType<typeof setTimeout> => {
       const timer = setTimeout(() => {
@@ -598,16 +693,20 @@ export function MessageList({
   );
   scheduleScrollTaskRef.current = scheduleScrollTask;
 
-  // 组件卸载时彻底清理所有挂起的滚动定时器
+  // 组件卸载时彻底清理所有挂起的滚动、寻底与悬浮按钮定时器
   useEffect(() => {
     return () => {
       clearPendingScrollTimers();
+      clearScrollFabHideTimer();
+      stopBottomSeek();
     };
-  }, [clearPendingScrollTimers]);
+  }, [clearPendingScrollTimers, clearScrollFabHideTimer, stopBottomSeek]);
 
   // 切卡或回退时重置更早分页、滚动任务与弹窗状态
   useEffect(() => {
     clearPendingScrollTimers();
+    hideScrollFabImmediate();
+    stopBottomSeek();
     setOlderTurns([]);
     setHasMoreOlder(true);
     setIsLoadingOlder(false);
@@ -633,11 +732,19 @@ export function MessageList({
     slotLayoutMapRef.current.clear();
     assistantViewRefsMapRef.current.clear();
     prevLatestTurnsRef.current = [];
-  }, [card.id, clearPendingScrollTimers, rewindVersion]);
+  }, [
+    card.id,
+    clearPendingScrollTimers,
+    hideScrollFabImmediate,
+    rewindVersion,
+    stopBottomSeek,
+  ]);
 
   // 切换导演调试视角时清理已加载分页与 debug 缓存防剧透残留
   useEffect(() => {
     clearPendingScrollTimers();
+    hideScrollFabImmediate();
+    stopBottomSeek();
     setOlderTurns([]);
     setHasMoreOlder(true);
     setIsLoadingOlder(false);
@@ -661,13 +768,22 @@ export function MessageList({
         exact: true,
       });
     }
-  }, [card.id, clearPendingScrollTimers, directorDebugMode, queryClient]);
+  }, [
+    card.id,
+    clearPendingScrollTimers,
+    directorDebugMode,
+    hideScrollFabImmediate,
+    queryClient,
+    stopBottomSeek,
+  ]);
 
   useEffect(() => {
     initialScrolledCardRef.current = null;
     initialScrollSettlingUntilRef.current = 0;
     isNearBottomRef.current = true;
     isNearTopRef.current = true;
+    hideScrollFabImmediate();
+    stopBottomSeek();
     userDraggedAwayRef.current = false;
     userTouchSessionRef.current = false;
     isUserDraggingRef.current = false;
@@ -676,7 +792,7 @@ export function MessageList({
     scrollMetricsRef.current = { offsetY: 0, contentHeight: 0, layoutHeight: 0 };
     setIsNearBottom(true);
     setIsNearTop(true);
-  }, [card.id]);
+  }, [card.id, hideScrollFabImmediate, stopBottomSeek]);
 
   // 同步捕捉超 50 轮最新页滑动窗口右移被挤出的头部旧轮次，零帧丢失并防止 FlatList 全表索引错位
   const slidOutInCurrentRender = useMemo<TurnRecord[]>(() => {
@@ -767,6 +883,8 @@ export function MessageList({
       if (prev.length <= RETAINED_OLDER_TURNS_ON_BOTTOM) {
         return prev;
       }
+      // 头部裁剪会整体平移后续项的纵坐标，清空旧缓存防止寻底读取过期坐标
+      slotLayoutMapRef.current.clear();
       setHasMoreOlder(true);
       return prev.slice(prev.length - RETAINED_OLDER_TURNS_ON_BOTTOM);
     });
@@ -818,9 +936,135 @@ export function MessageList({
     }
   }, []);
 
+  /**
+   * 闭环直达最新楼层推进器：
+   * 规避 React Native VirtualizedList 无 getItemLayout 时尾项占位被 constrainToMeasured 截断为 0 的问题，
+   * 持续推进虚拟化挂载窗口直至最后一个列表项（最新楼层）完成原生测高并稳稳贴底。
+   */
+  const driveBottomSeek = useCallback(() => {
+    const seek = bottomSeekRef.current;
+    if (!seek.active) {
+      return;
+    }
+    if (seek.cardId !== card.id) {
+      stopBottomSeek();
+      return;
+    }
+    if (
+      seek.reason !== 'manual' &&
+      (hasSettledMainInCurrentRunRef.current ||
+        pendingPostGenSlotKeyRef.current !== null)
+    ) {
+      stopBottomSeek();
+      return;
+    }
+
+    const now = Date.now();
+    if (now < seek.animatingUntil) {
+      return;
+    }
+
+    const items = listItemsRef.current;
+    const lastItem = items.length > 0 ? items[items.length - 1] : null;
+    const lastLayout = lastItem
+      ? slotLayoutMapRef.current.get(lastItem.slotKey)
+      : undefined;
+    const isLastItemMeasured = Boolean(
+      lastLayout &&
+        lastLayout.cellTopY !== undefined &&
+        lastLayout.cellHeight !== undefined &&
+        lastLayout.cellHeight > 0,
+    );
+
+    const decision = evaluateBottomSeekStep({
+      itemCount: items.length,
+      layoutHeight: scrollMetricsRef.current.layoutHeight,
+      contentHeight: scrollMetricsRef.current.contentHeight,
+      offsetY: scrollMetricsRef.current.offsetY,
+      isLastItemMeasured,
+      lastItemTopY: lastLayout?.cellTopY ?? null,
+      lastItemHeight: lastLayout?.cellHeight ?? null,
+      preferAnimated: seek.preferAnimated,
+      msSinceLastHeightGrowth: now - seek.lastHeightGrowthAt,
+      elapsedMs: now - seek.startedAt,
+      attempts: seek.attempts,
+      maxDurationMs: BOTTOM_SEEK_MAX_DURATION_MS,
+    });
+
+    if (decision.kind === 'done') {
+      stopBottomSeek();
+      return;
+    }
+    if (decision.kind === 'wait_layout' || decision.kind === 'hold_settle') {
+      return;
+    }
+
+    seek.attempts += 1;
+    if (decision.animated) {
+      seek.animatingUntil = now + BOTTOM_SEEK_ANIMATION_HOLD_MS;
+    } else {
+      seek.animatingUntil = 0;
+    }
+
+    const prevDispatched = seek.lastDispatchedOffset;
+    seek.lastDispatchedOffset = decision.targetOffset;
+    scrollToNativeBottom(decision.animated, true);
+
+    // 若无动画推进时原生 scrollToEnd 尚未将偏移推至目标区，补发 scrollToOffset 强制驱动虚拟列表扩展下一批
+    if (
+      !decision.animated &&
+      decision.targetOffset > 0 &&
+      (Math.abs(scrollMetricsRef.current.offsetY - (prevDispatched ?? -1)) > 24 ||
+        scrollMetricsRef.current.offsetY + scrollMetricsRef.current.layoutHeight <
+          decision.targetOffset)
+    ) {
+      try {
+        listRef.current?.scrollToOffset({
+          offset: decision.targetOffset,
+          animated: false,
+        });
+      } catch {
+        // 列表尚未完成初次测量时静默忽略
+      }
+    }
+  }, [card.id, scrollToNativeBottom, stopBottomSeek]);
+  driveBottomSeekRef.current = driveBottomSeek;
+
+  const startBottomSeek = useCallback(
+    (reason: 'initial' | 'manual' | 'trigger', preferAnimated: boolean) => {
+      stopBottomSeek();
+      const now = Date.now();
+      if (reason === 'initial') {
+        initialScrolledCardRef.current = card.id;
+        initialScrollSettlingUntilRef.current =
+          now + BOTTOM_SEEK_MAX_DURATION_MS;
+      }
+      bottomSeekRef.current = {
+        active: true,
+        cardId: card.id,
+        reason,
+        preferAnimated,
+        startedAt: now,
+        lastHeightGrowthAt: now,
+        attempts: 0,
+        animatingUntil: 0,
+        lastDispatchedOffset: null,
+      };
+      driveBottomSeek();
+      if (bottomSeekRef.current.active) {
+        bottomSeekTimerRef.current = setInterval(() => {
+          driveBottomSeekRef.current();
+        }, BOTTOM_SEEK_POLL_INTERVAL_MS);
+      }
+    },
+    [card.id, driveBottomSeek, stopBottomSeek],
+  );
+
   const scrollToTop = useCallback(
     (animated = true) => {
       clearPendingScrollTimers();
+      stopBottomSeek();
+      hideScrollFabImmediate();
       pendingPostGenSlotKeyRef.current = null;
       userDraggedAwayRef.current = true;
       isNearTopRef.current = true;
@@ -836,28 +1080,35 @@ export function MessageList({
         // 列表尚未完成初次测量时静默忽略
       }
     },
-    [clearPendingScrollTimers],
+    [clearPendingScrollTimers, hideScrollFabImmediate, stopBottomSeek],
   );
 
   const scrollToBottom = useCallback(
     (animated = true) => {
       clearPendingScrollTimers();
+      hideScrollFabImmediate();
       pendingPostGenSlotKeyRef.current = null;
       userDraggedAwayRef.current = false;
       isNearBottomRef.current = true;
       setIsNearBottom(true);
       releaseDistantOlderTurns();
-      scrollToNativeBottom(animated, true);
+      startBottomSeek('manual', animated);
     },
-    [clearPendingScrollTimers, releaseDistantOlderTurns, scrollToNativeBottom],
+    [
+      clearPendingScrollTimers,
+      hideScrollFabImmediate,
+      releaseDistantOlderTurns,
+      startBottomSeek,
+    ],
   );
 
-  // 用户发送新消息或触发重生成时主动平滑滚到底部，展示最新输入与实时流式卡片
+  // 用户发送新消息或触发重生成时启动闭环寻底，确保无论此前位于哪一楼层都能直达最新输入与流式回复
   useEffect(() => {
     if (scrollTrigger <= 0) {
       return;
     }
     clearPendingScrollTimers();
+    hideScrollFabImmediate();
     pendingPostGenSlotKeyRef.current = null;
     settledScrollDoneSlotRef.current = null;
     hasSettledMainInCurrentRunRef.current = false;
@@ -870,15 +1121,13 @@ export function MessageList({
     isNearBottomRef.current = true;
     setIsNearBottom(true);
     releaseDistantOlderTurns();
-    scheduleScrollTask(() => {
-      scrollToNativeBottom(true, true);
-    }, 60);
+    startBottomSeek('trigger', true);
   }, [
     clearPendingScrollTimers,
+    hideScrollFabImmediate,
     releaseDistantOlderTurns,
-    scheduleScrollTask,
-    scrollToNativeBottom,
     scrollTrigger,
+    startBottomSeek,
   ]);
 
   // 软键盘弹出导致视口缩小时，若原本在底部则自动顺滑贴底，确保页面内容随输入框一起顶上去
@@ -972,17 +1221,22 @@ export function MessageList({
     isUserMomentumRef.current = false;
     initialScrollSettlingUntilRef.current = 0;
     pendingPostGenSlotKeyRef.current = null;
+    stopBottomSeek();
     clearPendingScrollTimers();
-  }, [clearPendingScrollTimers]);
+    showScrollFab();
+  }, [clearPendingScrollTimers, showScrollFab, stopBottomSeek]);
 
   const handleScrollEndDrag = useCallback(() => {
     isUserDraggingRef.current = false;
+    if (isScrollFabVisibleRef.current) {
+      scheduleHideScrollFab(SCROLL_FAB_HIDE_DELAY_MS);
+    }
     scheduleScrollTask(() => {
       if (!isUserDraggingRef.current && !isUserMomentumRef.current) {
         userTouchSessionRef.current = false;
       }
     }, 120);
-  }, [scheduleScrollTask]);
+  }, [scheduleHideScrollFab, scheduleScrollTask]);
 
   const handleMomentumScrollBegin = useCallback(() => {
     // 仅在真实触摸拖拽会话之后才视为用户惯性，屏蔽 Android 程序化滚动动画误报
@@ -994,7 +1248,10 @@ export function MessageList({
   const handleMomentumScrollEnd = useCallback(() => {
     isUserMomentumRef.current = false;
     userTouchSessionRef.current = false;
-  }, []);
+    if (isScrollFabVisibleRef.current) {
+      scheduleHideScrollFab(SCROLL_FAB_MOMENTUM_END_DELAY_MS);
+    }
+  }, [scheduleHideScrollFab]);
 
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -1025,6 +1282,14 @@ export function MessageList({
 
       const isUserInitiated =
         isUserDraggingRef.current || isUserMomentumRef.current;
+
+      // 仅用户主动滑动期间显示右下角快捷按钮，惯性滑行时持续顺延隐藏计时，停滑后自动隐藏
+      if (isUserInitiated && Math.abs(contentOffset.y - prevOffsetY) > 1) {
+        showScrollFab();
+        if (!isUserDraggingRef.current) {
+          scheduleHideScrollFab(SCROLL_FAB_HIDE_DELAY_MS);
+        }
+      }
 
       // 仅在用户主动向上滑动且远离底部时记录“已上翻”，杜绝流式内容增高引发误判
       if (
@@ -1059,7 +1324,15 @@ export function MessageList({
         void loadOlderTurns();
       }
     },
-    [card.id, hasMoreOlder, isLoadingLatest, loadOlderTurns, mergedTurns.length],
+    [
+      card.id,
+      hasMoreOlder,
+      isLoadingLatest,
+      loadOlderTurns,
+      mergedTurns.length,
+      scheduleHideScrollFab,
+      showScrollFab,
+    ],
   );
 
   const handleContentSizeChange = useCallback(
@@ -1067,32 +1340,16 @@ export function MessageList({
       const prevHeight = scrollMetricsRef.current.contentHeight;
       scrollMetricsRef.current.contentHeight = height;
 
-      // 1. 首次进入卡片载入后直接滚至底部，并在极短收敛窗口内跟进分批测量后的尾部增量
-      if (
-        !isLoadingLatest &&
-        initialScrolledCardRef.current !== card.id &&
-        height > 0
-      ) {
-        initialScrolledCardRef.current = card.id;
-        initialScrollSettlingUntilRef.current =
-          Date.now() + INITIAL_SCROLL_SETTLE_WINDOW_MS;
-        scrollToNativeBottom(false, true);
+      // 1. 寻底会话进行中：每次内容增高立即续推，直到最新楼层挂载测高并稳稳贴底
+      if (bottomSeekRef.current.active) {
+        if (height > prevHeight + 1) {
+          bottomSeekRef.current.lastHeightGrowthAt = Date.now();
+        }
+        driveBottomSeek();
         return;
       }
 
       const now = Date.now();
-      const inInitialSettle =
-        initialScrolledCardRef.current === card.id &&
-        now < initialScrollSettlingUntilRef.current &&
-        !userDraggedAwayRef.current &&
-        !isUserDraggingRef.current &&
-        !isUserMomentumRef.current;
-
-      if (inInitialSettle && height > prevHeight + 2) {
-        scrollToNativeBottom(false, true);
-        return;
-      }
-
       // 2. 严格仅在「主模型正文生成中」且用户未手动上翻或拖拽时节流跟底；
       //    状态师写状态阶段与静态阅读期间绝不抢夺滚动条！
       if (
@@ -1111,7 +1368,7 @@ export function MessageList({
         }
       }
     },
-    [card.id, isLoadingLatest, scrollToNativeBottom],
+    [card.id, driveBottomSeek, scrollToNativeBottom],
   );
 
   // 同步记录当前运行轮次是否已进入状态师结算或主回复完结期，确保首帧立即放开贴底与触发跳转
@@ -1291,6 +1548,18 @@ export function MessageList({
     shouldRenderTailLiveAssistant,
     shouldRenderTailOptimistic,
   ]);
+  listItemsRef.current = listItems;
+
+  // 首次进入或切换角色卡加载出历史消息后，启动闭环寻底直至最新楼层真实挂载并贴底
+  useEffect(() => {
+    if (
+      !isLoadingLatest &&
+      listItems.length > 0 &&
+      initialScrolledCardRef.current !== card.id
+    ) {
+      startBottomSeek('initial', false);
+    }
+  }, [card.id, isLoadingLatest, listItems.length, startBottomSeek]);
 
   const hasAnyContent = listItems.length > 0;
 
@@ -1556,6 +1825,14 @@ export function MessageList({
           cellTopY: y,
           cellHeight: height,
         });
+        if (bottomSeekRef.current.active) {
+          const items = listItemsRef.current;
+          if (items.length > 0 && items[items.length - 1].slotKey === slotKey) {
+            queueMicrotask(() => {
+              driveBottomSeekRef.current();
+            });
+          }
+        }
       };
       return (
         <View {...rest} onLayout={handleCellLayout}>
@@ -1590,6 +1867,7 @@ export function MessageList({
       wasMainGeneratingRef.current = false;
       generatingSlotKeyRef.current = null;
       userTouchedAfterSettleRef.current = false;
+      stopBottomSeek();
       pendingPostGenSlotKeyRef.current = activeTargetSlotKey;
 
       scheduleScrollTask(() => {
@@ -1630,6 +1908,7 @@ export function MessageList({
     isTargetReadyForPostGenScroll,
     performPostGenerationScroll,
     scheduleScrollTask,
+    stopBottomSeek,
   ]);
 
   const handleStateChangesExpandedChange = useCallback(
@@ -1948,19 +2227,25 @@ export function MessageList({
     footerHeightRef.current = event.nativeEvent.layout.height;
   }, []);
 
-  const handleListLayout = useCallback((event: LayoutChangeEvent) => {
-    const nextHeight = event.nativeEvent.layout.height;
-    scrollMetricsRef.current.layoutHeight = nextHeight;
-    if (
-      initialScrolledCardRef.current === card.id &&
-      isNearBottomRef.current &&
-      scrollMetricsRef.current.contentHeight > nextHeight + NEAR_TOP_THRESHOLD &&
-      isNearTopRef.current
-    ) {
-      isNearTopRef.current = false;
-      setIsNearTop(false);
-    }
-  }, [card.id]);
+  const handleListLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const nextHeight = event.nativeEvent.layout.height;
+      scrollMetricsRef.current.layoutHeight = nextHeight;
+      if (bottomSeekRef.current.active && nextHeight > 0) {
+        driveBottomSeek();
+      }
+      if (
+        initialScrolledCardRef.current === card.id &&
+        isNearBottomRef.current &&
+        scrollMetricsRef.current.contentHeight > nextHeight + NEAR_TOP_THRESHOLD &&
+        isNearTopRef.current
+      ) {
+        isNearTopRef.current = false;
+        setIsNearTop(false);
+      }
+    },
+    [card.id, driveBottomSeek],
+  );
 
   const listFooter = useMemo(() => {
     const switcher = canSwitchOpening ? (
@@ -2205,10 +2490,10 @@ export function MessageList({
           renderItem={renderItem}
           CellRendererComponent={cellRendererComponent}
           removeClippedSubviews={false}
-          initialNumToRender={10}
-          maxToRenderPerBatch={8}
-          windowSize={7}
-          updateCellsBatchingPeriod={40}
+          initialNumToRender={15}
+          maxToRenderPerBatch={15}
+          windowSize={9}
+          updateCellsBatchingPeriod={24}
           maintainVisibleContentPosition={
             isLoadingOlder || holdOlderScrollAnchor
               ? MAINTAIN_VISIBLE_POSITION_CONFIG
@@ -2236,8 +2521,13 @@ export function MessageList({
         />
       )}
 
-      {/* 右下角快捷滚动悬浮按钮组：「回到顶部」与「回到底部」 */}
-      {hasAnyContent && (!isNearTop || !isNearBottom) ? (
+      {/* 右下角快捷滚动悬浮按钮组：「回到顶部」与「回到底部」（仅用户滑动时显示，未滑动时隐藏） */}
+      {shouldShowScrollFabGroup({
+        hasAnyContent,
+        isUserScrollActive: isScrollFabVisible,
+        isNearTop,
+        isNearBottom,
+      }) ? (
         <View pointerEvents="box-none" style={styles.floatingScrollGroup}>
           {!isNearTop ? (
             <Pressable

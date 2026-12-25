@@ -66,6 +66,7 @@ from app.db.models import (
     ModelRecord,
     ModelSlotRecord,
     OptionalThinkingLevel,
+    PlayerAssistConfig,
     ProviderRecord,
     SlotName,
     StateConfig,
@@ -83,6 +84,10 @@ from app.engine.orchestrator import (
     OrchestratorError,
     TurnNotFoundError,
     _validate_card_id,
+)
+from app.engine.player_predictor import (
+    PlayerPredictorError,
+    PlayerPredictorExecutor,
 )
 from app.engine.trigger import (
     MAX_TRIGGER_REGEX_LENGTH,
@@ -174,6 +179,7 @@ class CardConfigPatchRequest(BaseModel):
     heartbeat_config: dict[str, Any] | None = None
     dream_config: dict[str, Any] | None = None
     state_config: dict[str, Any] | None = None
+    player_assist_config: dict[str, Any] | None = None
     compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     compact_max_tokens: int | None = Field(default=None, ge=1000)
     retain_director_notes: bool | None = None
@@ -228,6 +234,13 @@ class SubmitTurnRequest(BaseModel):
 
     content: str | list[dict[str, Any]]
     force_director: bool = False
+
+
+class PredictPlayerInputRequest(BaseModel):
+    """玩家视角输入预测/草稿扩写请求体。"""
+
+    draft_hint: str | None = Field(default=None, max_length=2000)
+    exclude_previous: str | None = Field(default=None, max_length=4000)
     hint: str | None = None
 
 
@@ -1178,6 +1191,19 @@ def build_api_router() -> APIRouter:
                 raise HTTPException(status_code=422, detail=f"state_config 配置非法: {exc}") from exc
             updates["state_config"] = merged_state
 
+        if "player_assist_config" in fields_set and body.player_assist_config is not None:
+            merged_pa_raw = {
+                **existing.player_assist_config.model_dump(),
+                **body.player_assist_config,
+            }
+            try:
+                merged_pa = PlayerAssistConfig.model_validate(merged_pa_raw)
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=422, detail=f"player_assist_config 配置非法: {exc}"
+                ) from exc
+            updates["player_assist_config"] = merged_pa
+
         identity_change = {'role_contract', 'name', 'narrative_mode', 'player_name'} & fields_set
         brief_change = 'player_brief' in fields_set
         if identity_change or brief_change or CARD_SETTINGS.keys() & updates.keys():
@@ -1742,6 +1768,53 @@ def build_api_router() -> APIRouter:
             raise _map_domain_error(exc) from exc
 
     # --- 2. 对话与回溯 ---
+
+    @router.post("/cards/{card_id}/predict-input")
+    async def predict_player_input_endpoint(
+        card_id: str,
+        body: PredictPlayerInputRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        """以纯玩家已知视角预测或扩写下一句回复，不落盘、不污染对话历史与前缀缓存。"""
+        rt = _get_runtime(request)
+        card = await rt.repo.get_card(card_id)
+        if card is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+        if not card.player_assist_config.enabled:
+            raise HTTPException(
+                status_code=400,
+                detail="当前角色卡尚未启用玩家输入预测功能，请先在角色卡设置中开启",
+            )
+        try:
+            vfs = rt.orchestrator.get_card_vfs(card_id)
+            timeout_sec = min(60.0, float(rt.settings.llm_timeout_seconds))
+            executor = PlayerPredictorExecutor(
+                repo=rt.repo,
+                llm_registry=rt.llm_registry,
+                timeout_seconds=timeout_sec,
+            )
+            result = await executor.predict_input(
+                card=card,
+                card_dir=vfs.card_dir,
+                draft_hint=body.draft_hint,
+                exclude_previous=body.exclude_previous,
+                timeout_seconds=timeout_sec,
+            )
+            return {
+                "card_id": card_id,
+                "suggestion": result.suggestion,
+                "mode": result.mode,
+                "slot_used": result.slot_used,
+                "model_used": result.model_used,
+            }
+        except SlotResolutionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PlayerPredictorError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
 
     @router.get("/cards/{card_id}/turns/search")
     async def search_card_turns(

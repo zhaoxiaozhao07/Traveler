@@ -24,7 +24,7 @@ ApiType = Literal[
     "anthropic-messages",
     "google-genai",
 ]
-SlotName = Literal["main", "back", "memory", "compact", "heartbeat", "state", "architect"]
+SlotName = Literal["main", "back", "memory", "compact", "heartbeat", "state", "player", "architect"]
 CacheRetention = Literal["none", "short", "long", "auto"]
 JsonOutputMode = Literal["auto", "json_schema", "json_object", "tool_forcing", "prompt"]
 TurnOrigin = Literal["user", "proactive"]
@@ -174,6 +174,13 @@ class StateConfig(BaseModel):
     enabled: bool = True
 
 
+class PlayerAssistConfig(BaseModel):
+    """单卡玩家输入预测/代笔（输入框骰子按钮）配置。"""
+
+    enabled: bool = False
+    recent_turns_window: int = Field(default=6, ge=2, le=20)
+
+
 # --- 数据库表对应领域模型 ---
 
 
@@ -230,6 +237,7 @@ class CardRecord(BaseModel):
     heartbeat_config: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
     dream_config: DreamConfig = Field(default_factory=DreamConfig)
     state_config: StateConfig = Field(default_factory=StateConfig)
+    player_assist_config: PlayerAssistConfig = Field(default_factory=PlayerAssistConfig)
     compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     compact_max_tokens: int | None = None
     retain_director_notes: bool = True
@@ -252,6 +260,7 @@ CARD_SETTINGS = {
     'heartbeat_config': HeartbeatConfig,
     'dream_config': DreamConfig,
     'state_config': StateConfig,
+    'player_assist_config': PlayerAssistConfig,
 }
 
 

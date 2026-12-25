@@ -17,7 +17,7 @@ ApiType = Literal[
     "anthropic-messages",
     "google-genai",
 ]
-SlotName = Literal["main", "back", "memory", "compact", "heartbeat", "state", "architect"]
+SlotName = Literal["main", "back", "memory", "compact", "heartbeat", "state", "player", "architect"]
 ALL_SLOT_NAMES: tuple[SlotName, ...] = (
     "main",
     "back",
@@ -25,6 +25,7 @@ ALL_SLOT_NAMES: tuple[SlotName, ...] = (
     "compact",
     "heartbeat",
     "state",
+    "player",
     "architect",
 )
 STANDARD_THINKING_LEVELS: tuple[str, ...] = (

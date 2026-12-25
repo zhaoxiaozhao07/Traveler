@@ -7,6 +7,7 @@ import {
   Check,
   Compass,
   Cpu,
+  Dices,
   Eye,
   Film,
   HeartPulse,
@@ -102,6 +103,15 @@ export const SLOT_META: Record<SlotName, SlotMetaInfo> = {
       '每轮对话后轻量结算好感、位置、物品等结构化状态，建议使用低延迟快模型（未配置时自动回退 memory -> main）。',
     defaultTemperature: 0.2,
     icon: Activity,
+  },
+  player: {
+    slot: 'player',
+    label: '玩家代笔 / 输入预测',
+    subtitle: 'player',
+    description:
+      '点击输入框骰子按钮时，站在纯玩家已知视角预测或扩写下一句回复（未配置时自动回退使用 main 主对话模型）。',
+    defaultTemperature: 0.85,
+    icon: Dices,
   },
   architect: {
     slot: 'architect',

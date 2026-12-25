@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS cards (
     heartbeat_config_json       TEXT NOT NULL,
     dream_config_json           TEXT NOT NULL DEFAULT '{"enabled":true,"cron_expr":null}',
     state_config_json           TEXT NOT NULL DEFAULT '{"enabled": true}',
+    player_assist_config_json   TEXT NOT NULL DEFAULT '{"enabled": false, "recent_turns_window": 6}',
     compact_ratio               REAL DEFAULT NULL,
     compact_max_tokens          INTEGER,
     retain_director_notes       INTEGER DEFAULT 1,
@@ -316,6 +317,14 @@ class Database:
                 ALTER TABLE cards
                 ADD COLUMN state_config_json TEXT NOT NULL
                 DEFAULT '{"enabled": true}'
+                """
+            )
+        if "player_assist_config_json" not in existing_cols:
+            await conn.execute(
+                """
+                ALTER TABLE cards
+                ADD COLUMN player_assist_config_json TEXT NOT NULL
+                DEFAULT '{"enabled": false, "recent_turns_window": 6}'
                 """
             )
         if "use_pinned_system_prompts" not in existing_cols:

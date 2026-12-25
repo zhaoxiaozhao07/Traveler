@@ -368,6 +368,7 @@ const SLOT_NAME_LABELS: Record<string, string> = {
   compact: '上下文压缩（compact）',
   heartbeat: '主动消息（heartbeat）',
   state: '状态结算（state）',
+  player: '玩家代笔（player）',
   architect: '角色卡构建师（architect）',
 };
 

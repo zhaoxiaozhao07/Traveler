@@ -18,6 +18,7 @@ import type { WebSocketLike } from '@/transport/types';
 import {
   collectSlidOutTurns,
   computePostGenerationScrollTarget,
+  evaluateBottomSeekStep,
   isMainReplyActivelyStreaming,
   MAX_PRESERVED_OLDER_TURNS,
   mergePreservedOlderTurns,
@@ -25,6 +26,7 @@ import {
   RETAINED_OLDER_TURNS_ON_BOTTOM,
   shouldAutoLoadOlderTurns,
   shouldInferLegacyStateSettling,
+  shouldShowScrollFabGroup,
   shouldSkipPostGenerationScrollToStart,
 } from '../messageListHelpers';
 
@@ -422,6 +424,221 @@ describe('MessageList 长对话防跳动与滚动定位辅助逻辑', () => {
         ...validBase,
         nowMs: 10_000,
         lastLoadCompletedAtMs: 10_000 - OLDER_LOAD_COOLDOWN_MS + 50,
+      }),
+    ).toBe(false);
+  });
+
+  it('evaluateBottomSeekStep 在未挂载尾项时无动画高速推进虚拟批次并等待视口与稳定期', () => {
+    // 1. 列表为空直接完成
+    expect(
+      evaluateBottomSeekStep({
+        itemCount: 0,
+        layoutHeight: 720,
+        contentHeight: 0,
+        offsetY: 0,
+        isLastItemMeasured: false,
+        lastItemTopY: null,
+        lastItemHeight: null,
+        preferAnimated: false,
+        msSinceLastHeightGrowth: 0,
+        elapsedMs: 0,
+        attempts: 0,
+      }),
+    ).toEqual({ kind: 'done' });
+
+    // 2. 视口尚未完成 onLayout（layoutHeight === 0）：等待布局，绝不提前结束导致留在第 1 楼
+    expect(
+      evaluateBottomSeekStep({
+        itemCount: 50,
+        layoutHeight: 0,
+        contentHeight: 2400,
+        offsetY: 0,
+        isLastItemMeasured: false,
+        lastItemTopY: null,
+        lastItemHeight: null,
+        preferAnimated: false,
+        msSinceLastHeightGrowth: 0,
+        elapsedMs: 20,
+        attempts: 0,
+      }),
+    ).toEqual({ kind: 'wait_layout' });
+
+    // 3. 最新楼层尚未挂载测高（后面楼层被 VirtualizedList 截断为 0）：
+    //    即便 preferAnimated=true 也必须无动画推进虚拟窗口，防止点击到最新楼层只滑两层停在半路
+    expect(
+      evaluateBottomSeekStep({
+        itemCount: 50,
+        layoutHeight: 720,
+        contentHeight: 3600,
+        offsetY: 0,
+        isLastItemMeasured: false,
+        lastItemTopY: null,
+        lastItemHeight: null,
+        preferAnimated: true,
+        msSinceLastHeightGrowth: 10,
+        elapsedMs: 40,
+        attempts: 0,
+      }),
+    ).toEqual({ kind: 'scroll', animated: false, targetOffset: 3600 });
+
+    // 4. 尾项已测高且首次即可直达（attempts === 0）：尊重 preferAnimated=true 平滑滚至 maxOffset
+    expect(
+      evaluateBottomSeekStep({
+        itemCount: 20,
+        layoutHeight: 720,
+        contentHeight: 12000,
+        offsetY: 8000,
+        isLastItemMeasured: true,
+        lastItemTopY: 10800,
+        lastItemHeight: 1180,
+        preferAnimated: true,
+        msSinceLastHeightGrowth: 200,
+        elapsedMs: 10,
+        attempts: 0,
+      }),
+    ).toEqual({ kind: 'scroll', animated: true, targetOffset: 12000 - 720 });
+
+    // 5. 跨批次推进后（attempts > 0）尾项刚刚测高但尚未贴底：直接无动画精准落位
+    expect(
+      evaluateBottomSeekStep({
+        itemCount: 50,
+        layoutHeight: 720,
+        contentHeight: 42000,
+        offsetY: 36000,
+        isLastItemMeasured: true,
+        lastItemTopY: 40500,
+        lastItemHeight: 1480,
+        preferAnimated: true,
+        msSinceLastHeightGrowth: 20,
+        elapsedMs: 240,
+        attempts: 3,
+      }),
+    ).toEqual({ kind: 'scroll', animated: false, targetOffset: 42000 - 720 });
+
+    // 6. 已到位但刚发生高度增长（< 160ms）：进入 hold_settle 观察期；静默满 160ms 后 done
+    expect(
+      evaluateBottomSeekStep({
+        itemCount: 50,
+        layoutHeight: 720,
+        contentHeight: 42000,
+        offsetY: 42000 - 720 - 8,
+        isLastItemMeasured: true,
+        lastItemTopY: 40500,
+        lastItemHeight: 1480,
+        preferAnimated: false,
+        msSinceLastHeightGrowth: 60,
+        elapsedMs: 320,
+        attempts: 4,
+      }),
+    ).toEqual({ kind: 'hold_settle' });
+
+    expect(
+      evaluateBottomSeekStep({
+        itemCount: 50,
+        layoutHeight: 720,
+        contentHeight: 42000,
+        offsetY: 42000 - 720 - 8,
+        isLastItemMeasured: true,
+        lastItemTopY: 40500,
+        lastItemHeight: 1480,
+        preferAnimated: false,
+        msSinceLastHeightGrowth: 180,
+        elapsedMs: 480,
+        attempts: 4,
+      }),
+    ).toEqual({ kind: 'done' });
+
+    // 7. 超过最大耗时或最大推进步数时安全熔断结束
+    expect(
+      evaluateBottomSeekStep({
+        itemCount: 50,
+        layoutHeight: 720,
+        contentHeight: 3600,
+        offsetY: 0,
+        isLastItemMeasured: false,
+        lastItemTopY: null,
+        lastItemHeight: null,
+        preferAnimated: false,
+        msSinceLastHeightGrowth: 0,
+        elapsedMs: 2800,
+        attempts: 5,
+      }),
+    ).toEqual({ kind: 'done' });
+    expect(
+      evaluateBottomSeekStep({
+        itemCount: 50,
+        layoutHeight: 720,
+        contentHeight: 3600,
+        offsetY: 0,
+        isLastItemMeasured: false,
+        lastItemTopY: null,
+        lastItemHeight: null,
+        preferAnimated: false,
+        msSinceLastHeightGrowth: 0,
+        elapsedMs: 500,
+        attempts: 32,
+      }),
+    ).toEqual({ kind: 'done' });
+  });
+
+  it('shouldShowScrollFabGroup 严格仅在用户滑动期间显示快捷按钮，未滑动时隐藏', () => {
+    // 未滑动时：无论位于顶部、中间还是底部均隐藏
+    expect(
+      shouldShowScrollFabGroup({
+        hasAnyContent: true,
+        isUserScrollActive: false,
+        isNearTop: true,
+        isNearBottom: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowScrollFabGroup({
+        hasAnyContent: true,
+        isUserScrollActive: false,
+        isNearTop: false,
+        isNearBottom: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowScrollFabGroup({
+        hasAnyContent: true,
+        isUserScrollActive: false,
+        isNearTop: false,
+        isNearBottom: true,
+      }),
+    ).toBe(false);
+
+    // 用户滑动时：不在顶部或不在底部时显示；整页不足一屏（既近顶又近底）或空列表仍隐藏
+    expect(
+      shouldShowScrollFabGroup({
+        hasAnyContent: true,
+        isUserScrollActive: true,
+        isNearTop: false,
+        isNearBottom: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowScrollFabGroup({
+        hasAnyContent: true,
+        isUserScrollActive: true,
+        isNearTop: true,
+        isNearBottom: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowScrollFabGroup({
+        hasAnyContent: true,
+        isUserScrollActive: true,
+        isNearTop: true,
+        isNearBottom: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowScrollFabGroup({
+        hasAnyContent: false,
+        isUserScrollActive: true,
+        isNearTop: false,
+        isNearBottom: false,
       }),
     ).toBe(false);
   });

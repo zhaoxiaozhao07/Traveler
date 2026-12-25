@@ -23,6 +23,7 @@ from app.db.models import (
     ArchitectSourceType,
     DreamConfig,
     HeartbeatConfig,
+    PlayerAssistConfig,
     StateConfig,
     TriggerConfig,
 )
@@ -72,6 +73,9 @@ _ALLOWED_HEARTBEAT_CONFIG_KEYS: frozenset[str] = frozenset(
 )
 _ALLOWED_DREAM_CONFIG_KEYS: frozenset[str] = frozenset({"enabled", "cron_expr"})
 _ALLOWED_STATE_CONFIG_KEYS: frozenset[str] = frozenset({"enabled"})
+_ALLOWED_PLAYER_ASSIST_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"enabled", "recent_turns_window"}
+)
 _ALLOWED_NARRATIVE_MODES: frozenset[str] = frozenset(
     {"first_person", "third_person_limited", "third_person_ensemble"}
 )
@@ -730,6 +734,24 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
         except ValidationError as exc:
             raise DraftValidationError(f"card.yaml state_config 校验失败: {exc}") from exc
 
+    if parsed.get("player_assist_config") is not None:
+        if not isinstance(parsed["player_assist_config"], dict):
+            raise DraftValidationError("card.yaml 中的 player_assist_config 必须为对象")
+        unknown_pa = sorted(
+            set(parsed["player_assist_config"].keys()) - _ALLOWED_PLAYER_ASSIST_CONFIG_KEYS
+        )
+        if unknown_pa:
+            raise DraftValidationError(
+                f"card.yaml player_assist_config 包含不支持的字段 {unknown_pa}；"
+                "仅允许字段: enabled (bool), recent_turns_window (int 2..20)"
+            )
+        try:
+            PlayerAssistConfig.model_validate(parsed["player_assist_config"])
+        except ValidationError as exc:
+            raise DraftValidationError(
+                f"card.yaml player_assist_config 校验失败: {exc}"
+            ) from exc
+
     return parsed
 
 
@@ -1179,12 +1201,12 @@ def audit_draft_workspace(
                 missing_delta_keys = [
                     fld.key
                     for fld in parsed_schema.fields
-                    if fld.type in ("gauge", "number") and fld.max_delta_per_turn is None
+                    if fld.type == "gauge" and fld.max_delta_per_turn is None
                 ]
                 if missing_delta_keys:
                     warnings.append(
-                        f"State/schema.json 以下数值/进度条字段未设置 max_delta_per_turn：{', '.join(missing_delta_keys)}；"
-                        "这将导致 StateAgent 失去单轮变动幅度的硬截断保护，请按 update_rule 补齐合理的正数 max_delta_per_turn。"
+                        f"State/schema.json 以下进度条量表（gauge）字段未设置 max_delta_per_turn：{', '.join(missing_delta_keys)}；"
+                        "这将导致关系/情绪等有界量表失去单轮变动幅度的硬截断保护，请按 update_rule 补齐合理的正数 max_delta_per_turn（金钱/余额等开放式 number 资源字段无需设置）。"
                     )
             if len(main_wbs) >= 1:
                 field_keys = {fld.key for fld in parsed_schema.fields}

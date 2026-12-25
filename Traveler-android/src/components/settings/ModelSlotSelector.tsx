@@ -1,7 +1,7 @@
 /**
  * 可复用的多槽位模型选择器组件（ModelSlotSelector）。
- * - 全局模式（mode='global'）：配置 __global__ 全局默认 7 个角色分工模型槽位（含 state 与 architect）；
- * - 单卡模式（mode='card'）：配置单卡适用的 6 个槽位覆写（首项固定「跟随全局默认（当前：xxx）」），
+ * - 全局模式（mode='global'）：配置 __global__ 全局默认 8 个角色分工模型槽位（含 state、player 与 architect）；
+ * - 单卡模式（mode='card'）：配置单卡适用的 7 个槽位覆写（首项固定「跟随全局默认（当前：xxx）」），
  *   已覆写槽位展示蓝色「已覆写」徽标与一键「恢复跟随全局」按钮。
  */
 
@@ -25,6 +25,7 @@ import {
   ChevronDown,
   Compass,
   Cpu,
+  Dices,
   Eye,
   Film,
   HeartPulse,
@@ -129,6 +130,15 @@ export const SLOT_META: Record<SlotName, SlotMetaInfo> = {
       '每轮对话后轻量结算好感、位置、物品等结构化状态，建议使用低延迟快模型（未配置时自动回退 memory -> main）。',
     defaultTemperature: 0.2,
     icon: Activity,
+  },
+  player: {
+    slot: 'player',
+    label: '玩家代笔 / 输入预测',
+    subtitle: 'player',
+    description:
+      '点击输入框骰子按钮时，站在纯玩家已知视角预测或扩写下一句回复（未配置时自动回退使用 main 主对话模型）。',
+    defaultTemperature: 0.85,
+    icon: Dices,
   },
   architect: {
     slot: 'architect',

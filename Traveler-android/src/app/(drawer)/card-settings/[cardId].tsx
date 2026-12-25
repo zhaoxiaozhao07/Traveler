@@ -284,6 +284,15 @@ function StateTrackingSection({
   const [enabled, setEnabled] = useState(serverEnabled);
   const serverPinnedEnabled = card.use_pinned_system_prompts ?? true;
   const [pinnedEnabled, setPinnedEnabled] = useState(serverPinnedEnabled);
+  const serverPlayerAssistEnabled = card.player_assist_config?.enabled ?? false;
+  const serverRecentTurnsWindow =
+    card.player_assist_config?.recent_turns_window ?? 6;
+  const [playerAssistEnabled, setPlayerAssistEnabled] = useState(
+    serverPlayerAssistEnabled,
+  );
+  const [recentTurnsWindow, setRecentTurnsWindow] = useState(
+    serverRecentTurnsWindow,
+  );
 
   useEffect(() => {
     setEnabled(serverEnabled);
@@ -292,6 +301,11 @@ function StateTrackingSection({
   useEffect(() => {
     setPinnedEnabled(serverPinnedEnabled);
   }, [card.id, serverPinnedEnabled]);
+
+  useEffect(() => {
+    setPlayerAssistEnabled(serverPlayerAssistEnabled);
+    setRecentTurnsWindow(serverRecentTurnsWindow);
+  }, [card.id, serverPlayerAssistEnabled, serverRecentTurnsWindow]);
 
   useEffect(() => {
     onDirtyChange(false);
@@ -314,7 +328,7 @@ function StateTrackingSection({
     if (!prompts) {
       return null;
     }
-    const cardSlots = ['main', 'back', 'heartbeat', 'state', 'memory', 'compact'] as const;
+    const cardSlots = ['main', 'back', 'heartbeat', 'state', 'player', 'memory', 'compact'] as const;
     return cardSlots.filter((slot) => (prompts[slot] ?? '').trim().length > 0).length;
   }, [globalPinnedPromptsData]);
 
@@ -364,6 +378,44 @@ function StateTrackingSection({
       setPinnedEnabled(serverPinnedEnabled);
       toast.error(
         err instanceof Error ? err.message : '更新全局置顶系统提示词开关失败',
+      );
+    },
+  });
+
+  const playerAssistMutation = useMutation({
+    mutationFn: (patch: { enabled?: boolean; recent_turns_window?: number }) =>
+      patchCardConfig(card.id, { player_assist_config: patch }),
+    onMutate: (patch) => {
+      if (patch.enabled !== undefined) {
+        setPlayerAssistEnabled(patch.enabled);
+      }
+      if (patch.recent_turns_window !== undefined) {
+        setRecentTurnsWindow(patch.recent_turns_window);
+      }
+    },
+    onSuccess: (updated, patch) => {
+      queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
+        prev?.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      if (patch.enabled !== undefined) {
+        toast.success(
+          patch.enabled
+            ? '已启用玩家输入预测（输入框将显示骰子帮写按钮）'
+            : '已关闭玩家输入预测',
+        );
+      } else if (patch.recent_turns_window !== undefined) {
+        toast.success(
+          `已将玩家代笔近期完整对话窗口调整为最近 ${patch.recent_turns_window} 轮`,
+        );
+      }
+    },
+    onError: (err) => {
+      setPlayerAssistEnabled(serverPlayerAssistEnabled);
+      setRecentTurnsWindow(serverRecentTurnsWindow);
+      toast.error(
+        err instanceof Error ? err.message : '更新玩家输入预测配置失败',
       );
     },
   });
@@ -717,6 +769,74 @@ function StateTrackingSection({
           disabled={togglePinnedPromptsMutation.isPending}
           onValueChange={(next) => togglePinnedPromptsMutation.mutate(next)}
         />
+      </SurfaceCard>
+      <SurfaceCard variant="card" padded={false} style={{ paddingHorizontal: 14 }}>
+        <SwitchRow
+          testID="card-player-assist-enabled-switch"
+          title="启用玩家输入预测（骰子代笔）"
+          description="开启后在聊天输入框上方显示骰子按钮，结合前情背景、历史摘要与近期完整对话，以纯玩家已知视角帮写或扩写回复（支持独立 player 模型槽位，未配时回退 main）"
+          badge={
+            <PillBadge
+              label={playerAssistEnabled ? '已开启' : '已关闭'}
+              tone={playerAssistEnabled ? 'online' : 'neutral'}
+            />
+          }
+          value={playerAssistEnabled}
+          disabled={playerAssistMutation.isPending}
+          onValueChange={(next) =>
+            playerAssistMutation.mutate({ enabled: next })
+          }
+        />
+        {playerAssistEnabled ? (
+          <View
+            style={{
+              paddingBottom: 14,
+              paddingTop: 2,
+              gap: 8,
+            }}
+          >
+            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+              近期完整对话窗口（更早轮次自动读取压缩摘要与过渡摘录）：
+            </Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              {([4, 6, 8, 12] as const).map((turnsCount) => {
+                const active = recentTurnsWindow === turnsCount;
+                return (
+                  <Pressable
+                    key={turnsCount}
+                    testID={`card-player-assist-window-${turnsCount}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    disabled={active || playerAssistMutation.isPending}
+                    onPress={() =>
+                      playerAssistMutation.mutate({
+                        recent_turns_window: turnsCount,
+                      })
+                    }
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingVertical: 8,
+                      borderRadius: radii.md,
+                      backgroundColor: active
+                        ? colors.primary
+                        : colors.background,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: active ? '600' : '500',
+                        color: active ? colors.primaryFg : colors.foreground,
+                      }}
+                    >
+                      最近 {turnsCount} 轮
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
       </SurfaceCard>
       <SurfaceCard variant="card" padded={false} style={{ paddingHorizontal: 14 }}>
         <SwitchRow

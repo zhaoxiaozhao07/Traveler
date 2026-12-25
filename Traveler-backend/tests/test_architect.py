@@ -1877,6 +1877,15 @@ def test_architect_state_schema_and_current_strict_guards(tmp_path: Path) -> Non
                     "visible_to_main": False,
                 },
                 {
+                    "key": "money",
+                    "label": "现金",
+                    "type": "number",
+                    "default": 1000,
+                    "min": 0,
+                    "hidden": False,
+                    "visible_to_main": True,
+                },
+                {
                     "key": "location",
                     "label": "地点",
                     "type": "text",
@@ -1911,7 +1920,7 @@ def test_architect_state_schema_and_current_strict_guards(tmp_path: Path) -> Non
             session_id=sess.id,
             rel_path="State/current.json",
             draft_content=json.dumps(
-                {"values": {"favor": 5, "location": "教室"}, "last_turn_index": 0, "last_patches": []},
+                {"values": {"favor": 5, "money": 1000, "location": "教室"}, "last_turn_index": 0, "last_patches": []},
                 ensure_ascii=False,
             ),
         ),
@@ -1921,6 +1930,8 @@ def test_architect_state_schema_and_current_strict_guards(tmp_path: Path) -> Non
     assert any("groups" in w for w in audit_res["warnings"])
     assert any("pinned=true" in w for w in audit_res["warnings"])
     assert any("max_delta_per_turn" in w and "favor" in w for w in audit_res["warnings"])
+    # 开放式资源类 number 字段（如金钱）未设 max_delta_per_turn 不应误报单轮上限告警
+    assert not any("max_delta_per_turn" in w and "money" in w for w in audit_res["warnings"])
 
     # 5. 标准完备写法应零报错且通过真实磁盘 loader 无损加载
     full_schema_text = json.dumps(

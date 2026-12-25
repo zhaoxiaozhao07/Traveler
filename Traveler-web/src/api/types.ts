@@ -21,6 +21,7 @@ export type SlotName =
   | 'compact'
   | 'heartbeat'
   | 'state'
+  | 'player'
   | 'architect';
 
 export const ALL_SLOT_NAMES: readonly SlotName[] = [
@@ -30,6 +31,7 @@ export const ALL_SLOT_NAMES: readonly SlotName[] = [
   'compact',
   'heartbeat',
   'state',
+  'player',
   'architect',
 ] as const;
 
@@ -41,6 +43,7 @@ export const CARD_SLOT_NAMES: readonly SlotName[] = [
   'compact',
   'heartbeat',
   'state',
+  'player',
 ] as const;
 
 export const GLOBAL_SCOPE_ID = '__global__';
@@ -305,6 +308,8 @@ export interface CardRecord {
   dream_config: DreamConfig;
   /** 单卡结构化状态追踪（StateAgent）开关配置 */
   state_config?: StateConfig;
+  /** 单卡玩家输入预测/代笔（输入框骰子按钮）配置 */
+  player_assist_config?: PlayerAssistConfig;
   /** 单卡自定义压缩比例，null 表示继承全局默认压缩比例 */
   compact_ratio: number | null;
   /** 后端计算返回的实际生效压缩比例 */
@@ -340,10 +345,29 @@ export interface CardConfigPatchRequest {
   heartbeat_config?: HeartbeatConfig;
   dream_config?: DreamConfig;
   state_config?: StateConfig;
+  player_assist_config?: Partial<PlayerAssistConfig>;
   compact_ratio?: number | null;
   compact_max_tokens?: number | null;
   retain_director_notes?: boolean;
   use_pinned_system_prompts?: boolean;
+}
+
+export interface PlayerAssistConfig {
+  enabled: boolean;
+  recent_turns_window?: number;
+}
+
+export interface PredictPlayerInputRequest {
+  draft_hint?: string | null;
+  exclude_previous?: string | null;
+}
+
+export interface PredictPlayerInputResponse {
+  card_id: string;
+  suggestion: string;
+  mode: 'predict' | 'expand' | 'reroll';
+  slot_used: SlotName;
+  model_used: string | null;
 }
 
 export interface MarkCardReadResponse {

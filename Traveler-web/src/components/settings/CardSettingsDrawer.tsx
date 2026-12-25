@@ -287,6 +287,13 @@ function StateTrackingSection({
   const [optimisticPinnedEnabled, setOptimisticPinnedEnabled] = useState<boolean>(
     currentPinnedEnabled,
   );
+  const currentPlayerAssistEnabled = card.player_assist_config?.enabled ?? false;
+  const currentRecentTurnsWindow =
+    card.player_assist_config?.recent_turns_window ?? 6;
+  const [optimisticPlayerAssistEnabled, setOptimisticPlayerAssistEnabled] =
+    useState<boolean>(currentPlayerAssistEnabled);
+  const [optimisticRecentTurnsWindow, setOptimisticRecentTurnsWindow] =
+    useState<number>(currentRecentTurnsWindow);
 
   useEffect(() => {
     setOptimisticEnabled(currentEnabled);
@@ -295,6 +302,11 @@ function StateTrackingSection({
   useEffect(() => {
     setOptimisticPinnedEnabled(currentPinnedEnabled);
   }, [card.id, currentPinnedEnabled]);
+
+  useEffect(() => {
+    setOptimisticPlayerAssistEnabled(currentPlayerAssistEnabled);
+    setOptimisticRecentTurnsWindow(currentRecentTurnsWindow);
+  }, [card.id, currentPlayerAssistEnabled, currentRecentTurnsWindow]);
 
   const { data: stateData, isLoading: loadingState } = useQuery({
     queryKey: queryKeys.cardState(card.id, directorDebugMode),
@@ -313,7 +325,7 @@ function StateTrackingSection({
     if (!prompts) {
       return null;
     }
-    const cardSlots = ['main', 'back', 'heartbeat', 'state', 'memory', 'compact'] as const;
+    const cardSlots = ['main', 'back', 'heartbeat', 'state', 'player', 'memory', 'compact'] as const;
     return cardSlots.filter((slot) => (prompts[slot] ?? '').trim().length > 0).length;
   }, [globalPinnedPromptsData]);
 
@@ -366,6 +378,44 @@ function StateTrackingSection({
       setOptimisticPinnedEnabled(currentPinnedEnabled);
       toast.error(
         err instanceof Error ? err.message : '更新全局置顶系统提示词开关失败',
+      );
+    },
+  });
+
+  const playerAssistMutation = useMutation({
+    mutationFn: (patch: { enabled?: boolean; recent_turns_window?: number }) =>
+      patchCardConfig(card.id, { player_assist_config: patch }),
+    onMutate: (patch) => {
+      if (patch.enabled !== undefined) {
+        setOptimisticPlayerAssistEnabled(patch.enabled);
+      }
+      if (patch.recent_turns_window !== undefined) {
+        setOptimisticRecentTurnsWindow(patch.recent_turns_window);
+      }
+    },
+    onSuccess: (updatedCard, patch) => {
+      queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
+        prev?.map((item) => (item.id === updatedCard.id ? updatedCard : item)),
+      );
+      queryClient.setQueryData(queryKeys.card(updatedCard.id), updatedCard);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      if (patch.enabled !== undefined) {
+        toast.success(
+          patch.enabled
+            ? '已启用玩家输入预测（输入框将显示骰子帮写按钮）'
+            : '已关闭玩家输入预测',
+        );
+      } else if (patch.recent_turns_window !== undefined) {
+        toast.success(
+          `已将玩家代笔近期完整对话窗口调整为最近 ${patch.recent_turns_window} 轮`,
+        );
+      }
+    },
+    onError: (err) => {
+      setOptimisticPlayerAssistEnabled(currentPlayerAssistEnabled);
+      setOptimisticRecentTurnsWindow(currentRecentTurnsWindow);
+      toast.error(
+        err instanceof Error ? err.message : '更新玩家输入预测配置失败',
       );
     },
   });
@@ -781,6 +831,79 @@ function StateTrackingSection({
             ariaLabel="启用全局置顶系统提示词"
           />
         </div>
+      </div>
+
+      {/* 玩家输入预测（输入框骰子代笔）总开关 */}
+      <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-[var(--text-primary)]">
+                玩家输入预测（骰子代笔）
+              </span>
+              <span
+                className={cn(
+                  'inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
+                  optimisticPlayerAssistEnabled
+                    ? 'bg-[var(--success-bg)] text-[var(--success)]'
+                    : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]',
+                )}
+              >
+                {optimisticPlayerAssistEnabled ? '已开启' : '已关闭'}
+              </span>
+            </div>
+            <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+              开启后在聊天输入框控制栏显示骰子按钮，结合前情背景、历史摘要与近期完整对话，以纯玩家已知视角帮你预测或扩写下一句回复（支持在模型分工中单独指定 <span className="font-mono">player</span> 槽位，未配置时自动回退主模型）。
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2 pt-0.5">
+            {playerAssistMutation.isPending && (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+            )}
+            <DrawerSwitch
+              checked={optimisticPlayerAssistEnabled}
+              disabled={playerAssistMutation.isPending}
+              onCheckedChange={(checked) =>
+                playerAssistMutation.mutate({ enabled: checked })
+              }
+              ariaLabel="玩家输入预测（骰子代笔）开关"
+            />
+          </div>
+        </div>
+
+        {optimisticPlayerAssistEnabled && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
+            <span className="text-xs text-[var(--text-secondary)]">
+              近期完整对话窗口（更早轮次看压缩摘要与过渡摘录）
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {([4, 6, 8, 12] as const).map((turnsCount) => {
+                const active = optimisticRecentTurnsWindow === turnsCount;
+                return (
+                  <button
+                    key={turnsCount}
+                    type="button"
+                    aria-pressed={active}
+                    disabled={active || playerAssistMutation.isPending}
+                    onClick={() =>
+                      playerAssistMutation.mutate({
+                        recent_turns_window: turnsCount,
+                      })
+                    }
+                    className={cn(
+                      'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+                      active
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]',
+                    )}
+                  >
+                    最近 {turnsCount} 轮
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 状态追踪（StateAgent）总开关 */}

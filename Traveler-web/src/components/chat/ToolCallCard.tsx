@@ -297,7 +297,7 @@ function AsyncImageCard({ item, className }: AsyncImageCardProps) {
     return (
       <div
         className={cn(
-          'my-2.5 w-full max-w-[440px] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)]',
+          'mx-auto my-2.5 w-full max-w-[440px] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)]',
           className,
         )}
       >
@@ -338,7 +338,7 @@ function AsyncImageCard({ item, className }: AsyncImageCardProps) {
     return (
       <div
         className={cn(
-          'my-2.5 flex w-full max-w-[440px] items-start gap-2.5 rounded-2xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/45 px-3.5 py-3 text-xs',
+          'mx-auto my-2.5 flex w-full max-w-[440px] items-start gap-2.5 rounded-2xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--border-subtle))] bg-[var(--danger-bg)]/45 px-3.5 py-3 text-xs',
           className,
         )}
       >
@@ -360,11 +360,11 @@ function AsyncImageCard({ item, className }: AsyncImageCardProps) {
     );
   }
 
-  // ready 态：平滑展示 AuthImage 实图并支持点击进入大图灯箱
+  // ready 态：平滑展示 AuthImage 实图并支持点击进入大图灯箱（整体水平居中）
   return (
     <div
       className={cn(
-        'my-2.5 w-full max-w-[460px] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] transition-all',
+        'mx-auto my-2.5 w-full max-w-[460px] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] transition-all',
         className,
       )}
     >
@@ -373,8 +373,8 @@ function AsyncImageCard({ item, className }: AsyncImageCardProps) {
         alt={promptText || '角色生成的应景配图'}
         caption={promptText ?? undefined}
         zoomable
-        className="w-full"
-        imgClassName="max-h-[420px] w-full object-cover"
+        className="mx-auto flex w-full items-center justify-center"
+        imgClassName="mx-auto block max-h-[420px] w-full object-cover"
       />
       {(promptText || hasToolDetails) && (
         <div className="border-t border-[var(--border-subtle)]/80 bg-[var(--bg-surface-subtle)]/65 px-3 py-2">

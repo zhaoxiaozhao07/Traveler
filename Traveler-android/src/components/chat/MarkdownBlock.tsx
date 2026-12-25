@@ -119,6 +119,12 @@ export function splitMarkdownBlocks(markdown: string): string[] {
       continue;
     }
 
+    if (!LIST_ITEM_START_RE.test(line) && STANDALONE_IMAGE_RE.test(trimmed)) {
+      flushCurrent();
+      blocks.push(trimmed);
+      continue;
+    }
+
     if (trimmed === '') {
       let nextNonEmptyIdx = i + 1;
       while (
@@ -968,9 +974,16 @@ const styles = StyleSheet.create({
   imageWrap: {
     borderWidth: StyleSheet.hairlineWidth * 2,
     overflow: 'hidden',
+    width: '100%',
+    maxWidth: 420,
+    alignSelf: 'center',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   embeddedImage: {
     width: '100%',
-    height: 220,
+    aspectRatio: 4 / 3,
+    maxHeight: 320,
+    alignSelf: 'center',
   },
 });
