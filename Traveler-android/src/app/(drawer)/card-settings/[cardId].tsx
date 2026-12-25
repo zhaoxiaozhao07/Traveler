@@ -492,7 +492,7 @@ function StateTrackingSection({
       void queryClient.invalidateQueries({
         queryKey: queryKeys.cardStatePrefix(updated.id),
       });
-      toast.success(`已将玩家姓名（{{user}}）更新为「${updated.role_contract.player.name}」`);
+      toast.success(`已将玩家姓名（{{user}}）更新为「${updated.role_contract?.player?.name ?? ''}」`);
     },
     onError: (e) =>
       toast.error(e instanceof Error ? e.message : '更新玩家姓名失败'),

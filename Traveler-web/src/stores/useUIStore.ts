@@ -238,6 +238,26 @@ export function getCardUiUnreadCount(card: CardRecord): number {
   return Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
 }
 
+/**
+ * 浅比较两份未读计数映射是否键值完全一致，避免无实质变化时产生新对象触发冗余重渲染。
+ */
+function areUnreadCountMapsEqual(
+  prev: Record<string, number>,
+  next: Record<string, number>,
+): boolean {
+  const prevKeys = Object.keys(prev);
+  const nextKeys = Object.keys(next);
+  if (prevKeys.length !== nextKeys.length) {
+    return false;
+  }
+  for (const key of nextKeys) {
+    if (!(key in prev) || prev[key] !== next[key]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export interface UIStoreState {
   theme: ThemeMode;
   resolvedTheme: ResolvedTheme;
@@ -662,21 +682,32 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
 
   setUnreadCount: (cardId, count) => {
     const normalized = Math.max(0, Math.floor(count));
-    set((state) => ({
-      unreadCounts: {
-        ...state.unreadCounts,
-        [cardId]: normalized,
-      },
-    }));
+    set((state) => {
+      if (cardId in state.unreadCounts && state.unreadCounts[cardId] === normalized) {
+        return state;
+      }
+      return {
+        unreadCounts: {
+          ...state.unreadCounts,
+          [cardId]: normalized,
+        },
+      };
+    });
   },
 
   incrementUnread: (cardId, delta = 1) => {
-    set((state) => ({
-      unreadCounts: {
-        ...state.unreadCounts,
-        [cardId]: Math.max(0, (state.unreadCounts[cardId] ?? 0) + delta),
-      },
-    }));
+    set((state) => {
+      const nextCount = Math.max(0, (state.unreadCounts[cardId] ?? 0) + delta);
+      if (cardId in state.unreadCounts && state.unreadCounts[cardId] === nextCount) {
+        return state;
+      }
+      return {
+        unreadCounts: {
+          ...state.unreadCounts,
+          [cardId]: nextCount,
+        },
+      };
+    });
   },
 
   clearUnread: (cardId) => {
@@ -720,6 +751,9 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
               : serverUnread
             : Math.max(serverUnread, localCount);
         }
+      }
+      if (areUnreadCountMapsEqual(state.unreadCounts, next)) {
+        return state;
       }
       return { unreadCounts: next };
     });

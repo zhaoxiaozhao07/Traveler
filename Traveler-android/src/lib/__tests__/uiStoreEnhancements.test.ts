@@ -147,4 +147,49 @@ describe('useUIStore 交互体验增强', () => {
     expect(remainingAfterB).toEqual([]);
     expect(useUIStore.getState().activeCardId).toBeNull();
   });
+
+  it('syncUnreadFromCards 在未读计数无实质变化时保持引用稳定，杜绝抽屉渲染死循环', () => {
+    useUIStore.setState({ unreadCounts: {} });
+
+    let notifyCount = 0;
+    const unsub = useUIStore.subscribe(() => {
+      notifyCount += 1;
+    });
+
+    try {
+      const initialRef = useUIStore.getState().unreadCounts;
+      // 模拟启动或断网期反复以空数组同步：不得产生新对象或触发订阅通知
+      useUIStore.getState().syncUnreadFromCards([]);
+      useUIStore.getState().syncUnreadFromCards([]);
+      expect(useUIStore.getState().unreadCounts).toBe(initialRef);
+      expect(notifyCount).toBe(0);
+
+      const cards = [
+        { id: 'card-1', name: '甲', ui_unread_proactive_count: 2 } as CardRecord,
+        { id: 'card-2', name: '乙', ui_unread_proactive_count: 0 } as CardRecord,
+      ];
+      useUIStore.getState().syncUnreadFromCards(cards);
+      expect(notifyCount).toBe(1);
+      const syncedRef = useUIStore.getState().unreadCounts;
+      expect(syncedRef).toEqual({ 'card-1': 2, 'card-2': 0 });
+
+      // 相同数据再次同步应保持完全相同引用，不触发订阅
+      useUIStore.getState().syncUnreadFromCards([
+        { id: 'card-1', name: '甲', ui_unread_proactive_count: 2 } as CardRecord,
+        { id: 'card-2', name: '乙', ui_unread_proactive_count: 0 } as CardRecord,
+      ]);
+      expect(useUIStore.getState().unreadCounts).toBe(syncedRef);
+      expect(notifyCount).toBe(1);
+
+      // 未读数实际变动时应正常触发更新
+      useUIStore.getState().syncUnreadFromCards([
+        { id: 'card-1', name: '甲', ui_unread_proactive_count: 3 } as CardRecord,
+        { id: 'card-2', name: '乙', ui_unread_proactive_count: 0 } as CardRecord,
+      ]);
+      expect(notifyCount).toBe(2);
+      expect(useUIStore.getState().unreadCounts).toEqual({ 'card-1': 3, 'card-2': 0 });
+    } finally {
+      unsub();
+    }
+  });
 });

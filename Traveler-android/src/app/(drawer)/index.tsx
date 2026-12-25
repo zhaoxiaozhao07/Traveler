@@ -37,6 +37,7 @@ import { markTurnSettledLocally } from '@/stores/useStreamStore';
 import { useTheme } from '@/theme';
 
 const APP_ICON = require('../../../assets/icon.png');
+const EMPTY_CARDS: CardRecord[] = [];
 
 function upsertTurnInCache(
   existing: TurnRecord[] | undefined,
@@ -76,12 +77,17 @@ export default function ChatScreen() {
     (s) => s.consumePendingDeepLinkCardId,
   );
 
-  const { data: cards = [], isLoading: isLoadingCards } = useQuery({
+  const {
+    data: cardsData,
+    isLoading: isLoadingCards,
+    isSuccess: isCardsSuccess,
+  } = useQuery({
     queryKey: queryKeys.cards,
     queryFn: listCards,
     enabled: Boolean(activeProfileId),
     staleTime: 10_000,
   });
+  const cards = cardsData ?? EMPTY_CARDS;
 
   // 确保进入主对话页时标记当前活跃视图为 chat
   useEffect(() => {
@@ -102,21 +108,21 @@ export default function ChatScreen() {
     }
   }, [pendingDeepLinkCardId, cards, consumePendingDeepLinkCardId, setActiveCardId]);
 
-  // 自动回退选中第一张可用角色卡，全部清空时及时重置选中态
+  // 仅在真正拉取到服务端角色卡列表后自动回退选中首卡或清空选中态，避免断网/未就绪时误重置 activeCardId
   useEffect(() => {
-    if (isLoadingCards || pendingDeepLinkCardId) {
+    if (!isCardsSuccess || !cardsData || pendingDeepLinkCardId) {
       return;
     }
-    if (cards.length === 0) {
+    if (cardsData.length === 0) {
       if (activeCardId !== null) {
         setActiveCardId(null);
       }
       return;
     }
-    if (!activeCardId || !cards.some((c) => c.id === activeCardId)) {
-      setActiveCardId(cards[0].id);
+    if (!activeCardId || !cardsData.some((c) => c.id === activeCardId)) {
+      setActiveCardId(cardsData[0].id);
     }
-  }, [activeCardId, cards, isLoadingCards, pendingDeepLinkCardId, setActiveCardId]);
+  }, [activeCardId, cardsData, isCardsSuccess, pendingDeepLinkCardId, setActiveCardId]);
 
   const activeCard = useMemo<CardRecord | null>(
     () => (activeCardId ? cards.find((c) => c.id === activeCardId) ?? null : null),
@@ -615,7 +621,11 @@ export default function ChatScreen() {
 
             <Composer
               cardId={activeCard.id}
-              cardName={activeCard.role_contract.cast.find((m) => m.id === activeCard.role_contract.narrative.viewpoint_character_id)?.name ?? activeCard.name}
+              cardName={
+                activeCard.role_contract?.cast?.find(
+                  (m) => m.id === activeCard.role_contract?.narrative?.viewpoint_character_id,
+                )?.name ?? activeCard.name
+              }
               isStreaming={isStreaming || isSubmitting || isRegenerating}
               isBusy={isRewinding}
               focusTrigger={composerFocusTrigger}

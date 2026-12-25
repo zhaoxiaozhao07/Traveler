@@ -51,6 +51,7 @@ import { PlayerBriefCard } from './PlayerBriefCard';
 import { UserBubble } from './UserBubble';
 
 const PAGE_SIZE = 50;
+const EMPTY_TURNS: TurnRecord[] = [];
 
 export interface OptimisticUserMessage {
   id: string;
@@ -205,8 +206,9 @@ export function MessageList({
 
   // 拉取最新一页（50 条）持久化对话轮次（按 directorDebugMode 分 key，切换视角无需刷新即可即时重拉）
   const {
-    data: latestTurns = [],
+    data: latestTurnsData,
     isLoading: isLoadingLatest,
+    isSuccess: isLatestSuccess,
     isError: isLatestError,
     error: latestError,
     refetch: refetchLatest,
@@ -216,6 +218,8 @@ export function MessageList({
       listTurns(card.id, { limit: PAGE_SIZE, debug: directorDebugMode }),
     staleTime: 10_000,
   });
+
+  const latestTurns = latestTurnsData ?? EMPTY_TURNS;
 
   // 更早历史分页状态（按 card.id 与 rewindVersion 隔离重置）
   const [olderTurns, setOlderTurns] = useState<TurnRecord[]>([]);
@@ -284,15 +288,15 @@ export function MessageList({
     initialScrolledCardRef.current = null;
   }, [card.id]);
 
-  // 根据首次拉回的最新页条数判断是否还有更早历史
+  // 仅在首次成功拉回最新页后，根据条数判断是否还有更早历史，避免请求失败时误关闭历史翻页
   useEffect(() => {
-    if (isLoadingLatest) {
+    if (!isLatestSuccess || !latestTurnsData) {
       return;
     }
-    if (olderTurns.length === 0 && latestTurns.length < PAGE_SIZE) {
+    if (olderTurns.length === 0 && latestTurnsData.length < PAGE_SIZE) {
       setHasMoreOlder(false);
     }
-  }, [isLoadingLatest, latestTurns.length, olderTurns.length]);
+  }, [isLatestSuccess, latestTurnsData, olderTurns.length]);
 
   // 合并更早历史与最新页：按 id 去重（优先保留最新页快照），过滤外部回退残留并按 turn_index 严格升序
   const mergedTurns = useMemo<TurnRecord[]>(() => {

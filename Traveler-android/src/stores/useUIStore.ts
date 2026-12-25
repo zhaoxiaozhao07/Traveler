@@ -128,6 +128,24 @@ function persistDrafts(drafts: Record<string, CardDraft>): void {
   }
 }
 
+/** 比较两份未读计数映射是否完全等价，避免无变化时产出新对象引用引发订阅者重复渲染 */
+function areUnreadCountMapsEqual(
+  prev: Record<string, number>,
+  next: Record<string, number>,
+): boolean {
+  const prevKeys = Object.keys(prev);
+  const nextKeys = Object.keys(next);
+  if (prevKeys.length !== nextKeys.length) {
+    return false;
+  }
+  for (const key of nextKeys) {
+    if (prev[key] !== next[key]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * 提取角色卡面向前端界面的未读红点计数（优先取 ui_unread_proactive_count，向后兼容旧字段）。
  */
@@ -220,7 +238,7 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
 
   setTheme: (theme) => {
     kvStorage.setString(THEME_STORAGE_KEY, theme);
-    set({ theme });
+    set((state) => (state.theme === theme ? state : { theme }));
   },
 
   setActiveCardId: (activeCardId) => {
@@ -229,7 +247,9 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
     } else {
       kvStorage.delete(ACTIVE_CARD_STORAGE_KEY);
     }
-    set({ activeCardId });
+    set((state) =>
+      state.activeCardId === activeCardId ? state : { activeCardId },
+    );
   },
 
   selectCard: (cardId) => {
@@ -389,21 +409,32 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
 
   setUnreadCount: (cardId, count) => {
     const normalized = Math.max(0, Math.floor(count));
-    set((state) => ({
-      unreadCounts: {
-        ...state.unreadCounts,
-        [cardId]: normalized,
-      },
-    }));
+    set((state) => {
+      if (state.unreadCounts[cardId] === normalized) {
+        return state;
+      }
+      return {
+        unreadCounts: {
+          ...state.unreadCounts,
+          [cardId]: normalized,
+        },
+      };
+    });
   },
 
   incrementUnread: (cardId, delta = 1) => {
-    set((state) => ({
-      unreadCounts: {
-        ...state.unreadCounts,
-        [cardId]: Math.max(0, (state.unreadCounts[cardId] ?? 0) + delta),
-      },
-    }));
+    set((state) => {
+      const nextCount = Math.max(0, (state.unreadCounts[cardId] ?? 0) + delta);
+      if (state.unreadCounts[cardId] === nextCount) {
+        return state;
+      }
+      return {
+        unreadCounts: {
+          ...state.unreadCounts,
+          [cardId]: nextCount,
+        },
+      };
+    });
   },
 
   clearUnread: (cardId) => {
@@ -421,7 +452,11 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
   },
 
   clearAllUnread: () => {
-    set({ unreadCounts: {} });
+    set((state) =>
+      Object.keys(state.unreadCounts).length === 0
+        ? state
+        : { unreadCounts: {} },
+    );
   },
 
   syncUnreadFromCards: (cards, options) => {
@@ -447,6 +482,9 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
               : serverUnread
             : Math.max(serverUnread, localCount);
         }
+      }
+      if (areUnreadCountMapsEqual(state.unreadCounts, next)) {
+        return state;
       }
       return { unreadCounts: next };
     });

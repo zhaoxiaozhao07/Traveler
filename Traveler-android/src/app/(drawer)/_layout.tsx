@@ -69,6 +69,7 @@ const SORT_MODE_META: Record<
 import { useTheme, useThemeMode } from '@/theme';
 
 const APP_ICON = require('../../../assets/icon.png');
+const EMPTY_CARDS: CardRecord[] = [];
 
 const SHORTCUT_ITEMS: Array<{
   route: 'card-gallery' | 'media' | 'scheduler' | 'capabilities';
@@ -154,31 +155,36 @@ function TravelerDrawerContent(props: DrawerContentComponentProps) {
 
   const currentRouteName = state.routes[state.index]?.name ?? 'index';
 
-  const { data: cards = [], isLoading: isLoadingCards } = useQuery({
+  const {
+    data: cardsData,
+    isLoading: isLoadingCards,
+    isSuccess: isCardsSuccess,
+  } = useQuery({
     queryKey: queryKeys.cards,
     queryFn: listCards,
     enabled: Boolean(activeProfile),
     staleTime: 10_000,
   });
+  const cards = cardsData ?? EMPTY_CARDS;
 
-  // 同步服务端卡片列表的未读主动消息数，并在未选中、旧卡失效或全部清空时对齐选中态
+  // 仅在真正拉取到服务端角色卡列表后同步未读数与选中态，避免未就绪或断网失败期空数组引用抖动引发死循环或误清空选中卡
   useEffect(() => {
-    if (isLoadingCards) {
+    if (!isCardsSuccess || !cardsData) {
       return;
     }
-    syncUnreadFromCards(cards);
+    syncUnreadFromCards(cardsData);
     const ui = useUIStore.getState();
     const currentSelected = ui.activeCardId;
-    if (cards.length === 0) {
+    if (cardsData.length === 0) {
       if (currentSelected !== null) {
         ui.setActiveCardId(null);
       }
       return;
     }
-    if (!currentSelected || !cards.some((c) => c.id === currentSelected)) {
-      ui.setActiveCardId(cards[0].id);
+    if (!currentSelected || !cardsData.some((c) => c.id === currentSelected)) {
+      ui.setActiveCardId(cardsData[0].id);
     }
-  }, [cards, isLoadingCards, syncUnreadFromCards]);
+  }, [cardsData, isCardsSuccess, syncUnreadFromCards]);
 
   // 检测角色卡构建师是否存在未落盘草稿
   const { data: architectSessionRes } = useQuery({
@@ -919,10 +925,16 @@ export default function DrawerLayout() {
   const { colors } = useTheme();
   const { width } = useWindowDimensions();
   const drawerWidth = Math.min(326, Math.round(width * 0.84));
+  const renderDrawerContent = useCallback(
+    (drawerProps: DrawerContentComponentProps) => (
+      <TravelerDrawerContent {...drawerProps} />
+    ),
+    [],
+  );
 
   return (
     <Drawer
-      drawerContent={(drawerProps) => <TravelerDrawerContent {...drawerProps} />}
+      drawerContent={renderDrawerContent}
       screenOptions={{
         headerShown: false,
         drawerType: 'front',

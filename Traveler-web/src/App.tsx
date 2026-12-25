@@ -29,6 +29,7 @@ import {
 } from '@/stores/useUIStore';
 
 const DESKTOP_BREAKPOINT_QUERY = '(min-width: 768px)';
+const EMPTY_CARDS: CardRecord[] = [];
 
 /**
  * 订阅视口是否处于桌面端断点（与 Tailwind md: 768px 严格对齐），
@@ -160,20 +161,26 @@ export default function App() {
   const { triggerManualSync } = useSyncReconnect();
 
   // 拉取角色卡列表（首次 401 自动切入 AuthGate）
-  const { data: cards = [], isLoading: isLoadingCards } = useQuery({
+  const {
+    data: cardsData,
+    isLoading: isLoadingCards,
+    isSuccess: isCardsSuccess,
+  } = useQuery({
     queryKey: queryKeys.cards,
     queryFn: listCards,
     enabled: !authRequired,
     staleTime: 15_000,
   });
 
-  // 同步角色卡未读主动消息数，并在尚未选中、旧卡失效或全部清空时对齐选中态
+  const cards = cardsData ?? EMPTY_CARDS;
+
+  // 仅在角色卡列表成功拉取后同步未读主动消息数，并在尚未选中、旧卡失效或全部清空时对齐选中态
   useEffect(() => {
-    if (isLoadingCards) {
+    if (!isCardsSuccess || !cardsData) {
       return;
     }
-    syncUnreadFromCards(cards);
-    if (cards.length === 0) {
+    syncUnreadFromCards(cardsData);
+    if (cardsData.length === 0) {
       if (activeCardId !== null) {
         setWorkspaceDirty(false);
         setWorkspaceDrawerOpen(false);
@@ -182,14 +189,14 @@ export default function App() {
       return;
     }
     const exists = activeCardId
-      ? cards.some((card) => card.id === activeCardId)
+      ? cardsData.some((card) => card.id === activeCardId)
       : false;
     if (!exists) {
-      setActiveCardId(cards[0].id);
+      setActiveCardId(cardsData[0].id);
     }
   }, [
-    cards,
-    isLoadingCards,
+    cardsData,
+    isCardsSuccess,
     activeCardId,
     setActiveCardId,
     setWorkspaceDirty,

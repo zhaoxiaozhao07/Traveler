@@ -64,6 +64,7 @@ const NEAR_BOTTOM_THRESHOLD = 80;
 const INITIAL_SCROLL_SETTLE_WINDOW_MS = 650;
 const STREAM_SCROLL_THROTTLE_MS = 100;
 const MAINTAIN_VISIBLE_POSITION_CONFIG = { minIndexForVisible: 0 } as const;
+const EMPTY_TURNS: TurnRecord[] = [];
 
 export interface OptimisticUserMessage {
   id: string;
@@ -322,7 +323,7 @@ export function MessageList({
   const listRef = useRef<FlatList<TurnRecord> | null>(null);
 
   const {
-    data: latestTurns = [],
+    data: latestTurnsData,
     isLoading: isLoadingLatest,
     isError: isLatestError,
     error: latestError,
@@ -333,6 +334,7 @@ export function MessageList({
       listTurns(card.id, { limit: PAGE_SIZE, debug: directorDebugMode }),
     staleTime: 10_000,
   });
+  const latestTurns = latestTurnsData ?? EMPTY_TURNS;
 
   const [olderTurns, setOlderTurns] = useState<TurnRecord[]>([]);
   const [hasMoreOlder, setHasMoreOlder] = useState(true);
@@ -1050,7 +1052,7 @@ export function MessageList({
 
   const cardRef = useRef(card);
   cardRef.current = card;
-  const cardIdentityKey = `${card.id}|${card.name}|${card.avatar_media_id ?? ''}|${card.role_contract.narrative.mode}|${card.role_contract.narrative.viewpoint_character_id ?? ''}`;
+  const cardIdentityKey = `${card.id}|${card.name}|${card.avatar_media_id ?? ''}|${card.role_contract?.narrative?.mode ?? ''}|${card.role_contract?.narrative?.viewpoint_character_id ?? ''}`;
 
   const renderItem = useCallback(
     ({ item: turn }: { item: TurnRecord }) => {

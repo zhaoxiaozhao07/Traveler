@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { StyleSheet } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
 import * as Linking from 'expo-linking';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
@@ -231,28 +231,110 @@ function RootBootstrap() {
   );
 }
 
+interface RootErrorBoundaryState {
+  error: Error | null;
+}
+
+/**
+ * 根级渲染错误边界：
+ * 防止子树出现未预期的 JS 运行时渲染异常时直接导致 Release 包闪退，提供一键重试恢复入口。
+ */
+class RootErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  RootErrorBoundaryState
+> {
+  public state: RootErrorBoundaryState = { error: null };
+
+  public static getDerivedStateFromError(error: Error): RootErrorBoundaryState {
+    return { error };
+  }
+
+  public componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    console.error('[RootErrorBoundary] 捕获未处理界面异常:', error, info.componentStack);
+  }
+
+  private handleReset = () => {
+    this.setState({ error: null });
+  };
+
+  public render() {
+    if (this.state.error) {
+      return (
+        <View style={styles.errorContainer}>
+          <Text style={styles.errorTitle}>界面渲染出现异常</Text>
+          <Text style={styles.errorMessage} numberOfLines={6}>
+            {this.state.error.message || '发生了未预期的运行时错误'}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="重新加载界面"
+            onPress={this.handleReset}
+            style={styles.errorButton}
+          >
+            <Text style={styles.errorButtonText}>重新加载</Text>
+          </Pressable>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 /**
  * 根级路由与 Provider 宿主：
  * GestureHandlerRootView -> SafeAreaProvider -> KeyboardProvider -> ThemeProvider -> QueryClientProvider -> RootBootstrap。
  */
 export default function RootLayout() {
   return (
-    <GestureHandlerRootView style={styles.root}>
-      <SafeAreaProvider>
-        <KeyboardProvider>
-          <ThemeProvider>
-            <QueryClientProvider client={queryClient}>
-              <RootBootstrap />
-            </QueryClientProvider>
-          </ThemeProvider>
-        </KeyboardProvider>
-      </SafeAreaProvider>
-    </GestureHandlerRootView>
+    <RootErrorBoundary>
+      <GestureHandlerRootView style={styles.root}>
+        <SafeAreaProvider>
+          <KeyboardProvider>
+            <ThemeProvider>
+              <QueryClientProvider client={queryClient}>
+                <RootBootstrap />
+              </QueryClientProvider>
+            </ThemeProvider>
+          </KeyboardProvider>
+        </SafeAreaProvider>
+      </GestureHandlerRootView>
+    </RootErrorBoundary>
   );
 }
 
 const styles = StyleSheet.create({
   root: {
     flex: 1,
+  },
+  errorContainer: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+    backgroundColor: '#FFFFFF',
+  },
+  errorTitle: {
+    fontSize: 18,
+    fontWeight: '700',
+    color: '#111827',
+    marginBottom: 10,
+  },
+  errorMessage: {
+    fontSize: 13.5,
+    lineHeight: 20,
+    color: '#4B5563',
+    textAlign: 'center',
+    marginBottom: 20,
+  },
+  errorButton: {
+    paddingHorizontal: 22,
+    paddingVertical: 11,
+    borderRadius: 10,
+    backgroundColor: '#111827',
+  },
+  errorButtonText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#FFFFFF',
   },
 });
