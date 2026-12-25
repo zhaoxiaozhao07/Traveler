@@ -221,7 +221,7 @@ export function CardGalleryView({ cards }: CardGalleryViewProps) {
       </div>
 
       {/* 主画廊网格 */}
-      <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
         {isLoading ? (
           <div className="flex flex-col items-center justify-center gap-2.5 py-20 text-xs text-[var(--text-secondary)]">
             <Loader2 className="h-5 w-5 animate-spin text-[var(--accent)]" />
@@ -461,7 +461,7 @@ export function CardGalleryView({ cards }: CardGalleryViewProps) {
                   </div>
                 </div>
 
-                <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+                <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 text-xs">
                   <div className="flex flex-col gap-4 sm:flex-row">
                     {detailItem.has_cover_image && detailItem.cover_url && (
                       <div className="w-full shrink-0 sm:w-44">

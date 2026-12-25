@@ -344,10 +344,15 @@ function RelayToggleSwitch({
 // 主组件：远程中转与移动设备配对卡片
 // =============================================================================
 
+export interface RelayPairingCardProps {
+  /** 中转配置表单存在未保存改动时的状态同步回调 */
+  onDirtyChange?: (dirty: boolean) => void;
+}
+
 /**
  * 挂载于全局设置「外观与连接」页签内的远程中转运行配置与移动端扫码配对卡片。
  */
-export function RelayPairingCard() {
+export function RelayPairingCard({ onDirtyChange }: RelayPairingCardProps = {}) {
   const queryClient = useQueryClient();
   const authMode = useAuthStore((s) => s.authMode);
 
@@ -453,6 +458,14 @@ export function RelayPairingCard() {
     authSecretDraft,
     clearAuthSecretDraft,
   ]);
+
+  // 向外层设置页同步未保存草稿状态，卸载时自动清零
+  useEffect(() => {
+    onDirtyChange?.(hasUnsavedChanges);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [hasUnsavedChanges, onDirtyChange]);
 
   // 2. 保存 Relay 热配置
   const saveConfigMutation = useMutation({

@@ -397,7 +397,7 @@ export function Sidebar({
 
       {/* 可切换角色卡搜索输入框（支持 Esc 关闭与 Enter 快速进入首个匹配） */}
       {searchOpen && (
-        <div className="px-3 pb-2">
+        <div className="shrink-0 px-3 pb-2">
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-secondary)]" />
             <input
@@ -434,8 +434,10 @@ export function Sidebar({
         </div>
       )}
 
+      {/* 中间统一纵向滚动区：包含快捷入口、构建师入口与角色卡列表，确保矮视口与横屏下完整可滑动 */}
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
       {/* 2. 快捷功能入口 */}
-      <nav aria-label="快捷入口" className="shrink-0 space-y-0.5 px-2.5 pt-1">
+      <nav aria-label="快捷入口" className="space-y-0.5 px-2.5 pt-1">
         {SHORTCUT_ITEMS.map(({ view, label, icon: Icon }) => {
           const isActive = activeView === view;
           return (
@@ -461,7 +463,7 @@ export function Sidebar({
       <div className="mx-3 my-2.5 border-t border-[var(--border-subtle)]" />
 
       {/* 3. 角色卡构建师入口 + 角色卡列表头部与滚动区 */}
-      <div className="shrink-0 px-2.5 pb-2">
+      <div className="px-2.5 pb-2">
         <button
           type="button"
           onClick={handleOpenArchitect}
@@ -496,7 +498,7 @@ export function Sidebar({
         </button>
       </div>
 
-      <div className="flex items-center justify-between gap-1 px-4 pb-1.5">
+      <div className="sticky top-0 z-10 flex items-center justify-between gap-1 bg-[var(--bg-sidebar)]/95 px-4 py-1.5 backdrop-blur-xs">
         <span className="text-[11px] font-medium tracking-wide text-[var(--text-secondary)]">
           角色卡 ({cards.length})
         </span>
@@ -529,7 +531,7 @@ export function Sidebar({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-2">
+      <div className="px-2.5 pb-2">
         {isLoadingCards && cards.length === 0 ? (
           <div className="space-y-1.5 pt-1">
             {[1, 2, 3].map((idx) => (
@@ -672,6 +674,7 @@ export function Sidebar({
             })}
           </ul>
         )}
+      </div>
       </div>
 
       {/* 4. 底部固定栏：连接状态胶囊 + 深浅主题切换 + 全局设置 */}

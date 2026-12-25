@@ -357,9 +357,12 @@ export function ModelSlotSelector({
   const hasDirty = dirtySlots.length > 0;
   hasDirtyRef.current = hasDirty;
 
-  // 向上级容器通知草稿脏状态
+  // 向上级容器通知草稿脏状态，并在卸载时自动归零
   useEffect(() => {
     onDirtyChange?.(hasDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
   }, [hasDirty, onDirtyChange]);
 
   // 仅在切换作用域、首次加载完成或当前无未保存修改时，用远端槽位同步本地草稿，防止后台刷新冲掉草稿

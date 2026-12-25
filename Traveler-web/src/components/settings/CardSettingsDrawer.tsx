@@ -296,10 +296,6 @@ function StateTrackingSection({
     setOptimisticPinnedEnabled(currentPinnedEnabled);
   }, [card.id, currentPinnedEnabled]);
 
-  useEffect(() => {
-    onDirtyChange?.(false);
-  }, [onDirtyChange]);
-
   const { data: stateData, isLoading: loadingState } = useQuery({
     queryKey: queryKeys.cardState(card.id, directorDebugMode),
     queryFn: () => getCardState(card.id, directorDebugMode),
@@ -398,6 +394,19 @@ function StateTrackingSection({
   useEffect(() => {
     setPlayerBriefInput(card.player_brief ?? '');
   }, [card.id, card.player_brief]);
+
+  const savedPlayerName = card.player_name ?? contract?.player.name ?? '用户';
+  const isBasicInfoDirty =
+    cardNameInput.trim() !== card.name ||
+    (playerNameInput.trim() || '用户') !== savedPlayerName ||
+    playerBriefInput.trim() !== (card.player_brief ?? '').trim();
+
+  useEffect(() => {
+    onDirtyChange?.(isBasicInfoDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [isBasicInfoDirty, onDirtyChange]);
 
   const renameCardMutation = useMutation({
     mutationFn: (name: string) => patchCardConfig(card.id, { name }),
@@ -1014,6 +1023,9 @@ function DirectorTriggerSection({
 
   useEffect(() => {
     onDirtyChange?.(isDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
   }, [isDirty, onDirtyChange]);
 
   // 仅在切换角色卡或当前无未保存修改时，用服务端最新数据同步表单，防止后台刷新冲掉草稿
@@ -1644,6 +1656,9 @@ function HeartbeatConfigSection({
 
   useEffect(() => {
     onDirtyChange?.(isDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
   }, [isDirty, onDirtyChange]);
 
   // 仅在切换角色卡或当前无未保存修改时，用服务端最新数据同步表单，防止后台刷新冲掉草稿
@@ -2023,6 +2038,9 @@ function DreamAndCompactSection({
 
   useEffect(() => {
     onDirtyChange?.(isDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
   }, [isDirty, onDirtyChange]);
 
   // 仅在切换角色卡或当前无未保存修改时，用服务端最新数据同步表单，防止后台刷新冲掉草稿
@@ -2588,7 +2606,8 @@ function DreamAndCompactSection({
 type PendingDiscardAction =
   | { type: 'switch_tab'; target: CardSettingsSection }
   | { type: 'close_drawer' }
-  | { type: 'open_architect'; cardId: string };
+  | { type: 'open_architect'; cardId: string }
+  | { type: 'open_state_drawer' };
 
 /**
  * 单卡设置右侧抽屉：
@@ -2609,6 +2628,7 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
   const [pendingDiscard, setPendingDiscard] =
     useState<PendingDiscardAction | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const contentScrollRef = useRef<HTMLDivElement | null>(null);
 
   const card = useMemo(
     () => cards.find((item) => item.id === cardSettingsCardId) ?? null,
@@ -2624,6 +2644,13 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
     setPendingDiscard(null);
     setDeleteConfirmOpen(false);
   }, [cardSettingsCardId, cardSettingsTab]);
+
+  // 切换角色卡或分组时自动将内容滚动区回到顶部
+  useEffect(() => {
+    if (cardSettingsCardId) {
+      contentScrollRef.current?.scrollTo({ top: 0 });
+    }
+  }, [cardSettingsCardId, activeSection]);
 
   const deleteCardMutation = useMutation({
     mutationFn: (target: CardRecord) => deleteCard(target.id),
@@ -2689,6 +2716,9 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
       useUIStore.getState().setWorkspaceDirty(false);
       closeCardSettings();
       openArchitect({ mode: 'refactor', cardId: action.cardId });
+    } else if (action.type === 'open_state_drawer') {
+      closeCardSettings();
+      openWorkspaceDrawerTab('state');
     } else {
       closeCardSettings();
     }
@@ -2779,7 +2809,7 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
             <div
               role="tablist"
               aria-label="单卡设置分组"
-              className="flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 sm:px-4"
+              className="flex shrink-0 gap-1 overflow-x-auto overscroll-x-contain border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 sm:px-4"
             >
               {SECTION_TABS.map((tab) => {
                 const Icon = tab.icon;
@@ -2812,7 +2842,10 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
             </div>
 
             {/* 内容滚动区 */}
-            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5 sm:py-5">
+            <div
+              ref={contentScrollRef}
+              className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5 sm:py-5"
+            >
               {!card ? (
                 <div className="flex h-full flex-col items-center justify-center text-center text-xs text-[var(--text-secondary)]">
                   未找到对应的角色卡，可能已被移除。
@@ -2836,8 +2869,12 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
                     <StateTrackingSection
                       card={card}
                       onDirtyChange={handleSectionDirtyChange}
-                      onJumpToSlots={() => setActiveSection('slots')}
+                      onJumpToSlots={() => requestSwitchTab('slots')}
                       onOpenStateDrawer={() => {
+                        if (isSectionDirty) {
+                          setPendingDiscard({ type: 'open_state_drawer' });
+                          return;
+                        }
                         closeCardSettings();
                         openWorkspaceDrawerTab('state');
                       }}
@@ -2908,14 +2945,18 @@ export function CardSettingsDrawer({ cards }: CardSettingsDrawerProps) {
             ? '当前设置分组有尚未保存的配置更改，关闭抽屉将丢失这些修改，确定要放弃吗？'
             : pendingDiscard?.type === 'open_architect'
               ? '当前设置分组有尚未保存的配置更改，进入角色卡构建师改造将丢失这些修改，确定要放弃吗？'
-              : '当前设置分组有尚未保存的配置更改，切换分组将丢失这些修改，确定要放弃吗？'
+              : pendingDiscard?.type === 'open_state_drawer'
+                ? '当前设置分组有尚未保存的配置更改，打开右侧状态面板将丢失这些修改，确定要放弃吗？'
+                : '当前设置分组有尚未保存的配置更改，切换分组将丢失这些修改，确定要放弃吗？'
         }
         confirmText={
           pendingDiscard?.type === 'close_drawer'
             ? '放弃并关闭'
             : pendingDiscard?.type === 'open_architect'
               ? '放弃并进入改造'
-              : '放弃并切换'
+              : pendingDiscard?.type === 'open_state_drawer'
+                ? '放弃并打开状态面板'
+                : '放弃并切换'
         }
         cancelText="继续编辑"
         variant="danger"

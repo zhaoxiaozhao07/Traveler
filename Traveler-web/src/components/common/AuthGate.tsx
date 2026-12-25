@@ -57,8 +57,8 @@ export function AuthGate() {
   };
 
   return (
-    <div className="flex h-[100dvh] w-full items-center justify-center bg-[var(--bg-canvas)] px-4">
-      <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-[var(--shadow-floating)] sm:p-8">
+    <div className="flex h-[100dvh] w-full overflow-y-auto bg-[var(--bg-canvas)] px-4 py-6">
+      <div className="m-auto w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-[var(--shadow-floating)] sm:p-8">
         <div className="mb-6 flex items-center gap-3">
           <img
             src="/icon.png"

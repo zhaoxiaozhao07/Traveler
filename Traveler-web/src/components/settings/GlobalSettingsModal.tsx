@@ -134,7 +134,7 @@ const NAV_TABS: ReadonlyArray<{
     id: 'runtime',
     label: '运行策略',
     shortLabel: '运行策略',
-    description: '每日做梦时间与默认上下文压缩水位',
+    description: '做梦排期、压缩水位与请求超时阈值',
     icon: SlidersHorizontal,
   },
   {
@@ -3789,7 +3789,11 @@ const WS_STATUS_META: Record<
   },
 };
 
-function AppearanceAndConnectionTab() {
+function AppearanceAndConnectionTab({
+  onDirtyChange,
+}: {
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
   const queryClient = useQueryClient();
   const theme = useUIStore((s) => s.theme);
   const resolvedTheme = useUIStore((s) => s.resolvedTheme);
@@ -3978,7 +3982,7 @@ function AppearanceAndConnectionTab() {
       </div>
 
       {/* 远程中转与移动设备配对 */}
-      <RelayPairingCard />
+      <RelayPairingCard onDirtyChange={onDirtyChange} />
 
       {/* 本地访问令牌管理 */}
       <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 sm:p-5">
@@ -4112,27 +4116,78 @@ export function GlobalSettingsModal() {
   const openGlobalSettings = useUIStore((s) => s.openGlobalSettings);
   const closeGlobalSettings = useUIStore((s) => s.closeGlobalSettings);
 
-  // 跟踪模型槽位 / 运行策略 / 置顶提示词 Tab 是否有未保存草稿，用于切换 Tab 或关闭弹窗时二次确认
+  // 跟踪模型槽位 / 运行策略 / 置顶提示词 / 外观与连接 Tab 是否有未保存草稿，用于切换 Tab 或关闭弹窗时二次确认
   const [slotsDirty, setSlotsDirty] = useState(false);
   const [runtimeDirty, setRuntimeDirty] = useState(false);
   const [promptsDirty, setPromptsDirty] = useState(false);
+  const [appearanceDirty, setAppearanceDirty] = useState(false);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<
     { type: 'close' } | { type: 'tab'; tab: GlobalSettingsTab } | null
   >(null);
+
+  const desktopNavRef = useRef<HTMLElement | null>(null);
+  const mobileNavRef = useRef<HTMLElement | null>(null);
+  const contentScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) {
       setSlotsDirty(false);
       setRuntimeDirty(false);
       setPromptsDirty(false);
+      setAppearanceDirty(false);
       setPendingLeaveAction(null);
     }
   }, [open]);
 
+  // 切换标签页或重新打开弹窗时，右侧内容区重置至顶部并确保当前激活导航项处于可见视野内
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    contentScrollRef.current?.scrollTo({ top: 0 });
+    const rafId = window.requestAnimationFrame(() => {
+      desktopNavRef.current
+        ?.querySelector<HTMLElement>('[data-active="true"]')
+        ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      mobileNavRef.current
+        ?.querySelector<HTMLElement>('[data-active="true"]')
+        ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [open, activeTab]);
+
   const hasCurrentTabDirty =
     (activeTab === 'slots' && slotsDirty) ||
     (activeTab === 'runtime' && runtimeDirty) ||
-    (activeTab === 'prompts' && promptsDirty);
+    (activeTab === 'prompts' && promptsDirty) ||
+    (activeTab === 'appearance' && appearanceDirty);
+
+  const leaveConfirmMeta =
+    activeTab === 'slots'
+      ? {
+          title: '放弃未保存的模型槽位修改？',
+          description:
+            '当前「默认模型槽位」标签页存在尚未保存的草稿，离开后这些修改将丢失。',
+        }
+      : activeTab === 'prompts'
+        ? {
+            title: '放弃未保存的置顶提示词修改？',
+            description:
+              '当前「置顶提示词」标签页存在尚未保存的草稿，离开后这些修改将丢失。',
+          }
+        : activeTab === 'appearance'
+          ? {
+              title: '放弃未保存的远程中转配置修改？',
+              description:
+                '当前「外观与连接」标签页中的远程中转配置存在尚未保存的草稿，离开后这些修改将丢失。',
+            }
+          : {
+              title: '放弃未保存的运行策略修改？',
+              description:
+                '当前「运行策略」标签页存在尚未保存的草稿，离开后这些修改将丢失。',
+            };
 
   const requestClose = () => {
     if (hasCurrentTabDirty) {
@@ -4159,6 +4214,7 @@ export function GlobalSettingsModal() {
     setSlotsDirty(false);
     setRuntimeDirty(false);
     setPromptsDirty(false);
+    setAppearanceDirty(false);
     if (!action) {
       return;
     }
@@ -4202,8 +4258,9 @@ export function GlobalSettingsModal() {
 
             {/* 移动端顶栏横滑 Tab */}
             <nav
+              ref={mobileNavRef}
               aria-label="全局设置导航"
-              className="flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 md:hidden"
+              className="flex shrink-0 gap-1.5 overflow-x-auto overscroll-x-contain border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 md:hidden"
             >
               {NAV_TABS.map((tab) => {
                 const Icon = tab.icon;
@@ -4212,6 +4269,7 @@ export function GlobalSettingsModal() {
                   <button
                     key={tab.id}
                     type="button"
+                    data-active={isActive ? 'true' : 'false'}
                     onClick={() => requestSwitchTab(tab.id)}
                     className={cn(
                       'inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors',
@@ -4229,10 +4287,11 @@ export function GlobalSettingsModal() {
 
             {/* 主体：桌面端左右分栏 / 移动端单栏 */}
             <div className="flex min-h-0 flex-1 overflow-hidden">
-              {/* 桌面端左侧垂直导航 */}
+              {/* 桌面端左侧垂直导航（支持在较矮视口下独立纵向滑动） */}
               <nav
+                ref={desktopNavRef}
                 aria-label="全局设置导航"
-                className="hidden w-[224px] shrink-0 flex-col gap-1 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/65 p-3 md:flex"
+                className="hidden min-h-0 w-[224px] shrink-0 flex-col gap-1 overflow-y-auto overscroll-contain border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/65 p-3 md:flex"
               >
                 {NAV_TABS.map((tab) => {
                   const Icon = tab.icon;
@@ -4241,9 +4300,10 @@ export function GlobalSettingsModal() {
                     <button
                       key={tab.id}
                       type="button"
+                      data-active={isActive ? 'true' : 'false'}
                       onClick={() => requestSwitchTab(tab.id)}
                       className={cn(
-                        'flex w-full items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors',
+                        'flex w-full shrink-0 items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors',
                         isActive
                           ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                           : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
@@ -4271,7 +4331,10 @@ export function GlobalSettingsModal() {
               </nav>
 
               {/* 右侧独立滚动内容区 */}
-              <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+              <div
+                ref={contentScrollRef}
+                className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-5 sm:px-6"
+              >
                 {activeTab === 'providers' && <ProvidersAndModelsTab />}
 
                 {activeTab === 'slots' && (
@@ -4304,7 +4367,11 @@ export function GlobalSettingsModal() {
 
                 {activeTab === 'backup' && <BackupMigrationTab />}
 
-                {activeTab === 'appearance' && <AppearanceAndConnectionTab />}
+                {activeTab === 'appearance' && (
+                  <AppearanceAndConnectionTab
+                    onDirtyChange={setAppearanceDirty}
+                  />
+                )}
               </div>
             </div>
 
@@ -4325,7 +4392,9 @@ export function GlobalSettingsModal() {
                       ? '运行策略有未保存更改，请记得点击保存。'
                       : activeTab === 'prompts' && promptsDirty
                         ? '置顶提示词有未保存更改，请记得点击保存。'
-                        : '配置变更将即时同步至本地运行池。'}
+                        : activeTab === 'appearance' && appearanceDirty
+                          ? '远程中转配置有未保存更改，请记得点击保存。'
+                          : '配置变更将即时同步至本地运行池。'}
                 </span>
                 <button
                   type="button"
@@ -4349,16 +4418,8 @@ export function GlobalSettingsModal() {
           }
         }}
         variant="danger"
-        title={
-          activeTab === 'prompts'
-            ? '放弃未保存的置顶提示词修改？'
-            : '放弃未保存的运行策略修改？'
-        }
-        description={
-          activeTab === 'prompts'
-            ? '当前「置顶提示词」标签页存在尚未保存的草稿，离开后这些修改将丢失。'
-            : '当前「运行策略」标签页存在尚未保存的草稿，离开后这些修改将丢失。'
-        }
+        title={leaveConfirmMeta.title}
+        description={leaveConfirmMeta.description}
         confirmText="放弃修改并离开"
         cancelText="继续编辑"
         onConfirm={handleConfirmDiscardDraft}
