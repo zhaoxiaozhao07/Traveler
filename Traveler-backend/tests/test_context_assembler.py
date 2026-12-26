@@ -853,3 +853,131 @@ async def test_director_pacing_line_and_worldbook_catalog_injection(tmp_path: Pa
     assert "## 双端世界书目录清单" not in hb_prompt
 
 
+async def test_image_gen_directive_tail_injection_preserves_frozen_prefix(tmp_path: Path) -> None:
+    """验证尾部 <image_gen_directive> 仅注入当前最新一轮、离线零注入且不破坏 Frozen System Prompt。"""
+    from app.db.models import ImageGenConfig
+    from app.engine.context_assembler import (
+        build_image_gen_directive_text,
+        select_preferred_image_tool,
+    )
+    from app.llm.types import UserMessage
+    from app.sandbox.mcp_hub import MCPExposedTool
+
+    t_i2i = MCPExposedTool(
+        exposed_name="image-mcp__image_to_image",
+        server_id="image-mcp",
+        raw_name="image_to_image",
+        description="图生图",
+        input_schema={"type": "object", "properties": {"prompt": {"type": "string"}}},
+        expose_to=("main",),
+        is_image_tool=True,
+    )
+    t_t2i = MCPExposedTool(
+        exposed_name="image-mcp__text_to_image",
+        server_id="image-mcp",
+        raw_name="text_to_image",
+        description="文生图",
+        input_schema={"type": "object", "properties": {"prompt": {"type": "string"}}},
+        expose_to=("main",),
+        is_image_tool=True,
+    )
+
+    # 1. 多生图工具并存时默认优先 text_to_image，显式 preferred_tool 时遵循用户选择
+    assert select_preferred_image_tool([t_i2i, t_t2i]) == t_t2i
+    assert select_preferred_image_tool([t_i2i, t_t2i], "image-mcp__image_to_image") == t_i2i
+
+    # 2. 服务离线 / 关闭模式 / 冷却中一律返回空指令
+    every_cfg = ImageGenConfig(mode="every_turn", style_prompt="半写实风格，电影级光影")
+    assert build_image_gen_directive_text(config=every_cfg, available_image_tools=[]) == ""
+    assert (
+        build_image_gen_directive_text(
+            config=every_cfg, available_image_tools=[t_t2i], cooldown_allowed=False
+        )
+        == ""
+    )
+    assert (
+        build_image_gen_directive_text(
+            config=ImageGenConfig(mode="off", style_prompt="半写实风格"),
+            available_image_tools=[t_t2i],
+        )
+        == ""
+    )
+
+    # 3. 在线 + every_turn 生成包含画风与首选工具的强制调用指令
+    directive = build_image_gen_directive_text(
+        config=every_cfg, available_image_tools=[t_i2i, t_t2i], cooldown_allowed=True
+    )
+    assert "image-mcp__text_to_image" in directive
+    assert "半写实风格，电影级光影" in directive
+    assert "必须主动调用一次该生图工具" in directive
+
+    # 4. 装配上下文时，仅最新一轮含 <image_gen_directive>，且冻结前缀逐字节保持不变
+    db = Database(tmp_path / "img_directive.db")
+    await db.connect()
+    try:
+        repo = Repository(db)
+        global_skills = tmp_path / "Skills"
+        global_skills.mkdir()
+        card_dir = tmp_path / "CharacterCards" / "Card_ImgDir"
+        vfs = CardVFS(card_dir=card_dir, global_skills_dir=global_skills, card_id="Card_ImgDir", repo=repo)
+        await vfs.ensure_card_workspace_scaffold("林见夏")
+        card = await repo.upsert_card(
+            CardRecord(
+                id="Card_ImgDir",
+                name="林见夏",
+                role_contract=make_role_contract("林见夏"),
+                image_gen_config=every_cfg,
+            )
+        )
+        await repo.create_turn(
+            TurnRecord(
+                card_id="Card_ImgDir",
+                turn_index=1,
+                origin="user",
+                user_content=[{"type": "text", "text": "早上好"}],
+                assistant_content=[{"type": "text", "text": "早安，今天阳光不错。"}],
+                pre_turn_commit="a" * 40,
+                post_back_commit="a" * 40,
+                post_turn_commit="a" * 40,
+                status="completed",
+            )
+        )
+
+        # 首轮无生图指令（服务离线状态）初始化冻结前缀
+        asm_offline = await assemble_main_context(
+            repo=repo,
+            card=card,
+            vfs=vfs,
+            card_dir=card_dir,
+            global_skills_dir=global_skills,
+            current_user_blocks=[{"type": "text", "text": "去窗边看看"}],
+            image_gen_directive=None,
+        )
+        frozen_before = asm_offline.frozen_system_prompt
+        last_offline = asm_offline.llm_context.messages[-1]
+        assert isinstance(last_offline, UserMessage)
+        assert "<image_gen_directive" not in str(last_offline.content)
+
+        # 服务恢复在线后注入尾部指令：冻结前缀完全不变，历史第 1 轮不含该标签，仅最新一轮携带
+        card_reloaded = await repo.get_card("Card_ImgDir")
+        assert card_reloaded is not None
+        asm_online = await assemble_main_context(
+            repo=repo,
+            card=card_reloaded,
+            vfs=vfs,
+            card_dir=card_dir,
+            global_skills_dir=global_skills,
+            current_user_blocks=[{"type": "text", "text": "去窗边看看"}],
+            image_gen_directive=directive,
+        )
+        assert asm_online.frozen_system_prompt == frozen_before
+        hist_user_msg = asm_online.llm_context.messages[0]
+        assert "<image_gen_directive" not in str(hist_user_msg.content)
+        last_online = asm_online.llm_context.messages[-1]
+        assert '<image_gen_directive visibility="internal">' in str(last_online.content)
+        assert "半写实风格，电影级光影" in str(last_online.content)
+    finally:
+        await db.close()
+
+
+

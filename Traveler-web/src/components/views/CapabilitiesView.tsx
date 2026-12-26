@@ -93,6 +93,11 @@ const MCP_STATUS_META: Record<
     dotClass: 'bg-[var(--warning)]',
     badgeClass: 'bg-[var(--warning-bg)] text-[var(--warning)]',
   },
+  standby: {
+    label: '待机探活',
+    dotClass: 'bg-[var(--warning)]/80 animate-pulse',
+    badgeClass: 'bg-[var(--warning-bg)] text-[var(--warning)]',
+  },
   failed: {
     label: '连接失败',
     dotClass: 'bg-[var(--danger)]',
@@ -239,6 +244,12 @@ const mcpServerFormSchema = z
       .int('调用超时必须为整数秒')
       .min(5, '调用超时不能少于 5 秒')
       .max(600, '调用超时不能超过 600 秒'),
+    reconnectPolicy: z.enum(['auto_disable', 'standby_probe']),
+    probeInterval: z
+      .number({ invalid_type_error: '请输入有效的探活间隔秒数（10-600）' })
+      .int('探活间隔必须为整数秒')
+      .min(10, '探活间隔不能少于 10 秒')
+      .max(600, '探活间隔不能超过 600 秒'),
   })
   .superRefine((data, ctx) => {
     if (data.transport === 'streamable_http') {
@@ -1350,6 +1361,15 @@ function McpServerEditorCard({
         editingServer?.expose_to ?? ['main', 'back'],
       imageToolsText: (existingCfg?.image_tools ?? []).join(', '),
       readTimeout: existingCfg?.read_timeout_seconds ?? 60,
+      reconnectPolicy:
+        existingCfg?.reconnect_policy ??
+        editingServer?.reconnect_policy ??
+        'auto_disable',
+      probeInterval: Math.round(
+        existingCfg?.probe_interval_seconds ??
+          editingServer?.probe_interval_seconds ??
+          60,
+      ),
     }),
     [editingServer, existingCfg],
   );
@@ -1390,6 +1410,7 @@ function McpServerEditorCard({
   const exposeTo = watch('exposeTo');
   const headersWatch = watch('headers');
   const envWatch = watch('env');
+  const reconnectPolicy = watch('reconnectPolicy');
 
   const toggleRole = (roleId: string) => {
     const next = exposeTo.includes(roleId)
@@ -1442,6 +1463,8 @@ function McpServerEditorCard({
       disabled_tools:
         existingCfg?.disabled_tools ?? editingServer?.disabled_tools ?? [],
       read_timeout_seconds: values.readTimeout,
+      reconnect_policy: values.reconnectPolicy,
+      probe_interval_seconds: values.probeInterval,
     };
 
     try {
@@ -1882,6 +1905,46 @@ function McpServerEditorCard({
           </div>
         </div>
 
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+              断连恢复策略
+            </label>
+            <select
+              {...register('reconnectPolicy')}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+            >
+              <option value="auto_disable">连续失败后自动禁用（默认）</option>
+              <option value="standby_probe">
+                间歇服务待机探活（推荐用于按需开关的生图服务）
+              </option>
+            </select>
+            <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+              选择待机探活时，服务临时关闭不会永久禁用，重启后自动恢复上线。
+            </p>
+          </div>
+
+          {reconnectPolicy === 'standby_probe' && (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                待机探活间隔（秒，10~600）
+              </label>
+              <input
+                type="number"
+                min={10}
+                max={600}
+                {...register('probeInterval', { valueAsNumber: true })}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              />
+              {errors.probeInterval && (
+                <p className="mt-1 text-[11px] text-[var(--danger)]">
+                  {errors.probeInterval.message}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+
         <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 sm:col-span-2">
           <div>
             <div className="text-xs font-medium text-[var(--text-primary)]">
@@ -1984,7 +2047,11 @@ function McpServersSection() {
       const hasTransitioning = list.some(
         (s) => s.status === 'connecting' || s.status === 'degraded',
       );
-      return hasTransitioning ? 3_000 : false;
+      if (hasTransitioning) {
+        return 3_000;
+      }
+      const hasStandby = list.some((s) => s.status === 'standby');
+      return hasStandby ? 15_000 : false;
     },
   });
 

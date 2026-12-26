@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -599,5 +600,396 @@ async def test_mcp_hub_auto_disable_after_three_retries_and_manual_reenable(tmp_
         assert "ECHO: recovered" in res.text
     finally:
         await hub.stop()
+
+
+async def test_mcp_hub_standby_probe_recovers_without_disabling(tmp_path: Path) -> None:
+    """验证 standby_probe 策略：服务关闭时转入待机探活不改写 enabled=False，服务恢复后自动上线。"""
+    script_path = tmp_path / "intermittent_img_mcp.py"
+    script_path.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+
+    cfg_path = tmp_path / "mcp_servers.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "img-standby": {
+                        "transport": "stdio",
+                        "enabled": True,
+                        "command": sys.executable,
+                        "args": [str(script_path)],
+                        "expose_to": ["main", "media_worker"],
+                        "image_tools": ["generate_image"],
+                        "reconnect_policy": "standby_probe",
+                        "probe_interval_seconds": 0.15,
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    hub = MCPHub(
+        cfg_path,
+        max_connect_retries=2,
+        connect_backoff_steps=(0.05, 0.05),
+    )
+    await hub.start(wait_ready_timeout=5.0)
+    try:
+        # 等待快速重试耗尽进入 standby 待机探活态
+        deadline = asyncio.get_running_loop().time() + 10.0
+        snapshot: dict[str, Any] = {}
+        while asyncio.get_running_loop().time() < deadline:
+            servers = hub.list_servers()
+            snapshot = next(s for s in servers if s["id"] == "img-standby")
+            if snapshot["status"] == "standby":
+                break
+            await asyncio.sleep(0.05)
+
+        assert snapshot["status"] == "standby"
+        assert snapshot["enabled"] is True
+        assert snapshot["auto_disabled"] is False
+        assert snapshot["reconnect_policy"] == "standby_probe"
+        assert hub.list_image_tools_for_agent("main") == []
+        runtime_status = hub.get_image_mcp_runtime_status()
+        assert runtime_status["state"] == "standby"
+        assert "img-standby" in runtime_status["standby_servers"]
+
+        # 磁盘配置必须仍保持 enabled=True（绝不被永久禁用）
+        disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert disk_cfg["mcpServers"]["img-standby"]["enabled"] is True
+
+        # 模拟远程/本地生图服务重新启动：通过短超时即时探活或轮询自动恢复上线
+        _write_demo_mcp_server(script_path)
+        recovered = await hub.probe_standby_image_servers_if_stale(
+            min_gap_seconds=0.0,
+            wait_timeout=10.0,
+        )
+        assert recovered is True
+        online_tools = hub.list_image_tools_for_agent("main")
+        assert any(t.exposed_name == "img-standby__generate_image" for t in online_tools)
+        assert hub.get_image_mcp_runtime_status()["state"] == "online"
+    finally:
+        await hub.stop()
+
+
+async def test_media_worker_single_card_cooldown_and_attach_to_turn(tmp_path: Path) -> None:
+    """验证单卡生图冷却策略推导（every_turn 跳过冷却/自定义间隔）与后置补图兜底安全附挂。"""
+    from app.db.models import CardRecord, ImageGenConfig, TurnRecord
+    from app.workers.media_worker import resolve_card_image_cooldown_policy
+    from tests.factories import make_role_contract
+
+    # 1. 冷却策略推导纯函数断言
+    assert resolve_card_image_cooldown_policy(ImageGenConfig(mode="every_turn")) == (True, 0)
+    assert resolve_card_image_cooldown_policy(ImageGenConfig(mode="auto")) == (False, None)
+    assert resolve_card_image_cooldown_policy(
+        ImageGenConfig(mode="every_turn", cooldown_turns=2)
+    ) == (False, 2)
+    assert resolve_card_image_cooldown_policy(
+        ImageGenConfig(mode="auto", cooldown_turns=0)
+    ) == (True, 0)
+
+    # 2. attach_to_turn 附挂既有轮次与自定义轮次冷却验证
+    settings = Settings(workspace_dir=tmp_path / "ws")
+    settings.ensure_workspace_layout()
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        repo = Repository(db)
+        card = await repo.upsert_card(
+            CardRecord(
+                id="card_img_cd",
+                name="苏晴",
+                role_contract=make_role_contract("苏晴"),
+                image_gen_config=ImageGenConfig(mode="every_turn", style_prompt="半写实风格"),
+            )
+        )
+        turn = await repo.create_turn(
+            TurnRecord(
+                card_id=card.id,
+                turn_index=1,
+                origin="user",
+                user_content=[{"type": "text", "text": "继续"}],
+                assistant_content=[{"type": "text", "text": "窗外暮色沉下来。"}],
+                pre_turn_commit="a" * 40,
+                post_back_commit="a" * 40,
+                post_turn_commit="a" * 40,
+                status="completed",
+            )
+        )
+
+        class _FakeImgHub:
+            async def call_exposed_tool(
+                self,
+                exposed_name: str,
+                arguments: dict[str, Any] | None = None,
+                *,
+                timeout: float | None = None,
+            ) -> MCPCallResult:
+                _ = (exposed_name, arguments, timeout)
+                return MCPCallResult(text="ok", images=[(MINI_PNG_BYTES, "image/png")], is_error=False)
+
+        ws = WSManager()
+        worker = MediaWorker(
+            settings=settings,
+            repo=repo,
+            mcp_hub=_FakeImgHub(),  # type: ignore[arg-type]
+            ws_manager=ws,
+            max_retries=0,
+        )
+
+        res = await worker.enqueue_image_generation(
+            card_id=card.id,
+            turn_id=turn.id,
+            exposed_tool_name="img__text_to_image",
+            arguments={"prompt": "半写实风格，暮色窗景"},
+            prompt_summary="半写实风格，暮色窗景",
+            bypass_cooldown=True,
+            attach_to_turn=True,
+            fallback_trace_entry={
+                "agent": "main",
+                "tool_name": "img__text_to_image",
+                "is_image_tool": True,
+                "fallback_generated": True,
+            },
+        )
+        assert res["status"] == "queued"
+        media_id = res["media_id"]
+
+        # 等待后台生图任务完成落盘回填
+        await worker.wait_all()
+        updated_turn = await repo.get_turn(turn.id)
+        assert updated_turn is not None
+        media_refs = [
+            b
+            for b in (updated_turn.assistant_content or [])
+            if isinstance(b, dict) and b.get("type") == "media_ref"
+        ]
+        assert len(media_refs) == 1
+        assert media_refs[0]["media_id"] == media_id
+        assert media_refs[0]["status"] == "ready"
+        assert any(t.get("fallback_generated") for t in updated_turn.tool_trace)
+
+        # 验证单卡自定义 2 轮冷却：当前 0 轮间隔应拦截；override_min_turns=0 应放行
+        allowed_cd, _ = await worker.check_cooldown(card.id, override_min_turns=2)
+        assert allowed_cd is False
+        allowed_zero, _ = await worker.check_cooldown(card.id, override_min_turns=0)
+        assert allowed_zero is True
+    finally:
+        await db.close()
+
+
+async def test_every_turn_image_gen_directive_fallback_and_offline_degradation(tmp_path: Path) -> None:
+    """端到端验证 every_turn 模式：在线漏调自动后台补图并保留画风，离线静默纯文本零报错。"""
+    from collections.abc import AsyncIterator
+
+    from app.db.models import ImageGenConfig
+    from app.engine.orchestrator import TurnOrchestrator
+    from app.llm.providers.base import BaseDriver
+    from app.llm.registry import LLMRegistry
+    from app.llm.types import (
+        AssistantMessage,
+        LLMContext,
+        ModelConfig,
+        ModelSlotConfig,
+        ProviderConfig,
+        StreamDoneEvent,
+        StreamEvent,
+        StreamOptions,
+        TextBlock,
+        TextDeltaEvent,
+        Usage,
+    )
+    from app.sandbox.mcp_hub import MCPExposedTool
+    from app.sandbox.script_runner import ScriptRunner
+    from tests.factories import make_role_contract
+
+    class _RecordingMainAndFallbackDriver(BaseDriver):
+        api_type = "openai-completions"
+
+        def __init__(self) -> None:
+            self.contexts: list[LLMContext] = []
+
+        async def _stream_impl(
+            self,
+            provider: ProviderConfig,
+            model: ModelConfig,
+            context: LLMContext,
+            options: StreamOptions,
+            client: httpx.AsyncClient,
+        ) -> AsyncIterator[StreamEvent]:
+            _ = (options, client)
+            self.contexts.append(context)
+            # 主模型故意不调生图工具，模拟长对话惯性漏调；后台补图提示词提炼模型返回画面描述
+            if "场景插画提示词提炼器" in context.system_prompt:
+                reply_text = "半写实风格，细雨中的青石街角，女孩撑着透明雨伞回眸微笑，暖黄路灯映照水洼"
+            else:
+                reply_text = "雨丝顺着伞沿滑落，我停在路灯下回头望向你，微风吹起几缕碎发。"
+            yield TextDeltaEvent(content_index=0, delta=reply_text)
+            msg = AssistantMessage(
+                content=[TextBlock(text=reply_text)],
+                provider_id=provider.id,
+                api_type=provider.api_type,
+                model_name=model.model_name,
+                stop_reason="stop",
+                usage=Usage(input=60, output=40, total_tokens=100),
+            )
+            yield StreamDoneEvent(stop_reason="stop", message=msg, usage=msg.usage)
+
+    class _ToggleableImageHub:
+        def __init__(self) -> None:
+            self.online = True
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+            self._tool = MCPExposedTool(
+                exposed_name="image-mcp__text_to_image",
+                server_id="image-mcp",
+                raw_name="text_to_image",
+                description="文生图",
+                input_schema={
+                    "type": "object",
+                    "properties": {"prompt": {"type": "string"}},
+                    "required": ["prompt"],
+                },
+                expose_to=("main", "media_worker"),
+                is_image_tool=True,
+            )
+
+        def list_tools_for_agent(self, agent_role: str) -> list[MCPExposedTool]:
+            if not self.online:
+                return []
+            return [self._tool] if agent_role in self._tool.expose_to else []
+
+        def get_exposed_tool(self, exposed_name: str) -> MCPExposedTool | None:
+            if self.online and exposed_name == self._tool.exposed_name:
+                return self._tool
+            return None
+
+        async def call_exposed_tool(
+            self,
+            exposed_name: str,
+            arguments: dict[str, Any] | None = None,
+            *,
+            timeout: float | None = None,
+        ) -> MCPCallResult:
+            _ = timeout
+            self.calls.append((exposed_name, dict(arguments or {})))
+            return MCPCallResult(text="ok", images=[(MINI_PNG_BYTES, "image/png")], is_error=False)
+
+    settings = Settings(workspace_dir=tmp_path / "ws_e2e_img")
+    settings.ensure_workspace_layout()
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        repo = Repository(db)
+        driver = _RecordingMainAndFallbackDriver()
+        registry = LLMRegistry(
+            fernet=settings.get_fernet(),
+            drivers={"openai-completions": driver},
+        )
+        registry.reload_from_records(
+            providers=[
+                ProviderConfig(
+                    id="p1",
+                    display_name="Mock",
+                    api_type="openai-completions",
+                    base_url="http://mock.local/v1",
+                    api_key_enc="plain:test",
+                )
+            ],
+            models=[
+                ModelConfig(
+                    id="p1/main-m",
+                    provider_id="p1",
+                    model_name="main-m",
+                    context_window=128000,
+                    max_output_tokens=4096,
+                )
+            ],
+            slots=[
+                ModelSlotConfig(
+                    scope_id="__global__",
+                    slot_name="main",
+                    model_id="p1/main-m",
+                )
+            ],
+        )
+
+        hub = _ToggleableImageHub()
+        ws = WSManager()
+        worker = MediaWorker(
+            settings=settings,
+            repo=repo,
+            mcp_hub=hub,  # type: ignore[arg-type]
+            ws_manager=ws,
+            max_retries=0,
+        )
+        orchestrator = TurnOrchestrator(
+            settings=settings,
+            repo=repo,
+            llm_registry=registry,
+            mcp_hub=hub,  # type: ignore[arg-type]
+            media_worker=worker,
+            ws_manager=ws,
+            script_runner=ScriptRunner(),
+        )
+        card_id = "card_every_img"
+        vfs = orchestrator.get_card_vfs(card_id)
+        await vfs.ensure_card_workspace_scaffold("夏晴")
+        await orchestrator.get_git_tracker(card_id).ensure_repo()
+        await repo.upsert_card(
+            CardRecord(
+                id=card_id,
+                name="夏晴",
+                role_contract=make_role_contract("夏晴"),
+                image_gen_config=ImageGenConfig(
+                    mode="every_turn",
+                    style_prompt="半写实风格",
+                    enforce_fallback=True,
+                ),
+            )
+        )
+        # 关闭该卡 state 以便聚焦生图链路
+        await repo.update_card_fields(card_id, state_config={"enabled": False})
+
+        # 场景 1：生图服务在线，主模型漏调 -> 尾部已收到指令 + 后台自动补图挂载 media_ref(ready)
+        turn1 = await orchestrator.submit_user_turn(card_id, "我们去雨里走走吧")
+        assert turn1.status == "completed", turn1.tool_trace
+        main_ctx_1 = driver.contexts[0]
+        assert any(t.name == "image-mcp__text_to_image" for t in main_ctx_1.tools)
+        assert '<image_gen_directive visibility="internal">' in str(main_ctx_1.messages[-1].content)
+        assert "半写实风格" in str(main_ctx_1.messages[-1].content)
+
+        # 等待后台补图兜底任务与 MediaWorker 落盘完成
+        pending_fallbacks = list(orchestrator._fallback_media_tasks.get(card_id, ()))
+        if pending_fallbacks:
+            await asyncio.gather(*pending_fallbacks)
+        await worker.wait_all()
+
+        assert len(hub.calls) == 1
+        assert hub.calls[0][0] == "image-mcp__text_to_image"
+        assert "半写实风格" in str(hub.calls[0][1].get("prompt", ""))
+        refreshed_t1 = await repo.get_turn(turn1.id)
+        assert refreshed_t1 is not None
+        media_refs = [
+            b
+            for b in (refreshed_t1.assistant_content or [])
+            if isinstance(b, dict) and b.get("type") == "media_ref"
+        ]
+        assert len(media_refs) == 1
+        assert media_refs[0]["status"] == "ready"
+
+        # 场景 2：生图服务临时关闭（离线） -> 零报错、无生图工具暴露、无尾部指令、纯文本完成
+        hub.online = False
+        calls_before = len(driver.contexts)
+        turn2 = await orchestrator.submit_user_turn(card_id, "前面有家热饮店，进去避避雨")
+        assert turn2.status == "completed"
+        main_ctx_2 = driver.contexts[calls_before]
+        assert not any(t.name == "image-mcp__text_to_image" for t in main_ctx_2.tools)
+        assert "<image_gen_directive" not in str(main_ctx_2.messages[-1].content)
+        assert len(hub.calls) == 1
+    finally:
+        await db.close()
+
+
 
 

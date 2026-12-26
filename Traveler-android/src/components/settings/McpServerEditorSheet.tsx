@@ -20,6 +20,7 @@ import {
 } from 'lucide-react-native';
 import { upsertMcpServer } from '@/api/endpoints';
 import type {
+  MCPReconnectPolicy,
   MCPServerConfigPayload,
   MCPServerRecord,
 } from '@/api/types';
@@ -152,6 +153,9 @@ export function McpServerEditorSheet({
   const [exposeTo, setExposeTo] = useState<string[]>(['main', 'back']);
   const [imageToolsText, setImageToolsText] = useState('');
   const [readTimeoutText, setReadTimeoutText] = useState('60');
+  const [reconnectPolicy, setReconnectPolicy] =
+    useState<MCPReconnectPolicy>('auto_disable');
+  const [probeIntervalText, setProbeIntervalText] = useState('60');
 
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -176,6 +180,18 @@ export function McpServerEditorSheet({
     setExposeTo(cfg?.expose_to ?? editingServer?.expose_to ?? ['main', 'back']);
     setImageToolsText((cfg?.image_tools ?? []).join(', '));
     setReadTimeoutText(String(cfg?.read_timeout_seconds ?? 60));
+    setReconnectPolicy(
+      cfg?.reconnect_policy ?? editingServer?.reconnect_policy ?? 'auto_disable',
+    );
+    setProbeIntervalText(
+      String(
+        Math.round(
+          cfg?.probe_interval_seconds ??
+            editingServer?.probe_interval_seconds ??
+            60,
+        ),
+      ),
+    );
   }, [visible, editingServer]);
 
   const toggleRole = (roleId: string) => {
@@ -256,6 +272,17 @@ export function McpServerEditorSheet({
       nextErrors.readTimeout = '调用超时必须为 5 ~ 600 之间的整数秒';
     }
 
+    const probeNum = Number.parseInt(probeIntervalText.trim(), 10);
+    if (
+      reconnectPolicy === 'standby_probe' &&
+      (!/^\d+$/.test(probeIntervalText.trim()) ||
+        Number.isNaN(probeNum) ||
+        probeNum < 10 ||
+        probeNum > 600)
+    ) {
+      nextErrors.probeInterval = '探活间隔必须为 10 ~ 600 之间的整数秒';
+    }
+
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
       toast.warn('请检查 MCP 配置校验提示');
@@ -293,6 +320,9 @@ export function McpServerEditorSheet({
       disabled_tools:
         existingCfg?.disabled_tools ?? editingServer?.disabled_tools ?? [],
       read_timeout_seconds: timeoutNum,
+      reconnect_policy: reconnectPolicy,
+      probe_interval_seconds:
+        reconnectPolicy === 'standby_probe' ? probeNum : 60,
     };
 
     try {
@@ -611,6 +641,35 @@ export function McpServerEditorSheet({
           placeholder="60"
           error={errors.readTimeout}
         />
+
+        <View style={{ gap: 6 }}>
+          <Text style={[styles.label, { color: colors.foreground }]}>
+            断连恢复策略
+          </Text>
+          <SegmentedTabs<MCPReconnectPolicy>
+            value={reconnectPolicy}
+            onChange={setReconnectPolicy}
+            options={[
+              { value: 'auto_disable', label: '失败后禁用' },
+              { value: 'standby_probe', label: '间歇待机探活' },
+            ]}
+          />
+          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+            间歇待机探活适用于本地或按需开关的生图服务：服务关闭时不永久禁用，重启后自动上线。
+          </Text>
+        </View>
+
+        {reconnectPolicy === 'standby_probe' ? (
+          <FormField
+            label="待机探活间隔（秒，10 ~ 600）"
+            monospace
+            keyboardType="number-pad"
+            value={probeIntervalText}
+            onChangeText={setProbeIntervalText}
+            placeholder="60"
+            error={errors.probeInterval}
+          />
+        ) : null}
 
         <SurfaceCard variant="card" padded={false} style={{ paddingHorizontal: 12 }}>
           <SwitchRow

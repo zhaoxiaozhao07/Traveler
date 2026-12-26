@@ -70,6 +70,7 @@ class _PredictCaptureDriver(BaseDriver):
                 "system_prompt": context.system_prompt,
                 "user_prompt": user_text,
                 "temperature": options.temperature,
+                "max_tokens": options.max_tokens,
                 "thinking_level": options.thinking_level,
                 "cache_retention": options.cache_retention,
                 "prompt_agent": options.prompt_agent,
@@ -300,6 +301,11 @@ def test_player_predictor_config_opening_and_fallback_flow(tmp_path: Path) -> No
         assert card_res.json()["player_assist_config"] == {
             "enabled": False,
             "recent_turns_window": 6,
+            "length_preset": "medium",
+            "min_chars": 120,
+            "max_chars": 260,
+            "style_hint": "",
+            "follow_player_length": False,
         }
         blocked = client.post("/api/v1/cards/card-predict/predict-input", json={})
         assert blocked.status_code == 400
@@ -313,11 +319,21 @@ def test_player_predictor_config_opening_and_fallback_flow(tmp_path: Path) -> No
         assert patched.json()["player_assist_config"] == {
             "enabled": True,
             "recent_turns_window": 3,
+            "length_preset": "medium",
+            "min_chars": 120,
+            "max_chars": 260,
+            "style_hint": "",
+            "follow_player_length": False,
         }
         disk_yaml = yaml.safe_load((card_dir / "card.yaml").read_text(encoding="utf-8"))
         assert disk_yaml["player_assist_config"] == {
             "enabled": True,
             "recent_turns_window": 3,
+            "length_preset": "medium",
+            "min_chars": 120,
+            "max_chars": 260,
+            "style_hint": "",
+            "follow_player_length": False,
         }
 
         # 3. 切换至索引 1 开场白后执行空框预测：未配 player 槽位应自动回退 main 且 thinking_level="off"，并注入前情背景与选中开场白
@@ -499,3 +515,110 @@ def test_player_predictor_funnel_context_and_spoiler_isolation(tmp_path: Path) -
             "BACK_SECRET_TRUE_CULPRIT",
         ):
             assert leaked not in prompt
+
+
+def test_player_predictor_length_presets_expand_antishrink_and_token_budget(tmp_path: Path) -> None:
+    """验证帮写师四档篇幅控制、单次临时覆盖、扩写防缩水及思考模式动态 max_tokens 预算。"""
+    from app.db.models import PlayerAssistConfig
+    from app.engine.player_predictor import (
+        compute_predictor_max_tokens,
+        resolve_player_assist_length_bounds,
+    )
+
+    # 1. 单元测试：四档解析、扩写防缩水与动态 max_tokens（含思考预留）
+    preset, lo, hi = resolve_player_assist_length_bounds(
+        PlayerAssistConfig(enabled=True, length_preset="long")
+    )
+    assert (preset, lo, hi) == ("long", 260, 500)
+
+    # 原草稿 200 字在 short 档位点扩写时，必须自动抬升目标区间防止越扩越短
+    long_draft = "我沿着雨后的石板路快步走回老码头，推开铁门环顾四周" * 8
+    _, exp_lo, exp_hi = resolve_player_assist_length_bounds(
+        PlayerAssistConfig(enabled=True, length_preset="short"),
+        draft_hint=long_draft,
+        mode="expand",
+    )
+    assert exp_lo >= len(long_draft)
+    assert exp_hi > exp_lo
+
+    # 动态 max_tokens：长段 + 开启思考时必须明显大于旧硬编码 512，且受模型上限封顶
+    budget_no_think = compute_predictor_max_tokens(
+        target_max_chars=500,
+        thinking_level="off",
+        supports_reasoning=True,
+        model_max_output_tokens=8192,
+    )
+    budget_high_think = compute_predictor_max_tokens(
+        target_max_chars=500,
+        thinking_level="high",
+        supports_reasoning=True,
+        model_max_output_tokens=8192,
+    )
+    assert budget_no_think >= 1200
+    assert budget_high_think > budget_no_think + 3000
+    assert (
+        compute_predictor_max_tokens(
+            target_max_chars=2000,
+            thinking_level="high",
+            supports_reasoning=True,
+            model_max_output_tokens=4096,
+        )
+        == 4096
+    )
+
+    # 2. 端到端测试：单卡配置 custom 区间与 style_hint，再验证请求级临时覆盖 length_preset
+    workspace_dir = tmp_path / "workspace"
+    _create_sample_card_on_disk(workspace_dir)
+    driver = _PredictCaptureDriver(
+        responses=[
+            "我慢慢放下瓷杯，指尖在温热的杯沿停顿了片刻，抬头直视着苏晚的眼睛，把整件事的来龙去脉细细道来。",
+            "我微微颔首：“好，就按你说的办。”",
+        ]
+    )
+    settings = Settings(workspace_dir=workspace_dir, enable_scheduler=False)
+    registry = LLMRegistry(fernet=settings.get_fernet(), drivers={"openai-completions": driver})
+    app = create_app(settings=settings, llm_registry=registry)
+
+    with TestClient(app) as client:
+        _setup_models(client)
+        assert client.post("/api/v1/cards/rescan").status_code == 200
+        patch_res = client.patch(
+            "/api/v1/cards/card-predict/config",
+            json={
+                "player_assist_config": {
+                    "enabled": True,
+                    "length_preset": "custom",
+                    "min_chars": 320,
+                    "max_chars": 680,
+                    "style_hint": "注重神态微表情与细腻内心独白",
+                    "follow_player_length": False,
+                }
+            },
+        )
+        assert patch_res.status_code == 200, patch_res.text
+
+        # 默认按单卡 custom 320~680 生成
+        res1 = client.post("/api/v1/cards/card-predict/predict-input", json={})
+        assert res1.status_code == 200, res1.text
+        d1 = res1.json()
+        assert d1["length_preset"] == "custom"
+        assert d1["target_min_chars"] == 320
+        assert d1["target_max_chars"] == 680
+        call1 = driver.calls[0]
+        assert "320~680 字" in call1["system_prompt"]
+        assert "严禁模仿样本中偏短的回复字数" in call1["system_prompt"]
+        assert "注重神态微表情与细腻内心独白" in call1["system_prompt"]
+        assert call1["max_tokens"] > 1500
+
+        # 单次请求临时覆盖为 short 档位
+        res2 = client.post(
+            "/api/v1/cards/card-predict/predict-input",
+            json={"length_preset": "short"},
+        )
+        assert res2.status_code == 200, res2.text
+        d2 = res2.json()
+        assert d2["length_preset"] == "short"
+        assert d2["target_min_chars"] == 50
+        assert d2["target_max_chars"] == 120
+        assert "50~120 字" in driver.calls[1]["system_prompt"]
+

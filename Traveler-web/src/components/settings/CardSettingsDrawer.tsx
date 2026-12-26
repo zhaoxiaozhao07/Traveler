@@ -16,12 +16,14 @@ import {
   Cpu,
   Film,
   HeartPulse,
+  Image as ImageIcon,
   Layers,
   Loader2,
   MoonStar,
   PanelRightOpen,
   Play,
   Plus,
+  RefreshCw,
   Save,
   Sparkles,
   Trash2,
@@ -33,8 +35,10 @@ import {
   exportCardBackupBlob,
   getAgentPinnedPrompts,
   getCardState,
+  getImageMcpStatus,
   getRuntimeSettings,
   patchCardConfig,
+  probeImageMcpStatus,
   queryKeys,
   triggerCompact,
   triggerDream,
@@ -44,8 +48,12 @@ import type {
   CardRecord,
   CompactTriggerResponse,
   DreamRunResponse,
+  ImageGenConfig,
+  ImageGenMode,
   NarrativeMode,
   PacingStyle,
+  PlayerAssistConfig,
+  PlayerAssistLengthPreset,
 } from '@/api/types';
 import { AuthImage } from '@/components/common/AuthImage';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
@@ -290,10 +298,53 @@ function StateTrackingSection({
   const currentPlayerAssistEnabled = card.player_assist_config?.enabled ?? false;
   const currentRecentTurnsWindow =
     card.player_assist_config?.recent_turns_window ?? 6;
+  const currentLengthPreset: PlayerAssistLengthPreset =
+    card.player_assist_config?.length_preset ?? 'medium';
+  const currentMinChars = card.player_assist_config?.min_chars ?? 120;
+  const currentMaxChars = card.player_assist_config?.max_chars ?? 260;
+  const currentStyleHint = card.player_assist_config?.style_hint ?? '';
+  const currentFollowPlayerLength =
+    card.player_assist_config?.follow_player_length ?? false;
   const [optimisticPlayerAssistEnabled, setOptimisticPlayerAssistEnabled] =
     useState<boolean>(currentPlayerAssistEnabled);
   const [optimisticRecentTurnsWindow, setOptimisticRecentTurnsWindow] =
     useState<number>(currentRecentTurnsWindow);
+  const [optimisticLengthPreset, setOptimisticLengthPreset] =
+    useState<PlayerAssistLengthPreset>(currentLengthPreset);
+  const [minCharsInput, setMinCharsInput] = useState<string>(
+    String(currentMinChars),
+  );
+  const [maxCharsInput, setMaxCharsInput] = useState<string>(
+    String(currentMaxChars),
+  );
+  const [assistStyleHintInput, setAssistStyleHintInput] =
+    useState<string>(currentStyleHint);
+  const [optimisticFollowLength, setOptimisticFollowLength] = useState<boolean>(
+    currentFollowPlayerLength,
+  );
+
+  // 单卡生图 MCP 自动化配置状态
+  const currentImgMode: ImageGenMode = card.image_gen_config?.mode ?? 'auto';
+  const currentImgStylePrompt = card.image_gen_config?.style_prompt ?? '';
+  const currentImgPreferredTool = card.image_gen_config?.preferred_tool ?? '';
+  const currentImgCooldownTurns =
+    card.image_gen_config?.cooldown_turns ?? null;
+  const currentImgEnforceFallback =
+    card.image_gen_config?.enforce_fallback ?? true;
+  const [optimisticImgMode, setOptimisticImgMode] =
+    useState<ImageGenMode>(currentImgMode);
+  const [imgStylePromptInput, setImgStylePromptInput] = useState<string>(
+    currentImgStylePrompt,
+  );
+  const [imgPreferredToolInput, setImgPreferredToolInput] = useState<string>(
+    currentImgPreferredTool,
+  );
+  const [optimisticImgCooldown, setOptimisticImgCooldown] = useState<
+    number | null
+  >(currentImgCooldownTurns);
+  const [optimisticImgFallback, setOptimisticImgFallback] = useState<boolean>(
+    currentImgEnforceFallback,
+  );
 
   useEffect(() => {
     setOptimisticEnabled(currentEnabled);
@@ -306,7 +357,60 @@ function StateTrackingSection({
   useEffect(() => {
     setOptimisticPlayerAssistEnabled(currentPlayerAssistEnabled);
     setOptimisticRecentTurnsWindow(currentRecentTurnsWindow);
-  }, [card.id, currentPlayerAssistEnabled, currentRecentTurnsWindow]);
+    setOptimisticLengthPreset(currentLengthPreset);
+    setMinCharsInput(String(currentMinChars));
+    setMaxCharsInput(String(currentMaxChars));
+    setAssistStyleHintInput(currentStyleHint);
+    setOptimisticFollowLength(currentFollowPlayerLength);
+  }, [
+    card.id,
+    currentFollowPlayerLength,
+    currentLengthPreset,
+    currentMaxChars,
+    currentMinChars,
+    currentPlayerAssistEnabled,
+    currentRecentTurnsWindow,
+    currentStyleHint,
+  ]);
+
+  useEffect(() => {
+    setOptimisticImgMode(currentImgMode);
+    setImgStylePromptInput(currentImgStylePrompt);
+    setImgPreferredToolInput(currentImgPreferredTool);
+    setOptimisticImgCooldown(currentImgCooldownTurns);
+    setOptimisticImgFallback(currentImgEnforceFallback);
+  }, [
+    card.id,
+    currentImgCooldownTurns,
+    currentImgEnforceFallback,
+    currentImgMode,
+    currentImgPreferredTool,
+    currentImgStylePrompt,
+  ]);
+
+  const { data: imageMcpStatus } = useQuery({
+    queryKey: queryKeys.mcpImageStatus,
+    queryFn: getImageMcpStatus,
+    staleTime: 15_000,
+  });
+
+  const probeImageMcpMutation = useMutation({
+    mutationFn: probeImageMcpStatus,
+    onSuccess: (status) => {
+      queryClient.setQueryData(queryKeys.mcpImageStatus, status);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.mcpServers });
+      if (status.state === 'online') {
+        toast.success(
+          `生图 MCP 已恢复在线（可用工具：${status.online_tools.map((t) => t.raw_name).join('、')}）`,
+        );
+      } else {
+        toast.info('生图 MCP 当前仍未上线，服务启动后会自动恢复');
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '探测生图 MCP 状态失败');
+    },
+  });
 
   const { data: stateData, isLoading: loadingState } = useQuery({
     queryKey: queryKeys.cardState(card.id, directorDebugMode),
@@ -383,7 +487,7 @@ function StateTrackingSection({
   });
 
   const playerAssistMutation = useMutation({
-    mutationFn: (patch: { enabled?: boolean; recent_turns_window?: number }) =>
+    mutationFn: (patch: Partial<PlayerAssistConfig>) =>
       patchCardConfig(card.id, { player_assist_config: patch }),
     onMutate: (patch) => {
       if (patch.enabled !== undefined) {
@@ -391,6 +495,12 @@ function StateTrackingSection({
       }
       if (patch.recent_turns_window !== undefined) {
         setOptimisticRecentTurnsWindow(patch.recent_turns_window);
+      }
+      if (patch.length_preset !== undefined) {
+        setOptimisticLengthPreset(patch.length_preset);
+      }
+      if (patch.follow_player_length !== undefined) {
+        setOptimisticFollowLength(patch.follow_player_length);
       }
     },
     onSuccess: (updatedCard, patch) => {
@@ -409,16 +519,102 @@ function StateTrackingSection({
         toast.success(
           `已将玩家代笔近期完整对话窗口调整为最近 ${patch.recent_turns_window} 轮`,
         );
+      } else if (patch.length_preset !== undefined) {
+        toast.success('已更新帮写师默认篇幅档位');
+      } else if (patch.min_chars !== undefined || patch.max_chars !== undefined) {
+        toast.success('已保存帮写师自定义字数区间');
+      } else if (patch.style_hint !== undefined) {
+        toast.success('已保存帮写师专属风格要求');
+      } else if (patch.follow_player_length !== undefined) {
+        toast.success(
+          patch.follow_player_length
+            ? '已开启兼顾历史回复字数密度'
+            : '已关闭历史短篇幅模仿，将严格按目标档位生成',
+        );
       }
     },
     onError: (err) => {
       setOptimisticPlayerAssistEnabled(currentPlayerAssistEnabled);
       setOptimisticRecentTurnsWindow(currentRecentTurnsWindow);
+      setOptimisticLengthPreset(currentLengthPreset);
+      setOptimisticFollowLength(currentFollowPlayerLength);
       toast.error(
         err instanceof Error ? err.message : '更新玩家输入预测配置失败',
       );
     },
   });
+
+  const imageGenMutation = useMutation({
+    mutationFn: (patch: Partial<ImageGenConfig>) =>
+      patchCardConfig(card.id, { image_gen_config: patch }),
+    onMutate: (patch) => {
+      if (patch.mode !== undefined) {
+        setOptimisticImgMode(patch.mode);
+      }
+      if (patch.cooldown_turns !== undefined) {
+        setOptimisticImgCooldown(patch.cooldown_turns);
+      }
+      if (patch.enforce_fallback !== undefined) {
+        setOptimisticImgFallback(patch.enforce_fallback);
+      }
+    },
+    onSuccess: (updatedCard, patch) => {
+      queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
+        prev?.map((item) => (item.id === updatedCard.id ? updatedCard : item)),
+      );
+      queryClient.setQueryData(queryKeys.card(updatedCard.id), updatedCard);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      if (patch.mode !== undefined) {
+        const label =
+          patch.mode === 'every_turn'
+            ? '每轮伴随生图（仅工具在线时生效）'
+            : patch.mode === 'off'
+              ? '已关闭本卡生图'
+              : '按需自动生图';
+        toast.success(`已切换插画模式：${label}`);
+      } else if (patch.style_prompt !== undefined) {
+        toast.success('已保存固定画风与视觉约束（不破坏前缀缓存）');
+      } else if (patch.preferred_tool !== undefined) {
+        toast.success('已更新优先文生图工具');
+      } else if (patch.cooldown_turns !== undefined) {
+        toast.success('已更新单卡生图间隔轮次');
+      } else if (patch.enforce_fallback !== undefined) {
+        toast.success(
+          patch.enforce_fallback
+            ? '已开启漏调后台异步补图兜底'
+            : '已关闭漏调后台异步补图兜底',
+        );
+      }
+    },
+    onError: (err) => {
+      setOptimisticImgMode(currentImgMode);
+      setOptimisticImgCooldown(currentImgCooldownTurns);
+      setOptimisticImgFallback(currentImgEnforceFallback);
+      toast.error(err instanceof Error ? err.message : '更新自动生图配置失败');
+    },
+  });
+
+  const handleSaveCustomAssistLength = () => {
+    const minRes = parseStrictInt(minCharsInput, '最小字数', 20, 1500);
+    if (!minRes.ok) {
+      toast.error(minRes.message);
+      return;
+    }
+    const maxRes = parseStrictInt(maxCharsInput, '最大字数', 40, 2000);
+    if (!maxRes.ok) {
+      toast.error(maxRes.message);
+      return;
+    }
+    if (maxRes.value < minRes.value) {
+      toast.error('最大字数不能小于最小字数');
+      return;
+    }
+    playerAssistMutation.mutate({
+      length_preset: 'custom',
+      min_chars: minRes.value,
+      max_chars: maxRes.value,
+    });
+  };
 
   const modes = [
     ['first_person', '第一人称'],
@@ -872,36 +1068,402 @@ function StateTrackingSection({
         </div>
 
         {optimisticPlayerAssistEnabled && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
-            <span className="text-xs text-[var(--text-secondary)]">
-              近期完整对话窗口（更早轮次看压缩摘要与过渡摘录）
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {([4, 6, 8, 12] as const).map((turnsCount) => {
-                const active = optimisticRecentTurnsWindow === turnsCount;
-                return (
-                  <button
-                    key={turnsCount}
-                    type="button"
-                    aria-pressed={active}
-                    disabled={active || playerAssistMutation.isPending}
-                    onClick={() =>
-                      playerAssistMutation.mutate({
-                        recent_turns_window: turnsCount,
-                      })
-                    }
-                    className={cn(
-                      'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
-                      active
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                        : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]',
-                    )}
-                  >
-                    最近 {turnsCount} 轮
-                  </button>
-                );
-              })}
+          <div className="space-y-3 border-t border-[var(--border-subtle)] pt-3">
+            {/* 默认篇幅档位 */}
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[var(--text-primary)]">
+                  默认生成篇幅档位
+                </span>
+                <span className="text-[11px] text-[var(--text-secondary)]">
+                  扩写时若原草稿更长会自动抬升上限防缩水
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    ['short', '简短 (50~120字)'],
+                    ['medium', '适中 (120~260字)'],
+                    ['long', '详细 (260~500字)'],
+                    ['custom', '自定义'],
+                  ] as const
+                ).map(([presetId, label]) => {
+                  const active = optimisticLengthPreset === presetId;
+                  return (
+                    <button
+                      key={presetId}
+                      type="button"
+                      aria-pressed={active}
+                      disabled={playerAssistMutation.isPending}
+                      onClick={() => {
+                        if (presetId === 'custom') {
+                          setOptimisticLengthPreset('custom');
+                        } else if (!active) {
+                          playerAssistMutation.mutate({
+                            length_preset: presetId,
+                          });
+                        }
+                      }}
+                      className={cn(
+                        'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+                        active
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]',
+                      )}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
+
+            {optimisticLengthPreset === 'custom' && (
+              <div className="flex flex-wrap items-end gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2.5">
+                <div className="w-24">
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                    最小字数
+                  </label>
+                  <input
+                    type="number"
+                    min={20}
+                    max={1500}
+                    value={minCharsInput}
+                    onChange={(e) => setMinCharsInput(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+                <span className="pb-1.5 text-xs text-[var(--text-secondary)]">
+                  ~
+                </span>
+                <div className="w-24">
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                    最大字数
+                  </label>
+                  <input
+                    type="number"
+                    min={40}
+                    max={2000}
+                    value={maxCharsInput}
+                    onChange={(e) => setMaxCharsInput(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={playerAssistMutation.isPending}
+                  onClick={handleSaveCustomAssistLength}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-45 dark:text-[#131314]"
+                >
+                  保存区间
+                </button>
+              </div>
+            )}
+
+            {/* 代笔风格补充要求 */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-[var(--text-primary)]">
+                帮写师文风与细节要求（可选）
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={assistStyleHintInput}
+                  onChange={(e) => setAssistStyleHintInput(e.target.value)}
+                  maxLength={500}
+                  placeholder="例如：多写神态动作与细腻内心活动，口语自然不书面化"
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  disabled={
+                    playerAssistMutation.isPending ||
+                    assistStyleHintInput.trim() === currentStyleHint.trim()
+                  }
+                  onClick={() =>
+                    playerAssistMutation.mutate({
+                      style_hint: assistStyleHintInput.trim(),
+                    })
+                  }
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-45 dark:text-[#131314]"
+                >
+                  保存
+                </button>
+              </div>
+            </div>
+
+            {/* 近期完整对话窗口 */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-[var(--text-secondary)]">
+                近期完整对话窗口（更早轮次看压缩摘要与过渡摘录）
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {([4, 6, 8, 12] as const).map((turnsCount) => {
+                  const active = optimisticRecentTurnsWindow === turnsCount;
+                  return (
+                    <button
+                      key={turnsCount}
+                      type="button"
+                      aria-pressed={active}
+                      disabled={active || playerAssistMutation.isPending}
+                      onClick={() =>
+                        playerAssistMutation.mutate({
+                          recent_turns_window: turnsCount,
+                        })
+                      }
+                      className={cn(
+                        'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+                        active
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]',
+                      )}
+                    >
+                      最近 {turnsCount} 轮
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 是否模仿历史短回复字数密度 */}
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-[var(--text-primary)]">
+                  兼顾玩家历史回复字数密度
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  默认关闭，避免平时随手发的短句把帮写师篇幅越拖越短。
+                </div>
+              </div>
+              <DrawerSwitch
+                checked={optimisticFollowLength}
+                disabled={playerAssistMutation.isPending}
+                onCheckedChange={(checked) =>
+                  playerAssistMutation.mutate({ follow_player_length: checked })
+                }
+                ariaLabel="兼顾玩家历史回复字数密度"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 自动插画生成（生图 MCP）单卡策略配置 */}
+      <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <ImageIcon className="h-4 w-4 text-[var(--accent)]" />
+              <span className="text-sm font-semibold text-[var(--text-primary)]">
+                自动插画生成（生图 MCP）
+              </span>
+              {imageMcpStatus && (
+                <span
+                  className={cn(
+                    'inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
+                    imageMcpStatus.state === 'online'
+                      ? 'bg-[var(--success-bg)] text-[var(--success)]'
+                      : imageMcpStatus.state === 'standby'
+                        ? 'bg-[var(--warning-bg)] text-[var(--warning)]'
+                        : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]',
+                  )}
+                >
+                  {imageMcpStatus.state === 'online'
+                    ? `工具在线 (${imageMcpStatus.online_tools.length})`
+                    : imageMcpStatus.state === 'standby'
+                      ? '服务离线 · 待机探活中'
+                      : imageMcpStatus.state === 'disabled'
+                        ? 'MCP 已停用'
+                        : '未配置生图 MCP'}
+                </span>
+              )}
+            </div>
+            <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+              配置持久化画风与自动调用策略；指令仅动态附着在当前轮次末尾，不破坏长对话前缀缓存。生图服务临时关闭时自动静默降级为纯文本对话，重启后自动恢复。
+            </p>
+          </div>
+          {imageMcpStatus?.state === 'standby' && (
+            <button
+              type="button"
+              disabled={probeImageMcpMutation.isPending}
+              onClick={() => probeImageMcpMutation.mutate()}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            >
+              {probeImageMcpMutation.isPending ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3 w-3 text-[var(--accent)]" />
+              )}
+              <span>立即探活</span>
+            </button>
+          )}
+        </div>
+
+        {/* 模式切换 */}
+        <div className="flex flex-wrap gap-1.5">
+          {(
+            [
+              ['off', '关闭生图'],
+              ['auto', '按需自动'],
+              ['every_turn', '每轮伴随生图'],
+            ] as const
+          ).map(([modeId, label]) => {
+            const active = optimisticImgMode === modeId;
+            return (
+              <button
+                key={modeId}
+                type="button"
+                aria-pressed={active}
+                disabled={active || imageGenMutation.isPending}
+                onClick={() => imageGenMutation.mutate({ mode: modeId })}
+                className={cn(
+                  'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
+                  active
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]',
+                )}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+
+        {optimisticImgMode !== 'off' && (
+          <div className="space-y-3 border-t border-[var(--border-subtle)] pt-3">
+            {/* 固定画风与视觉约束 */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-[var(--text-primary)]">
+                固定画风与画面约束（免去每轮重复描述）
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={imgStylePromptInput}
+                  onChange={(e) => setImgStylePromptInput(e.target.value)}
+                  maxLength={600}
+                  placeholder="例如：半写实风格，细腻光影，人物外貌与当前场景服饰保持一致"
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  disabled={
+                    imageGenMutation.isPending ||
+                    imgStylePromptInput.trim() === currentImgStylePrompt.trim()
+                  }
+                  onClick={() =>
+                    imageGenMutation.mutate({
+                      style_prompt: imgStylePromptInput.trim(),
+                    })
+                  }
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-45 dark:text-[#131314]"
+                >
+                  保存
+                </button>
+              </div>
+            </div>
+
+            {/* 优先工具与生图间隔 */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-[var(--text-primary)]">
+                  优先调用工具
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={imgPreferredToolInput}
+                    disabled={imageGenMutation.isPending}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setImgPreferredToolInput(val);
+                      imageGenMutation.mutate({
+                        preferred_tool: val ? val : null,
+                      });
+                    }}
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  >
+                    <option value="">自动优先文生图工具</option>
+                    {imageMcpStatus?.online_tools.map((t) => (
+                      <option key={t.exposed_name} value={t.exposed_name}>
+                        {t.exposed_name}
+                      </option>
+                    ))}
+                    {imgPreferredToolInput &&
+                      !imageMcpStatus?.online_tools.some(
+                        (t) => t.exposed_name === imgPreferredToolInput,
+                      ) && (
+                        <option value={imgPreferredToolInput}>
+                          {imgPreferredToolInput}（当前离线）
+                        </option>
+                      )}
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-[var(--text-primary)]">
+                  生图间隔轮次
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      [
+                        null,
+                        optimisticImgMode === 'every_turn'
+                          ? '默认每轮'
+                          : '全局冷却',
+                      ],
+                      [0, '不冷却'],
+                      [2, '每2轮'],
+                      [3, '每3轮'],
+                    ] as ReadonlyArray<[number | null, string]>
+                  ).map(([val, label]) => {
+                    const active = optimisticImgCooldown === val;
+                    return (
+                      <button
+                        key={String(val)}
+                        type="button"
+                        aria-pressed={active}
+                        disabled={active || imageGenMutation.isPending}
+                        onClick={() =>
+                          imageGenMutation.mutate({ cooldown_turns: val })
+                        }
+                        className={cn(
+                          'rounded-lg px-2 py-1 text-xs font-medium transition-colors',
+                          active
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]',
+                        )}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* 每轮模式下的漏调后台补图兜底 */}
+            {optimisticImgMode === 'every_turn' && (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-[var(--text-primary)]">
+                    漏调后台异步补图兜底
+                  </div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">
+                    若多轮纯文历史惯性导致主模型偶尔忘调生图工具，在正文完成后自动异步补图，不改写正文、零首字延迟。
+                  </div>
+                </div>
+                <DrawerSwitch
+                  checked={optimisticImgFallback}
+                  disabled={imageGenMutation.isPending}
+                  onCheckedChange={(checked) =>
+                    imageGenMutation.mutate({ enforce_fallback: checked })
+                  }
+                  ariaLabel="漏调后台异步补图兜底"
+                />
+              </div>
+            )}
           </div>
         )}
       </div>

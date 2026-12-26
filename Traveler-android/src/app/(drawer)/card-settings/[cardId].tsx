@@ -52,8 +52,10 @@ import {
   getAgentPinnedPrompts,
   getCard,
   getCardState,
+  getImageMcpStatus,
   getRuntimeSettings,
   patchCardConfig,
+  probeImageMcpStatus,
   queryKeys,
   triggerCompact,
   triggerDream,
@@ -63,8 +65,12 @@ import type {
   CardRecord,
   CompactTriggerResponse,
   DreamRunResponse,
+  ImageGenConfig,
+  ImageGenMode,
   NarrativeMode,
   PacingStyle,
+  PlayerAssistConfig,
+  PlayerAssistLengthPreset,
 } from '@/api/types';
 import {
   AuthImage,
@@ -287,12 +293,43 @@ function StateTrackingSection({
   const serverPlayerAssistEnabled = card.player_assist_config?.enabled ?? false;
   const serverRecentTurnsWindow =
     card.player_assist_config?.recent_turns_window ?? 6;
+  const serverLengthPreset: PlayerAssistLengthPreset =
+    card.player_assist_config?.length_preset ?? 'medium';
+  const serverMinChars = card.player_assist_config?.min_chars ?? 120;
+  const serverMaxChars = card.player_assist_config?.max_chars ?? 260;
+  const serverStyleHint = card.player_assist_config?.style_hint ?? '';
+  const serverFollowLength =
+    card.player_assist_config?.follow_player_length ?? false;
   const [playerAssistEnabled, setPlayerAssistEnabled] = useState(
     serverPlayerAssistEnabled,
   );
   const [recentTurnsWindow, setRecentTurnsWindow] = useState(
     serverRecentTurnsWindow,
   );
+  const [lengthPreset, setLengthPreset] =
+    useState<PlayerAssistLengthPreset>(serverLengthPreset);
+  const [minCharsInput, setMinCharsInput] = useState(String(serverMinChars));
+  const [maxCharsInput, setMaxCharsInput] = useState(String(serverMaxChars));
+  const [assistStyleHintInput, setAssistStyleHintInput] =
+    useState(serverStyleHint);
+  const [followPlayerLength, setFollowPlayerLength] =
+    useState(serverFollowLength);
+
+  // 单卡生图 MCP 配置
+  const serverImgMode: ImageGenMode = card.image_gen_config?.mode ?? 'auto';
+  const serverImgStyle = card.image_gen_config?.style_prompt ?? '';
+  const serverImgPreferredTool = card.image_gen_config?.preferred_tool ?? '';
+  const serverImgCooldown = card.image_gen_config?.cooldown_turns ?? null;
+  const serverImgFallback = card.image_gen_config?.enforce_fallback ?? true;
+  const [imgMode, setImgMode] = useState<ImageGenMode>(serverImgMode);
+  const [imgStyleInput, setImgStyleInput] = useState(serverImgStyle);
+  const [imgPreferredTool, setImgPreferredTool] = useState(
+    serverImgPreferredTool,
+  );
+  const [imgCooldown, setImgCooldown] = useState<number | null>(
+    serverImgCooldown,
+  );
+  const [imgFallback, setImgFallback] = useState(serverImgFallback);
 
   useEffect(() => {
     setEnabled(serverEnabled);
@@ -305,7 +342,58 @@ function StateTrackingSection({
   useEffect(() => {
     setPlayerAssistEnabled(serverPlayerAssistEnabled);
     setRecentTurnsWindow(serverRecentTurnsWindow);
-  }, [card.id, serverPlayerAssistEnabled, serverRecentTurnsWindow]);
+    setLengthPreset(serverLengthPreset);
+    setMinCharsInput(String(serverMinChars));
+    setMaxCharsInput(String(serverMaxChars));
+    setAssistStyleHintInput(serverStyleHint);
+    setFollowPlayerLength(serverFollowLength);
+  }, [
+    card.id,
+    serverFollowLength,
+    serverLengthPreset,
+    serverMaxChars,
+    serverMinChars,
+    serverPlayerAssistEnabled,
+    serverRecentTurnsWindow,
+    serverStyleHint,
+  ]);
+
+  useEffect(() => {
+    setImgMode(serverImgMode);
+    setImgStyleInput(serverImgStyle);
+    setImgPreferredTool(serverImgPreferredTool);
+    setImgCooldown(serverImgCooldown);
+    setImgFallback(serverImgFallback);
+  }, [
+    card.id,
+    serverImgCooldown,
+    serverImgFallback,
+    serverImgMode,
+    serverImgPreferredTool,
+    serverImgStyle,
+  ]);
+
+  const { data: imageMcpStatus } = useQuery({
+    queryKey: queryKeys.mcpImageStatus,
+    queryFn: getImageMcpStatus,
+    staleTime: 15_000,
+  });
+
+  const probeImageMcpMutation = useMutation({
+    mutationFn: probeImageMcpStatus,
+    onSuccess: (status) => {
+      queryClient.setQueryData(queryKeys.mcpImageStatus, status);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.mcpServers });
+      if (status.state === 'online') {
+        toast.success('生图 MCP 已恢复在线');
+      } else {
+        toast.info('生图 MCP 仍未上线，启动后会自动恢复');
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '探测生图 MCP 失败');
+    },
+  });
 
   useEffect(() => {
     onDirtyChange(false);
@@ -383,7 +471,7 @@ function StateTrackingSection({
   });
 
   const playerAssistMutation = useMutation({
-    mutationFn: (patch: { enabled?: boolean; recent_turns_window?: number }) =>
+    mutationFn: (patch: Partial<PlayerAssistConfig>) =>
       patchCardConfig(card.id, { player_assist_config: patch }),
     onMutate: (patch) => {
       if (patch.enabled !== undefined) {
@@ -391,6 +479,12 @@ function StateTrackingSection({
       }
       if (patch.recent_turns_window !== undefined) {
         setRecentTurnsWindow(patch.recent_turns_window);
+      }
+      if (patch.length_preset !== undefined) {
+        setLengthPreset(patch.length_preset);
+      }
+      if (patch.follow_player_length !== undefined) {
+        setFollowPlayerLength(patch.follow_player_length);
       }
     },
     onSuccess: (updated, patch) => {
@@ -409,16 +503,106 @@ function StateTrackingSection({
         toast.success(
           `已将玩家代笔近期完整对话窗口调整为最近 ${patch.recent_turns_window} 轮`,
         );
+      } else if (patch.length_preset !== undefined) {
+        toast.success('已更新帮写师默认篇幅档位');
+      } else if (patch.min_chars !== undefined || patch.max_chars !== undefined) {
+        toast.success('已保存帮写师自定义字数区间');
+      } else if (patch.style_hint !== undefined) {
+        toast.success('已保存帮写师专属风格要求');
+      } else if (patch.follow_player_length !== undefined) {
+        toast.success(
+          patch.follow_player_length
+            ? '已开启兼顾玩家历史字数密度'
+            : '已关闭历史短篇幅模仿，将严格按目标档位生成',
+        );
       }
     },
     onError: (err) => {
       setPlayerAssistEnabled(serverPlayerAssistEnabled);
       setRecentTurnsWindow(serverRecentTurnsWindow);
+      setLengthPreset(serverLengthPreset);
+      setFollowPlayerLength(serverFollowLength);
       toast.error(
         err instanceof Error ? err.message : '更新玩家输入预测配置失败',
       );
     },
   });
+
+  const imageGenMutation = useMutation({
+    mutationFn: (patch: Partial<ImageGenConfig>) =>
+      patchCardConfig(card.id, { image_gen_config: patch }),
+    onMutate: (patch) => {
+      if (patch.mode !== undefined) {
+        setImgMode(patch.mode);
+      }
+      if (patch.cooldown_turns !== undefined) {
+        setImgCooldown(patch.cooldown_turns);
+      }
+      if (patch.enforce_fallback !== undefined) {
+        setImgFallback(patch.enforce_fallback);
+      }
+      if (patch.preferred_tool !== undefined) {
+        setImgPreferredTool(patch.preferred_tool ?? '');
+      }
+    },
+    onSuccess: (updated, patch) => {
+      queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
+        prev?.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      if (patch.mode !== undefined) {
+        toast.success(
+          patch.mode === 'every_turn'
+            ? '已开启每轮伴随生图（服务离线时自动纯文本）'
+            : patch.mode === 'off'
+              ? '已关闭本卡生图'
+              : '已切回按需自动生图',
+        );
+      } else if (patch.style_prompt !== undefined) {
+        toast.success('已保存固定画风约束');
+      } else if (patch.preferred_tool !== undefined) {
+        toast.success('已更新优先文生图工具');
+      } else if (patch.cooldown_turns !== undefined) {
+        toast.success('已更新单卡生图间隔轮次');
+      } else if (patch.enforce_fallback !== undefined) {
+        toast.success(
+          patch.enforce_fallback
+            ? '已开启漏调后台异步补图兜底'
+            : '已关闭漏调后台异步补图兜底',
+        );
+      }
+    },
+    onError: (err) => {
+      setImgMode(serverImgMode);
+      setImgCooldown(serverImgCooldown);
+      setImgFallback(serverImgFallback);
+      setImgPreferredTool(serverImgPreferredTool);
+      toast.error(err instanceof Error ? err.message : '更新自动生图配置失败');
+    },
+  });
+
+  const handleSaveCustomAssistLength = () => {
+    const minRes = parseStrictInt(minCharsInput, '最小字数', 20, 1500);
+    if (!minRes.ok) {
+      toast.error(minRes.message);
+      return;
+    }
+    const maxRes = parseStrictInt(maxCharsInput, '最大字数', 40, 2000);
+    if (!maxRes.ok) {
+      toast.error(maxRes.message);
+      return;
+    }
+    if (maxRes.value < minRes.value) {
+      toast.error('最大字数不能小于最小字数');
+      return;
+    }
+    playerAssistMutation.mutate({
+      length_preset: 'custom',
+      min_chars: minRes.value,
+      max_chars: maxRes.value,
+    });
+  };
 
   const modes = [
     ['first_person', '第一人称'],
@@ -792,49 +976,386 @@ function StateTrackingSection({
             style={{
               paddingBottom: 14,
               paddingTop: 2,
-              gap: 8,
+              gap: 12,
             }}
           >
-            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-              近期完整对话窗口（更早轮次自动读取压缩摘要与过渡摘录）：
-            </Text>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-              {([4, 6, 8, 12] as const).map((turnsCount) => {
-                const active = recentTurnsWindow === turnsCount;
-                return (
-                  <Pressable
-                    key={turnsCount}
-                    testID={`card-player-assist-window-${turnsCount}`}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    disabled={active || playerAssistMutation.isPending}
-                    onPress={() =>
-                      playerAssistMutation.mutate({
-                        recent_turns_window: turnsCount,
-                      })
-                    }
-                    style={{
-                      paddingHorizontal: 12,
-                      paddingVertical: 8,
-                      borderRadius: radii.md,
-                      backgroundColor: active
-                        ? colors.primary
-                        : colors.background,
-                    }}
-                  >
-                    <Text
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                默认生成篇幅档位（聊天栏长按骰子按钮也可单次临时切换）：
+              </Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                {(
+                  [
+                    ['short', '简短 50~120'],
+                    ['medium', '适中 120~260'],
+                    ['long', '详细 260~500'],
+                    ['custom', '自定义'],
+                  ] as const
+                ).map(([presetId, label]) => {
+                  const active = lengthPreset === presetId;
+                  return (
+                    <Pressable
+                      key={presetId}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      disabled={playerAssistMutation.isPending}
+                      onPress={() => {
+                        if (presetId === 'custom') {
+                          setLengthPreset('custom');
+                        } else if (!active) {
+                          playerAssistMutation.mutate({
+                            length_preset: presetId,
+                          });
+                        }
+                      }}
                       style={{
-                        fontSize: 12,
-                        fontWeight: active ? '600' : '500',
-                        color: active ? colors.primaryFg : colors.foreground,
+                        paddingHorizontal: 11,
+                        paddingVertical: 7,
+                        borderRadius: radii.md,
+                        backgroundColor: active
+                          ? colors.primary
+                          : colors.background,
                       }}
                     >
-                      最近 {turnsCount} 轮
-                    </Text>
-                  </Pressable>
-                );
-              })}
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: active ? '600' : '500',
+                          color: active ? colors.primaryFg : colors.foreground,
+                        }}
+                      >
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
+
+            {lengthPreset === 'custom' ? (
+              <View style={{ gap: 8 }}>
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <View style={{ flex: 1 }}>
+                    <FormField
+                      label="最小字数 (20~1500)"
+                      keyboardType="number-pad"
+                      value={minCharsInput}
+                      onChangeText={setMinCharsInput}
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <FormField
+                      label="最大字数 (40~2000)"
+                      keyboardType="number-pad"
+                      value={maxCharsInput}
+                      onChangeText={setMaxCharsInput}
+                    />
+                  </View>
+                </View>
+                <PrimaryButton
+                  label="保存自定义字数区间"
+                  variant="secondary"
+                  size="sm"
+                  loading={playerAssistMutation.isPending}
+                  onPress={handleSaveCustomAssistLength}
+                />
+              </View>
+            ) : null}
+
+            <View style={{ gap: 8 }}>
+              <FormField
+                label="帮写师文风与细节要求（可选）"
+                value={assistStyleHintInput}
+                onChangeText={setAssistStyleHintInput}
+                placeholder="例如：多写神态动作与细腻内心活动，口语自然"
+              />
+              <PrimaryButton
+                label="保存文风要求"
+                variant="secondary"
+                size="sm"
+                loading={playerAssistMutation.isPending}
+                disabled={
+                  playerAssistMutation.isPending ||
+                  assistStyleHintInput.trim() === serverStyleHint.trim()
+                }
+                onPress={() =>
+                  playerAssistMutation.mutate({
+                    style_hint: assistStyleHintInput.trim(),
+                  })
+                }
+              />
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                近期完整对话窗口（更早轮次自动读取压缩摘要与过渡摘录）：
+              </Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                {([4, 6, 8, 12] as const).map((turnsCount) => {
+                  const active = recentTurnsWindow === turnsCount;
+                  return (
+                    <Pressable
+                      key={turnsCount}
+                      testID={`card-player-assist-window-${turnsCount}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      disabled={active || playerAssistMutation.isPending}
+                      onPress={() =>
+                        playerAssistMutation.mutate({
+                          recent_turns_window: turnsCount,
+                        })
+                      }
+                      style={{
+                        paddingHorizontal: 12,
+                        paddingVertical: 8,
+                        borderRadius: radii.md,
+                        backgroundColor: active
+                          ? colors.primary
+                          : colors.background,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: active ? '600' : '500',
+                          color: active ? colors.primaryFg : colors.foreground,
+                        }}
+                      >
+                        最近 {turnsCount} 轮
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <SwitchRow
+              title="兼顾玩家历史回复字数密度"
+              description="默认关闭，避免平时发的短句把帮写师篇幅越拖越短"
+              value={followPlayerLength}
+              disabled={playerAssistMutation.isPending}
+              onValueChange={(next) =>
+                playerAssistMutation.mutate({ follow_player_length: next })
+              }
+            />
+          </View>
+        ) : null}
+      </SurfaceCard>
+
+      {/* 自动插画生成（生图 MCP）配置卡 */}
+      <SurfaceCard variant="card" style={{ gap: 12 }}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
+            自动插画生成（生图 MCP）
+          </Text>
+          {imageMcpStatus ? (
+            <PillBadge
+              label={
+                imageMcpStatus.state === 'online'
+                  ? `在线 (${imageMcpStatus.online_tools.length})`
+                  : imageMcpStatus.state === 'standby'
+                    ? '离线待机探活'
+                    : imageMcpStatus.state === 'disabled'
+                      ? '已停用'
+                      : '未配置'
+              }
+              tone={
+                imageMcpStatus.state === 'online'
+                  ? 'online'
+                  : imageMcpStatus.state === 'standby'
+                    ? 'warn'
+                    : 'neutral'
+              }
+            />
+          ) : null}
+        </View>
+        <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+          动态附着在当前轮次末尾，不破坏长对话前缀缓存；生图服务临时关闭时自动静默纯文本对话，重启后自动恢复。
+        </Text>
+
+        {imageMcpStatus?.state === 'standby' ? (
+          <PrimaryButton
+            label="立即探测生图服务"
+            variant="secondary"
+            size="sm"
+            loading={probeImageMcpMutation.isPending}
+            onPress={() => probeImageMcpMutation.mutate()}
+          />
+        ) : null}
+
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+          {(
+            [
+              ['off', '关闭生图'],
+              ['auto', '按需自动'],
+              ['every_turn', '每轮伴随生图'],
+            ] as const
+          ).map(([modeId, label]) => {
+            const active = imgMode === modeId;
+            return (
+              <Pressable
+                key={modeId}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                disabled={active || imageGenMutation.isPending}
+                onPress={() => imageGenMutation.mutate({ mode: modeId })}
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 8,
+                  borderRadius: radii.md,
+                  backgroundColor: active ? colors.primary : colors.background,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: active ? '600' : '500',
+                    color: active ? colors.primaryFg : colors.foreground,
+                  }}
+                >
+                  {label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        {imgMode !== 'off' ? (
+          <View style={{ gap: 10 }}>
+            <FormField
+              label="固定画风与视觉约束"
+              hint="例如：半写实风格，细腻光影，人物造型与当前场景保持一致"
+              value={imgStyleInput}
+              onChangeText={setImgStyleInput}
+              placeholder="半写实风格..."
+            />
+            <PrimaryButton
+              label="保存画风约束"
+              variant="secondary"
+              size="sm"
+              loading={imageGenMutation.isPending}
+              disabled={
+                imageGenMutation.isPending ||
+                imgStyleInput.trim() === serverImgStyle.trim()
+              }
+              onPress={() =>
+                imageGenMutation.mutate({ style_prompt: imgStyleInput.trim() })
+              }
+            />
+
+            {imageMcpStatus && imageMcpStatus.online_tools.length > 0 ? (
+              <View style={{ gap: 6 }}>
+                <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                  优先调用生图工具：
+                </Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {[
+                    { val: '', label: '自动优先文生图' },
+                    ...imageMcpStatus.online_tools.map((t) => ({
+                      val: t.exposed_name,
+                      label: t.raw_name,
+                    })),
+                  ].map((opt) => {
+                    const active = imgPreferredTool === opt.val;
+                    return (
+                      <Pressable
+                        key={opt.val || '__auto__'}
+                        disabled={active || imageGenMutation.isPending}
+                        onPress={() =>
+                          imageGenMutation.mutate({
+                            preferred_tool: opt.val || null,
+                          })
+                        }
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          borderRadius: radii.md,
+                          backgroundColor: active
+                            ? colors.primary
+                            : colors.background,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: active ? '600' : '500',
+                            color: active
+                              ? colors.primaryFg
+                              : colors.foreground,
+                          }}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                生图间隔轮次：
+              </Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                {(
+                  [
+                    [null, imgMode === 'every_turn' ? '默认每轮' : '全局冷却'],
+                    [0, '不冷却'],
+                    [2, '每2轮'],
+                    [3, '每3轮'],
+                  ] as ReadonlyArray<[number | null, string]>
+                ).map(([val, label]) => {
+                  const active = imgCooldown === val;
+                  return (
+                    <Pressable
+                      key={String(val)}
+                      disabled={active || imageGenMutation.isPending}
+                      onPress={() =>
+                        imageGenMutation.mutate({ cooldown_turns: val })
+                      }
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: radii.md,
+                        backgroundColor: active
+                          ? colors.primary
+                          : colors.background,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: active ? '600' : '500',
+                          color: active ? colors.primaryFg : colors.foreground,
+                        }}
+                      >
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            {imgMode === 'every_turn' ? (
+              <SwitchRow
+                title="漏调后台异步补图兜底"
+                description="若主模型因长对话惯性偶尔漏调生图工具，在正文完成后自动异步补图"
+                value={imgFallback}
+                disabled={imageGenMutation.isPending}
+                onValueChange={(next) =>
+                  imageGenMutation.mutate({ enforce_fallback: next })
+                }
+              />
+            ) : null}
           </View>
         ) : null}
       </SurfaceCard>

@@ -174,11 +174,60 @@ class StateConfig(BaseModel):
     enabled: bool = True
 
 
+ImageGenMode = Literal["off", "auto", "every_turn"]
+
+
+class ImageGenConfig(BaseModel):
+    """单卡异步生图 MCP 自动化与画风持久化配置。"""
+
+    mode: ImageGenMode = "auto"
+    style_prompt: str = Field(default="", max_length=600)
+    preferred_tool: str | None = Field(default=None, max_length=128)
+    cooldown_turns: int | None = Field(default=None, ge=0, le=50)
+    enforce_fallback: bool = True
+
+    @field_validator("style_prompt")
+    @classmethod
+    def _clean_style_prompt(cls, value: str) -> str:
+        """去除画风提示词首尾多余空白。"""
+        return (value or "").strip()
+
+    @field_validator("preferred_tool")
+    @classmethod
+    def _clean_preferred_tool(cls, value: str | None) -> str | None:
+        """将空白字符串归一化为 None，表示自动选择在线生图工具。"""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+PlayerAssistLengthPreset = Literal["short", "medium", "long", "custom"]
+
+
 class PlayerAssistConfig(BaseModel):
     """单卡玩家输入预测/代笔（输入框骰子按钮）配置。"""
 
     enabled: bool = False
     recent_turns_window: int = Field(default=6, ge=2, le=20)
+    length_preset: PlayerAssistLengthPreset = "medium"
+    min_chars: int = Field(default=120, ge=20, le=1500)
+    max_chars: int = Field(default=260, ge=40, le=2000)
+    style_hint: str = Field(default="", max_length=500)
+    follow_player_length: bool = False
+
+    @field_validator("style_hint")
+    @classmethod
+    def _clean_style_hint(cls, value: str) -> str:
+        """去除帮写师风格提示首尾空白。"""
+        return (value or "").strip()
+
+    @model_validator(mode="after")
+    def _validate_char_bounds(self) -> PlayerAssistConfig:
+        """确保自定义篇幅区间的最大字数不小于最小字数。"""
+        if self.max_chars < self.min_chars:
+            raise ValueError("max_chars 必须大于或等于 min_chars")
+        return self
 
 
 # --- 数据库表对应领域模型 ---
@@ -238,6 +287,7 @@ class CardRecord(BaseModel):
     dream_config: DreamConfig = Field(default_factory=DreamConfig)
     state_config: StateConfig = Field(default_factory=StateConfig)
     player_assist_config: PlayerAssistConfig = Field(default_factory=PlayerAssistConfig)
+    image_gen_config: ImageGenConfig = Field(default_factory=ImageGenConfig)
     compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     compact_max_tokens: int | None = None
     retain_director_notes: bool = True
@@ -261,6 +311,7 @@ CARD_SETTINGS = {
     'dream_config': DreamConfig,
     'state_config': StateConfig,
     'player_assist_config': PlayerAssistConfig,
+    'image_gen_config': ImageGenConfig,
 }
 
 

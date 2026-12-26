@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 import shutil
 import stat
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal
@@ -20,6 +21,7 @@ from app.db.models import (
     CardRecord,
     DirectorTier,
     JobType,
+    SlotName,
     TurnRecord,
     card_settings_from_yaml,
     parse_optional_bool,
@@ -28,17 +30,19 @@ from app.db.repositories import Repository
 from app.engine.back_agent import BackAgentExecutor, save_director_ledger
 from app.engine.context_assembler import (
     assemble_main_context,
+    build_image_gen_directive_text,
     ensure_frozen_system_prompt,
     extract_plain_text_from_blocks,
+    select_preferred_image_tool,
 )
 from app.engine.git_tracker import GitTracker
 from app.engine.main_agent import MainAgentExecutor
 from app.engine.trigger import evaluate_back_trigger, sample_next_threshold
 from app.llm.registry import LLMRegistry, SlotResolutionError
-from app.llm.types import ApiType
-from app.llm.utils import AbortError
+from app.llm.types import ApiType, LLMContext, StreamOptions, TextBlock, UserMessage
+from app.llm.utils import AbortError, parse_json_with_repair
 from app.narrative import RoleSnapshot, prose_error, role_fields
-from app.sandbox.mcp_hub import MCPHub
+from app.sandbox.mcp_hub import MCPExposedTool, MCPHub
 from app.sandbox.script_runner import ScriptRunner
 from app.sandbox.skill_loader import sync_shared_symlinks
 from app.sandbox.vfs import AgentRole, CardVFS
@@ -56,7 +60,7 @@ from app.state.schema import (
 )
 from app.state.state_agent import StateAgentExecutor
 from app.transport.ws_manager import WSManager
-from app.workers.media_worker import MediaWorker
+from app.workers.media_worker import MediaWorker, resolve_card_image_cooldown_policy
 from app.workers.memory_extractor import MemoryExtractor
 
 logger = logging.getLogger(__name__)
@@ -374,6 +378,7 @@ class TurnOrchestrator:
         self._abort_events: dict[str, asyncio.Event] = {}
         self._active_stage_tasks: dict[str, asyncio.Task[Any]] = {}
         self._active_turn_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._fallback_media_tasks: dict[str, set[asyncio.Task[None]]] = {}
 
         # 自动向 MediaWorker 绑定单卡锁提供器，确保异步回写 turns.assistant_content 互斥安全
         lock_binder = getattr(self.media_worker, "set_card_lock_provider", None)
@@ -508,6 +513,299 @@ class TurnOrchestrator:
         except Exception:
             return False
 
+    def _list_online_main_image_tools(self) -> list[MCPExposedTool]:
+        """获取当前实时在线且暴露给 MainAgent 的生图 MCP 工具列表。"""
+        if self.mcp_hub is None:
+            return []
+        try:
+            return [
+                tool
+                for tool in self.mcp_hub.list_tools_for_agent("main")
+                if bool(getattr(tool, "is_image_tool", False))
+            ]
+        except Exception:
+            return []
+
+    async def _prepare_turn_image_gen(
+        self,
+        card: CardRecord,
+    ) -> tuple[list[MCPExposedTool], bool, str]:
+        """在主对话装配前准备本轮生图可用性：必要时短超时唤醒待机服务、校验冷却并生成尾部指令。"""
+        img_cfg = card.image_gen_config
+        if img_cfg.mode == "off" or self.mcp_hub is None:
+            return [], False, ""
+
+        if img_cfg.mode == "every_turn":
+            probe_fn = getattr(self.mcp_hub, "probe_standby_image_servers_if_stale", None)
+            if callable(probe_fn):
+                try:
+                    await probe_fn(min_gap_seconds=15.0, wait_timeout=1.2)
+                except Exception as exc:
+                    logger.debug("对话前快速探测待机生图 MCP 异常（忽略继续纯文对话）: %s", exc)
+
+        online_tools = self._list_online_main_image_tools()
+        if not online_tools:
+            return [], False, ""
+
+        bypass_cd, override_turns = resolve_card_image_cooldown_policy(img_cfg)
+        cooldown_allowed = True
+        if not bypass_cd:
+            check_fn = getattr(self.media_worker, "check_cooldown", None)
+            if callable(check_fn):
+                try:
+                    if inspect.signature(check_fn).parameters.get("override_min_turns") is not None:
+                        cooldown_allowed, _ = await check_fn(
+                            card.id,
+                            override_min_turns=override_turns,
+                        )
+                    else:
+                        cooldown_allowed, _ = await check_fn(card.id)
+                except Exception:
+                    cooldown_allowed = True
+
+        directive = build_image_gen_directive_text(
+            config=img_cfg,
+            available_image_tools=online_tools,
+            cooldown_allowed=cooldown_allowed,
+        )
+        return online_tools, cooldown_allowed, directive
+
+    async def _cancel_fallback_image_tasks(self, card_id: str) -> None:
+        """取消指定角色卡尚未完成的后台补图兜底协程。"""
+        bucket = self._fallback_media_tasks.pop(card_id, None)
+        if not bucket:
+            return
+        tasks = list(bucket)
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    @staticmethod
+    def _pick_image_prompt_field(input_schema: dict[str, Any]) -> tuple[str, list[str]]:
+        """解析生图 MCP 工具的输入 Schema，返回 (主提示词字段名, 其他必填字段列表)。"""
+        props = input_schema.get("properties") if isinstance(input_schema, dict) else None
+        props_dict = props if isinstance(props, dict) else {}
+        required_raw = input_schema.get("required") if isinstance(input_schema, dict) else None
+        required = [str(k) for k in required_raw] if isinstance(required_raw, list) else []
+
+        prompt_field = "prompt"
+        for candidate in ("prompt", "image_prompt", "description", "caption", "text"):
+            if candidate in props_dict:
+                prompt_field = candidate
+                break
+        else:
+            for key, meta in props_dict.items():
+                if isinstance(meta, dict) and meta.get("type") == "string":
+                    prompt_field = str(key)
+                    break
+
+        other_required = [k for k in required if k != prompt_field]
+        return prompt_field, other_required
+
+    async def _build_fallback_image_arguments(
+        self,
+        *,
+        card: CardRecord,
+        vfs: CardVFS,
+        assistant_text: str,
+        target_tool: MCPExposedTool,
+    ) -> tuple[dict[str, Any], str]:
+        """利用极轻量非思考模型（或确定性保底）将本轮正文与画风约束提炼为生图 MCP 入参。"""
+        prompt_field, other_required = self._pick_image_prompt_field(target_tool.input_schema)
+        style_prompt = (card.image_gen_config.style_prompt or "").strip()
+        scene_excerpt = assistant_text.strip()[-1600:]
+        fallback_plain = (
+            f"{style_prompt}，{scene_excerpt[:240]}" if style_prompt else scene_excerpt[:280]
+        ).strip()
+
+        identity_excerpt = ""
+        try:
+            raw_identity = await vfs.read_file(AgentRole.MAIN, "IDENTITY.md")
+            identity_excerpt = raw_identity.strip()[:500]
+        except Exception:
+            pass
+
+        chosen_slot: SlotName | None = None
+        for slot_candidate in ("player", "state", "main"):
+            try:
+                self.llm_registry.resolve_slot(card.id, slot_candidate)  # type: ignore[arg-type]
+                chosen_slot = slot_candidate  # type: ignore[assignment]
+                break
+            except Exception:
+                continue
+
+        if chosen_slot is None:
+            return {prompt_field: fallback_plain}, fallback_plain[:500]
+
+        if other_required:
+            sys_prompt = (
+                "你是场景插画提示词提炼器。请根据给定剧情片段、角色外貌参考与画风约束，"
+                "构造符合目标生图工具 JSON Schema 的入参对象。仅输出严格 JSON 对象，不要附加任何解释或代码块。"
+            )
+            user_prompt = (
+                f"目标工具：{target_tool.exposed_name}\n"
+                f"参数 Schema：{json.dumps(target_tool.input_schema, ensure_ascii=False)[:1200]}\n"
+                f"固定画风要求：{style_prompt or '贴合当前剧情氛围的高质量场景插画'}\n"
+                + (f"角色外貌参考：\n{identity_excerpt}\n\n" if identity_excerpt else "")
+                + f"本轮最新剧情正文：\n{scene_excerpt}\n\n"
+                f"请输出 JSON 对象，确保 `{prompt_field}` 清晰描绘本轮最具画面感的瞬间，包含人物外貌、穿着、动作神态、场景环境、光线氛围与指定画风。"
+            )
+        else:
+            sys_prompt = (
+                "你是场景插画提示词提炼器。请将给定剧情片段提炼为一段可直接用于 AI 绘图的画面描述词（100~220 字），"
+                "包含人物外貌特征、穿着、动作神态、场景环境、光线氛围与指定画风。直接输出画面描述词正文，不要加任何前缀、引号或解释。"
+            )
+            user_prompt = (
+                f"固定画风要求：{style_prompt or '贴合当前剧情氛围的高质量场景插画'}\n"
+                + (f"角色外貌参考：\n{identity_excerpt}\n\n" if identity_excerpt else "")
+                + f"本轮最新剧情正文：\n{scene_excerpt}"
+            )
+
+        try:
+            reply = await asyncio.wait_for(
+                self.llm_registry.complete_for_slot(
+                    card.id,
+                    chosen_slot,
+                    LLMContext(
+                        system_prompt=sys_prompt,
+                        messages=[UserMessage(content=user_prompt)],
+                        tools=[],
+                    ),
+                    StreamOptions(
+                        temperature=0.6,
+                        max_tokens=384,
+                        thinking_level="off",
+                        cache_retention="none",
+                        apply_pinned_prompt=False,
+                        timeout=25.0,
+                        max_retries=0,
+                        session_id=f"{card.id}:fallback_image",
+                    ),
+                ),
+                timeout=25.0,
+            )
+            raw_text = "\n".join(
+                b.text for b in reply.content if isinstance(b, TextBlock) and b.text
+            ).strip()
+            if reply.stop_reason in ("error", "aborted") or not raw_text:
+                return {prompt_field: fallback_plain}, fallback_plain[:500]
+
+            if other_required:
+                parsed = parse_json_with_repair(raw_text)
+                if isinstance(parsed, dict):
+                    prompt_val = str(parsed.get(prompt_field) or "").strip() or fallback_plain
+                    if style_prompt and style_prompt not in prompt_val:
+                        prompt_val = f"{style_prompt}，{prompt_val}"
+                    parsed[prompt_field] = prompt_val[:800]
+                    return parsed, prompt_val[:500]
+                return {prompt_field: fallback_plain}, fallback_plain[:500]
+
+            cleaned = raw_text.strip().strip("\"'`")
+            if style_prompt and style_prompt not in cleaned:
+                cleaned = f"{style_prompt}，{cleaned}"
+            cleaned = cleaned[:800]
+            return {prompt_field: cleaned}, cleaned[:500]
+        except Exception as exc:
+            logger.debug("后台补图提示词提炼降级使用正文摘要 (card=%s): %s", card.id, exc)
+            return {prompt_field: fallback_plain}, fallback_plain[:500]
+
+    def _maybe_schedule_fallback_image_generation(
+        self,
+        *,
+        card: CardRecord,
+        vfs: CardVFS,
+        turn_id: str,
+        assistant_content_dicts: list[dict[str, Any]],
+        main_tool_trace: list[dict[str, Any]],
+        online_image_tools: Sequence[MCPExposedTool],
+        cooldown_allowed: bool,
+    ) -> asyncio.Task[None] | None:
+        """在 every_turn 模式下检测主模型漏调生图工具并调度后台异步补图兜底。"""
+        img_cfg = card.image_gen_config
+        if img_cfg.mode != "every_turn" or not img_cfg.enforce_fallback:
+            return None
+        if not online_image_tools or not cooldown_allowed:
+            return None
+        if any(isinstance(e, dict) and e.get("is_image_tool") for e in main_tool_trace):
+            return None
+        assistant_text = extract_plain_text_from_blocks(assistant_content_dicts).strip()
+        if not assistant_text:
+            return None
+
+        target_tool = select_preferred_image_tool(online_image_tools, img_cfg.preferred_tool)
+        if target_tool is None:
+            return None
+
+        expected_generation = self.get_card_generation(card.id)
+        card_id = card.id
+
+        async def _run_fallback() -> None:
+            try:
+                args, prompt_summary = await self._build_fallback_image_arguments(
+                    card=card,
+                    vfs=vfs,
+                    assistant_text=assistant_text,
+                    target_tool=target_tool,
+                )
+                # 二次检查时空代际与工具实时在线状态，防 Rewind/删卡/服务关停后误提交
+                if self.get_card_generation(card_id) != expected_generation:
+                    return
+                if self.mcp_hub is None or self.mcp_hub.get_exposed_tool(target_tool.exposed_name) is None:
+                    return
+                latest_card = await self.repo.get_card(card_id)
+                if latest_card is None or latest_card.image_gen_config.mode != "every_turn":
+                    return
+
+                trace_entry = {
+                    "agent": "main",
+                    "tool_call_id": f"fallback_img_{turn_id}",
+                    "tool_name": target_tool.exposed_name,
+                    "arguments": args,
+                    "is_error": False,
+                    "is_image_tool": True,
+                    "media_status": "queued",
+                    "fallback_generated": True,
+                    "result_preview": f"自动补图兜底已入队：{prompt_summary[:200]}",
+                }
+                enqueue_kwargs: dict[str, Any] = {
+                    "card_id": card_id,
+                    "turn_id": turn_id,
+                    "exposed_tool_name": target_tool.exposed_name,
+                    "arguments": args,
+                    "prompt_summary": prompt_summary,
+                    "bypass_cooldown": True,
+                }
+                sig = inspect.signature(self.media_worker.enqueue_image_generation)
+                if "attach_to_turn" in sig.parameters:
+                    enqueue_kwargs["attach_to_turn"] = True
+                if "fallback_trace_entry" in sig.parameters:
+                    enqueue_kwargs["fallback_trace_entry"] = trace_entry
+                await self.media_worker.enqueue_image_generation(**enqueue_kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "角色卡 %s 第 %s 轮后台自动补图兜底失败（已静默忽略）: %s",
+                    card_id,
+                    turn_id,
+                    exc,
+                )
+
+        task = asyncio.create_task(_run_fallback(), name=f"fallback-img-{card_id}-{turn_id}")
+        bucket = self._fallback_media_tasks.setdefault(card_id, set())
+        bucket.add(task)
+
+        def _cleanup(done_task: asyncio.Task[None]) -> None:
+            b = self._fallback_media_tasks.get(card_id)
+            if b is not None:
+                b.discard(done_task)
+                if not b:
+                    self._fallback_media_tasks.pop(card_id, None)
+
+        task.add_done_callback(_cleanup)
+        return task
+
     async def delete_card(self, card_id: str) -> dict[str, Any]:
         """彻底删除指定角色卡：中断活跃任务、清理 DB 级联数据/FTS5/槽位/事件，并安全移除磁盘工作区与媒体目录。"""
         cid = _validate_card_id(card_id)
@@ -526,7 +824,8 @@ class TurnOrchestrator:
         self.bump_card_generation(cid)
 
         async with self.get_card_lock(cid):
-            # 2. 取消该卡全部待执行调度任务与在途异步生图任务
+            # 2. 取消该卡全部待执行调度任务、补图兜底任务与在途异步生图任务
+            await self._cancel_fallback_image_tasks(cid)
             cancelled_jobs = await self.repo.cancel_pending_jobs(cid)
             cancel_media_fn = getattr(self.media_worker, "cancel_card_tasks", None)
             if callable(cancel_media_fn):
@@ -1409,7 +1708,11 @@ class TurnOrchestrator:
                 if refreshed is not None:
                     card = refreshed
 
-            # 7. 拼装 MainAgent 上下文（排除当前 running turn 本身，透传 P0 必达世界书与滑动去重参数）
+            # 7. 拼装 MainAgent 上下文（排除当前 running turn 本身，透传 P0 必达世界书、滑动去重与动态尾部生图指令）
+            online_image_tools, image_cooldown_allowed, image_gen_directive = (
+                await self._prepare_turn_image_gen(card)
+            )
+            allow_image_tools = card.image_gen_config.mode != "off"
             effective_recall_tokens = await self._get_effective_fts_recall_max_tokens()
             assembled = await assemble_main_context(
                 repo=self.repo,
@@ -1419,7 +1722,10 @@ class TurnOrchestrator:
                 global_skills_dir=self.settings.global_skills_dir,
                 current_user_blocks=user_blocks,
                 director_note=director_note,
-                tools=self.main_agent.build_tool_defs(vfs=vfs),
+                tools=self.main_agent.build_tool_defs(
+                    vfs=vfs,
+                    allow_image_tools=allow_image_tools,
+                ),
                 provider_api_map=self._build_provider_api_map(),
                 max_recall_tokens=effective_recall_tokens,
                 recall_top_k=self.settings.fts_recall_top_k,
@@ -1429,7 +1735,8 @@ class TurnOrchestrator:
                 exclude_turn_id=turn.id,
                 media_dir=self.settings.media_dir,
                 context_window=self._resolve_main_context_window(card_id),
-                has_image_tools=self.has_main_image_tools(),
+                has_image_tools=bool(online_image_tools) and allow_image_tools,
+                image_gen_directive=image_gen_directive or None,
             )
 
             base_trace: list[dict[str, Any]] = []
@@ -1554,6 +1861,16 @@ class TurnOrchestrator:
                     applied_patches=applied_state_patches,
                 )
             await self._emit_turn_completed(final_turn)
+            if main_result.status == "completed":
+                self._maybe_schedule_fallback_image_generation(
+                    card=card,
+                    vfs=vfs,
+                    turn_id=final_turn.id,
+                    assistant_content_dicts=merged_assistant_content,
+                    main_tool_trace=main_result.tool_trace,
+                    online_image_tools=online_image_tools,
+                    cooldown_allowed=image_cooldown_allowed,
+                )
             return final_turn
 
         except AbortError:
@@ -2106,6 +2423,10 @@ class TurnOrchestrator:
                 if refreshed is not None:
                     card = refreshed
 
+            online_image_tools_r, image_cooldown_allowed_r, image_gen_directive_r = (
+                await self._prepare_turn_image_gen(card)
+            )
+            allow_image_tools_r = card.image_gen_config.mode != "off"
             effective_recall_tokens_r = await self._get_effective_fts_recall_max_tokens()
             # 保留本轮已解封的文件名，确保 main_only 重生成时 P0 必达语义一致
             regen_forced_wbs = [
@@ -2121,7 +2442,10 @@ class TurnOrchestrator:
                 global_skills_dir=self.settings.global_skills_dir,
                 current_user_blocks=last_turn.user_content,
                 director_note=last_turn.director_note,
-                tools=self.main_agent.build_tool_defs(vfs=vfs),
+                tools=self.main_agent.build_tool_defs(
+                    vfs=vfs,
+                    allow_image_tools=allow_image_tools_r,
+                ),
                 provider_api_map=self._build_provider_api_map(),
                 max_recall_tokens=effective_recall_tokens_r,
                 recall_top_k=self.settings.fts_recall_top_k,
@@ -2131,7 +2455,8 @@ class TurnOrchestrator:
                 exclude_turn_id=last_turn.id,
                 media_dir=self.settings.media_dir,
                 context_window=self._resolve_main_context_window(card_id),
-                has_image_tools=self.has_main_image_tools(),
+                has_image_tools=bool(online_image_tools_r) and allow_image_tools_r,
+                image_gen_directive=image_gen_directive_r or None,
             )
 
             main_result = await self._run_tracked_stage(
@@ -2245,6 +2570,16 @@ class TurnOrchestrator:
                 updated_turn,
                 extra_payload={"regenerated": True, "mode": "main_only"},
             )
+            if main_result.status == "completed":
+                self._maybe_schedule_fallback_image_generation(
+                    card=card,
+                    vfs=vfs,
+                    turn_id=updated_turn.id,
+                    assistant_content_dicts=merged_assistant_content,
+                    main_tool_trace=main_result.tool_trace,
+                    online_image_tools=online_image_tools_r,
+                    cooldown_allowed=image_cooldown_allowed_r,
+                )
             return updated_turn
 
         except AbortError:
@@ -2504,7 +2839,8 @@ class TurnOrchestrator:
                 generation=generation,
             )
 
-            # 3. 取消该卡在途生图任务，并在删除 turns 之前将属于被回退轮次的 pending 媒体置为 failed
+            # 3. 取消该卡补图兜底任务、在途生图任务，并在删除 turns 之前将属于被回退轮次的 pending 媒体置为 failed
+            await self._cancel_fallback_image_tasks(cid)
             cancel_media_fn = getattr(self.media_worker, "cancel_card_tasks", None)
             if callable(cancel_media_fn):
                 maybe_res = cancel_media_fn(cid)

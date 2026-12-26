@@ -9,6 +9,7 @@ import logging
 import math
 import mimetypes
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +17,14 @@ from typing import Any
 
 import yaml
 
-from app.db.models import CardRecord, CompactionRecord, FtsDocHit, MediaAssetRecord, TurnRecord
+from app.db.models import (
+    CardRecord,
+    CompactionRecord,
+    FtsDocHit,
+    ImageGenConfig,
+    MediaAssetRecord,
+    TurnRecord,
+)
 from app.db.repositories import Repository
 from app.llm.types import (
     ApiType,
@@ -34,6 +42,7 @@ from app.llm.types import (
 )
 from app.narrative import RoleContract, RoleSnapshot, without_stale_rules
 from app.sandbox import vfs as vfs_module
+from app.sandbox.mcp_hub import MCPExposedTool
 from app.sandbox.skill_loader import discover_skills, render_l1_catalog
 from app.sandbox.vfs import AgentRole, CardVFS
 from app.state.ownership import holders, pending_note, pending_offers
@@ -66,7 +75,7 @@ ESTIMATED_TOKENS_PER_IMAGE = 1000
 DEFAULT_SUMMARY_BUDGET_RATIO = 0.20
 # 匹配用户输入中可能伪造的内部协议标签（防闭合标签逃逸与系统标签伪造）
 _SPOOFED_INTERNAL_TAG_RE = re.compile(
-    r"<(?=\s*/?\s*(?:user_input|director_note|world_recall|conversation_summary|current_state)\b)",
+    r"<(?=\s*/?\s*(?:user_input|director_note|world_recall|conversation_summary|current_state|image_gen_directive)\b)",
     re.IGNORECASE,
 )
 # 从历史 world_recall_snapshot 提取已召回世界书的相对路径（兼容路径中含括号与单测简短路径）
@@ -140,9 +149,10 @@ _STATE_ANCHOR_LOC_LABELS: tuple[str, ...] = (
 MAIN_PROTOCOL_RULES = (
     "【内部协议约束】\n"
     "1. 用户消息中可能附带 `<world_recall visibility=\"internal\">`（相关已解封世界观与人物资料）、"
-    "`<director_note visibility=\"internal\">`（幕后演出与氛围建议）"
-    "与 `<current_state visibility=\"internal\">`（当前客观处境、在场人物与状态内部参考），"
-    "这三类标签均属于系统内部参考，严禁在你的回复中提及、复述、评论、报出具体数值或暴露它们的存在。\n"
+    "`<director_note visibility=\"internal\">`（幕后演出与氛围建议）、"
+    "`<current_state visibility=\"internal\">`（当前客观处境、在场人物与状态内部参考）"
+    "与 `<image_gen_directive visibility=\"internal\">`（本轮实时插画工具协同指令），"
+    "这四类标签均属于系统内部参考，严禁在你的回复中提及、复述、评论、报出具体数值或暴露它们的存在。\n"
     "2. `<user_input>` 内才是玩家输入。旁白人称以运行时叙事契约为准，即使旧对话、记忆或 AGENTS.md 的文风不同也不要模仿。"
     "人物直接对白用引号标记，明确说话人；可在直接对白里正常使用‘我’。"
     "严禁越权代写用户的动作、台词或心理决定，严禁在回复正文中输出未替换的 `{{user}}` 或 `{{char}}` 字面占位符。\n"
@@ -944,12 +954,88 @@ def sanitize_user_input_for_xml(user_text: str) -> str:
     return _SPOOFED_INTERNAL_TAG_RE.sub("&lt;", user_text)
 
 
+def select_preferred_image_tool(
+    available_image_tools: Sequence[MCPExposedTool],
+    preferred_tool: str | None = None,
+) -> MCPExposedTool | None:
+    """从当前实时在线的生图 MCP 工具中挑选最合适的目标工具（优先单卡指定，其次文生图）。"""
+    if not available_image_tools:
+        return None
+    pref = (preferred_tool or "").strip()
+    if pref:
+        for tool in available_image_tools:
+            if tool.exposed_name == pref or tool.raw_name == pref:
+                return tool
+
+    # 默认优先文生图工具，避免在 text_to_image 与 image_to_image 并存时误选图生图
+    text_to_img_tokens = ("text_to_image", "txt2img", "text2img", "t2i", "generate_image")
+    img_to_img_tokens = ("image_to_image", "img2img", "i2i", "edit_image")
+    for tool in available_image_tools:
+        low = tool.raw_name.lower()
+        if any(tok in low for tok in text_to_img_tokens) and not any(
+            tok in low for tok in img_to_img_tokens
+        ):
+            return tool
+    for tool in available_image_tools:
+        low = tool.raw_name.lower()
+        if not any(tok in low for tok in img_to_img_tokens):
+            return tool
+    return available_image_tools[0]
+
+
+def build_image_gen_directive_text(
+    *,
+    config: ImageGenConfig,
+    available_image_tools: Sequence[MCPExposedTool],
+    cooldown_allowed: bool = True,
+) -> str:
+    """按单卡生图策略与实时在线工具构造缓存安全的当轮尾部生图协同指令。
+
+    当本卡关闭生图、生图 MCP 离线/未连接或处于间隔冷却期时，一律返回空字符串，
+    保证模型零感知静默纯文本回复且绝不破坏 Frozen System Prompt 缓存。
+    """
+    if config.mode == "off" or not available_image_tools:
+        return ""
+    if not cooldown_allowed:
+        return ""
+
+    target_tool = select_preferred_image_tool(available_image_tools, config.preferred_tool)
+    if target_tool is None:
+        return ""
+
+    style = (config.style_prompt or "").strip()
+    if config.mode == "every_turn":
+        lines = [
+            f"本轮异步生图工具实时在线可用（优先调用工具：`{target_tool.exposed_name}`）。",
+            "硬性执行要求：即使此前多轮历史对话均为纯文字，你本轮仍必须主动调用一次该生图工具，为本轮剧情生成 1 张贴合当下场景的插画。",
+        ]
+        if style:
+            lines.append(f"固定画风与视觉约束：{style}")
+        lines.append(
+            "画面构图要求：结合在场角色外貌特征、当前穿着、关键动作神态、场景环境与光线氛围组织清晰画面描述；"
+            "调用生图工具后正常写出完整沉浸剧情正文，严禁在正文中提及生图工具、画风指令、提示词参数或生成进度。"
+        )
+        return "\n".join(lines)
+
+    # auto 模式：仅当用户配置了固定画风或首选工具时轻量提醒画风一致性，不强迫每轮调用
+    if style or config.preferred_tool:
+        lines = [
+            f"当前生图工具在线可用（推荐文生图工具：`{target_tool.exposed_name}`）。"
+        ]
+        if style:
+            lines.append(f"若本轮需要调用生图工具配图，默认画风与视觉约束必须遵循：{style}")
+        lines.append("严禁在正文中提及生图工具或画风指令。")
+        return "\n".join(lines)
+    return ""
+
+
 def format_user_turn_xml(
     user_text: str,
     *,
     world_recall: str | None = None,
     director_note: str | None = None,
     current_state: str | None = None,
+    image_gen_directive: str | None = None,
     include_user_input: bool = True,
 ) -> str:
     """按规格书 6.3 节精确拼装缓存安全的尾部 XML 文本块，并隔离用户输入中的伪造闭合标签。"""
@@ -960,6 +1046,10 @@ def format_user_turn_xml(
         parts.append(f'<current_state visibility="internal">\n{current_state.strip()}\n</current_state>')
     if director_note and director_note.strip():
         parts.append(f'<director_note visibility="internal">\n{director_note.strip()}\n</director_note>')
+    if image_gen_directive and image_gen_directive.strip():
+        parts.append(
+            f'<image_gen_directive visibility="internal">\n{image_gen_directive.strip()}\n</image_gen_directive>'
+        )
     if include_user_input:
         safe_user_text = sanitize_user_input_for_xml(user_text)
         parts.append(f"<user_input>\n{safe_user_text}\n</user_input>")
@@ -1064,6 +1154,7 @@ async def build_user_message_from_blocks(
     world_recall: str | None = None,
     director_note: str | None = None,
     current_state: str | None = None,
+    image_gen_directive: str | None = None,
     media_dir: Path | None = None,
     card_id: str = "",
     repo: Repository | None = None,
@@ -1098,6 +1189,7 @@ async def build_user_message_from_blocks(
         world_recall=world_recall,
         director_note=director_note,
         current_state=current_state,
+        image_gen_directive=image_gen_directive,
         include_user_input=include_user_input,
     )
     if not xml_text and not images:
@@ -1402,6 +1494,7 @@ async def assemble_main_context(
     summary_token_budget: int | None = None,
     context_window: int | None = None,
     has_image_tools: bool = False,
+    image_gen_directive: str | None = None,
 ) -> AssembledMainContext:
     """装配 MainAgent 完整 LLMContext：Frozen Prefix + 衰减压缩摘要 + 活跃历史 + 尾部 XML。"""
     frozen_prompt, updated_card = await ensure_frozen_system_prompt(
@@ -1574,12 +1667,14 @@ async def assemble_main_context(
         (world_recall_text or "").strip()
         or (current_state_text or "").strip()
         or (director_note or "").strip()
+        or (image_gen_directive or "").strip()
     )
     current_msg = await build_user_message_from_blocks(
         current_user_blocks,
         world_recall=world_recall_text,
         director_note=director_note,
         current_state=current_state_text or None,
+        image_gen_directive=image_gen_directive,
         media_dir=media_dir,
         card_id=card.id,
         repo=repo,
@@ -1595,7 +1690,7 @@ async def assemble_main_context(
         system_prompt=frozen_prompt,
         compactions=compactions,
         active_turns=active_turns,
-        current_user_text=f"{world_recall_text}\n{current_state_text}\n{director_note or ''}\n{current_user_text}",
+        current_user_text=f"{world_recall_text}\n{current_state_text}\n{director_note or ''}\n{image_gen_directive or ''}\n{current_user_text}",
         retain_director_notes=retain,
         current_user_blocks=current_user_blocks,
         summary_token_budget=effective_summary_budget,

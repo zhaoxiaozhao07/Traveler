@@ -22,7 +22,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from app.config import Settings
-from app.db.models import MediaAssetRecord, new_uuid7, now_ts
+from app.db.models import ImageGenConfig, MediaAssetRecord, new_uuid7, now_ts
 from app.db.repositories import Repository
 from app.llm.utils import get_default_ssl_context
 from app.sandbox.mcp_hub import MCPHub
@@ -244,6 +244,27 @@ def _atomic_write_bytes_sync(abs_path: Path, data: bytes) -> None:
                 pass
 
 
+def resolve_card_image_cooldown_policy(
+    config: ImageGenConfig | None,
+) -> tuple[bool, int | None]:
+    """根据单卡生图策略推导冷却行为，返回 (bypass_cooldown, override_min_turns)。
+
+    规则：
+    - 若单卡显式配置了 cooldown_turns == 0，跳过冷却；
+    - 若单卡显式配置了 cooldown_turns > 0，按该单卡轮次间隔严格控制；
+    - 若未显式指定 cooldown_turns：every_turn 模式下默认跳过冷却，auto 模式沿用全局默认（5 轮或 15 分钟）。
+    """
+    if config is None:
+        return False, None
+    if config.cooldown_turns is not None:
+        if config.cooldown_turns <= 0:
+            return True, 0
+        return False, int(config.cooldown_turns)
+    if config.mode == "every_turn":
+        return True, 0
+    return False, None
+
+
 class MediaWorker:
     """负责 MainAgent 自主生图与 Heartbeat 配图的冷却校验、安全下载落盘与异步状态回填。"""
 
@@ -280,15 +301,33 @@ class MediaWorker:
             return self._card_lock_provider(card_id)
         return nullcontext()
 
-    async def check_cooldown(self, card_id: str) -> tuple[bool, str]:
-        """校验卡片级生图软冷却（默认至少间隔 5 轮或 15 分钟，满足其一即可放行）。"""
+    async def check_cooldown(
+        self,
+        card_id: str,
+        *,
+        override_min_turns: int | None = None,
+    ) -> tuple[bool, str]:
+        """校验卡片级生图软冷却（支持单卡自定义轮次间隔，默认至少间隔 5 轮或 15 分钟）。"""
+        if override_min_turns is not None and override_min_turns <= 0:
+            return True, "ok"
+
         latest = await self.repo.get_latest_generated_media(card_id)
         if latest is None:
             return True, "ok"
 
+        turns_since = await self.repo.count_turns_after_timestamp(card_id, latest.created_at)
+        if override_min_turns is not None:
+            min_turns = int(override_min_turns)
+            if turns_since >= min_turns:
+                return True, "ok"
+            remaining_turns = max(1, min_turns - turns_since)
+            return (
+                False,
+                f"生图间隔冷却中：按当前角色卡设置需再间隔 {remaining_turns} 轮对话后再次生图。",
+            )
+
         elapsed_sec = max(0, now_ts() - latest.created_at)
         min_sec = self.settings.default_image_cooldown_minutes * 60
-        turns_since = await self.repo.count_turns_after_timestamp(card_id, latest.created_at)
         min_turns = self.settings.default_image_cooldown_turns
 
         if elapsed_sec >= min_sec or turns_since >= min_turns:
@@ -301,6 +340,51 @@ class MediaWorker:
             f"生图冷却中：需再间隔约 {remaining_min} 分钟或 {remaining_turns} 轮对话后才可再次主动配图。",
         )
 
+    async def attach_pending_media_ref_to_turn(
+        self,
+        *,
+        card_id: str,
+        turn_id: str,
+        media_id: str,
+        trace_entry: dict[str, Any] | None = None,
+    ) -> bool:
+        """在单卡互斥锁下将新增 pending 媒体引用与轨迹安全附挂到既有轮次（用于后置补图兜底）。"""
+        if not turn_id or not media_id:
+            return False
+        lock_ctx = self._get_card_lock_context(card_id)
+        async with lock_ctx:
+            turn = await self.repo.get_turn(turn_id)
+            if turn is None:
+                return False
+
+            blocks = list(turn.assistant_content or [])
+            already_present = any(
+                isinstance(b, dict)
+                and b.get("type") == "media_ref"
+                and str(b.get("media_id") or "") == media_id
+                for b in blocks
+            )
+            update_fields: dict[str, Any] = {}
+            if not already_present:
+                blocks.append(
+                    {
+                        "type": "media_ref",
+                        "media_id": media_id,
+                        "status": "pending",
+                    }
+                )
+                update_fields["assistant_content"] = blocks
+
+            if trace_entry is not None:
+                trace = list(turn.tool_trace or [])
+                trace.append(trace_entry)
+                update_fields["tool_trace"] = trace
+
+            if update_fields:
+                await self.repo.update_turn(turn_id, **update_fields)
+                return True
+            return False
+
     async def enqueue_image_generation(
         self,
         *,
@@ -310,11 +394,17 @@ class MediaWorker:
         arguments: dict[str, Any],
         prompt_summary: str,
         bypass_cooldown: bool = False,
+        override_min_turns: int | None = None,
+        attach_to_turn: bool = False,
+        fallback_trace_entry: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """文本先行核心入口：通过冷却后立即写入 pending 资产、推占位事件并后台执行生图。"""
         cid = _validate_media_card_id(card_id)
         if not bypass_cooldown:
-            allowed, reason = await self.check_cooldown(cid)
+            allowed, reason = await self.check_cooldown(
+                cid,
+                override_min_turns=override_min_turns,
+            )
             if not allowed:
                 return {"status": "cooldown", "message": reason}
 
@@ -333,6 +423,30 @@ class MediaWorker:
             created_at=now_ts(),
         )
         await self.repo.create_media_asset(asset)
+
+        if attach_to_turn and turn_id:
+            enriched_trace = (
+                {**fallback_trace_entry, "media_id": media_id}
+                if fallback_trace_entry is not None
+                else None
+            )
+            await self.attach_pending_media_ref_to_turn(
+                card_id=cid,
+                turn_id=turn_id,
+                media_id=media_id,
+                trace_entry=enriched_trace,
+            )
+            await self.ws_manager.emit_sync_event(
+                self.repo,
+                "turn_updated",
+                {
+                    "card_id": cid,
+                    "turn_id": turn_id,
+                    "reason": "fallback_image_enqueued",
+                    "media_id": media_id,
+                },
+                card_id=cid,
+            )
 
         await self.ws_manager.emit_sync_event(
             self.repo,

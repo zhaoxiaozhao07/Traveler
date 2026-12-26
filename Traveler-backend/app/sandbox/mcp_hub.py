@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import threading
+import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import AsyncExitStack, suppress
@@ -255,6 +256,10 @@ class MCPServerConfig(BaseModel):
     disabled_tools: list[str] = Field(default_factory=list)
     read_timeout_seconds: float = 60.0
 
+    # 断连恢复策略：auto_disable（重试满后自动禁用）或 standby_probe（待机低功耗自动探活恢复）
+    reconnect_policy: Literal["auto_disable", "standby_probe"] = "auto_disable"
+    probe_interval_seconds: float = Field(default=60.0, ge=0.05, le=600.0)
+
 
 @dataclass(frozen=True)
 class MCPExposedTool:
@@ -295,21 +300,26 @@ class _ServerConnectionActor:
         max_tool_result_bytes: int = DEFAULT_MAX_TOOL_RESULT_BYTES,
         max_connect_retries: int = DEFAULT_MAX_CONNECT_RETRIES,
         backoff_steps: tuple[float, ...] = DEFAULT_CONNECT_BACKOFF_STEPS,
-        on_auto_disable: Callable[["_ServerConnectionActor", str, int], Any] | None = None,
+        on_auto_disable: Callable[[_ServerConnectionActor, str, int], Any] | None = None,
     ) -> None:
         self.server_id = server_id
         self.config = config
-        self.status: Literal["stopped", "connecting", "connected", "degraded", "failed"] = "stopped"
+        self.status: Literal[
+            "stopped", "connecting", "connected", "degraded", "standby", "failed"
+        ] = "stopped"
         self.last_error: str | None = None
         self.failed_attempts: int = 0
         self.auto_disabled: bool = False
         self.tools: list[MCPExposedTool] = []
         self.recent_stderr: deque[str] = deque(maxlen=_STDIO_ERRLOG_MAX_LINES)
+        self.last_probe_at: float = 0.0
 
         self._client: Client | None = None
         self._stop_event = asyncio.Event()
         self._reconnect_event = asyncio.Event()
         self._tools_refresh_event = asyncio.Event()
+        self._probe_now_event = asyncio.Event()
+        self._probe_waiters: list[asyncio.Event] = []
         self._initial_attempt_done = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._call_semaphore = asyncio.Semaphore(16)
@@ -327,6 +337,8 @@ class _ServerConnectionActor:
         self._stop_event.clear()
         self._reconnect_event.clear()
         self._tools_refresh_event.clear()
+        self._probe_now_event.clear()
+        self._probe_waiters.clear()
         self._initial_attempt_done.clear()
         self._task = asyncio.create_task(self._owner_loop(), name=f"mcp-actor-{self.server_id}")
 
@@ -342,6 +354,8 @@ class _ServerConnectionActor:
         self._stop_event.set()
         self._reconnect_event.set()
         self._tools_refresh_event.set()
+        self._probe_now_event.set()
+        self._notify_probe_waiters()
         if self._task is None:
             self.status = "stopped"
             return
@@ -361,9 +375,44 @@ class _ServerConnectionActor:
             self.tools = []
             self.status = "stopped"
 
+    def _take_probe_waiters(self) -> list[asyncio.Event]:
+        """原子取出本轮探活开始前已登记的等待者，避免正在收尾的旧探活误唤醒新等待者。"""
+        if not self._probe_waiters:
+            return []
+        waiters = list(self._probe_waiters)
+        self._probe_waiters.clear()
+        return waiters
+
+    @staticmethod
+    def _notify_waiters(waiters: list[asyncio.Event]) -> None:
+        """批量唤醒给定的一组等待者。"""
+        for ev in waiters:
+            ev.set()
+
+    def _notify_probe_waiters(self) -> None:
+        """唤醒当前挂起的全部探活等待者（用于停机或异常收口）。"""
+        self._notify_waiters(self._take_probe_waiters())
+
+    async def trigger_probe_now(self, *, wait_timeout: float = 1.2) -> bool:
+        """对处于 standby 待机态的服务触发一次即时探活，返回是否已恢复 connected。"""
+        if self.status == "connected":
+            return True
+        if self.status != "standby" or self._stop_event.is_set():
+            return False
+        waiter = asyncio.Event()
+        self._probe_waiters.append(waiter)
+        self._probe_now_event.set()
+        if wait_timeout > 0:
+            try:
+                await asyncio.wait_for(waiter.wait(), timeout=wait_timeout)
+            except TimeoutError:
+                pass
+        return self.status == "connected"
+
     def trigger_reconnect(self) -> None:
         """通知 Owner Task 销毁当前故障会话并立刻重建。"""
         self._reconnect_event.set()
+        self._probe_now_event.set()
 
     async def _handle_server_message(self, message: Any) -> None:
         """监听服务端主动通知：收到 notifications/tools/list_changed 时唤醒 Owner Task 刷新工具快照。"""
@@ -416,19 +465,28 @@ class _ServerConnectionActor:
         return result
 
     async def _owner_loop(self) -> None:
-        """独占 AsyncExitStack 的连接保活、工具热刷新与有界重试（连续重试满阈值自动禁用）。"""
+        """独占 AsyncExitStack 的连接保活、工具热刷新、有界重试与间歇服务待机探活。"""
         backoff_steps = self._backoff_steps
         retry_count = 0
         auto_disabled_triggered = False
+        in_standby = False
 
         while not self._stop_event.is_set():
-            self.status = "connecting"
+            was_standby = in_standby
+            if not was_standby:
+                self.status = "connecting"
             self._reconnect_event.clear()
             self._tools_refresh_event.clear()
+            self._probe_now_event.clear()
+            round_probe_waiters = self._take_probe_waiters() if was_standby else []
             stack = AsyncExitStack()
             try:
                 async with stack:
-                    client = await self._enter_client(stack)
+                    probe_timeout = min(self.config.timeout, 5.0) if was_standby else None
+                    client = await self._enter_client(
+                        stack,
+                        connect_timeout_override=probe_timeout,
+                    )
                     self._client = client
                     self.tools = await self._fetch_all_tools(client)
                     self.status = "connected"
@@ -437,7 +495,17 @@ class _ServerConnectionActor:
                     self.failed_attempts = 0
                     self.auto_disabled = False
                     retry_count = 0
+                    in_standby = False
+                    self.last_probe_at = time.monotonic()
                     self._initial_attempt_done.set()
+                    self._notify_waiters(round_probe_waiters)
+                    self._notify_probe_waiters()
+                    if was_standby:
+                        logger.info(
+                            "MCP Server '%s' 已从待机探活恢复上线（已发现 %d 个工具）",
+                            self.server_id,
+                            len(self.tools),
+                        )
 
                     # 保活循环：响应停机、故障重连或服务端 tools/list_changed 通知刷新
                     while not self._stop_event.is_set() and not self._reconnect_event.is_set():
@@ -476,57 +544,104 @@ class _ServerConnectionActor:
                 self._client = None
                 self.status = "stopped"
                 self._initial_attempt_done.set()
+                self._notify_probe_waiters()
                 raise
             except Exception as exc:
                 self._client = None
                 detail = _format_exception_detail(exc)
                 self.failed_attempts += 1
                 self.last_error = detail
+                self.last_probe_at = time.monotonic()
                 self._initial_attempt_done.set()
 
                 if self._stop_event.is_set():
+                    self._notify_probe_waiters()
                     break
 
-                if retry_count >= self._max_connect_retries:
-                    auto_disabled_triggered = True
-                    self.auto_disabled = True
-                    self.status = "failed"
-                    reason = (
-                        f"无法连接，重试 {self._max_connect_retries} 次后均失败，已自动禁用"
-                        f"（可手动重新启用）。最后错误：{detail}"
-                    )
-                    self.last_error = reason
+                if was_standby:
+                    # 处于待机探活模式时保持低功耗静默，不刷告警栈也不写回 disabled
+                    self.tools = []
+                    self.status = "standby"
+                    logger.debug("MCP Server '%s' 待机探活仍未上线: %s", self.server_id, detail)
+                    self._notify_waiters(round_probe_waiters)
+                elif retry_count >= self._max_connect_retries:
+                    if self.config.reconnect_policy == "standby_probe":
+                        in_standby = True
+                        self.tools = []
+                        self.status = "standby"
+                        self.auto_disabled = False
+                        logger.info(
+                            "MCP Server '%s' 连续 %d 次连接未通，已转入待机探活模式（每 %.0fs 自动检测恢复，不禁用配置）。最后错误：%s",
+                            self.server_id,
+                            self._max_connect_retries + 1,
+                            self.config.probe_interval_seconds,
+                            detail,
+                        )
+                        self._notify_probe_waiters()
+                    else:
+                        auto_disabled_triggered = True
+                        self.auto_disabled = True
+                        self.status = "failed"
+                        reason = (
+                            f"无法连接，重试 {self._max_connect_retries} 次后均失败，已自动禁用"
+                            f"（可手动重新启用）。最后错误：{detail}"
+                        )
+                        self.last_error = reason
+                        logger.warning(
+                            "MCP Server '%s' %s",
+                            self.server_id,
+                            reason,
+                        )
+                        self._notify_probe_waiters()
+                        if self._on_auto_disable is not None:
+                            try:
+                                maybe_coro = self._on_auto_disable(self, reason, self.failed_attempts)
+                                if asyncio.iscoroutine(maybe_coro):
+                                    await maybe_coro
+                            except Exception as cb_exc:
+                                logger.warning(
+                                    "MCP Server '%s' 自动禁用回调执行异常: %s",
+                                    self.server_id,
+                                    cb_exc,
+                                )
+                        break
+                else:
+                    self.status = "degraded"
                     logger.warning(
-                        "MCP Server '%s' %s",
+                        "MCP Server %s 连接异常（即将进行第 %d/%d 次重试）: %s",
                         self.server_id,
-                        reason,
+                        retry_count + 1,
+                        self._max_connect_retries,
+                        detail,
                     )
-                    if self._on_auto_disable is not None:
-                        try:
-                            maybe_coro = self._on_auto_disable(self, reason, self.failed_attempts)
-                            if asyncio.iscoroutine(maybe_coro):
-                                await maybe_coro
-                        except Exception as cb_exc:
-                            logger.warning(
-                                "MCP Server '%s' 自动禁用回调执行异常: %s",
-                                self.server_id,
-                                cb_exc,
-                            )
-                    break
-
-                self.status = "degraded"
-                logger.warning(
-                    "MCP Server %s 连接异常（即将进行第 %d/%d 次重试）: %s",
-                    self.server_id,
-                    retry_count + 1,
-                    self._max_connect_retries,
-                    detail,
-                )
             finally:
                 self._client = None
 
             if self._stop_event.is_set() or auto_disabled_triggered:
                 break
+
+            if in_standby:
+                # 待机休眠：支持定时唤醒或按需 trigger_probe_now 立即唤醒
+                stop_waiter = asyncio.create_task(self._stop_event.wait())
+                probe_waiter = asyncio.create_task(self._probe_now_event.wait())
+                try:
+                    _done, pending = await asyncio.wait(
+                        {stop_waiter, probe_waiter},
+                        timeout=self.config.probe_interval_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p in pending:
+                        p.cancel()
+                        with suppress(BaseException):
+                            await p
+                except asyncio.CancelledError:
+                    for t in (stop_waiter, probe_waiter):
+                        if not t.done():
+                            t.cancel()
+                            with suppress(BaseException):
+                                await t
+                    raise
+                continue
 
             delay = backoff_steps[min(retry_count, len(backoff_steps) - 1)]
             retry_count += 1
@@ -538,8 +653,14 @@ class _ServerConnectionActor:
         if not auto_disabled_triggered:
             self.status = "stopped"
         self._initial_attempt_done.set()
+        self._notify_probe_waiters()
 
-    async def _enter_client(self, stack: AsyncExitStack) -> Client:
+    async def _enter_client(
+        self,
+        stack: AsyncExitStack,
+        *,
+        connect_timeout_override: float | None = None,
+    ) -> Client:
         """在当前 Owner Task 的 ExitStack 上进入对应传输协议的 MCP Client。"""
         if self.config.transport == "stdio":
             if not self.config.command:
@@ -566,9 +687,14 @@ class _ServerConnectionActor:
         if self.config.transport == "streamable_http":
             if not self.config.url:
                 raise ValueError(f"MCP Server {self.server_id} 缺少 streamable_http url 配置")
+            eff_timeout = (
+                connect_timeout_override
+                if connect_timeout_override is not None
+                else self.config.timeout
+            )
             http_client = _create_http_client(
                 headers=self.config.headers or None,
-                timeout=self.config.timeout,
+                timeout=eff_timeout,
                 sse_read_timeout=self.config.sse_read_timeout,
             )
             await stack.enter_async_context(http_client)
@@ -1164,6 +1290,8 @@ class MCPHub:
             "expose_to": list(cfg.expose_to),
             "disabled_tools": disabled_tools_list,
             "has_secret": has_secret,
+            "reconnect_policy": cfg.reconnect_policy,
+            "probe_interval_seconds": cfg.probe_interval_seconds,
             "config": {
                 "transport": cfg.transport,
                 "enabled": cfg.enabled,
@@ -1180,6 +1308,8 @@ class MCPHub:
                 "image_tools": list(cfg.image_tools),
                 "disabled_tools": disabled_tools_list,
                 "read_timeout_seconds": cfg.read_timeout_seconds,
+                "reconnect_policy": cfg.reconnect_policy,
+                "probe_interval_seconds": cfg.probe_interval_seconds,
             },
             "tools": [
                 {
@@ -1215,6 +1345,80 @@ class MCPHub:
                 if agent_role in tool.expose_to:
                     tools.append(tool)
         return tools
+
+    def list_image_tools_for_agent(self, agent_role: str = "main") -> list[MCPExposedTool]:
+        """列出指定角色当前实时在线且启用的全部生图 MCP 工具。"""
+        return [t for t in self.list_tools_for_agent(agent_role) if t.is_image_tool]
+
+    async def probe_standby_image_servers_if_stale(
+        self,
+        *,
+        min_gap_seconds: float = 15.0,
+        wait_timeout: float = 1.2,
+    ) -> bool:
+        """若存在处于 standby 待机态的生图 MCP 服务且距上次探活超过阈值，发起一次短超时即时探活。"""
+        if self.list_image_tools_for_agent("main"):
+            return True
+
+        now_mono = time.monotonic()
+        candidates: list[_ServerConnectionActor] = []
+        for server_id, actor in list(self._actors.items()):
+            if actor.status != "standby":
+                continue
+            cfg = self._configs.get(server_id) or actor.config
+            if not cfg.enabled or not cfg.image_tools or "main" not in cfg.expose_to:
+                continue
+            if now_mono - actor.last_probe_at >= max(0.0, float(min_gap_seconds)):
+                candidates.append(actor)
+
+        if candidates:
+            await asyncio.gather(
+                *(a.trigger_probe_now(wait_timeout=wait_timeout) for a in candidates),
+                return_exceptions=True,
+            )
+
+        return bool(self.list_image_tools_for_agent("main"))
+
+    def get_image_mcp_runtime_status(self) -> dict[str, Any]:
+        """返回面向前端展示的生图 MCP 实时聚合可用性摘要。"""
+        online_tools = self.list_image_tools_for_agent("main")
+        standby_servers: list[str] = []
+        disabled_servers: list[str] = []
+        configured_servers: list[str] = []
+        for server_id in sorted(set(self._configs.keys()) | set(self._actors.keys())):
+            actor = self._actors.get(server_id)
+            cfg = self._configs.get(server_id) or (actor.config if actor is not None else None)
+            if cfg is None or not cfg.image_tools or "main" not in cfg.expose_to:
+                continue
+            configured_servers.append(server_id)
+            if not cfg.enabled:
+                disabled_servers.append(server_id)
+            elif actor is not None and actor.status in ("standby", "degraded", "connecting"):
+                standby_servers.append(server_id)
+
+        if online_tools:
+            state = "online"
+        elif standby_servers:
+            state = "standby"
+        elif configured_servers:
+            state = "disabled"
+        else:
+            state = "unconfigured"
+
+        return {
+            "state": state,
+            "online_tools": [
+                {
+                    "exposed_name": t.exposed_name,
+                    "server_id": t.server_id,
+                    "raw_name": t.raw_name,
+                    "description": t.description,
+                }
+                for t in online_tools
+            ],
+            "standby_servers": standby_servers,
+            "disabled_servers": disabled_servers,
+        }
 
     def get_exposed_tool(self, exposed_name: str) -> MCPExposedTool | None:
         """按命名空间化工具名反查工具元信息（跳过已停用服务或已停用工具）。"""

@@ -99,6 +99,7 @@ const MCP_STATUS_META: Record<
   connected: { label: '已连接', tone: 'online' },
   connecting: { label: '连接中', tone: 'running' },
   degraded: { label: '降级运行', tone: 'warn' },
+  standby: { label: '待机探活', tone: 'warn' },
   failed: { label: '连接失败', tone: 'danger' },
   stopped: { label: '已停止', tone: 'neutral' },
 };

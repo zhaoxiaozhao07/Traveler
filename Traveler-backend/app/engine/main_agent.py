@@ -48,7 +48,7 @@ from app.sandbox.skill_loader import SkillMeta, discover_skills, load_l2_skill
 from app.sandbox.vfs import AgentRole, CardVFS
 from app.state.ownership import transfer_error
 from app.transport.ws_manager import WSManager
-from app.workers.media_worker import MediaWorker
+from app.workers.media_worker import MediaWorker, resolve_card_image_cooldown_policy
 
 logger = logging.getLogger(__name__)
 
@@ -427,16 +427,21 @@ class MainAgentExecutor:
         *,
         vfs: CardVFS | None = None,
         card_dir: Path | None = None,
+        allow_image_tools: bool = True,
     ) -> list[ToolDef]:
         """动态构造当前可供 MainAgent 调用的全部工具定义（内置工具 + 按需技能工具 + 授权 MCP 工具）。"""
         resolved_card_dir = card_dir if card_dir is not None else (vfs.card_dir if vfs is not None else None)
-        tool_defs, _ = self._collect_tools(card_dir=resolved_card_dir)
+        tool_defs, _ = self._collect_tools(
+            card_dir=resolved_card_dir,
+            allow_image_tools=allow_image_tools,
+        )
         return tool_defs
 
     def _collect_tools(
         self,
         *,
         card_dir: Path | None = None,
+        allow_image_tools: bool = True,
     ) -> tuple[list[ToolDef], dict[str, MCPExposedTool]]:
         """收集 MainAgent 动态内置工具及 mcp_hub 暴露给 main 角色的工具映射。"""
         skills = self._discover_main_skills(card_dir)
@@ -444,6 +449,8 @@ class MainAgentExecutor:
         mcp_map: dict[str, MCPExposedTool] = {}
         if self.mcp_hub is not None:
             for mcp_tool in self.mcp_hub.list_tools_for_agent("main"):
+                if not allow_image_tools and mcp_tool.is_image_tool:
+                    continue
                 mcp_map[mcp_tool.exposed_name] = mcp_tool
                 tool_defs.append(
                     ToolDef(
@@ -660,13 +667,27 @@ class MainAgentExecutor:
                 mcp_tool = mcp_map[name]
                 # 核心护栏：生图类 MCP 工具绝不阻塞前台流式输出，拦截并转交 MediaWorker 异步排队
                 if mcp_tool.is_image_tool:
+                    if card.image_gen_config.mode == "off":
+                        raise PermissionError("当前角色卡已关闭生图工具调用")
                     prompt_summary = _extract_image_prompt_summary(args)
+                    bypass_cd, override_turns = resolve_card_image_cooldown_policy(
+                        card.image_gen_config
+                    )
+                    enqueue_kwargs: dict[str, Any] = {
+                        "card_id": card.id,
+                        "turn_id": turn_id,
+                        "exposed_tool_name": mcp_tool.exposed_name,
+                        "arguments": args,
+                        "prompt_summary": prompt_summary,
+                    }
+                    if _accepts_kwarg(self.media_worker.enqueue_image_generation, "bypass_cooldown"):
+                        enqueue_kwargs["bypass_cooldown"] = bypass_cd
+                    if _accepts_kwarg(
+                        self.media_worker.enqueue_image_generation, "override_min_turns"
+                    ):
+                        enqueue_kwargs["override_min_turns"] = override_turns
                     enqueue_res = await self.media_worker.enqueue_image_generation(
-                        card_id=card.id,
-                        turn_id=turn_id,
-                        exposed_tool_name=mcp_tool.exposed_name,
-                        arguments=args,
-                        prompt_summary=prompt_summary,
+                        **enqueue_kwargs
                     )
                     res_text = json.dumps(enqueue_res, ensure_ascii=False)
                     media_ref: dict[str, Any] | None = None
@@ -816,7 +837,11 @@ class MainAgentExecutor:
         except Exception:
             pass
 
-        builtin_and_mcp_defs, mcp_map = self._collect_tools(card_dir=vfs.card_dir)
+        allow_img_tools = card.image_gen_config.mode != "off"
+        builtin_and_mcp_defs, mcp_map = self._collect_tools(
+            card_dir=vfs.card_dir,
+            allow_image_tools=allow_img_tools,
+        )
         active_tools = list(context.tools) if context.tools else builtin_and_mcp_defs
         working_messages: list[Message] = list(context.messages)
 

@@ -19,6 +19,7 @@ import {
   Cpu,
   Dices,
   Eye,
+  Image as ImageIcon,
   Loader2,
   Plus,
   RotateCcw,
@@ -29,17 +30,22 @@ import {
   X,
 } from 'lucide-react';
 import {
+  getImageMcpStatus,
   getModelSlots,
   listModels,
   listProviders,
   predictPlayerInput,
+  probeImageMcpStatus,
   putModelSlots,
   queryKeys,
   uploadMedia,
 } from '@/api/endpoints';
 import {
   GLOBAL_SCOPE_ID,
+  type ImageGenConfig,
   type ModelRecord,
+  type PlayerAssistConfig,
+  type PlayerAssistLengthPreset,
   type UserContentBlock,
 } from '@/api/types';
 import { toast } from '@/components/common/Toast';
@@ -143,6 +149,10 @@ export interface ComposerProps {
   isBusy: boolean;
   /** 当前角色卡是否启用玩家输入预测（输入框骰子代笔按钮） */
   playerAssistEnabled?: boolean;
+  /** 当前角色卡玩家代笔完整配置（用于显示默认篇幅档位） */
+  playerAssistConfig?: PlayerAssistConfig;
+  /** 当前角色卡自动插画生成配置（every_turn 时在工具栏显示实时服务状态微标） */
+  imageGenConfig?: ImageGenConfig;
   /** 外部触发聚焦输入框的递增版本号（如回退并编辑回填草稿后） */
   focusTrigger?: number;
   /** 提交用户消息回调 */
@@ -168,6 +178,8 @@ export function Composer({
   isStreaming,
   isBusy,
   playerAssistEnabled = false,
+  playerAssistConfig,
+  imageGenConfig,
   focusTrigger = 0,
   onSubmit,
   onAbort,
@@ -191,9 +203,35 @@ export function Composer({
     null,
   );
   const [backupUserDraft, setBackupUserDraft] = useState<string | null>(null);
+  const [assistLengthOverride, setAssistLengthOverride] =
+    useState<PlayerAssistLengthPreset | null>(null);
   const [isDesktopEnterSend, setIsDesktopEnterSend] = useState<boolean>(() =>
     isDesktopEnterSendEnv(),
   );
+
+  const isEveryTurnImageGen = imageGenConfig?.mode === 'every_turn';
+  const { data: imageMcpStatus } = useQuery({
+    queryKey: queryKeys.mcpImageStatus,
+    queryFn: getImageMcpStatus,
+    enabled: isEveryTurnImageGen,
+    staleTime: 20_000,
+    refetchInterval: isEveryTurnImageGen ? 30_000 : false,
+  });
+
+  const probeImageMcpMutation = useMutation({
+    mutationFn: probeImageMcpStatus,
+    onSuccess: (status) => {
+      queryClient.setQueryData(queryKeys.mcpImageStatus, status);
+      if (status.state === 'online') {
+        toast.success('生图服务已在线，后续回复将自动配图');
+      } else {
+        toast.info('生图服务当前仍未启动，将保持纯文本对话');
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '探测生图服务状态失败');
+    },
+  });
 
   // 监听视口尺寸变化以同步输入框虚拟键盘 enterKeyHint 提示
   useEffect(() => {
@@ -362,6 +400,7 @@ export function Composer({
     setForceDirector(nextDraft?.forceDirector ?? false);
     setLastPredictedText(null);
     setBackupUserDraft(null);
+    setAssistLengthOverride(null);
     setIsDragOver(false);
     dragCounterRef.current = 0;
   }, [cancelPredict, cardId]);
@@ -706,30 +745,46 @@ export function Composer({
     [lastPredictedText, text],
   );
 
-  const handlePredictInput = useCallback(async () => {
-    if (isPredicting) {
-      cancelPredict();
-      return;
-    }
-    if (!playerAssistEnabled || isStreaming || isBusy) {
-      return;
-    }
-    const targetCardId = cardId;
-    const action = resolveWebPlayerAssistAction(text, lastPredictedText);
-    const prevManualDraft = action.shouldBackupDraft ? text : null;
+  const effectiveAssistLengthPreset: PlayerAssistLengthPreset =
+    assistLengthOverride ?? playerAssistConfig?.length_preset ?? 'medium';
 
-    const controller = new AbortController();
-    predictAbortRef.current = controller;
-    setIsPredicting(true);
-    try {
-      const res = await predictPlayerInput(
-        targetCardId,
-        {
-          draft_hint: action.draftHint,
-          exclude_previous: action.excludePrevious,
-        },
-        { signal: controller.signal },
-      );
+  const assistLengthShortBadge =
+    effectiveAssistLengthPreset === 'short'
+      ? '短'
+      : effectiveAssistLengthPreset === 'long'
+        ? '长'
+        : effectiveAssistLengthPreset === 'custom'
+          ? '自'
+          : '中';
+
+  const handlePredictInput = useCallback(
+    async (explicitPreset?: PlayerAssistLengthPreset | null) => {
+      if (isPredicting) {
+        cancelPredict();
+        return;
+      }
+      if (!playerAssistEnabled || isStreaming || isBusy) {
+        return;
+      }
+      const targetCardId = cardId;
+      const action = resolveWebPlayerAssistAction(text, lastPredictedText);
+      const prevManualDraft = action.shouldBackupDraft ? text : null;
+      const chosenPreset =
+        explicitPreset !== undefined ? explicitPreset : assistLengthOverride;
+
+      const controller = new AbortController();
+      predictAbortRef.current = controller;
+      setIsPredicting(true);
+      try {
+        const res = await predictPlayerInput(
+          targetCardId,
+          {
+            draft_hint: action.draftHint,
+            exclude_previous: action.excludePrevious,
+            ...(chosenPreset ? { length_preset: chosenPreset } : {}),
+          },
+          { signal: controller.signal },
+        );
       if (
         controller.signal.aborted ||
         activeCardIdRef.current !== targetCardId
@@ -774,6 +829,7 @@ export function Composer({
     }
   }, [
     adjustTextareaHeight,
+    assistLengthOverride,
     cancelPredict,
     cardId,
     isBusy,
@@ -993,7 +1049,7 @@ export function Composer({
 
           {/* 底部控制栏（移动端紧凑不溢出） */}
           <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-            {/* 左侧：添加图片附件按钮 */}
+            {/* 左侧：添加图片附件按钮 + 每轮生图状态微标 */}
             <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
@@ -1005,6 +1061,42 @@ export function Composer({
               >
                 <Plus className="h-5 w-5" />
               </button>
+
+              {isEveryTurnImageGen && imageMcpStatus && (
+                <button
+                  type="button"
+                  disabled={probeImageMcpMutation.isPending}
+                  onClick={() => {
+                    if (imageMcpStatus.state === 'standby') {
+                      probeImageMcpMutation.mutate();
+                    }
+                  }}
+                  title={
+                    imageMcpStatus.state === 'online'
+                      ? `每轮自动生图已就绪${imageGenConfig?.style_prompt ? `（画风：${imageGenConfig.style_prompt}）` : ''}`
+                      : imageMcpStatus.state === 'standby'
+                        ? '生图服务当前离线（已静默纯文本模式），点击立即探测服务是否已重启'
+                        : '生图 MCP 当前未启用或未配置，将保持纯文本对话'
+                  }
+                  className={cn(
+                    'hidden items-center gap-1 rounded-full border px-2 py-1 text-[11px] font-medium transition-colors sm:inline-flex',
+                    imageMcpStatus.state === 'online'
+                      ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)]/70 text-[var(--accent)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]',
+                  )}
+                >
+                  {probeImageMcpMutation.isPending ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <ImageIcon className="h-3 w-3 shrink-0" />
+                  )}
+                  <span>
+                    {imageMcpStatus.state === 'online'
+                      ? '自动配图'
+                      : '生图离线'}
+                  </span>
+                </button>
+              )}
             </div>
 
             {/* 右侧：推进剧情单轮开关 + 可选骰子帮写钮 + 快捷模型下拉胶囊 + 发送/中断按钮 */}
@@ -1028,36 +1120,103 @@ export function Composer({
               </button>
 
               {playerAssistEnabled && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => void handlePredictInput()}
-                    disabled={!isPredicting && (isStreaming || isBusy)}
-                    title={
-                      isPredicting
-                        ? '点击取消生成玩家回复建议'
-                        : assistAction.mode === 'expand'
-                          ? '按当前输入的意图草稿，以玩家视角润色扩写'
-                          : assistAction.mode === 'reroll'
-                            ? '不满意当前建议？点击换一个新方向重摇'
-                            : '以玩家已知视角帮你预测并填写下一句回复'
-                    }
-                    className={cn(
-                      'inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-45',
-                      isPredicting
-                        ? 'border-[var(--accent)]/45 bg-[var(--accent-soft)] text-[var(--accent)]'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-                    )}
-                  >
-                    {isPredicting ? (
-                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                    ) : (
-                      <Dices className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                    )}
-                    <span className="whitespace-nowrap">
-                      {isPredicting ? '取消' : assistAction.label}
-                    </span>
-                  </button>
+                <div className="inline-flex shrink-0 items-center gap-1">
+                  <div className="inline-flex items-center">
+                    <button
+                      type="button"
+                      onClick={() => void handlePredictInput()}
+                      disabled={!isPredicting && (isStreaming || isBusy)}
+                      title={
+                        isPredicting
+                          ? '点击取消生成玩家回复建议'
+                          : assistAction.mode === 'expand'
+                            ? '按当前输入的意图草稿，以玩家视角润色扩写'
+                            : assistAction.mode === 'reroll'
+                              ? '不满意当前建议？点击换一个新方向重摇'
+                              : '以玩家已知视角帮你预测并填写下一句回复'
+                      }
+                      className={cn(
+                        'inline-flex shrink-0 items-center gap-1 rounded-l-full border border-r-0 px-2.5 py-1.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-45',
+                        isPredicting
+                          ? 'border-[var(--accent)]/45 bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                      )}
+                    >
+                      {isPredicting ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                      ) : (
+                        <Dices className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                      )}
+                      <span className="whitespace-nowrap">
+                        {isPredicting ? '取消' : assistAction.label}
+                      </span>
+                    </button>
+
+                    <DropdownMenu.Root>
+                      <DropdownMenu.Trigger asChild>
+                        <button
+                          type="button"
+                          disabled={isPredicting || isStreaming || isBusy}
+                          title="快捷切换帮写师本次篇幅档位"
+                          aria-label="切换帮写师篇幅档位"
+                          className={cn(
+                            'inline-flex shrink-0 items-center gap-0.5 rounded-r-full border px-1.5 py-1.5 text-[11px] font-medium transition-all disabled:cursor-not-allowed disabled:opacity-45',
+                            assistLengthOverride
+                              ? 'border-[var(--accent)]/45 bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                          )}
+                        >
+                          <span>{assistLengthShortBadge}</span>
+                          <ChevronDown className="h-2.5 w-2.5 opacity-70" />
+                        </button>
+                      </DropdownMenu.Trigger>
+                      <DropdownMenu.Portal>
+                        <DropdownMenu.Content
+                          align="end"
+                          side="top"
+                          sideOffset={8}
+                          className="z-50 w-[210px] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-floating)]"
+                        >
+                          <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]">
+                            帮写师本次生成篇幅
+                          </div>
+                          {(
+                            [
+                              [null, '跟随单卡默认', '按当前卡设置'],
+                              ['short', '简短轻快', '50 ~ 120 字'],
+                              ['medium', '适中丰满', '120 ~ 260 字'],
+                              ['long', '详细长段', '260 ~ 500 字'],
+                            ] as ReadonlyArray<
+                              [PlayerAssistLengthPreset | null, string, string]
+                            >
+                          ).map(([presetVal, title, desc]) => {
+                            const selected = assistLengthOverride === presetVal;
+                            return (
+                              <DropdownMenu.Item
+                                key={String(presetVal)}
+                                onSelect={() => {
+                                  setAssistLengthOverride(presetVal);
+                                }}
+                                className="flex cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-xs outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-medium text-[var(--text-primary)]">
+                                    {title}
+                                  </div>
+                                  <div className="text-[10px] text-[var(--text-secondary)]">
+                                    {desc}
+                                  </div>
+                                </div>
+                                {selected && (
+                                  <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                                )}
+                              </DropdownMenu.Item>
+                            );
+                          })}
+                        </DropdownMenu.Content>
+                      </DropdownMenu.Portal>
+                    </DropdownMenu.Root>
+                  </div>
 
                   {backupUserDraft !== null && !isPredicting && (
                     <button
@@ -1070,7 +1229,7 @@ export function Composer({
                       <RotateCcw className="h-3.5 w-3.5" />
                     </button>
                   )}
-                </>
+                </div>
               )}
 
               {/* 快捷模型下拉胶囊 */}

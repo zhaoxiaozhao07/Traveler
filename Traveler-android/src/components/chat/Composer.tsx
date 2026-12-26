@@ -13,7 +13,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   ArrowUp,
@@ -29,13 +29,21 @@ import {
   X,
 } from 'lucide-react-native';
 import {
+  getImageMcpStatus,
   getModelSlots,
   listModels,
   predictPlayerInput,
+  probeImageMcpStatus,
   queryKeys,
   uploadMedia,
 } from '@/api/endpoints';
-import { GLOBAL_SCOPE_ID, type UserContentBlock } from '@/api/types';
+import {
+  GLOBAL_SCOPE_ID,
+  type ImageGenConfig,
+  type PlayerAssistConfig,
+  type PlayerAssistLengthPreset,
+  type UserContentBlock,
+} from '@/api/types';
 import { BottomSheetModal } from '@/components/ui';
 import { toast } from '@/components/common';
 import { useUIStore } from '@/stores';
@@ -64,6 +72,10 @@ export interface ComposerProps {
   isBusy: boolean;
   /** 当前角色卡是否启用玩家输入预测（输入框骰子代笔按钮） */
   playerAssistEnabled?: boolean;
+  /** 当前角色卡帮写师完整配置（用于展示默认篇幅档位） */
+  playerAssistConfig?: PlayerAssistConfig;
+  /** 当前角色卡自动插画生成配置 */
+  imageGenConfig?: ImageGenConfig;
   /** 外部触发聚焦并同步草稿的版本号（如用户气泡回退并编辑） */
   focusTrigger?: number;
   onSubmit: (payload: {
@@ -87,12 +99,15 @@ export function Composer({
   isStreaming,
   isBusy,
   playerAssistEnabled = false,
+  playerAssistConfig,
+  imageGenConfig,
   focusTrigger = 0,
   onSubmit,
   onAbort,
   onOpenModelPicker,
 }: ComposerProps) {
   const insets = useSafeAreaInsets();
+  const queryClient = useQueryClient();
   const { colors, isDark, radii, spacing } = useTheme();
   const setCardDraft = useUIStore((s) => s.setCardDraft);
   const clearCardDraft = useUIStore((s) => s.clearCardDraft);
@@ -112,6 +127,33 @@ export function Composer({
     null,
   );
   const [backupUserDraft, setBackupUserDraft] = useState<string | null>(null);
+  const [assistLengthOverride, setAssistLengthOverride] =
+    useState<PlayerAssistLengthPreset | null>(null);
+  const [assistLengthSheetOpen, setAssistLengthSheetOpen] = useState(false);
+
+  const isEveryTurnImageGen = imageGenConfig?.mode === 'every_turn';
+  const { data: imageMcpStatus } = useQuery({
+    queryKey: queryKeys.mcpImageStatus,
+    queryFn: getImageMcpStatus,
+    enabled: isEveryTurnImageGen,
+    staleTime: 20_000,
+    refetchInterval: isEveryTurnImageGen ? 30_000 : false,
+  });
+
+  const probeImageMcpMutation = useMutation({
+    mutationFn: probeImageMcpStatus,
+    onSuccess: (status) => {
+      queryClient.setQueryData(queryKeys.mcpImageStatus, status);
+      if (status.state === 'online') {
+        toast.success('生图服务已在线，后续回复将自动配图');
+      } else {
+        toast.info('生图服务当前仍未启动，将保持纯文本对话');
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '探测生图服务失败');
+    },
+  });
 
   const inputRef = useRef<TextInput | null>(null);
   const predictAbortRef = useRef<AbortController | null>(null);
@@ -145,6 +187,7 @@ export function Composer({
     setAttachments([]);
     setLastPredictedText(null);
     setBackupUserDraft(null);
+    setAssistLengthOverride(null);
   }, [cancelPredict, cardId]);
 
   // 外部回填草稿后自动同步文本并聚焦输入框（如回退并编辑）
@@ -493,6 +536,7 @@ export function Composer({
         {
           draft_hint: action.draftHint,
           exclude_previous: action.excludePrevious,
+          ...(assistLengthOverride ? { length_preset: assistLengthOverride } : {}),
         },
         { signal: controller.signal },
       );
@@ -535,6 +579,7 @@ export function Composer({
       }
     }
   }, [
+    assistLengthOverride,
     cancelPredict,
     cardId,
     isBusy,
@@ -678,20 +723,30 @@ export function Composer({
                   accessibilityLabel={
                     isPredicting
                       ? '取消生成玩家回复建议'
-                      : `玩家视角${assistAction.label}`
+                      : `玩家视角${assistAction.label}（长按切换篇幅）`
                   }
                   disabled={!isPredicting && (isStreaming || isBusy)}
                   hitSlop={{ top: 7, bottom: 7, left: 4, right: 4 }}
                   onPress={() => void handlePredictInput()}
+                  onLongPress={() => {
+                    if (!isPredicting) {
+                      void Haptics.selectionAsync().catch(() => {});
+                      setAssistLengthSheetOpen(true);
+                    }
+                  }}
                   style={({ pressed }) => [
                     styles.controlPill,
                     {
-                      backgroundColor: isPredicting
-                        ? colors.accentSoft
-                        : pressed
-                          ? colors.surfaceActive
-                          : capsuleSurfaceBg,
-                      borderColor: isPredicting ? colors.accent : colors.border,
+                      backgroundColor:
+                        isPredicting || assistLengthOverride
+                          ? colors.accentSoft
+                          : pressed
+                            ? colors.surfaceActive
+                            : capsuleSurfaceBg,
+                      borderColor:
+                        isPredicting || assistLengthOverride
+                          ? colors.accent
+                          : colors.border,
                       borderRadius: radii.pill,
                       opacity: !isPredicting && (isStreaming || isBusy) ? 0.5 : 1,
                     },
@@ -706,12 +761,29 @@ export function Composer({
                     style={{
                       fontSize: 12,
                       fontWeight: '600',
-                      color: isPredicting
-                        ? colors.accent
-                        : colors.foregroundMuted,
+                      color:
+                        isPredicting || assistLengthOverride
+                          ? colors.accent
+                          : colors.foregroundMuted,
                     }}
                   >
-                    {isPredicting ? '取消' : assistAction.label}
+                    {isPredicting
+                      ? '取消'
+                      : `${assistAction.label}·${
+                          (assistLengthOverride ??
+                            playerAssistConfig?.length_preset ??
+                            'medium') === 'short'
+                            ? '短'
+                            : (assistLengthOverride ??
+                                  playerAssistConfig?.length_preset ??
+                                  'medium') === 'long'
+                              ? '长'
+                              : (assistLengthOverride ??
+                                    playerAssistConfig?.length_preset ??
+                                    'medium') === 'custom'
+                                ? '自'
+                                : '中'
+                        }`}
                   </Text>
                 </Pressable>
 
@@ -737,6 +809,54 @@ export function Composer({
                   </Pressable>
                 ) : null}
               </>
+            ) : null}
+            {isEveryTurnImageGen && imageMcpStatus ? (
+              <Pressable
+                testID="chat-image-mcp-status-pill"
+                accessibilityRole="button"
+                accessibilityLabel="每轮自动生图服务状态"
+                disabled={probeImageMcpMutation.isPending}
+                onPress={() => {
+                  if (imageMcpStatus.state === 'standby') {
+                    probeImageMcpMutation.mutate();
+                  }
+                }}
+                style={[
+                  styles.controlPill,
+                  {
+                    backgroundColor:
+                      imageMcpStatus.state === 'online'
+                        ? colors.accentSoft
+                        : capsuleSurfaceBg,
+                    borderColor:
+                      imageMcpStatus.state === 'online'
+                        ? colors.accent
+                        : colors.border,
+                    borderRadius: radii.pill,
+                  },
+                ]}
+              >
+                <ImageIcon
+                  size={12}
+                  color={
+                    imageMcpStatus.state === 'online'
+                      ? colors.accent
+                      : colors.foregroundMuted
+                  }
+                />
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: '600',
+                    color:
+                      imageMcpStatus.state === 'online'
+                        ? colors.accent
+                        : colors.foregroundMuted,
+                  }}
+                >
+                  {imageMcpStatus.state === 'online' ? '配图' : '图离线'}
+                </Text>
+              </Pressable>
             ) : null}
           </View>
 
@@ -965,6 +1085,73 @@ export function Composer({
           )}
         </View>
       </View>
+
+      {/* 帮写师本次篇幅快捷切换抽屉（长按帮写胶囊唤起） */}
+      <BottomSheetModal
+        testID="chat-assist-length-sheet"
+        visible={assistLengthSheetOpen}
+        onClose={() => setAssistLengthSheetOpen(false)}
+        title="帮写师本次生成篇幅"
+        subtitle="切换后将用于接下来的帮写 / 扩写，不改动单卡默认设置"
+      >
+        <View style={{ gap: 8 }}>
+          {(
+            [
+              [null, '跟随单卡默认', '按角色卡设置中的默认档位生成'],
+              ['short', '简短轻快', '约 50 ~ 120 字，节奏明快'],
+              ['medium', '适中丰满', '约 120 ~ 260 字，兼顾动作神态与对白'],
+              ['long', '详细长段', '约 260 ~ 500 字，细腻铺陈多段细节'],
+            ] as ReadonlyArray<
+              [PlayerAssistLengthPreset | null, string, string]
+            >
+          ).map(([presetVal, title, desc]) => {
+            const active = assistLengthOverride === presetVal;
+            return (
+              <Pressable
+                key={String(presetVal)}
+                onPress={() => {
+                  setAssistLengthOverride(presetVal);
+                  setAssistLengthSheetOpen(false);
+                  void Haptics.selectionAsync().catch(() => {});
+                }}
+                style={({ pressed }) => [
+                  styles.attachOption,
+                  {
+                    backgroundColor: active
+                      ? colors.accentSoft
+                      : pressed
+                        ? colors.surfaceActive
+                        : colors.card,
+                    borderColor: active ? colors.accent : colors.border,
+                    borderRadius: radii.card,
+                  },
+                ]}
+              >
+                <View style={{ flex: 1 }}>
+                  <Text
+                    style={{
+                      fontSize: 14,
+                      fontWeight: '600',
+                      color: active ? colors.accent : colors.foreground,
+                    }}
+                  >
+                    {title}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      color: colors.foregroundMuted,
+                      marginTop: 2,
+                    }}
+                  >
+                    {desc}
+                  </Text>
+                </View>
+              </Pressable>
+            );
+          })}
+        </View>
+      </BottomSheetModal>
 
       {/* 图片来源选择抽屉（相册 / 拍照） */}
       <BottomSheetModal

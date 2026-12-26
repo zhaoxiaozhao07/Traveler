@@ -541,6 +541,8 @@ export function ChatView({ card }: ChatViewProps) {
         isStreaming={isStreaming || isSubmitting || isRegenerating}
         isBusy={isRewinding || isRegeneratingState}
         playerAssistEnabled={Boolean(card.player_assist_config?.enabled)}
+        playerAssistConfig={card.player_assist_config}
+        imageGenConfig={card.image_gen_config}
         focusTrigger={composerFocusTrigger}
         onSubmit={handleSubmit}
         onAbort={handleAbort}

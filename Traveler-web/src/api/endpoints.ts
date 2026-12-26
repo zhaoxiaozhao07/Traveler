@@ -35,6 +35,7 @@ import type {
   DreamRunResponse,
   FetchProviderModelsResponse,
   HeartbeatTriggerResponse,
+  ImageMcpRuntimeStatus,
   ImportCardBackupResponse,
   ImportFullBackupResponse,
   ImportSkillsResponse,
@@ -124,6 +125,7 @@ export const queryKeys = {
   skills: (params?: { card_id?: string; agent?: 'main' | 'back' }) =>
     ['skills', params ?? {}] as const,
   mcpServers: ['mcp', 'servers'] as const,
+  mcpImageStatus: ['mcp', 'image-status'] as const,
   architectSession: ['architect', 'session'] as const,
   architectFilesPrefix: ['architect', 'files'] as const,
   architectFile: (relPath: string, ref?: DraftRef) =>
@@ -752,6 +754,18 @@ export function setMcpToolEnabled(
 
 export function reloadMcpServers(): Promise<MCPServerRecord[]> {
   return apiRequest<MCPServerRecord[]>('/api/v1/mcp/reload', { method: 'POST' });
+}
+
+export function getImageMcpStatus(): Promise<ImageMcpRuntimeStatus> {
+  return apiRequest<ImageMcpRuntimeStatus>('/api/v1/mcp/image-status', {
+    method: 'GET',
+  });
+}
+
+export function probeImageMcpStatus(): Promise<ImageMcpRuntimeStatus> {
+  return apiRequest<ImageMcpRuntimeStatus>('/api/v1/mcp/image-status/probe', {
+    method: 'POST',
+  });
 }
 
 export function getSyncEvents(params?: {

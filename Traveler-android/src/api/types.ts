@@ -107,7 +107,10 @@ export type MCPServerStatus =
   | 'connecting'
   | 'connected'
   | 'degraded'
+  | 'standby'
   | 'failed';
+
+export type MCPReconnectPolicy = 'auto_disable' | 'standby_probe';
 
 export type WsConnectionStatus =
   | 'connected'
@@ -314,6 +317,8 @@ export interface CardRecord {
   state_config?: StateConfig;
   /** 单卡玩家输入预测/代笔（输入框骰子按钮）配置 */
   player_assist_config?: PlayerAssistConfig;
+  /** 单卡异步生图 MCP 自动化与画风持久化配置 */
+  image_gen_config?: ImageGenConfig;
   /** 单卡自定义压缩比例，null 表示继承全局默认压缩比例 */
   compact_ratio: number | null;
   /** 后端计算返回的实际生效压缩比例 */
@@ -350,20 +355,41 @@ export interface CardConfigPatchRequest {
   dream_config?: DreamConfig;
   state_config?: StateConfig;
   player_assist_config?: Partial<PlayerAssistConfig>;
+  image_gen_config?: Partial<ImageGenConfig>;
   compact_ratio?: number | null;
   compact_max_tokens?: number | null;
   retain_director_notes?: boolean;
   use_pinned_system_prompts?: boolean;
 }
 
+export type ImageGenMode = 'off' | 'auto' | 'every_turn';
+
+export interface ImageGenConfig {
+  mode: ImageGenMode;
+  style_prompt: string;
+  preferred_tool: string | null;
+  cooldown_turns: number | null;
+  enforce_fallback: boolean;
+}
+
+export type PlayerAssistLengthPreset = 'short' | 'medium' | 'long' | 'custom';
+
 export interface PlayerAssistConfig {
   enabled: boolean;
   recent_turns_window?: number;
+  length_preset?: PlayerAssistLengthPreset;
+  min_chars?: number;
+  max_chars?: number;
+  style_hint?: string;
+  follow_player_length?: boolean;
 }
 
 export interface PredictPlayerInputRequest {
   draft_hint?: string | null;
   exclude_previous?: string | null;
+  length_preset?: PlayerAssistLengthPreset | null;
+  min_chars?: number | null;
+  max_chars?: number | null;
 }
 
 export interface PredictPlayerInputResponse {
@@ -372,6 +398,9 @@ export interface PredictPlayerInputResponse {
   mode: 'predict' | 'expand' | 'reroll';
   slot_used: SlotName;
   model_used: string | null;
+  length_preset?: PlayerAssistLengthPreset;
+  target_min_chars?: number;
+  target_max_chars?: number;
 }
 
 export interface MarkCardReadResponse {
@@ -1059,6 +1088,8 @@ export interface MCPServerConfigPayload {
   image_tools?: string[];
   disabled_tools?: string[];
   read_timeout_seconds?: number;
+  reconnect_policy?: MCPReconnectPolicy;
+  probe_interval_seconds?: number;
 }
 
 export interface MCPServerRecord {
@@ -1069,6 +1100,8 @@ export interface MCPServerRecord {
   auto_disabled?: boolean;
   /** 当前累计连续连接失败次数 */
   failed_attempts?: number;
+  reconnect_policy?: MCPReconnectPolicy;
+  probe_interval_seconds?: number;
   status: MCPServerStatus;
   last_error: string | null;
   expose_to: string[];
@@ -1076,6 +1109,20 @@ export interface MCPServerRecord {
   has_secret?: boolean;
   config?: MCPServerConfigPayload;
   tools: MCPServerToolSummary[];
+}
+
+export interface ImageMcpOnlineTool {
+  exposed_name: string;
+  server_id: string;
+  raw_name: string;
+  description: string;
+}
+
+export interface ImageMcpRuntimeStatus {
+  state: 'online' | 'standby' | 'disabled' | 'unconfigured';
+  online_tools: ImageMcpOnlineTool[];
+  standby_servers: string[];
+  disabled_servers: string[];
 }
 
 export interface MCPServerMutationResponse {

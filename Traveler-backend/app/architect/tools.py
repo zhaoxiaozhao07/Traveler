@@ -23,6 +23,7 @@ from app.db.models import (
     ArchitectSourceType,
     DreamConfig,
     HeartbeatConfig,
+    ImageGenConfig,
     PlayerAssistConfig,
     StateConfig,
     TriggerConfig,
@@ -74,7 +75,18 @@ _ALLOWED_HEARTBEAT_CONFIG_KEYS: frozenset[str] = frozenset(
 _ALLOWED_DREAM_CONFIG_KEYS: frozenset[str] = frozenset({"enabled", "cron_expr"})
 _ALLOWED_STATE_CONFIG_KEYS: frozenset[str] = frozenset({"enabled"})
 _ALLOWED_PLAYER_ASSIST_CONFIG_KEYS: frozenset[str] = frozenset(
-    {"enabled", "recent_turns_window"}
+    {
+        "enabled",
+        "recent_turns_window",
+        "length_preset",
+        "min_chars",
+        "max_chars",
+        "style_hint",
+        "follow_player_length",
+    }
+)
+_ALLOWED_IMAGE_GEN_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"mode", "style_prompt", "preferred_tool", "cooldown_turns", "enforce_fallback"}
 )
 _ALLOWED_NARRATIVE_MODES: frozenset[str] = frozenset(
     {"first_person", "third_person_limited", "third_person_ensemble"}
@@ -743,13 +755,34 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
         if unknown_pa:
             raise DraftValidationError(
                 f"card.yaml player_assist_config 包含不支持的字段 {unknown_pa}；"
-                "仅允许字段: enabled (bool), recent_turns_window (int 2..20)"
+                "仅允许字段: enabled (bool), recent_turns_window (int 2..20), "
+                "length_preset (short|medium|long|custom), min_chars (20..1500), "
+                "max_chars (40..2000), style_hint (str), follow_player_length (bool)"
             )
         try:
             PlayerAssistConfig.model_validate(parsed["player_assist_config"])
         except ValidationError as exc:
             raise DraftValidationError(
                 f"card.yaml player_assist_config 校验失败: {exc}"
+            ) from exc
+
+    if parsed.get("image_gen_config") is not None:
+        if not isinstance(parsed["image_gen_config"], dict):
+            raise DraftValidationError("card.yaml 中的 image_gen_config 必须为对象")
+        unknown_img = sorted(
+            set(parsed["image_gen_config"].keys()) - _ALLOWED_IMAGE_GEN_CONFIG_KEYS
+        )
+        if unknown_img:
+            raise DraftValidationError(
+                f"card.yaml image_gen_config 包含不支持的字段 {unknown_img}；"
+                "仅允许字段: mode (off|auto|every_turn), style_prompt (str), "
+                "preferred_tool (str|null), cooldown_turns (int 0..50|null), enforce_fallback (bool)"
+            )
+        try:
+            ImageGenConfig.model_validate(parsed["image_gen_config"])
+        except ValidationError as exc:
+            raise DraftValidationError(
+                f"card.yaml image_gen_config 校验失败: {exc}"
             ) from exc
 
     return parsed

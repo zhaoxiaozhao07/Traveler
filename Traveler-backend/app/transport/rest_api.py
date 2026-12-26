@@ -60,6 +60,7 @@ from app.db.models import (
     CardRecord,
     DreamConfig,
     HeartbeatConfig,
+    ImageGenConfig,
     JobStatus,
     JobType,
     JsonOutputMode,
@@ -67,6 +68,7 @@ from app.db.models import (
     ModelSlotRecord,
     OptionalThinkingLevel,
     PlayerAssistConfig,
+    PlayerAssistLengthPreset,
     ProviderRecord,
     SlotName,
     StateConfig,
@@ -180,6 +182,7 @@ class CardConfigPatchRequest(BaseModel):
     dream_config: dict[str, Any] | None = None
     state_config: dict[str, Any] | None = None
     player_assist_config: dict[str, Any] | None = None
+    image_gen_config: dict[str, Any] | None = None
     compact_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
     compact_max_tokens: int | None = Field(default=None, ge=1000)
     retain_director_notes: bool | None = None
@@ -242,6 +245,9 @@ class PredictPlayerInputRequest(BaseModel):
 
     draft_hint: str | None = Field(default=None, max_length=2000)
     exclude_previous: str | None = Field(default=None, max_length=4000)
+    length_preset: PlayerAssistLengthPreset | None = None
+    min_chars: int | None = Field(default=None, ge=20, le=1500)
+    max_chars: int | None = Field(default=None, ge=40, le=2000)
 
 
 class RegenerateRequest(BaseModel):
@@ -1204,6 +1210,19 @@ def build_api_router() -> APIRouter:
                 ) from exc
             updates["player_assist_config"] = merged_pa
 
+        if "image_gen_config" in fields_set and body.image_gen_config is not None:
+            merged_img_raw = {
+                **existing.image_gen_config.model_dump(),
+                **body.image_gen_config,
+            }
+            try:
+                merged_img = ImageGenConfig.model_validate(merged_img_raw)
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=422, detail=f"image_gen_config 配置非法: {exc}"
+                ) from exc
+            updates["image_gen_config"] = merged_img
+
         identity_change = {'role_contract', 'name', 'narrative_mode', 'player_name'} & fields_set
         brief_change = 'player_brief' in fields_set
         if identity_change or brief_change or CARD_SETTINGS.keys() & updates.keys():
@@ -1793,11 +1812,20 @@ def build_api_router() -> APIRouter:
                 llm_registry=rt.llm_registry,
                 timeout_seconds=timeout_sec,
             )
+            if (
+                body.min_chars is not None
+                and body.max_chars is not None
+                and body.max_chars < body.min_chars
+            ):
+                raise HTTPException(status_code=422, detail="max_chars 必须大于或等于 min_chars")
             result = await executor.predict_input(
                 card=card,
                 card_dir=vfs.card_dir,
                 draft_hint=body.draft_hint,
                 exclude_previous=body.exclude_previous,
+                length_preset=body.length_preset,
+                min_chars=body.min_chars,
+                max_chars=body.max_chars,
                 timeout_seconds=timeout_sec,
             )
             return {
@@ -1806,6 +1834,9 @@ def build_api_router() -> APIRouter:
                 "mode": result.mode,
                 "slot_used": result.slot_used,
                 "model_used": result.model_used,
+                "length_preset": result.length_preset,
+                "target_min_chars": result.target_min_chars,
+                "target_max_chars": result.target_max_chars,
             }
         except SlotResolutionError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2963,6 +2994,22 @@ def build_api_router() -> APIRouter:
     async def list_mcp_servers(request: Request) -> list[dict[str, Any]]:
         rt = _get_runtime(request)
         return rt.mcp_hub.list_servers()
+
+    @router.get("/mcp/image-status")
+    async def get_image_mcp_status(request: Request) -> dict[str, Any]:
+        """返回当前生图 MCP 服务的实时可用性状态与在线工具清单。"""
+        rt = _get_runtime(request)
+        return rt.mcp_hub.get_image_mcp_runtime_status()
+
+    @router.post("/mcp/image-status/probe")
+    async def probe_image_mcp_status(request: Request) -> dict[str, Any]:
+        """立即对处于待机探活态的生图 MCP 发起一次快速探活并返回最新状态。"""
+        rt = _get_runtime(request)
+        await rt.mcp_hub.probe_standby_image_servers_if_stale(
+            min_gap_seconds=0.0,
+            wait_timeout=3.0,
+        )
+        return rt.mcp_hub.get_image_mcp_runtime_status()
 
     @router.put("/mcp/servers/{server_id}")
     async def upsert_mcp_server(

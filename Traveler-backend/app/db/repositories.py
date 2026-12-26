@@ -20,6 +20,7 @@ from app.db.models import (
     FtsDocHit,
     FtsScope,
     HeartbeatConfig,
+    ImageGenConfig,
     JobStatus,
     JobType,
     MediaAssetRecord,
@@ -464,6 +465,11 @@ class Repository:
             if "player_assist_config_json" in keys
             else None
         )
+        image_gen_raw = (
+            row["image_gen_config_json"]
+            if "image_gen_config_json" in keys
+            else None
+        )
         ui_unread = (
             int(row["ui_unread_proactive_count"])
             if "ui_unread_proactive_count" in keys and row["ui_unread_proactive_count"] is not None
@@ -493,6 +499,9 @@ class Repository:
             state_config=StateConfig.model_validate(_json_loads(state_raw, {})),
             player_assist_config=PlayerAssistConfig.model_validate(
                 _json_loads(player_assist_raw, {})
+            ),
+            image_gen_config=ImageGenConfig.model_validate(
+                _json_loads(image_gen_raw, {})
             ),
             compact_ratio=row["compact_ratio"],
             compact_max_tokens=row["compact_max_tokens"],
@@ -540,13 +549,13 @@ class Repository:
             """
             INSERT INTO cards (
                 id, name, role_contract_json, avatar_media_id, trigger_config_json, heartbeat_config_json,
-                dream_config_json, state_config_json, player_assist_config_json,
+                dream_config_json, state_config_json, player_assist_config_json, image_gen_config_json,
                 compact_ratio, compact_max_tokens, retain_director_notes,
                 use_pinned_system_prompts, turns_since_back, next_back_threshold, unread_proactive_count,
                 ui_unread_proactive_count, last_user_activity_at, last_dream_at,
                 frozen_system_prompt, frozen_prompt_version,
                 prefix_dirty, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 role_contract_json = excluded.role_contract_json,
@@ -556,6 +565,7 @@ class Repository:
                 dream_config_json = excluded.dream_config_json,
                 state_config_json = excluded.state_config_json,
                 player_assist_config_json = excluded.player_assist_config_json,
+                image_gen_config_json = excluded.image_gen_config_json,
                 compact_ratio = excluded.compact_ratio,
                 compact_max_tokens = excluded.compact_max_tokens,
                 retain_director_notes = excluded.retain_director_notes,
@@ -581,6 +591,7 @@ class Repository:
                 _json_dumps(updated.dream_config.model_dump()),
                 _json_dumps(updated.state_config.model_dump()),
                 _json_dumps(updated.player_assist_config.model_dump()),
+                _json_dumps(updated.image_gen_config.model_dump()),
                 updated.compact_ratio,
                 updated.compact_max_tokens,
                 1 if updated.retain_director_notes else 0,
@@ -614,6 +625,7 @@ class Repository:
             "dream_config": "dream_config_json",
             "state_config": "state_config_json",
             "player_assist_config": "player_assist_config_json",
+            "image_gen_config": "image_gen_config_json",
             "compact_ratio": "compact_ratio",
             "compact_max_tokens": "compact_max_tokens",
             "retain_director_notes": "retain_director_notes",
@@ -640,6 +652,7 @@ class Repository:
                 "dream_config",
                 "state_config",
                 "player_assist_config",
+                "image_gen_config",
                 "role_contract",
             ):
                 dumped = val.model_dump() if hasattr(val, "model_dump") else val

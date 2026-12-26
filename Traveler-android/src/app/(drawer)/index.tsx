@@ -710,6 +710,8 @@ export default function ChatScreen() {
               playerAssistEnabled={Boolean(
                 activeCard.player_assist_config?.enabled,
               )}
+              playerAssistConfig={activeCard.player_assist_config}
+              imageGenConfig={activeCard.image_gen_config}
               focusTrigger={composerFocusTrigger}
               onSubmit={handleSubmit}
               onAbort={handleAbort}
