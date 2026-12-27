@@ -3330,6 +3330,34 @@ def build_api_router() -> APIRouter:
             "url": f"/api/v1/media/{asset.id}",
         }
 
+    @router.post("/cards/{card_id}/turns/{turn_id}/media/{media_id}/regenerate", status_code=202)
+    async def regenerate_turn_media(
+        card_id: str,
+        turn_id: str,
+        media_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        """使用同一提示词对指定轮次配图执行重试或再画一张，保留所有历史已就绪图片版本。"""
+        rt = _get_runtime(request)
+        try:
+            cleaned_card_id = _validate_card_id(card_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            return await rt.media_worker.regenerate_turn_media(
+                card_id=cleaned_card_id,
+                turn_id=turn_id,
+                target_media_id=media_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            msg = str(exc)
+            code = 409 if "正在生成" in msg else 422
+            raise HTTPException(status_code=code, detail=msg) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     # --- 5. 角色卡构建师工作台（/api/v1/architect） ---
 
     async def guard_draft(request: Request) -> AsyncIterator[None]:

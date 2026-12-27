@@ -67,6 +67,7 @@ import type {
   ProviderCreateRequest,
   ProviderPatchRequest,
   ProviderSafeRecord,
+  RegenerateMediaResponse,
   RegenerateRequest,
   RelayConfigPatchRequest,
   RelayPairingOfferParams,
@@ -1397,6 +1398,17 @@ export function deleteMediaAsset(mediaId: string): Promise<DeleteMediaResponse> 
   return transportManager.requestJson<DeleteMediaResponse>(
     `/api/v1/media/${encodeURIComponent(mediaId)}`,
     { method: 'DELETE' },
+  );
+}
+
+export function regenerateTurnMedia(
+  cardId: string,
+  turnId: string,
+  mediaId: string,
+): Promise<RegenerateMediaResponse> {
+  return transportManager.requestJson<RegenerateMediaResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/turns/${encodeURIComponent(turnId)}/media/${encodeURIComponent(mediaId)}/regenerate`,
+    { method: 'POST' },
   );
 }
 

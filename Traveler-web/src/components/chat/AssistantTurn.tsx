@@ -607,11 +607,23 @@ export const AssistantTurn = memo(function AssistantTurn({
       return items;
     }
 
-    // 历史持久化模式：聚合 media_ref、proactive_media 与 media_error 状态映射
+    // 历史持久化模式：聚合 media_ref、proactive_media、多版本 variants 与 media_error 状态映射
     const mediaRefStatusMap = new Map<string, MediaStatus>();
+    const mediaRefByMediaId = new Map<string, MediaRefContentBlock>();
     for (const ref of parsedTurn.mediaRefs) {
       if (ref.status) {
         mediaRefStatusMap.set(ref.media_id, ref.status);
+      }
+      mediaRefByMediaId.set(ref.media_id, ref);
+      if (Array.isArray(ref.variants)) {
+        for (const v of ref.variants) {
+          if (v.media_id) {
+            mediaRefByMediaId.set(v.media_id, ref);
+            if (v.status) {
+              mediaRefStatusMap.set(v.media_id, v.status);
+            }
+          }
+        }
       }
     }
     for (const pm of parsedTurn.proactiveMedias) {
@@ -637,6 +649,53 @@ export const AssistantTurn = memo(function AssistantTurn({
       );
     };
 
+    const buildNormalizedVariants = (
+      primaryMediaId: string | null,
+      primaryFallbackStatus?: string | null,
+      traceVariants?: Array<{ media_id: string; status?: MediaStatus }>,
+      linkedRef?: MediaRefContentBlock,
+    ) => {
+      const orderedIds: string[] = [];
+      const fallbackMap = new Map<string, string | null | undefined>();
+      const pushVariant = (mid?: string | null, rawSt?: string | null) => {
+        const cleaned = (mid ?? '').trim();
+        if (!cleaned) {
+          return;
+        }
+        if (!orderedIds.includes(cleaned)) {
+          orderedIds.push(cleaned);
+        }
+        if (rawSt && !fallbackMap.has(cleaned)) {
+          fallbackMap.set(cleaned, rawSt);
+        }
+      };
+
+      if (linkedRef?.variants && linkedRef.variants.length > 0) {
+        for (const v of linkedRef.variants) {
+          pushVariant(v.media_id, v.status);
+        }
+      }
+      if (traceVariants && traceVariants.length > 0) {
+        for (const v of traceVariants) {
+          pushVariant(v.media_id, v.status);
+        }
+      }
+      if (primaryMediaId) {
+        pushVariant(primaryMediaId, primaryFallbackStatus);
+      }
+      if (linkedRef?.media_id) {
+        pushVariant(linkedRef.media_id, linkedRef.status);
+      }
+
+      return orderedIds.map((vid) => ({
+        mediaId: vid,
+        initialStatus: resolveHistoricalMediaStatus(vid, fallbackMap.get(vid)),
+        mediaError: parsedTurn.mediaErrorMap.get(vid) ?? null,
+      }));
+    };
+
+    const turnId = turn?.id ?? null;
+
     for (let i = 0; i < parsedTurn.agentTools.length; i += 1) {
       const entry = parsedTurn.agentTools[i];
       const isImg = Boolean(entry.is_image_tool);
@@ -645,43 +704,77 @@ export const AssistantTurn = memo(function AssistantTurn({
       }
 
       const mediaId = entry.media_id ?? null;
-      if (isImg && mediaId) {
-        if (seenMediaIds.has(mediaId)) {
+      const linkedRef =
+        (mediaId ? mediaRefByMediaId.get(mediaId) : undefined) ??
+        entry.variants
+          ?.map((v) => mediaRefByMediaId.get(v.media_id))
+          .find((r): r is MediaRefContentBlock => Boolean(r));
+      const variants = isImg
+        ? buildNormalizedVariants(
+            mediaId,
+            entry.media_status,
+            entry.variants,
+            linkedRef,
+          )
+        : undefined;
+
+      if (isImg && variants && variants.length > 0) {
+        if (variants.some((v) => seenMediaIds.has(v.mediaId))) {
           continue;
         }
-        seenMediaIds.add(mediaId);
+        for (const v of variants) {
+          seenMediaIds.add(v.mediaId);
+        }
       }
 
-      const initialMediaStatus = mediaId
-        ? resolveHistoricalMediaStatus(mediaId, entry.media_status)
+      const effectiveMediaId =
+        linkedRef?.media_id ??
+        (variants && variants.length > 0
+          ? variants[variants.length - 1].mediaId
+          : mediaId);
+      const initialMediaStatus = effectiveMediaId
+        ? resolveHistoricalMediaStatus(effectiveMediaId, entry.media_status)
         : undefined;
-      const mediaError = mediaId ? parsedTurn.mediaErrorMap.get(mediaId) : undefined;
+      const mediaError = effectiveMediaId
+        ? parsedTurn.mediaErrorMap.get(effectiveMediaId)
+        : undefined;
 
       items.push({
         key: entry.tool_call_id || `trace-${i}-${entry.tool_name}`,
         cardId,
+        turnId,
         toolName: entry.tool_name,
         agent: entry.agent,
         status: entry.is_error ? 'error' : 'done',
         arguments: entry.arguments,
         resultPreview: entry.result_preview,
         isImageTool: isImg,
-        mediaId,
+        mediaId: effectiveMediaId,
         initialMediaStatus,
         mediaError,
         promptSummary: extractPromptFromArgs(entry.arguments),
+        variants,
       });
     }
 
     // 补充独立存在的 media_ref（如主动消息配图或工具记录未包含的生图）
     for (const ref of parsedTurn.mediaRefs) {
-      if (seenMediaIds.has(ref.media_id)) {
+      const variants = buildNormalizedVariants(
+        ref.media_id,
+        ref.status,
+        undefined,
+        ref,
+      );
+      if (variants.some((v) => seenMediaIds.has(v.mediaId))) {
         continue;
       }
-      seenMediaIds.add(ref.media_id);
+      for (const v of variants) {
+        seenMediaIds.add(v.mediaId);
+      }
       items.push({
         key: `media-ref-${ref.media_id}`,
         cardId,
+        turnId,
         toolName: '应景配图',
         agent: 'main',
         status: 'done',
@@ -689,6 +782,7 @@ export const AssistantTurn = memo(function AssistantTurn({
         mediaId: ref.media_id,
         initialMediaStatus: resolveHistoricalMediaStatus(ref.media_id, ref.status),
         mediaError: parsedTurn.mediaErrorMap.get(ref.media_id),
+        variants,
       });
     }
 
@@ -696,10 +790,20 @@ export const AssistantTurn = memo(function AssistantTurn({
       if (seenMediaIds.has(pm.media_id)) {
         continue;
       }
-      seenMediaIds.add(pm.media_id);
+      const linkedRef = mediaRefByMediaId.get(pm.media_id);
+      const variants = buildNormalizedVariants(
+        pm.media_id,
+        pm.status,
+        undefined,
+        linkedRef,
+      );
+      for (const v of variants) {
+        seenMediaIds.add(v.mediaId);
+      }
       items.push({
         key: `proactive-media-${pm.media_id}`,
         cardId,
+        turnId,
         toolName: '主动配图',
         agent: 'main',
         status: 'done',
@@ -707,11 +811,12 @@ export const AssistantTurn = memo(function AssistantTurn({
         mediaId: pm.media_id,
         initialMediaStatus: resolveHistoricalMediaStatus(pm.media_id, pm.status),
         mediaError: parsedTurn.mediaErrorMap.get(pm.media_id),
+        variants,
       });
     }
 
     return items;
-  }, [cardId, directorDebugMode, isLiveStreaming, parsedTurn, stream]);
+  }, [cardId, directorDebugMode, isLiveStreaming, parsedTurn, stream, turn?.id]);
 
   // 5. 阶段指示器展示逻辑
   const phaseIndicator = useMemo(() => {

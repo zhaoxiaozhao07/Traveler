@@ -2,7 +2,7 @@
   "expo": {
     "name": "Traveler",
     "slug": "traveler-android",
-    "version": "1.0.15",
+    "version": "1.0.16",
     "orientation": "portrait",
     "scheme": "traveler",
     "userInterfaceStyle": "automatic",
@@ -15,7 +15,7 @@
     },
     "android": {
       "package": "com.traveler.app",
-      "versionCode": 16,
+      "versionCode": 17,
       "edgeToEdgeEnabled": true,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",

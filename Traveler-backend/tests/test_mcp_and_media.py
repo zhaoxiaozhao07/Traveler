@@ -1365,6 +1365,336 @@ async def test_reference_image_rest_security_delete_unbind_and_backup_remap(tmp_
             assert reloaded_yaml["image_gen_config"]["reference_image_source"] == "none"
 
 
+async def test_ssrf_allows_domain_resolved_tun_fake_ip_but_blocks_literals_and_gateways(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证域名解析命中 TUN 透明代理 Fake-IP（198.18.0.0/15, fc00::/18）默认放行，同时拦截字面量、网关与真实私网。"""
+    import socket
+
+    from app.workers import media_worker as mw_mod
+
+    dns_table: dict[str, list[tuple[Any, ...]]] = {
+        "imgbed.971218.xyz": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.21.18", 443)),
+        ],
+        "dualstack.example.com": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.21.19", 443)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fc00::1234", 443, 0, 0)),
+        ],
+        "gw-probe.example.com": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.1", 443)),
+        ],
+        "dns-probe.example.com": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.2", 443)),
+        ],
+        "lan-rebind.example.com": [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.10", 443)),
+        ],
+        "imds6-rebind.example.com": [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", 80, 0, 0)),
+        ],
+    }
+
+    loop = asyncio.get_running_loop()
+
+    async def _fake_getaddrinfo(host: str, port: int, **kwargs: Any) -> list[tuple[Any, ...]]:
+        _ = (port, kwargs)
+        if host in dns_table:
+            return dns_table[host]
+        raise OSError(f"unexpected host: {host}")
+
+    monkeypatch.setattr(loop, "getaddrinfo", _fake_getaddrinfo)
+
+    # 1. 公网域名经 TUN 解析为 Fake-IPv4 / Fake-IPv6 时，默认放行并可正常下载图片
+    await mw_mod._validate_remote_image_url("https://imgbed.971218.xyz/file/zimage/test.png")
+    await mw_mod._validate_remote_image_url("https://dualstack.example.com/pic.png")
+
+    def _ok_png_handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        return httpx.Response(200, headers={"content-type": "image/png"}, content=MINI_PNG_BYTES)
+
+    settings_default = Settings(workspace_dir=tmp_path / "ws_fake_ip_ok")
+    settings_default.ensure_workspace_layout()
+    db = Database(settings_default.db_path)
+    await db.connect()
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_ok_png_handler))
+    try:
+        repo = Repository(db)
+        ws = WSManager()
+        worker = MediaWorker(
+            settings=settings_default,
+            repo=repo,
+            mcp_hub=_FakeMediaMCPHub(lambda n, a: MCPCallResult()),  # type: ignore[arg-type]
+            ws_manager=ws,
+            http_client=mock_client,
+            max_retries=0,
+        )
+        raw, mime = await worker._download_image_url("https://imgbed.971218.xyz/file/zimage/test.png")
+        assert raw == MINI_PNG_BYTES
+        assert mime == "image/png"
+
+        # 2. 直接请求字面量 198.18.x.x、TUN 网关 198.18.0.1/0.2、真实私网与 IPv6 云元数据一律拦截
+        for blocked_url in (
+            "http://198.18.21.18/direct.png",
+            "https://gw-probe.example.com/admin.png",
+            "https://dns-probe.example.com/dns.png",
+            "https://lan-rebind.example.com/lan.png",
+            "http://imds6-rebind.example.com/latest",
+            "https://router.lan/pic.png",
+        ):
+            with pytest.raises(PermissionError):
+                await worker._download_image_url(blocked_url)
+
+        # 3. 显式关闭 allow_tun_fake_ip 时，域名解析返回 198.18.21.18 也必须被拦截
+        worker_strict = MediaWorker(
+            settings=Settings(workspace_dir=tmp_path / "ws_fake_ip_strict", allow_tun_fake_ip=False),
+            repo=repo,
+            mcp_hub=_FakeMediaMCPHub(lambda n, a: MCPCallResult()),  # type: ignore[arg-type]
+            ws_manager=ws,
+            http_client=mock_client,
+            max_retries=0,
+        )
+        with pytest.raises(PermissionError, match="198.18.21.18"):
+            await worker_strict._download_image_url("https://imgbed.971218.xyz/file/zimage/test.png")
+    finally:
+        await mock_client.aclose()
+        await db.close()
+
+
+async def test_regenerate_turn_media_preserves_ready_variants_and_replaces_failed_attempts(
+    tmp_path: Path,
+) -> None:
+    """验证同提示词重试/再画一张：保留全部历史成功版本、替换失败废帧、自动去 seed 与防并发重入。"""
+    import httpx
+
+    from app.db.models import CardRecord, MediaAssetRecord, TurnRecord
+    from app.main import create_app
+    from app.sandbox.mcp_hub import MCPCallResult, MCPExposedTool
+    from tests.factories import ensure_role_identity, role_yaml
+
+    settings = Settings(
+        workspace_dir=tmp_path / "ws_regen_media",
+        auth_token="",
+        enable_scheduler=False,
+    )
+    settings.ensure_workspace_layout()
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        rt = app.state.runtime
+        card_id = "card_regen_media"
+        vfs = rt.orchestrator.get_card_vfs(card_id)
+        await vfs.ensure_card_workspace_scaffold("林清浅")
+        (vfs.card_dir / "card.yaml").write_text(
+            role_yaml("林清浅", card_id=card_id),
+            encoding="utf-8",
+        )
+        ensure_role_identity(vfs.card_dir, "林清浅")
+        await rt.orchestrator.get_git_tracker(card_id).ensure_repo()
+        await rt.repo.upsert_card(
+            CardRecord(
+                id=card_id,
+                name="林清浅",
+                role_contract=make_role_contract("林清浅"),
+            )
+        )
+
+        t2i_tool = MCPExposedTool(
+            exposed_name="image-mcp__text_to_image",
+            server_id="image-mcp",
+            raw_name="text_to_image",
+            description="文生图",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "negative_prompt": {"type": "string"},
+                    "seed": {"type": "integer"},
+                },
+                "required": ["prompt", "negative_prompt"],
+            },
+            expose_to=("main", "media_worker"),
+            is_image_tool=True,
+        )
+
+        # 构造可控返回结果与门闩的假 MCPHub
+        outcomes: list[str] = ["ok", "ok", "fail", "ok"]
+        recorded_calls: list[tuple[str, dict[str, Any]]] = []
+        hold_event: asyncio.Event | None = None
+
+        class _ScriptedRegenMCPHub:
+            def list_tools_for_agent(self, agent_role: str) -> list[MCPExposedTool]:
+                return [t2i_tool] if agent_role in t2i_tool.expose_to else []
+
+            def get_exposed_tool(self, exposed_name: str) -> MCPExposedTool | None:
+                return t2i_tool if exposed_name == t2i_tool.exposed_name else None
+
+            async def call_exposed_tool(
+                self,
+                exposed_name: str,
+                arguments: dict[str, Any] | None = None,
+                *,
+                timeout: float | None = None,
+            ) -> MCPCallResult:
+                _ = timeout
+                recorded_calls.append((exposed_name, dict(arguments or {})))
+                if hold_event is not None:
+                    await hold_event.wait()
+                outcome = outcomes.pop(0) if outcomes else "ok"
+                if outcome == "fail":
+                    return MCPCallResult(text="模拟远端生图超时", is_error=True)
+                return MCPCallResult(
+                    text="ok",
+                    images=[(MINI_PNG_BYTES, "image/png")],
+                    is_error=False,
+                )
+
+        rt.media_worker.mcp_hub = _ScriptedRegenMCPHub()  # type: ignore[assignment]
+        rt.media_worker._max_retries = 0
+
+        # 预置一轮首图已失败的历史对话（带有固定 seed=42，验证重绘时会移除固定 seed；先建 turn 满足外键约束）
+        await rt.repo.create_turn(
+            TurnRecord(
+                id="turn_regen_1",
+                card_id=card_id,
+                turn_index=1,
+                origin="user",
+                user_content=[{"type": "text", "text": "看看巷口"}],
+                assistant_content=[
+                    {"type": "text", "text": "细雨落在青石板上。"},
+                    {"type": "media_ref", "media_id": "m_init_failed", "status": "failed"},
+                ],
+                tool_trace=[
+                    {
+                        "agent": "main",
+                        "tool_call_id": "call_init_img",
+                        "tool_name": "image-mcp__text_to_image",
+                        "arguments": {
+                            "prompt": "雨夜古巷油纸伞少女，半写实风格",
+                            "negative_prompt": "blurry",
+                            "seed": 42,
+                        },
+                        "is_error": False,
+                        "is_image_tool": True,
+                        "media_status": "failed",
+                        "media_id": "m_init_failed",
+                    }
+                ],
+                pre_turn_commit="a" * 40,
+                post_back_commit="a" * 40,
+                post_turn_commit="a" * 40,
+                status="completed",
+            )
+        )
+        failed_initial = MediaAssetRecord(
+            id="m_init_failed",
+            card_id=card_id,
+            turn_id="turn_regen_1",
+            mime_type="image/png",
+            rel_path=f"{card_id}/202612/m_init_failed.png",
+            prompt_used="雨夜古巷油纸伞少女，半写实风格",
+            status="failed",
+        )
+        await rt.repo.create_media_asset(failed_initial)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. 首图失败后点重试：替换失败废帧，不保留失败占位，生成第 1 张好图 m1，且自动去掉固定 seed
+            r1 = await client.post(
+                f"/api/v1/cards/{card_id}/turns/turn_regen_1/media/m_init_failed/regenerate"
+            )
+            assert r1.status_code == 202, r1.text
+            m1_id = r1.json()["media_id"]
+            assert [v["media_id"] for v in r1.json()["variants"]] == [m1_id]
+            await rt.media_worker.wait_all()
+            assert "seed" not in recorded_calls[0][1]
+            assert recorded_calls[0][1]["prompt"] == "雨夜古巷油纸伞少女，半写实风格"
+
+            turn_after_1 = await rt.repo.get_turn("turn_regen_1")
+            assert turn_after_1 is not None
+            mref_1 = next(
+                b for b in (turn_after_1.assistant_content or []) if b.get("type") == "media_ref"
+            )
+            assert mref_1["media_id"] == m1_id
+            assert mref_1["status"] == "ready"
+            assert mref_1["variants"] == [{"media_id": m1_id, "status": "ready"}]
+
+            # 2. 对已成功图 m1 点击“再画一张”：验证绘制期间并发点击返回 409，完成后保留 m1 并追加 m2
+            hold_event = asyncio.Event()
+            r2 = await client.post(
+                f"/api/v1/cards/{card_id}/turns/turn_regen_1/media/{m1_id}/regenerate"
+            )
+            assert r2.status_code == 202, r2.text
+            m2_id = r2.json()["media_id"]
+            assert [v["media_id"] for v in r2.json()["variants"]] == [m1_id, m2_id]
+
+            # 绘制未完成时并发点击返回 409
+            r_dup = await client.post(
+                f"/api/v1/cards/{card_id}/turns/turn_regen_1/media/{m1_id}/regenerate"
+            )
+            assert r_dup.status_code == 409, r_dup.text
+
+            hold_event.set()
+            hold_event = None
+            await rt.media_worker.wait_all()
+
+            turn_after_2 = await rt.repo.get_turn("turn_regen_1")
+            assert turn_after_2 is not None
+            mref_2 = next(
+                b for b in (turn_after_2.assistant_content or []) if b.get("type") == "media_ref"
+            )
+            assert mref_2["media_id"] == m2_id
+            assert mref_2["status"] == "ready"
+            assert mref_2["variants"] == [
+                {"media_id": m1_id, "status": "ready"},
+                {"media_id": m2_id, "status": "ready"},
+            ]
+
+            # 3. 第 3 次生成失败（m3）：旧图 m1/m2 完好保留且顶层 media_ref 仍为 ready(m2)
+            r3 = await client.post(
+                f"/api/v1/cards/{card_id}/turns/turn_regen_1/media/{m2_id}/regenerate"
+            )
+            assert r3.status_code == 202, r3.text
+            m3_id = r3.json()["media_id"]
+            await rt.media_worker.wait_all()
+
+            turn_after_3 = await rt.repo.get_turn("turn_regen_1")
+            assert turn_after_3 is not None
+            mref_3 = next(
+                b for b in (turn_after_3.assistant_content or []) if b.get("type") == "media_ref"
+            )
+            assert mref_3["media_id"] == m2_id
+            assert mref_3["status"] == "ready"
+            assert mref_3["variants"] == [
+                {"media_id": m1_id, "status": "ready"},
+                {"media_id": m2_id, "status": "ready"},
+                {"media_id": m3_id, "status": "failed"},
+            ]
+
+            # 4. 失败后再次点击重试：自动替换失败废帧 m3 为 m4，成功后保留干净的 [m1, m2, m4] 三张好图
+            r4 = await client.post(
+                f"/api/v1/cards/{card_id}/turns/turn_regen_1/media/{m2_id}/regenerate"
+            )
+            assert r4.status_code == 202, r4.text
+            m4_id = r4.json()["media_id"]
+            await rt.media_worker.wait_all()
+
+            turn_after_4 = await rt.repo.get_turn("turn_regen_1")
+            assert turn_after_4 is not None
+            mref_4 = next(
+                b for b in (turn_after_4.assistant_content or []) if b.get("type") == "media_ref"
+            )
+            assert mref_4["media_id"] == m4_id
+            assert mref_4["status"] == "ready"
+            assert mref_4["variants"] == [
+                {"media_id": m1_id, "status": "ready"},
+                {"media_id": m2_id, "status": "ready"},
+                {"media_id": m4_id, "status": "ready"},
+            ]
+
+
+
+
 
 
 

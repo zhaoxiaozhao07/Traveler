@@ -93,6 +93,21 @@ _BLOCKED_IP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] 
     ipaddress.ip_network("fe80::/10"),  # IPv6 链路本地
     ipaddress.ip_network("ff00::/8"),
 )
+# Clash / Mihomo / Sing-box / Surge 等本地 TUN 透明代理默认 Fake-IP 网段（仅允许公网域名 DNS 解析命中）
+_TUN_FAKE_IPV4_NET = ipaddress.ip_network("198.18.0.0/15")
+_TUN_FAKE_IPV6_NET = ipaddress.ip_network("fc00::/18")
+# 显式排除 TUN 虚拟网卡自身常用的本机网关与内置 DNS 监听地址，防止通过恶意域名探测本机代理管理端口
+_TUN_RESERVED_GATEWAY_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
+    {
+        ipaddress.ip_address("198.18.0.0"),
+        ipaddress.ip_address("198.18.0.1"),
+        ipaddress.ip_address("198.18.0.2"),
+        ipaddress.ip_address("198.19.255.255"),
+        ipaddress.ip_address("fc00::"),
+        ipaddress.ip_address("fc00::1"),
+        ipaddress.ip_address("fc00::2"),
+    }
+)
 
 
 def _validate_media_card_id(card_id: str) -> str:
@@ -146,17 +161,39 @@ def _ensure_valid_image_bytes(data: bytes, *, max_bytes: int = MAX_MEDIA_IMAGE_B
     return data, mime_type
 
 
-def is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """判定目标 IP 是否属于回环、私网、链路本地、云元数据、CGNAT 或 IPv6 ULA/mapped 禁区。"""
+def is_tun_fake_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """判定 IP 是否属于 Clash / Mihomo / Sing-box 等 TUN 透明代理常用 Fake-IP 虚拟映射池（排除本机网关位）。"""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return is_tun_fake_ip(ip_obj.ipv4_mapped)
+    if ip_obj in _TUN_RESERVED_GATEWAY_IPS:
+        return False
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        return ip_obj in _TUN_FAKE_IPV4_NET
+    return ip_obj in _TUN_FAKE_IPV6_NET
+
+
+def is_blocked_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_tun_fake_ip: bool = False,
+) -> bool:
+    """判定目标 IP 是否属于回环、私网、链路本地、云元数据、CGNAT 或 IPv6 ULA/mapped 禁区。
+
+    当 allow_tun_fake_ip=True（仅用于已通过后缀校验的外部公网域名 DNS 解析结果）时，
+    放行本地 TUN 代理分配的 Fake-IP（198.18.0.0/15 与 fc00::/18，排除本机网关保留地址）。
+    """
     if isinstance(ip_obj, ipaddress.IPv6Address):
         if ip_obj.ipv4_mapped is not None:
-            return is_blocked_ip(ip_obj.ipv4_mapped)
+            return is_blocked_ip(ip_obj.ipv4_mapped, allow_tun_fake_ip=allow_tun_fake_ip)
         if ip_obj.sixtofour is not None and is_blocked_ip(ip_obj.sixtofour):
             return True
         if ip_obj.teredo is not None:
             server_ip, client_ip = ip_obj.teredo
             if is_blocked_ip(server_ip) or is_blocked_ip(client_ip):
                 return True
+
+    if allow_tun_fake_ip and is_tun_fake_ip(ip_obj):
+        return False
 
     if (
         ip_obj.is_private
@@ -193,6 +230,8 @@ def validate_reference_image_url_static(url: str) -> str:
         or hostname.endswith(".localhost")
         or hostname.endswith(".local")
         or hostname.endswith(".internal")
+        or hostname.endswith(".lan")
+        or hostname.endswith(".home.arpa")
     ):
         raise PermissionError(f"SSRF 防护拦截敏感内部主机名: {hostname}")
 
@@ -200,26 +239,26 @@ def validate_reference_image_url_static(url: str) -> str:
         ip_literal = ipaddress.ip_address(hostname)
     except ValueError:
         ip_literal = None
-    if ip_literal is not None and is_blocked_ip(ip_literal):
+    if ip_literal is not None and is_blocked_ip(ip_literal, allow_tun_fake_ip=False):
         raise PermissionError(f"SSRF 防护拦截非公网目标地址: {ip_literal}")
     return cleaned
 
 
-async def _validate_remote_image_url(url: str) -> None:
-    """SSRF 防护：校验协议、主机名与 DNS 解析后的全部 IP 地址均属于公网安全地址。"""
+async def _validate_remote_image_url(url: str, *, allow_tun_fake_ip: bool = True) -> None:
+    """SSRF 防护：校验协议、主机名与 DNS 解析后的全部 IP 地址均属于公网安全地址（可选兼容 TUN Fake-IP）。"""
     cleaned = validate_reference_image_url_static(url)
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
 
-    # 1. 若主机名本身是 IP 字面量，静态校验阶段已完成公网网段核查
+    # 1. 若主机名本身是 IP 字面量，静态校验阶段已完成严格公网网段核查（不放行字面量 Fake-IP）
     try:
         ipaddress.ip_address(hostname)
         return
     except ValueError:
         pass
 
-    # 2. 对域名执行真实 DNS 解析，确保所有解析出的 IPv4/IPv6 地址均不在禁区
+    # 2. 对外部域名执行真实 DNS 解析，确保所有解析出的 IPv4/IPv6 地址均不在禁区
     port = parsed.port or (443 if scheme == "https" else 80)
     loop = asyncio.get_running_loop()
     try:
@@ -241,7 +280,7 @@ async def _validate_remote_image_url(url: str) -> None:
             resolved_ip = ipaddress.ip_address(raw_ip)
         except ValueError as exc:
             raise PermissionError(f"无法识别解析结果地址: {raw_ip}") from exc
-        if is_blocked_ip(resolved_ip):
+        if is_blocked_ip(resolved_ip, allow_tun_fake_ip=allow_tun_fake_ip):
             raise PermissionError(f"SSRF 防护拦截解析到内网/保留地址的域名: {hostname} -> {resolved_ip}")
 
 
@@ -523,7 +562,7 @@ class MediaWorker:
         media_status: str,
         trace_entry: dict[str, Any] | None = None,
     ) -> None:
-        """在单卡互斥锁下同步回写 turns.assistant_content 的 media_ref 状态与 tool_trace。"""
+        """在单卡互斥锁下同步回写 turns.assistant_content 的 media_ref 状态（含多版本 variants）与 tool_trace。"""
         if not turn_id:
             return
         lock_ctx = self._get_card_lock_context(card_id)
@@ -537,28 +576,490 @@ class MediaWorker:
                 updated_blocks: list[dict[str, Any]] = []
                 changed = False
                 for block in turn.assistant_content:
-                    if (
-                        isinstance(block, dict)
-                        and block.get("type") == "media_ref"
-                        and str(block.get("media_id") or "") == media_id
-                    ):
-                        new_block = dict(block)
-                        if new_block.get("status") != media_status:
-                            new_block["status"] = media_status
-                            changed = True
-                        updated_blocks.append(new_block)
-                    else:
-                        updated_blocks.append(block)
+                    if isinstance(block, dict) and block.get("type") == "media_ref":
+                        raw_variants = block.get("variants")
+                        has_matching_variant = isinstance(raw_variants, list) and any(
+                            isinstance(v, dict) and str(v.get("media_id") or "") == media_id
+                            for v in raw_variants
+                        )
+                        if has_matching_variant:
+                            new_block = dict(block)
+                            new_variants: list[dict[str, Any]] = []
+                            for v in raw_variants:
+                                if not isinstance(v, dict):
+                                    continue
+                                item = dict(v)
+                                if str(item.get("media_id") or "") == media_id:
+                                    if item.get("status") != media_status:
+                                        item["status"] = media_status
+                                        changed = True
+                                new_variants.append(item)
+                            new_block["variants"] = new_variants
+
+                            # 维护顶层 media_id / status 向后兼容：新图就绪切最新；新图失败时若已有历史好图则保持最新好图
+                            ready_ids = [
+                                str(v["media_id"])
+                                for v in new_variants
+                                if v.get("status") == "ready" and v.get("media_id")
+                            ]
+                            if media_status == "ready":
+                                next_top_id = media_id
+                                next_top_status = "ready"
+                            elif ready_ids:
+                                next_top_id = ready_ids[-1]
+                                next_top_status = "ready"
+                            else:
+                                next_top_id = media_id
+                                next_top_status = media_status
+
+                            if (
+                                new_block.get("media_id") != next_top_id
+                                or new_block.get("status") != next_top_status
+                            ):
+                                new_block["media_id"] = next_top_id
+                                new_block["status"] = next_top_status
+                                changed = True
+                            updated_blocks.append(new_block)
+                            continue
+
+                        if str(block.get("media_id") or "") == media_id:
+                            new_block = dict(block)
+                            if new_block.get("status") != media_status:
+                                new_block["status"] = media_status
+                                changed = True
+                            updated_blocks.append(new_block)
+                            continue
+                    updated_blocks.append(block)
                 if changed:
                     update_fields["assistant_content"] = updated_blocks
 
+            trace_changed = False
+            trace_list: list[dict[str, Any]] = []
+            for entry in turn.tool_trace:
+                if isinstance(entry, dict) and isinstance(entry.get("variants"), list):
+                    raw_tv = entry["variants"]
+                    if any(
+                        isinstance(v, dict) and str(v.get("media_id") or "") == media_id
+                        for v in raw_tv
+                    ):
+                        new_entry = dict(entry)
+                        new_tv: list[dict[str, Any]] = []
+                        for v in raw_tv:
+                            if not isinstance(v, dict):
+                                continue
+                            item = dict(v)
+                            if str(item.get("media_id") or "") == media_id and item.get("status") != media_status:
+                                item["status"] = media_status
+                                trace_changed = True
+                            new_tv.append(item)
+                        new_entry["variants"] = new_tv
+                        if str(new_entry.get("media_id") or "") == media_id:
+                            if new_entry.get("media_status") != media_status:
+                                new_entry["media_status"] = media_status
+                                trace_changed = True
+                        trace_list.append(new_entry)
+                        continue
+                trace_list.append(entry)
+
             if trace_entry is not None:
-                trace = list(turn.tool_trace)
-                trace.append(trace_entry)
-                update_fields["tool_trace"] = trace
+                trace_list.append(trace_entry)
+                trace_changed = True
+
+            if trace_changed:
+                update_fields["tool_trace"] = trace_list
 
             if update_fields:
                 await self.repo.update_turn(turn_id, **update_fields)
+
+    @staticmethod
+    def _extract_prompt_from_args(args: dict[str, Any] | None) -> str:
+        """从工具调用参数字典中提取主提示词文本。"""
+        if not isinstance(args, dict):
+            return ""
+        for key in ("prompt", "image_prompt", "description", "caption", "query", "text"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
+
+    @staticmethod
+    def _build_args_for_target_tool(
+        *,
+        target_tool: Any,
+        orig_tool_name: str,
+        orig_args: dict[str, Any],
+        prompt_summary: str,
+    ) -> dict[str, Any]:
+        """按目标生图工具 Schema 构造同提示词重绘入参，并移除固定 seed 防止生成完全相同画面。"""
+        schema = getattr(target_tool, "input_schema", None)
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        props_dict = props if isinstance(props, dict) else {}
+
+        if (
+            str(getattr(target_tool, "exposed_name", "")) == orig_tool_name
+            and orig_args
+        ):
+            new_args = dict(orig_args)
+        else:
+            new_args = {}
+            # 跨工具迁移时仅保留目标工具 Schema 同样声明的可选生成参数
+            for k, v in orig_args.items():
+                if k in props_dict:
+                    new_args[k] = v
+
+            # 写入主提示词字段
+            prompt_key = "prompt"
+            for cand in ("prompt", "image_prompt", "description", "caption", "text"):
+                if cand in props_dict:
+                    prompt_key = cand
+                    break
+            new_args[prompt_key] = prompt_summary
+
+        # 移除或清理固定随机种子，确保同提示词再次生成能够产出不同画面变化
+        for seed_key in list(new_args.keys()):
+            if seed_key.strip().lower() == "seed":
+                new_args.pop(seed_key, None)
+
+        return ensure_required_negative_prompt(
+            schema if isinstance(schema, dict) else None,
+            new_args,
+        )
+
+    async def regenerate_turn_media(
+        self,
+        *,
+        card_id: str,
+        turn_id: str,
+        target_media_id: str,
+    ) -> dict[str, Any]:
+        """使用同一提示词对指定轮次配图执行重试或再画一张（保留全部历史已就绪版本，清理失败废帧）。"""
+        from app.engine.context_assembler import select_preferred_image_tool
+
+        cid = _validate_media_card_id(card_id)
+        cleaned_turn_id = (turn_id or "").strip()
+        cleaned_target_id = (target_media_id or "").strip()
+        if not cleaned_turn_id or not cleaned_target_id:
+            raise ValueError("缺少有效的轮次 ID 或配图 ID")
+
+        # 1. 收集在线生图工具（服务待机时先短超时唤醒）
+        def _collect_online_image_tools() -> list[Any]:
+            seen: set[str] = set()
+            collected: list[Any] = []
+            for role in ("main", "media_worker", "back"):
+                list_fn = getattr(self.mcp_hub, "list_tools_for_agent", None)
+                if not callable(list_fn):
+                    continue
+                for t in list_fn(role):
+                    if getattr(t, "is_image_tool", False):
+                        exp = str(getattr(t, "exposed_name", ""))
+                        if exp and exp not in seen:
+                            seen.add(exp)
+                            collected.append(t)
+            return collected
+
+        online_tools = _collect_online_image_tools()
+        if not online_tools:
+            probe_fn = getattr(self.mcp_hub, "probe_standby_image_servers_if_stale", None)
+            if callable(probe_fn):
+                try:
+                    await probe_fn(min_gap_seconds=0.0, wait_timeout=2.0)
+                except Exception:
+                    pass
+            online_tools = _collect_online_image_tools()
+
+        if not online_tools:
+            raise RuntimeError("当前没有在线可用的生图 MCP 工具，请确认生图服务已启动")
+
+        def _slot_matches(obj: dict[str, Any], mid: str) -> bool:
+            if str(obj.get("media_id") or "") == mid:
+                return True
+            raw_v = obj.get("variants")
+            if isinstance(raw_v, list):
+                for item in raw_v:
+                    if isinstance(item, dict) and str(item.get("media_id") or "") == mid:
+                        return True
+            return False
+
+        ym = datetime.now().strftime("%Y%m")
+        new_media_id = new_uuid7()
+
+        lock_ctx = self._get_card_lock_context(cid)
+        async with lock_ctx:
+            card = await self.repo.get_card(cid)
+            if card is None:
+                raise LookupError(f"角色卡不存在: {cid}")
+            turn = await self.repo.get_turn(cleaned_turn_id)
+            if turn is None or turn.card_id != cid:
+                raise LookupError(f"对话轮次不存在或不属于当前角色卡: {cleaned_turn_id}")
+
+            blocks = list(turn.assistant_content or [])
+            trace = list(turn.tool_trace or [])
+
+            matched_block_idx: int | None = None
+            for idx, b in enumerate(blocks):
+                if isinstance(b, dict) and b.get("type") == "media_ref" and _slot_matches(b, cleaned_target_id):
+                    matched_block_idx = idx
+                    break
+
+            matched_trace_idx: int | None = None
+            for idx, entry in enumerate(trace):
+                if (
+                    isinstance(entry, dict)
+                    and (entry.get("is_image_tool") or entry.get("type") == "proactive_media")
+                    and _slot_matches(entry, cleaned_target_id)
+                ):
+                    matched_trace_idx = idx
+                    break
+
+            target_asset = await self.repo.get_media_asset(cleaned_target_id)
+            if (
+                matched_block_idx is None
+                and matched_trace_idx is None
+                and (target_asset is None or target_asset.card_id != cid or target_asset.turn_id != cleaned_turn_id)
+            ):
+                raise LookupError(f"未在该对话轮次中找到对应的配图记录: {cleaned_target_id}")
+
+            # 2. 按顺序归并该插画槽位已有全部版本，查库确认真实状态并拦截并发生成
+            raw_variant_ids: list[str] = []
+            for source_obj in (
+                blocks[matched_block_idx] if matched_block_idx is not None else None,
+                trace[matched_trace_idx] if matched_trace_idx is not None else None,
+            ):
+                if not isinstance(source_obj, dict):
+                    continue
+                if isinstance(source_obj.get("variants"), list):
+                    for item in source_obj["variants"]:
+                        if isinstance(item, dict):
+                            vid = str(item.get("media_id") or "").strip()
+                            if vid and vid not in raw_variant_ids:
+                                raw_variant_ids.append(vid)
+                top_mid = str(source_obj.get("media_id") or "").strip()
+                if top_mid and top_mid not in raw_variant_ids:
+                    raw_variant_ids.append(top_mid)
+            if cleaned_target_id not in raw_variant_ids:
+                raw_variant_ids.append(cleaned_target_id)
+
+            kept_variants: list[dict[str, Any]] = []
+            fallback_prompt_from_assets = ""
+            for vid in raw_variant_ids:
+                asset_rec = await self.repo.get_media_asset(vid)
+                if asset_rec is None:
+                    continue
+                if not fallback_prompt_from_assets and (asset_rec.prompt_used or "").strip():
+                    fallback_prompt_from_assets = (asset_rec.prompt_used or "").strip()
+                if asset_rec.status == "pending":
+                    raise ValueError("该配图正在生成新版本中，请等待当前绘制完成")
+                if asset_rec.status == "ready":
+                    kept_variants.append({"media_id": vid, "status": "ready"})
+
+            # 3. 还原同一提示词、原工具入参与适配当前参考图策略的目标工具
+            matched_trace = trace[matched_trace_idx] if matched_trace_idx is not None else None
+            orig_args = (
+                dict(matched_trace.get("arguments") or {})
+                if isinstance(matched_trace, dict) and isinstance(matched_trace.get("arguments"), dict)
+                else {}
+            )
+            orig_tool_name = (
+                str(matched_trace.get("tool_name") or "").strip()
+                if isinstance(matched_trace, dict) and matched_trace.get("is_image_tool")
+                else ""
+            )
+
+            prompt_summary = (
+                self._extract_prompt_from_args(orig_args)
+                or ((target_asset.prompt_used or "").strip() if target_asset is not None else "")
+                or fallback_prompt_from_assets
+            )
+            if not prompt_summary:
+                raise ValueError("无法还原该配图的提示词，无法重新生成")
+
+            ref_active = has_effective_reference_image(
+                card.image_gen_config,
+                avatar_media_id=card.avatar_media_id,
+            )
+            img_to_img_tokens = ("image_to_image", "img2img", "i2i", "edit_image")
+            chosen_tool: Any | None = None
+            pref_tool = (card.image_gen_config.preferred_tool or "").strip()
+            if pref_tool:
+                for t in online_tools:
+                    if str(getattr(t, "exposed_name", "")) == pref_tool or str(getattr(t, "raw_name", "")) == pref_tool:
+                        chosen_tool = t
+                        break
+
+            if chosen_tool is None and orig_tool_name:
+                orig_online = next(
+                    (t for t in online_tools if str(getattr(t, "exposed_name", "")) == orig_tool_name),
+                    None,
+                )
+                if orig_online is not None:
+                    orig_has_ref = bool(
+                        detect_image_input_params(getattr(orig_online, "input_schema", None))
+                        or (card.image_gen_config.reference_image_param or "").strip()
+                    )
+                    orig_is_i2i_name = any(
+                        tok in str(getattr(orig_online, "raw_name", "")).lower()
+                        for tok in img_to_img_tokens
+                    )
+                    has_online_ref_tool = any(
+                        detect_image_input_params(getattr(t, "input_schema", None))
+                        for t in online_tools
+                    )
+                    # 若当前卡开启参考图但原工具非图生图（且在线有图生图），或关掉参考图但原工具为纯图生图，则自动切换适配
+                    if ref_active and not orig_has_ref and has_online_ref_tool:
+                        chosen_tool = select_preferred_image_tool(
+                            online_tools,
+                            None,
+                            prefer_reference_tool=True,
+                        )
+                    elif not ref_active and orig_is_i2i_name:
+                        chosen_tool = select_preferred_image_tool(
+                            online_tools,
+                            None,
+                            prefer_reference_tool=False,
+                        )
+                    else:
+                        chosen_tool = orig_online
+
+            if chosen_tool is None:
+                chosen_tool = select_preferred_image_tool(
+                    online_tools,
+                    card.image_gen_config.preferred_tool,
+                    prefer_reference_tool=ref_active,
+                )
+            if chosen_tool is None:
+                raise RuntimeError("未能匹配可用的生图 MCP 工具")
+
+            chosen_tool_name = str(getattr(chosen_tool, "exposed_name", ""))
+            new_args = self._build_args_for_target_tool(
+                target_tool=chosen_tool,
+                orig_tool_name=orig_tool_name,
+                orig_args=orig_args,
+                prompt_summary=prompt_summary,
+            )
+
+            # 4. 写入新 pending 媒体资产并原子更新该插画槽位的 variants（保留所有 ready 历史图）
+            new_asset = MediaAssetRecord(
+                id=new_media_id,
+                card_id=cid,
+                turn_id=cleaned_turn_id,
+                mime_type="image/png",
+                rel_path=f"{cid}/{ym}/{new_media_id}.png",
+                prompt_used=prompt_summary,
+                status="pending",
+                created_at=now_ts(),
+            )
+            await self.repo.create_media_asset(new_asset)
+
+            new_variants: list[dict[str, Any]] = [
+                *kept_variants,
+                {"media_id": new_media_id, "status": "pending"},
+            ]
+            top_media_id = kept_variants[-1]["media_id"] if kept_variants else new_media_id
+            top_status = "ready" if kept_variants else "pending"
+
+            if matched_block_idx is not None:
+                updated_block = dict(blocks[matched_block_idx])
+                updated_block["media_id"] = top_media_id
+                updated_block["status"] = top_status
+                updated_block["variants"] = new_variants
+                blocks[matched_block_idx] = updated_block
+            else:
+                blocks.append(
+                    {
+                        "type": "media_ref",
+                        "media_id": top_media_id,
+                        "status": top_status,
+                        "variants": new_variants,
+                    }
+                )
+
+            if matched_trace_idx is not None and isinstance(trace[matched_trace_idx], dict):
+                updated_entry = dict(trace[matched_trace_idx])
+                updated_entry["variants"] = new_variants
+                if not kept_variants:
+                    updated_entry["media_id"] = new_media_id
+                    if updated_entry.get("is_image_tool"):
+                        updated_entry["media_status"] = "queued"
+                    elif updated_entry.get("type") == "proactive_media":
+                        updated_entry["status"] = "pending"
+                trace[matched_trace_idx] = updated_entry
+            else:
+                trace.append(
+                    {
+                        "agent": "main",
+                        "tool_call_id": f"regen_img_{new_media_id}",
+                        "tool_name": chosen_tool_name,
+                        "arguments": new_args,
+                        "is_error": False,
+                        "is_image_tool": True,
+                        "media_status": "queued",
+                        "media_id": top_media_id,
+                        "variants": new_variants,
+                        "result_preview": f"已重新入队生成：{prompt_summary[:200]}",
+                    }
+                )
+
+            await self.repo.update_turn(
+                cleaned_turn_id,
+                assistant_content=blocks,
+                tool_trace=trace,
+            )
+
+        # 5. 锁外发射同步事件并拉起后台异步生图任务
+        await self.ws_manager.emit_sync_event(
+            self.repo,
+            "media_pending",
+            {
+                "media_id": new_media_id,
+                "turn_id": cleaned_turn_id,
+                "prompt_used": prompt_summary,
+                "status": "pending",
+            },
+            card_id=cid,
+        )
+        await self.ws_manager.emit_sync_event(
+            self.repo,
+            "turn_updated",
+            {
+                "card_id": cid,
+                "turn_id": cleaned_turn_id,
+                "reason": "media_regenerated",
+                "media_id": new_media_id,
+            },
+            card_id=cid,
+        )
+
+        task = asyncio.create_task(
+            self._run_generation(
+                media_id=new_media_id,
+                card_id=cid,
+                turn_id=cleaned_turn_id,
+                exposed_tool_name=chosen_tool_name,
+                arguments=new_args,
+                ym=ym,
+            ),
+            name=f"media-worker-{new_media_id}",
+        )
+        self._tasks.add(task)
+        card_bucket = self._card_tasks.setdefault(cid, set())
+        card_bucket.add(task)
+
+        def _cleanup_regen_task(done_task: asyncio.Task[None]) -> None:
+            self._tasks.discard(done_task)
+            bucket = self._card_tasks.get(cid)
+            if bucket is not None:
+                bucket.discard(done_task)
+                if not bucket:
+                    self._card_tasks.pop(cid, None)
+
+        task.add_done_callback(_cleanup_regen_task)
+
+        return {
+            "status": "queued",
+            "media_id": new_media_id,
+            "turn_id": cleaned_turn_id,
+            "variants": new_variants,
+        }
 
     async def _finalize_cancelled_generation(
         self,
@@ -667,8 +1168,10 @@ class MediaWorker:
             if target_param is None:
                 return call_args
 
-            await _validate_remote_image_url(ref_url)
+            # 直传 URL 给远端 MCP 时仅执行静态协议与字面量内网拦截，避免本地多余 DNS 解析；
+            # 仅当目标 MCP 只收 Base64 需本地代下载转码时，由 _download_image_url 执行完整 SSRF 校验
             if encoding_mode == "url":
+                validate_reference_image_url_static(ref_url)
                 payload_str = ref_url
             else:
                 raw_bytes, real_mime = await self._download_image_url(ref_url)
@@ -961,7 +1464,11 @@ class MediaWorker:
         async def _fetch_with_client(client: httpx.AsyncClient) -> tuple[bytes, str]:
             nonlocal current_url
             for _hop in range(MAX_IMAGE_REDIRECTS + 1):
-                await _validate_remote_image_url(current_url)
+                allow_fake = bool(getattr(self.settings, "allow_tun_fake_ip", True))
+                if allow_fake:
+                    await _validate_remote_image_url(current_url)
+                else:
+                    await _validate_remote_image_url(current_url, allow_tun_fake_ip=False)
                 async with client.stream(
                     "GET",
                     current_url,

@@ -469,11 +469,25 @@ export interface ImageContentBlock {
   mime_type: string;
 }
 
+export interface MediaVariantItem {
+  media_id: string;
+  status?: MediaStatus;
+}
+
 export interface MediaRefContentBlock {
   type: 'media_ref';
   media_id: string;
   mime_type?: string;
   status?: MediaStatus;
+  /** 同提示词多版本重绘历史列表（按生成先后顺序排列） */
+  variants?: MediaVariantItem[];
+}
+
+export interface RegenerateMediaResponse {
+  status: 'queued';
+  media_id: string;
+  turn_id: string;
+  variants: MediaVariantItem[];
 }
 
 export interface ToolCallContentBlock {
@@ -529,6 +543,7 @@ export interface AgentToolTraceEntry {
   is_image_tool?: boolean;
   media_status?: string;
   media_id?: string | null;
+  variants?: MediaVariantItem[];
 }
 
 export interface WorldRecallSnapshotTraceEntry {
@@ -548,6 +563,7 @@ export interface ProactiveMediaTraceEntry {
   type: 'proactive_media';
   media_id: string;
   status: MediaStatus;
+  variants?: MediaVariantItem[];
 }
 
 export interface MediaErrorTraceEntry {

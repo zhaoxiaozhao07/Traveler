@@ -77,6 +77,10 @@ class Settings(BaseSettings):
     )
     default_image_cooldown_turns: int = Field(default=5, description="MainAgent 自主生图软冷却最小间隔轮次")
     default_image_cooldown_minutes: int = Field(default=15, description="MainAgent 自主生图软冷却最小间隔分钟")
+    allow_tun_fake_ip: bool = Field(
+        default=True,
+        description="远程图片 SSRF 域名解析校验是否兼容本地 TUN 透明代理 Fake-IP 网段（198.18.0.0/15 与 fc00::/18）",
+    )
 
     # 离线做梦、请求超时与调度默认配置
     default_dream_cron: str = Field(default="0 2 * * *", description="全局默认 Dreamer 每日执行 Cron")
