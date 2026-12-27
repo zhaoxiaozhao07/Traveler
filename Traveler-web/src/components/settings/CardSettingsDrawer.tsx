@@ -1884,27 +1884,25 @@ function StateTrackingSection({
               )}
             </div>
 
-            {/* 每轮模式下的漏调后台补图兜底 */}
-            {optimisticImgMode === 'every_turn' && (
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2">
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-[var(--text-primary)]">
-                    漏调后台异步补图兜底
-                  </div>
-                  <div className="text-[11px] text-[var(--text-secondary)]">
-                    若多轮纯文历史惯性导致主模型偶尔忘调生图工具，在正文完成后自动异步补图，不改写正文、零首字延迟。
-                  </div>
+            {/* 漏调后台异步补图兜底（支持每轮生图及按需模式下玩家显式求图漏调兜底） */}
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-[var(--text-primary)]">
+                  漏调后台异步补图兜底
                 </div>
-                <DrawerSwitch
-                  checked={optimisticImgFallback}
-                  disabled={imageGenMutation.isPending}
-                  onCheckedChange={(checked) =>
-                    imageGenMutation.mutate({ enforce_fallback: checked })
-                  }
-                  ariaLabel="漏调后台异步补图兜底"
-                />
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  当每轮伴随生图或玩家在对话中明确求图，但主模型因长对话纯文惯性漏调生图工具时，后台自动调用模型结合角色外貌、当前状态与剧情上下文提炼画面提示词异步补图（绝不直发小说原文）。
+                </div>
               </div>
-            )}
+              <DrawerSwitch
+                checked={optimisticImgFallback}
+                disabled={imageGenMutation.isPending}
+                onCheckedChange={(checked) =>
+                  imageGenMutation.mutate({ enforce_fallback: checked })
+                }
+                ariaLabel="漏调后台异步补图兜底"
+              />
+            </div>
           </div>
         )}
       </div>

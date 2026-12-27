@@ -1857,17 +1857,15 @@ function StateTrackingSection({
               ) : null}
             </View>
 
-            {imgMode === 'every_turn' ? (
-              <SwitchRow
-                title="漏调后台异步补图兜底"
-                description="若主模型因长对话惯性偶尔漏调生图工具，在正文完成后自动异步补图"
-                value={imgFallback}
-                disabled={imageGenMutation.isPending}
-                onValueChange={(next) =>
-                  imageGenMutation.mutate({ enforce_fallback: next })
-                }
-              />
-            ) : null}
+            <SwitchRow
+              title="漏调后台异步补图兜底"
+              description="每轮生图或玩家明确求图但主模型漏调工具时，后台调用模型结合角色外貌、当前状态与剧情上下文提炼画面词异步补图（绝不直发原文）"
+              value={imgFallback}
+              disabled={imageGenMutation.isPending}
+              onValueChange={(next) =>
+                imageGenMutation.mutate({ enforce_fallback: next })
+              }
+            />
           </View>
         ) : null}
       </SurfaceCard>

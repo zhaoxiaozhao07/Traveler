@@ -1693,6 +1693,297 @@ async def test_regenerate_turn_media_preserves_ready_variants_and_replaces_faile
             ]
 
 
+async def test_fallback_image_uses_full_context_reasoning_budget_and_never_sends_raw_prose(
+    tmp_path: Path,
+) -> None:
+    """验证 auto 显式求图漏调兜底：补图模型获得充裕推理预算与完整上下文，且模型故障时绝不直发小说原文。"""
+    from collections.abc import AsyncIterator
+
+    from app.db.models import CardRecord, ImageGenConfig
+    from app.engine.orchestrator import TurnOrchestrator
+    from app.llm.providers.base import BaseDriver
+    from app.llm.registry import LLMRegistry
+    from app.llm.types import (
+        AssistantMessage,
+        LLMContext,
+        ModelConfig,
+        ModelSlotConfig,
+        ProviderConfig,
+        StreamDoneEvent,
+        StreamEvent,
+        StreamOptions,
+        TextBlock,
+        TextDeltaEvent,
+        ThinkingBlock,
+        Usage,
+    )
+    from app.sandbox.mcp_hub import MCPCallResult, MCPExposedTool
+    from app.sandbox.script_runner import ScriptRunner
+    from app.state.schema import (
+        StateCurrent,
+        StateField,
+        StateGroup,
+        StateSchema,
+        save_card_state_current,
+        save_card_state_schema,
+    )
+    from tests.factories import ensure_role_identity, role_yaml
+
+    class _ReasoningAwareFallbackDriver(BaseDriver):
+        api_type = "openai-completions"
+
+        def __init__(self) -> None:
+            self.fallback_calls: list[tuple[LLMContext, StreamOptions]] = []
+            self.fail_fallback = False
+
+        async def _stream_impl(
+            self,
+            provider: ProviderConfig,
+            model: ModelConfig,
+            context: LLMContext,
+            options: StreamOptions,
+            client: httpx.AsyncClient,
+        ) -> AsyncIterator[StreamEvent]:
+            _ = client
+            if "场景插画提示词提炼器" in context.system_prompt:
+                self.fallback_calls.append((context, options))
+                if self.fail_fallback:
+                    err_msg = AssistantMessage(
+                        content=[],
+                        provider_id=provider.id,
+                        api_type=provider.api_type,
+                        model_name=model.model_name,
+                        stop_reason="error",
+                        error_message="上游模型临时过载",
+                    )
+                    yield StreamDoneEvent(stop_reason="error", message=err_msg)
+                    return
+
+                # 模拟推理模型先吐大段思考链，再输出画面描述词（未包 JSON 大括号测试容错）
+                visual_prompt = (
+                    "温暖胶片画风，傍晚旧出租屋厨房中景，黑发及肩的夏晴身穿米色针织毛衣与棉布围裙，"
+                    "在暖黄灶台灯光下端着冒热气的汤碗微微回头浅笑，流理台摆着青菜与瓷盘，生活感细腻光影"
+                )
+                yield TextDeltaEvent(content_index=0, delta=visual_prompt)
+                msg = AssistantMessage(
+                    content=[
+                        ThinkingBlock(thinking="正在分析角色外貌、当前厨房衣着状态与玩家求图意图..." * 30),
+                        TextBlock(text=visual_prompt),
+                    ],
+                    provider_id=provider.id,
+                    api_type=provider.api_type,
+                    model_name=model.model_name,
+                    stop_reason="stop",
+                    usage=Usage(input=120, output=180, reasoning=520, total_tokens=820),
+                )
+                yield StreamDoneEvent(stop_reason="stop", message=msg, usage=msg.usage)
+                return
+
+            # 主模型故意不调生图工具，仅输出包含日常算账台词的正文
+            prose = "“房租交了300，水电50，剩下的钱你收好，别担心啦。”她笑着端起锅盖，厨房里飘出热气。"
+            yield TextDeltaEvent(content_index=0, delta=prose)
+            msg = AssistantMessage(
+                content=[TextBlock(text=prose)],
+                provider_id=provider.id,
+                api_type=provider.api_type,
+                model_name=model.model_name,
+                stop_reason="stop",
+                usage=Usage(input=80, output=50, total_tokens=130),
+            )
+            yield StreamDoneEvent(stop_reason="stop", message=msg, usage=msg.usage)
+
+    class _RequiredNegPromptHub:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+            self._tool = MCPExposedTool(
+                exposed_name="image-mcp__text_to_image",
+                server_id="image-mcp",
+                raw_name="text_to_image",
+                description="文生图",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "prompt": {"type": "string"},
+                        "negative_prompt": {"type": "string"},
+                    },
+                    "required": ["prompt", "negative_prompt"],
+                },
+                expose_to=("main", "media_worker"),
+                is_image_tool=True,
+            )
+
+        def list_tools_for_agent(self, agent_role: str) -> list[MCPExposedTool]:
+            return [self._tool] if agent_role in self._tool.expose_to else []
+
+        def get_exposed_tool(self, exposed_name: str) -> MCPExposedTool | None:
+            return self._tool if exposed_name == self._tool.exposed_name else None
+
+        async def call_exposed_tool(
+            self,
+            exposed_name: str,
+            arguments: dict[str, Any] | None = None,
+            *,
+            timeout: float | None = None,
+        ) -> MCPCallResult:
+            _ = timeout
+            self.calls.append((exposed_name, dict(arguments or {})))
+            return MCPCallResult(text="ok", images=[(MINI_PNG_BYTES, "image/png")], is_error=False)
+
+    settings = Settings(workspace_dir=tmp_path / "ws_full_ctx_fallback")
+    settings.ensure_workspace_layout()
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        repo = Repository(db)
+        driver = _ReasoningAwareFallbackDriver()
+        registry = LLMRegistry(
+            fernet=settings.get_fernet(),
+            drivers={"openai-completions": driver},
+        )
+        registry.reload_from_records(
+            providers=[
+                ProviderConfig(
+                    id="p1",
+                    display_name="ReasoningMock",
+                    api_type="openai-completions",
+                    base_url="http://mock.local/v1",
+                    api_key_enc="plain:test",
+                )
+            ],
+            models=[
+                ModelConfig(
+                    id="p1/deepseek-flash",
+                    provider_id="p1",
+                    model_name="deepseek-flash",
+                    context_window=128000,
+                    max_output_tokens=128000,
+                    supports_reasoning=True,
+                    default_thinking_level="max",
+                )
+            ],
+            slots=[
+                ModelSlotConfig(
+                    scope_id="__global__",
+                    slot_name="main",
+                    model_id="p1/deepseek-flash",
+                )
+            ],
+        )
+
+        hub = _RequiredNegPromptHub()
+        ws = WSManager()
+        worker = MediaWorker(
+            settings=settings,
+            repo=repo,
+            mcp_hub=hub,  # type: ignore[arg-type]
+            ws_manager=ws,
+            max_retries=0,
+        )
+        orchestrator = TurnOrchestrator(
+            settings=settings,
+            repo=repo,
+            llm_registry=registry,
+            mcp_hub=hub,  # type: ignore[arg-type]
+            media_worker=worker,
+            ws_manager=ws,
+            script_runner=ScriptRunner(),
+        )
+
+        card_id = "card_auto_ctx_fallback"
+        vfs = orchestrator.get_card_vfs(card_id)
+        await vfs.ensure_card_workspace_scaffold("夏晴")
+        (vfs.card_dir / "card.yaml").write_text(
+            role_yaml("夏晴", card_id=card_id),
+            encoding="utf-8",
+        )
+        ensure_role_identity(vfs.card_dir, "夏晴")
+        (vfs.card_dir / "MainAgentWorkSpace" / "IDENTITY.md").write_text(
+            "# 夏晴\n外貌特征：黑发及肩，琥珀色眼眸，气质温和。\n",
+            encoding="utf-8",
+        )
+        schema = StateSchema(
+            version=1,
+            groups=[StateGroup(id="scene", label="场景与状态")],
+            fields=[
+                StateField(
+                    key="location",
+                    label="当前地点",
+                    type="text",
+                    group="scene",
+                    default="旧出租屋厨房",
+                ),
+                StateField(
+                    key="outfit",
+                    label="当前穿着",
+                    type="text",
+                    group="scene",
+                    default="米色针织毛衣与棉布围裙",
+                ),
+            ],
+        )
+        save_card_state_schema(vfs.card_dir, schema)
+        save_card_state_current(
+            vfs.card_dir,
+            StateCurrent(
+                values={"location": "旧出租屋厨房", "outfit": "米色针织毛衣与棉布围裙"},
+                last_turn_index=0,
+                last_patches=[],
+            ),
+        )
+        await orchestrator.get_git_tracker(card_id).ensure_repo()
+        await repo.upsert_card(
+            CardRecord(
+                id=card_id,
+                name="夏晴",
+                role_contract=make_role_contract("夏晴"),
+                image_gen_config=ImageGenConfig(
+                    mode="auto",
+                    style_prompt="温暖胶片画风",
+                    enforce_fallback=True,
+                ),
+            )
+        )
+        await repo.update_card_fields(card_id, state_config={"enabled": False})
+
+        # 场景 1：auto 模式下玩家明确求图但主模型漏调 -> 触发全上下文模型补图，绝不发小说算账原文
+        t1 = await orchestrator.submit_user_turn(card_id, "给我画一张你现在在厨房做饭的插画")
+        assert t1.status == "completed"
+        pending_1 = list(orchestrator._fallback_media_tasks.get(card_id, ()))
+        if pending_1:
+            await asyncio.gather(*pending_1)
+        await worker.wait_all()
+
+        assert len(driver.fallback_calls) == 1
+        fb_ctx, fb_opts = driver.fallback_calls[0]
+        assert fb_opts.max_tokens is not None and fb_opts.max_tokens >= 4096
+        fb_user_msg = str(fb_ctx.messages[0].content)
+        assert "黑发及肩" in fb_user_msg
+        assert "米色针织毛衣与棉布围裙" in fb_user_msg
+        assert "旧出租屋厨房" in fb_user_msg
+        assert "给我画一张你现在在厨房做饭的插画" in fb_user_msg
+
+        assert len(hub.calls) == 1
+        sent_args = hub.calls[0][1]
+        assert "米色针织毛衣与棉布围裙" in sent_args["prompt"]
+        assert "房租交了300" not in sent_args["prompt"]
+        assert isinstance(sent_args.get("negative_prompt"), str) and sent_args["negative_prompt"].strip()
+
+        # 场景 2：当补图模型槽位故障时，严禁把未提炼的小说台词原文裸发给生图 MCP
+        driver.fail_fallback = True
+        t2 = await orchestrator.submit_user_turn(card_id, "再给我发张你端菜的照片")
+        assert t2.status == "completed"
+        pending_2 = list(orchestrator._fallback_media_tasks.get(card_id, ()))
+        if pending_2:
+            await asyncio.gather(*pending_2)
+        await worker.wait_all()
+
+        assert len(driver.fallback_calls) == 2
+        assert len(hub.calls) == 1
+    finally:
+        await db.close()
+
+
+
 
 
 

@@ -1112,5 +1112,51 @@ def test_reference_image_tool_selection_and_directive() -> None:
     assert "自动绑定固定参考图" in dir_auto
 
 
+def test_explicit_image_request_detection_and_auto_directive() -> None:
+    """验证玩家显式求图识别、正文发图演出识别，以及 auto 模式显式求图强制工具指令。"""
+    from app.db.models import ImageGenConfig
+    from app.engine.context_assembler import (
+        build_image_gen_directive_text,
+        detect_narrative_image_promise,
+        detect_user_image_request,
+    )
+    from app.sandbox.mcp_hub import MCPExposedTool
+
+    assert detect_user_image_request("给我画一张你现在在厨房做饭的插画") is True
+    assert detect_user_image_request("发张自拍看看你现在穿着什么") is True
+    assert detect_user_image_request("来张图吧，配张当前场景配图") is True
+    assert detect_user_image_request("我把买菜的地图放在桌上了，别给我画饼了") is False
+    assert detect_user_image_request("房租交了300，剩下120你留着买零食") is False
+
+    assert detect_narrative_image_promise("她举起手机拍了张自拍发给你看。") is True
+    assert detect_narrative_image_promise("[配图：细雨中的窗边少女]") is True
+    assert detect_narrative_image_promise("她轻轻叹了口气，把热水端到桌上。") is False
+
+    t_t2i = MCPExposedTool(
+        exposed_name="image-mcp__text_to_image",
+        server_id="image-mcp",
+        raw_name="text_to_image",
+        description="文生图",
+        input_schema={
+            "type": "object",
+            "properties": {"prompt": {"type": "string"}, "negative_prompt": {"type": "string"}},
+            "required": ["prompt", "negative_prompt"],
+        },
+        expose_to=("main",),
+        is_image_tool=True,
+    )
+    auto_cfg = ImageGenConfig(mode="auto", style_prompt="温暖电影感")
+    directive = build_image_gen_directive_text(
+        config=auto_cfg,
+        available_image_tools=[t_t2i],
+        cooldown_allowed=False,
+        user_requested_image=True,
+    )
+    assert "image-mcp__text_to_image" in directive
+    assert "tool_calls" in directive
+    assert "温暖电影感" in directive
+
+
+
 
 

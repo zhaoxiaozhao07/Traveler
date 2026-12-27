@@ -32,6 +32,8 @@ from app.engine.back_agent import BackAgentExecutor, save_director_ledger
 from app.engine.context_assembler import (
     assemble_main_context,
     build_image_gen_directive_text,
+    detect_narrative_image_promise,
+    detect_user_image_request,
     ensure_frozen_system_prompt,
     extract_plain_text_from_blocks,
     select_preferred_image_tool,
@@ -58,6 +60,7 @@ from app.state.schema import (
     StateCurrent,
     StateSchema,
     filter_state_for_view,
+    format_state_for_prompt,
     get_present_characters,
     load_card_state_current,
     load_card_state_schema,
@@ -535,13 +538,16 @@ class TurnOrchestrator:
     async def _prepare_turn_image_gen(
         self,
         card: CardRecord,
+        *,
+        user_text: str = "",
     ) -> tuple[list[MCPExposedTool], bool, str]:
         """在主对话装配前准备本轮生图可用性：必要时短超时唤醒待机服务、校验冷却并生成尾部指令。"""
         img_cfg = card.image_gen_config
         if img_cfg.mode == "off" or self.mcp_hub is None:
             return [], False, ""
 
-        if img_cfg.mode == "every_turn":
+        user_requested_image = detect_user_image_request(user_text)
+        if img_cfg.mode == "every_turn" or user_requested_image:
             probe_fn = getattr(self.mcp_hub, "probe_standby_image_servers_if_stale", None)
             if callable(probe_fn):
                 try:
@@ -555,7 +561,8 @@ class TurnOrchestrator:
 
         bypass_cd, override_turns = resolve_card_image_cooldown_policy(img_cfg)
         cooldown_allowed = True
-        if not bypass_cd:
+        # 玩家当轮显式点名求图时自动豁免轮次冷却
+        if not bypass_cd and not user_requested_image:
             check_fn = getattr(self.media_worker, "check_cooldown", None)
             if callable(check_fn):
                 try:
@@ -574,6 +581,7 @@ class TurnOrchestrator:
             available_image_tools=online_tools,
             cooldown_allowed=cooldown_allowed,
             avatar_media_id=card.avatar_media_id,
+            user_requested_image=user_requested_image,
         )
         return online_tools, cooldown_allowed, directive
 
@@ -610,6 +618,39 @@ class TurnOrchestrator:
         other_required = [k for k in required if k != prompt_field]
         return prompt_field, other_required
 
+    @staticmethod
+    def _clean_extracted_prompt_text(raw_text: str) -> str:
+        """清洗补图提炼模型输出，剥离 Markdown 代码块围栏与多余包裹引号。"""
+        cleaned = (raw_text or "").strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()
+            if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+                cleaned = "\n".join(lines[1:-1]).strip()
+            else:
+                cleaned = cleaned.lstrip("`").strip()
+        return cleaned.strip().strip("\"'`").strip()
+
+    @staticmethod
+    def _format_fallback_recent_context(recent_turns: Sequence[TurnRecord] | None) -> str:
+        """抽取最近 2 轮已完成对话的简明前情片段，为补图模型提供连贯场景过渡上下文。"""
+        if not recent_turns:
+            return ""
+        completed = [t for t in recent_turns if t.status == "completed"][-2:]
+        if not completed:
+            return ""
+        blocks: list[str] = []
+        for t in completed:
+            u_txt = extract_plain_text_from_blocks(t.user_content).strip()
+            a_txt = extract_plain_text_from_blocks(t.assistant_content).strip()
+            parts: list[str] = []
+            if u_txt:
+                parts.append(f"玩家：{u_txt[:260]}")
+            if a_txt:
+                parts.append(f"剧情：{a_txt[:360]}")
+            if parts:
+                blocks.append(f"[第 {t.turn_index} 轮]\n" + "\n".join(parts))
+        return "\n\n".join(blocks)
+
     async def _build_fallback_image_arguments(
         self,
         *,
@@ -617,8 +658,13 @@ class TurnOrchestrator:
         vfs: CardVFS,
         assistant_text: str,
         target_tool: MCPExposedTool,
-    ) -> tuple[dict[str, Any], str]:
-        """利用极轻量非思考模型（或确定性保底）将本轮正文与画风约束提炼为生图 MCP 入参。"""
+        user_text: str = "",
+        director_note: str | None = None,
+        state_schema: StateSchema | None = None,
+        state_current: StateCurrent | None = None,
+        recent_turns: Sequence[TurnRecord] | None = None,
+    ) -> tuple[dict[str, Any], str] | None:
+        """调用独立视觉导演模型结合完整剧情上下文提炼生图 MCP 入参；所有模型槽位不可用时返回 None（严禁直发原文）。"""
         ref_active = has_effective_reference_image(
             card.image_gen_config,
             avatar_media_id=card.avatar_media_id,
@@ -637,115 +683,282 @@ class TurnOrchestrator:
         )
 
         prompt_field, other_required = self._pick_image_prompt_field(effective_schema)
+        non_neg_other_required = [
+            k for k in other_required if k.strip().lower() != "negative_prompt"
+        ]
         style_prompt = (card.image_gen_config.style_prompt or "").strip()
-        scene_excerpt = assistant_text.strip()[-1600:]
-        fallback_plain = (
-            f"{style_prompt}，{scene_excerpt[:240]}" if style_prompt else scene_excerpt[:280]
-        ).strip()
-        fallback_args = ensure_required_negative_prompt(
-            effective_schema,
-            {prompt_field: fallback_plain},
-        )
+        scene_excerpt = assistant_text.strip()
+        if len(scene_excerpt) > 2400:
+            scene_excerpt = f"{scene_excerpt[:900].rstrip()}\n...\n{scene_excerpt[-1450:].lstrip()}"
 
+        # 1. 收集完整角色外貌档案（最多 3000 字）与角色人称契约/玩家外貌简述
         identity_excerpt = ""
         try:
-            raw_identity = await vfs.read_file(AgentRole.MAIN, "IDENTITY.md")
-            identity_excerpt = raw_identity.strip()[:500]
+            raw_identity = (await vfs.read_file(AgentRole.MAIN, "IDENTITY.md")).strip()
+            if len(raw_identity) > 3000:
+                identity_excerpt = (
+                    f"{raw_identity[:2300].rstrip()}\n...\n{raw_identity[-650:].lstrip()}"
+                )
+            else:
+                identity_excerpt = raw_identity
         except Exception:
             pass
 
-        chosen_slot: SlotName | None = None
-        for slot_candidate in ("player", "state", "main"):
+        player_brief = ""
+        try:
+            raw_yaml = await vfs.read_file(AgentRole.ADMIN, "card.yaml")
+            meta = yaml.safe_load(raw_yaml)
+            if isinstance(meta, dict):
+                player_brief = str(meta.get("player_brief") or "").strip()[:300]
+        except Exception:
+            pass
+
+        # 组装角色人称对应说明，防止第一/第二人称“我/你”人物画反
+        contract = card.role_contract
+        cast_names = [c.name for c in contract.cast if c.name]
+        player_name = contract.player.name or "玩家"
+        narrative_mode = contract.narrative.mode
+        perspective_desc = (
+            f"叙事模式：{narrative_mode}；主角/登场角色：{'、'.join(cast_names) or card.name}；"
+            f"玩家称谓：{player_name}（<user_input> 中的“我”通常指玩家“{player_name}”，"
+            f"角色回复中的“你”通常指玩家“{player_name}”）。"
+        )
+        if player_brief:
+            perspective_desc += f"\n玩家外貌/身份简述：{player_brief}"
+
+        # 2. 注入本轮最新客观状态快照（地点、时间、在场人物、当前着装与姿势状态）
+        eff_schema = state_schema
+        eff_current = state_current
+        if eff_schema is None or eff_current is None:
             try:
-                self.llm_registry.resolve_slot(card.id, slot_candidate)  # type: ignore[arg-type]
-                chosen_slot = slot_candidate  # type: ignore[assignment]
-                break
+                loaded_schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir)
+                if loaded_schema is not None:
+                    loaded_current = await asyncio.to_thread(
+                        load_card_state_current, vfs.card_dir, loaded_schema
+                    )
+                    eff_schema = loaded_schema
+                    eff_current = loaded_current
+            except Exception:
+                pass
+
+        state_summary = ""
+        if eff_schema is not None and eff_current is not None:
+            try:
+                state_summary = format_state_for_prompt(
+                    eff_schema,
+                    eff_current,
+                    include_hidden=False,
+                    main_only=True,
+                ).strip()[:1200]
+            except Exception as exc:
+                logger.warning(
+                    "后台补图格式化角色状态快照失败 (card=%s): %s",
+                    card.id,
+                    exc,
+                )
+
+        # 3. 组装最近前情回顾
+        recent_context = self._format_fallback_recent_context(recent_turns)
+
+        # 4. 收集候选可用模型槽位（按 provider+model 去重，防止重复撞同一故障源）
+        candidate_slots: list[tuple[SlotName, Any]] = []
+        seen_model_keys: set[tuple[str, str]] = set()
+        for slot_candidate in ("player", "state", "memory", "main"):
+            try:
+                resolved = self.llm_registry.resolve_slot(card.id, slot_candidate)  # type: ignore[arg-type]
             except Exception:
                 continue
+            mkey = (resolved.provider.id, resolved.model.id)
+            if mkey not in seen_model_keys:
+                seen_model_keys.add(mkey)
+                candidate_slots.append((slot_candidate, resolved))  # type: ignore[arg-type]
 
-        if chosen_slot is None:
-            return fallback_args, fallback_plain[:500]
+        if not candidate_slots:
+            logger.warning(
+                "后台补图提示词提炼无可用模型槽位 (card=%s)，已跳过补图以避免直发原文",
+                card.id,
+            )
+            return None
 
         ref_hint = (
-            "固定参考图说明：系统已在后台自动绑定角色与画风参考图，无需在入参中填写图片链接或 Base64；"
-            "请在提示词中保持参考图的角色外观与画风一致，重点描述当下场景的动作、神态、环境与光线构图。\n"
+            "固定参考图说明：系统已在后台自动绑定角色外观与画风参考图，无需在入参中填写图片链接或 Base64；"
+            "请在提示词中保持参考图的角色形象与画风质感一致，重点描绘当下场景的新动作、神态、衣着状态、环境道具与光线构图。\n"
             if tool_uses_managed_ref
             else ""
         )
+        cleaned_user_text = (user_text or "").strip()[:800]
+        cleaned_director = (director_note or "").strip()[:400]
+
+        context_sections: list[str] = [
+            f"固定画风要求：{style_prompt or '贴合当前剧情氛围的高质量场景插画'}",
+            f"<role_perspective>\n{perspective_desc}\n</role_perspective>",
+        ]
+        if ref_hint:
+            context_sections.append(ref_hint.strip())
+        if identity_excerpt:
+            context_sections.append(f"<character_identity>\n{identity_excerpt}\n</character_identity>")
+        if state_summary:
+            context_sections.append(f"<current_state>\n{state_summary}\n</current_state>")
+        if recent_context:
+            context_sections.append(f"<recent_context>\n{recent_context}\n</recent_context>")
+        if cleaned_director:
+            context_sections.append(f"<director_note>\n{cleaned_director}\n</director_note>")
+        if cleaned_user_text:
+            context_sections.append(f"<user_input>\n{cleaned_user_text}\n</user_input>")
+        context_sections.append(f"<current_scene_prose>\n{scene_excerpt}\n</current_scene_prose>")
+        context_body = "\n\n".join(context_sections)
 
         if other_required:
             sys_prompt = (
-                "你是场景插画提示词提炼器。请根据给定剧情片段、角色外貌参考与画风约束，"
-                "构造符合目标生图工具 JSON Schema 的入参对象。仅输出严格 JSON 对象，不要附加任何解释或代码块。"
+                "你是场景插画提示词提炼器（AI 视觉导演）。请结合角色身份外貌、当前客观状态、前情对话与本轮最新剧情，"
+                "构造符合目标生图工具 JSON Schema 的入参对象。\n"
+                "核心铁律：\n"
+                "1. 若 <user_input> 明确指定了想看的画面/动作/自拍视角，优先满足玩家指定的视觉焦点；否则选取本轮最具定格画面感与情绪张力的核心瞬间。\n"
+                "2. 纯视觉化转译：`prompt` 必须是 100~260 字可直接用于 AI 绘图的纯画面描述（景别构图、在场人物具体外貌特征与当前衣着状态、"
+                "肢体动作与眼神微表情、环境空间陈设道具、时间光线与色彩氛围、指定画风）。\n"
+                "3. 严禁照抄任何人物对白台词、金额数字、心理独白抽象句或小说旁白套话。\n"
+                "4. 仅输出严格 JSON 对象，不要附加任何解释或 Markdown 代码块。"
             )
             user_prompt = (
                 f"目标工具：{target_tool.exposed_name}\n"
-                f"参数 Schema：{json.dumps(effective_schema, ensure_ascii=False)[:1200]}\n"
-                f"固定画风要求：{style_prompt or '贴合当前剧情氛围的高质量场景插画'}\n"
-                + ref_hint
-                + (f"角色外貌参考：\n{identity_excerpt}\n\n" if identity_excerpt else "")
-                + f"本轮最新剧情正文：\n{scene_excerpt}\n\n"
-                f"请输出 JSON 对象，确保 `{prompt_field}` 清晰描绘本轮最具画面感的瞬间，包含人物外貌、穿着、动作神态、场景环境、光线氛围与指定画风。"
+                f"参数 Schema：{json.dumps(effective_schema, ensure_ascii=False)[:1400]}\n\n"
+                f"{context_body}\n\n"
+                f"请输出 JSON 对象，确保 `{prompt_field}` 为高质量纯视觉画面描述词"
+                + ("，并填写简洁准确的 `negative_prompt`。" if "negative_prompt" in other_required else "。")
             )
         else:
             sys_prompt = (
-                "你是场景插画提示词提炼器。请将给定剧情片段提炼为一段可直接用于 AI 绘图的画面描述词（100~220 字），"
-                "包含人物外貌特征、穿着、动作神态、场景环境、光线氛围与指定画风。直接输出画面描述词正文，不要加任何前缀、引号或解释。"
+                "你是场景插画提示词提炼器（AI 视觉导演）。请结合角色身份外貌、当前客观状态、前情对话与本轮最新剧情，"
+                "提炼一段可直接用于 AI 绘图的纯视觉画面描述词（100~260 字）。\n"
+                "核心铁律：\n"
+                "1. 若 <user_input> 明确指定了想看的画面/动作/自拍视角，优先满足玩家指定的视觉焦点；否则选取本轮最具定格画面感与情绪张力的核心瞬间。\n"
+                "2. 必须写清：景别构图、在场人物具体外貌特征与当前衣着状态、具体动作姿态与眼神微表情、环境陈设道具、时间光线与色彩氛围、指定画风。\n"
+                "3. 严禁照抄任何人物对白台词、金额数字、心理独白抽象句或小说旁白套话；严禁添加任何前缀、引号、标题或解释，直接输出画面描述词正文。"
             )
-            user_prompt = (
-                f"固定画风要求：{style_prompt or '贴合当前剧情氛围的高质量场景插画'}\n"
-                + ref_hint
-                + (f"角色外貌参考：\n{identity_excerpt}\n\n" if identity_excerpt else "")
-                + f"本轮最新剧情正文：\n{scene_excerpt}"
+            user_prompt = f"{context_body}\n\n请直接输出本轮场景的纯视觉画面描述词正文："
+
+        for slot_name, resolved in candidate_slots:
+            model_ceiling = max(512, int(getattr(resolved.model, "max_output_tokens", 8192) or 8192))
+            supports_reasoning = bool(getattr(resolved.model, "supports_reasoning", False))
+            # 为推理模型预留充裕的思考链预算（写完画面词即自然 EOS 停止，防止思考耗尽截断正文）
+            eff_max_tokens = (
+                min(6144, model_ceiling)
+                if supports_reasoning
+                else min(1200, model_ceiling)
             )
 
-        try:
-            reply = await asyncio.wait_for(
-                self.llm_registry.complete_for_slot(
+            try:
+                reply = await asyncio.wait_for(
+                    self.llm_registry.complete_for_slot(
+                        card.id,
+                        slot_name,
+                        LLMContext(
+                            system_prompt=sys_prompt,
+                            messages=[UserMessage(content=user_prompt)],
+                            tools=[],
+                        ),
+                        StreamOptions(
+                            temperature=0.6,
+                            max_tokens=eff_max_tokens,
+                            thinking_level="off",
+                            cache_retention="none",
+                            apply_pinned_prompt=False,
+                            timeout=60.0,
+                            max_retries=1,
+                            session_id=f"{card.id}:fallback_image",
+                        ),
+                    ),
+                    timeout=65.0,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "后台补图模型提炼异常 (card=%s, slot=%s, model=%s): %s",
                     card.id,
-                    chosen_slot,
-                    LLMContext(
-                        system_prompt=sys_prompt,
-                        messages=[UserMessage(content=user_prompt)],
-                        tools=[],
-                    ),
-                    StreamOptions(
-                        temperature=0.6,
-                        max_tokens=384,
-                        thinking_level="off",
-                        cache_retention="none",
-                        apply_pinned_prompt=False,
-                        timeout=25.0,
-                        max_retries=0,
-                        session_id=f"{card.id}:fallback_image",
-                    ),
-                ),
-                timeout=25.0,
-            )
+                    slot_name,
+                    resolved.model.id,
+                    exc,
+                )
+                continue
+
             raw_text = "\n".join(
                 b.text for b in reply.content if isinstance(b, TextBlock) and b.text
             ).strip()
             if reply.stop_reason in ("error", "aborted") or not raw_text:
-                return fallback_args, fallback_plain[:500]
+                logger.warning(
+                    "后台补图模型未返回有效文本 (card=%s, slot=%s, model=%s, stop_reason=%s, error=%s)",
+                    card.id,
+                    slot_name,
+                    resolved.model.id,
+                    reply.stop_reason,
+                    (reply.error_message or "")[:200],
+                )
+                continue
+
+            cleaned_text = self._clean_extracted_prompt_text(raw_text)
+            if not cleaned_text:
+                continue
 
             if other_required:
-                parsed = parse_json_with_repair(raw_text)
+                try:
+                    parsed = parse_json_with_repair(cleaned_text)
+                except Exception:
+                    parsed = None
                 if isinstance(parsed, dict):
-                    prompt_val = str(parsed.get(prompt_field) or "").strip() or fallback_plain
+                    prompt_val = str(parsed.get(prompt_field) or "").strip()
+                    if prompt_val:
+                        if style_prompt and style_prompt not in prompt_val:
+                            prompt_val = f"{style_prompt}，{prompt_val}"
+                        parsed[prompt_field] = prompt_val[:800]
+                        return (
+                            ensure_required_negative_prompt(effective_schema, parsed),
+                            prompt_val[:500],
+                        )
+                # 关键容错：若模型直接输出纯画面描述词而非 JSON，且其余必填项仅是可兜底的 negative_prompt，则直接采用模型产出
+                if not non_neg_other_required and not cleaned_text.startswith(("{", "[")):
+                    prompt_val = cleaned_text
                     if style_prompt and style_prompt not in prompt_val:
                         prompt_val = f"{style_prompt}，{prompt_val}"
-                    parsed[prompt_field] = prompt_val[:800]
-                    return ensure_required_negative_prompt(effective_schema, parsed), prompt_val[:500]
-                return fallback_args, fallback_plain[:500]
+                    prompt_val = prompt_val[:800]
+                    return (
+                        ensure_required_negative_prompt(
+                            effective_schema,
+                            {prompt_field: prompt_val},
+                        ),
+                        prompt_val[:500],
+                    )
+                logger.warning(
+                    "后台补图模型 JSON 结构解析未命中必填字段 (card=%s, slot=%s, snippet=%s)",
+                    card.id,
+                    slot_name,
+                    cleaned_text[:120],
+                )
+                continue
 
-            cleaned = raw_text.strip().strip("\"'`")
-            if style_prompt and style_prompt not in cleaned:
-                cleaned = f"{style_prompt}，{cleaned}"
-            cleaned = cleaned[:800]
-            return ensure_required_negative_prompt(effective_schema, {prompt_field: cleaned}), cleaned[:500]
-        except Exception as exc:
-            logger.debug("后台补图提示词提炼降级使用正文摘要 (card=%s): %s", card.id, exc)
-            return fallback_args, fallback_plain[:500]
+            # other_required 为空：若模型习惯性包了一层 JSON 对象也自动解包提取 prompt
+            final_prompt = cleaned_text
+            if cleaned_text.startswith("{") and cleaned_text.endswith("}"):
+                try:
+                    maybe_obj = parse_json_with_repair(cleaned_text)
+                except Exception:
+                    maybe_obj = None
+                if isinstance(maybe_obj, dict) and str(maybe_obj.get(prompt_field) or "").strip():
+                    final_prompt = str(maybe_obj[prompt_field]).strip()
+            if style_prompt and style_prompt not in final_prompt:
+                final_prompt = f"{style_prompt}，{final_prompt}"
+            final_prompt = final_prompt[:800]
+            return (
+                ensure_required_negative_prompt(
+                    effective_schema,
+                    {prompt_field: final_prompt},
+                ),
+                final_prompt[:500],
+            )
+
+        logger.warning(
+            "后台补图所有候选模型槽位均未能提炼有效画面提示词 (card=%s)，已跳过生图以杜绝直发小说原文",
+            card.id,
+        )
+        return None
 
     def _maybe_schedule_fallback_image_generation(
         self,
@@ -757,17 +970,33 @@ class TurnOrchestrator:
         main_tool_trace: list[dict[str, Any]],
         online_image_tools: Sequence[MCPExposedTool],
         cooldown_allowed: bool,
+        user_text: str = "",
+        director_note: str | None = None,
+        state_schema: StateSchema | None = None,
+        state_current: StateCurrent | None = None,
+        recent_turns: Sequence[TurnRecord] | None = None,
     ) -> asyncio.Task[None] | None:
-        """在 every_turn 模式下检测主模型漏调生图工具并调度后台异步补图兜底。"""
+        """检测 every_turn 或 auto 显式求图场景下主模型漏调生图工具，并调度后台独立视觉模型异步补图。"""
         img_cfg = card.image_gen_config
-        if img_cfg.mode != "every_turn" or not img_cfg.enforce_fallback:
+        if img_cfg.mode == "off" or not img_cfg.enforce_fallback:
             return None
-        if not online_image_tools or not cooldown_allowed:
+        if not online_image_tools:
             return None
         if any(isinstance(e, dict) and e.get("is_image_tool") for e in main_tool_trace):
             return None
         assistant_text = extract_plain_text_from_blocks(assistant_content_dicts).strip()
         if not assistant_text:
+            return None
+
+        explicit_user_req = detect_user_image_request(user_text)
+        narrative_promise = detect_narrative_image_promise(assistant_text)
+        if img_cfg.mode == "every_turn":
+            if not cooldown_allowed and not explicit_user_req:
+                return None
+        elif img_cfg.mode == "auto":
+            if not explicit_user_req and not (cooldown_allowed and narrative_promise):
+                return None
+        else:
             return None
 
         ref_active = has_effective_reference_image(
@@ -784,22 +1013,31 @@ class TurnOrchestrator:
 
         expected_generation = self.get_card_generation(card.id)
         card_id = card.id
+        recent_snapshot = list(recent_turns[-4:]) if recent_turns else None
 
         async def _run_fallback() -> None:
             try:
-                args, prompt_summary = await self._build_fallback_image_arguments(
+                built = await self._build_fallback_image_arguments(
                     card=card,
                     vfs=vfs,
                     assistant_text=assistant_text,
                     target_tool=target_tool,
+                    user_text=user_text,
+                    director_note=director_note,
+                    state_schema=state_schema,
+                    state_current=state_current,
+                    recent_turns=recent_snapshot,
                 )
+                if built is None:
+                    return
+                args, prompt_summary = built
                 # 二次检查时空代际与工具实时在线状态，防 Rewind/删卡/服务关停后误提交
                 if self.get_card_generation(card_id) != expected_generation:
                     return
                 if self.mcp_hub is None or self.mcp_hub.get_exposed_tool(target_tool.exposed_name) is None:
                     return
                 latest_card = await self.repo.get_card(card_id)
-                if latest_card is None or latest_card.image_gen_config.mode != "every_turn":
+                if latest_card is None or latest_card.image_gen_config.mode == "off":
                     return
 
                 trace_entry = {
@@ -1755,7 +1993,7 @@ class TurnOrchestrator:
 
             # 7. 拼装 MainAgent 上下文（排除当前 running turn 本身，透传 P0 必达世界书、滑动去重与动态尾部生图指令）
             online_image_tools, image_cooldown_allowed, image_gen_directive = (
-                await self._prepare_turn_image_gen(card)
+                await self._prepare_turn_image_gen(card, user_text=user_text)
             )
             allow_image_tools = card.image_gen_config.mode != "off"
             effective_recall_tokens = await self._get_effective_fts_recall_max_tokens()
@@ -1916,6 +2154,11 @@ class TurnOrchestrator:
                     main_tool_trace=main_result.tool_trace,
                     online_image_tools=online_image_tools,
                     cooldown_allowed=image_cooldown_allowed,
+                    user_text=user_text,
+                    director_note=director_note,
+                    state_schema=state_schema,
+                    state_current=state_current,
+                    recent_turns=active_turns_before,
                 )
             return final_turn
 
@@ -2473,8 +2716,9 @@ class TurnOrchestrator:
                 if refreshed is not None:
                     card = refreshed
 
+            regen_user_text = extract_plain_text_from_blocks(last_turn.user_content)
             online_image_tools_r, image_cooldown_allowed_r, image_gen_directive_r = (
-                await self._prepare_turn_image_gen(card)
+                await self._prepare_turn_image_gen(card, user_text=regen_user_text)
             )
             allow_image_tools_r = card.image_gen_config.mode != "off"
             effective_recall_tokens_r = await self._get_effective_fts_recall_max_tokens()
@@ -2548,6 +2792,7 @@ class TurnOrchestrator:
             applied_state_patches: list[dict[str, Any]] = []
             state_usage: dict[str, Any] | None = None
             state_degraded_error: str | None = None
+            regen_active_before: list[TurnRecord] = []
             if main_result.status == "completed":
                 await self.repo.update_turn(
                     last_turn.id,
@@ -2630,6 +2875,11 @@ class TurnOrchestrator:
                     main_tool_trace=main_result.tool_trace,
                     online_image_tools=online_image_tools_r,
                     cooldown_allowed=image_cooldown_allowed_r,
+                    user_text=regen_user_text,
+                    director_note=last_turn.director_note,
+                    state_schema=state_schema,
+                    state_current=state_current,
+                    recent_turns=regen_active_before,
                 )
             return updated_turn
 
