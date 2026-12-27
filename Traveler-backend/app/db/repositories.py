@@ -1618,26 +1618,53 @@ class Repository:
         return self._row_to_media(row) if row else None
 
     async def delete_media_asset(self, media_id: str) -> tuple[MediaAssetRecord | None, list[str]]:
-        """删除单条多媒体记录，并自动解除任何引用该媒体为头像的角色卡绑定。"""
+        """删除单条多媒体记录，并自动解除任何引用该媒体为头像或生图参考图的角色卡绑定。"""
         async with self.db.transaction() as conn:
             async with conn.execute("SELECT * FROM media_assets WHERE id = ?", (media_id,)) as cur:
                 row = await cur.fetchone()
             if row is None:
                 return None, []
             asset = self._row_to_media(row)
+            ts_now = now_ts()
+            affected_set: set[str] = set()
             async with conn.execute(
                 "SELECT id FROM cards WHERE avatar_media_id = ?",
                 (media_id,),
             ) as card_cur:
                 affected_rows = await card_cur.fetchall()
-            affected_card_ids = [str(r["id"]) for r in affected_rows]
-            if affected_card_ids:
+            avatar_card_ids = [str(r["id"]) for r in affected_rows]
+            if avatar_card_ids:
                 await conn.execute(
                     "UPDATE cards SET avatar_media_id = NULL, updated_at = ? WHERE avatar_media_id = ?",
-                    (now_ts(), media_id),
+                    (ts_now, media_id),
                 )
+                affected_set.update(avatar_card_ids)
+
+            async with conn.execute(
+                "SELECT id, image_gen_config_json FROM cards WHERE instr(image_gen_config_json, ?) > 0",
+                (media_id,),
+            ) as ref_cur:
+                ref_rows = await ref_cur.fetchall()
+            for ref_row in ref_rows:
+                raw_cfg = _json_loads(ref_row["image_gen_config_json"], {})
+                if not isinstance(raw_cfg, dict):
+                    continue
+                if str(raw_cfg.get("reference_media_id") or "") != media_id:
+                    continue
+                updated_cfg = dict(raw_cfg)
+                updated_cfg["reference_media_id"] = None
+                if updated_cfg.get("reference_image_source") == "media":
+                    updated_cfg["reference_image_source"] = "none"
+                validated_cfg = ImageGenConfig.model_validate(updated_cfg)
+                cid = str(ref_row["id"])
+                await conn.execute(
+                    "UPDATE cards SET image_gen_config_json = ?, updated_at = ? WHERE id = ?",
+                    (_json_dumps(validated_cfg.model_dump()), ts_now, cid),
+                )
+                affected_set.add(cid)
+
             await conn.execute("DELETE FROM media_assets WHERE id = ?", (media_id,))
-            return asset, affected_card_ids
+            return asset, sorted(affected_set)
 
     async def list_media_assets(
         self,

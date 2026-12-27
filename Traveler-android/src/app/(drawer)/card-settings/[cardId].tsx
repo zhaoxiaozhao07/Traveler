@@ -10,6 +10,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -71,6 +72,7 @@ import type {
   PacingStyle,
   PlayerAssistConfig,
   PlayerAssistLengthPreset,
+  ReferenceImageSource,
 } from '@/api/types';
 import {
   AuthImage,
@@ -321,6 +323,15 @@ function StateTrackingSection({
   const serverImgPreferredTool = card.image_gen_config?.preferred_tool ?? '';
   const serverImgCooldown = card.image_gen_config?.cooldown_turns ?? null;
   const serverImgFallback = card.image_gen_config?.enforce_fallback ?? true;
+  const serverImgRefSource: ReferenceImageSource =
+    card.image_gen_config?.reference_image_source ?? 'none';
+  const serverImgRefMediaId =
+    card.image_gen_config?.reference_media_id ?? null;
+  const serverImgRefUrl = card.image_gen_config?.reference_image_url ?? '';
+  const serverImgRefParam = card.image_gen_config?.reference_image_param ?? '';
+  const serverImgRefStrength =
+    card.image_gen_config?.reference_strength ?? null;
+
   const [imgMode, setImgMode] = useState<ImageGenMode>(serverImgMode);
   const [imgStyleInput, setImgStyleInput] = useState(serverImgStyle);
   const [imgPreferredTool, setImgPreferredTool] = useState(
@@ -330,6 +341,17 @@ function StateTrackingSection({
     serverImgCooldown,
   );
   const [imgFallback, setImgFallback] = useState(serverImgFallback);
+  const [imgRefSource, setImgRefSource] =
+    useState<ReferenceImageSource>(serverImgRefSource);
+  const [imgRefUrlInput, setImgRefUrlInput] = useState(serverImgRefUrl);
+  const [imgRefParam, setImgRefParam] = useState(serverImgRefParam);
+  const [imgRefStrengthInput, setImgRefStrengthInput] = useState(
+    serverImgRefStrength !== null && serverImgRefStrength !== undefined
+      ? String(serverImgRefStrength)
+      : '',
+  );
+  const [refImgUploading, setRefImgUploading] = useState(false);
+  const [refUrlPreviewBroken, setRefUrlPreviewBroken] = useState(false);
 
   useEffect(() => {
     setEnabled(serverEnabled);
@@ -364,12 +386,25 @@ function StateTrackingSection({
     setImgPreferredTool(serverImgPreferredTool);
     setImgCooldown(serverImgCooldown);
     setImgFallback(serverImgFallback);
+    setImgRefSource(serverImgRefSource);
+    setImgRefUrlInput(serverImgRefUrl);
+    setImgRefParam(serverImgRefParam);
+    setImgRefStrengthInput(
+      serverImgRefStrength !== null && serverImgRefStrength !== undefined
+        ? String(serverImgRefStrength)
+        : '',
+    );
+    setRefUrlPreviewBroken(false);
   }, [
     card.id,
     serverImgCooldown,
     serverImgFallback,
     serverImgMode,
     serverImgPreferredTool,
+    serverImgRefParam,
+    serverImgRefSource,
+    serverImgRefStrength,
+    serverImgRefUrl,
     serverImgStyle,
   ]);
 
@@ -544,6 +579,12 @@ function StateTrackingSection({
       if (patch.preferred_tool !== undefined) {
         setImgPreferredTool(patch.preferred_tool ?? '');
       }
+      if (patch.reference_image_source !== undefined) {
+        setImgRefSource(patch.reference_image_source);
+      }
+      if (patch.reference_image_param !== undefined) {
+        setImgRefParam(patch.reference_image_param ?? '');
+      }
     },
     onSuccess: (updated, patch) => {
       queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
@@ -562,7 +603,7 @@ function StateTrackingSection({
       } else if (patch.style_prompt !== undefined) {
         toast.success('已保存固定画风约束');
       } else if (patch.preferred_tool !== undefined) {
-        toast.success('已更新优先文生图工具');
+        toast.success('已更新优先调用生图工具');
       } else if (patch.cooldown_turns !== undefined) {
         toast.success('已更新单卡生图间隔轮次');
       } else if (patch.enforce_fallback !== undefined) {
@@ -571,6 +612,32 @@ function StateTrackingSection({
             ? '已开启漏调后台异步补图兜底'
             : '已关闭漏调后台异步补图兜底',
         );
+      } else if (patch.reference_image_url !== undefined) {
+        toast.success(
+          patch.reference_image_url
+            ? '已保存参考图外部链接'
+            : '已清空参考图外部链接',
+        );
+      } else if (patch.reference_image_param !== undefined) {
+        toast.success(
+          patch.reference_image_param
+            ? `已指定参考图参数名：${patch.reference_image_param}`
+            : '已恢复自动匹配工具参考图参数',
+        );
+      } else if (patch.reference_strength !== undefined) {
+        toast.success(
+          patch.reference_strength !== null
+            ? `已保存参考图权重：${patch.reference_strength}`
+            : '已恢复服务端默认参考图权重',
+        );
+      } else if (patch.reference_image_source !== undefined) {
+        const labelMap: Record<ReferenceImageSource, string> = {
+          none: '不使用固定参考图',
+          avatar: '复用角色卡头像',
+          media: '使用本地上传参考图',
+          url: '使用外部图像链接',
+        };
+        toast.success(`参考图来源已切换：${labelMap[patch.reference_image_source]}`);
       }
     },
     onError: (err) => {
@@ -578,9 +645,118 @@ function StateTrackingSection({
       setImgCooldown(serverImgCooldown);
       setImgFallback(serverImgFallback);
       setImgPreferredTool(serverImgPreferredTool);
+      setImgRefSource(serverImgRefSource);
+      setImgRefParam(serverImgRefParam);
       toast.error(err instanceof Error ? err.message : '更新自动生图配置失败');
     },
   });
+
+  const handlePickAndUploadRefImage = async () => {
+    if (refImgUploading) {
+      return;
+    }
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        toast.warn('未授予相册访问权限，无法上传参考图');
+        return;
+      }
+      const picked = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: false,
+        quality: 0.92,
+      });
+      if (picked.canceled || !picked.assets || picked.assets.length === 0) {
+        return;
+      }
+      const asset = picked.assets[0];
+      setRefImgUploading(true);
+      const ext = (asset.mimeType?.split('/')[1] || 'png').replace('jpeg', 'jpg');
+      const uploaded = await uploadMedia(card.id, {
+        fileUri: asset.uri,
+        fileName: asset.fileName || `ref-${Date.now()}.${ext}`,
+        mimeType: asset.mimeType || 'image/png',
+        sizeBytes: asset.fileSize,
+      });
+      const updated = await patchCardConfig(card.id, {
+        image_gen_config: {
+          reference_image_source: 'media',
+          reference_media_id: uploaded.id,
+        },
+      });
+      queryClient.setQueryData(queryKeys.card(updated.id), updated);
+      queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
+        prev?.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: ['media'] });
+      toast.success('固定参考图已上传并绑定');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '上传参考图失败');
+    } finally {
+      setRefImgUploading(false);
+    }
+  };
+
+  const hasEffectiveRefImage = useMemo(() => {
+    if (imgRefSource === 'avatar') {
+      return Boolean(card.avatar_media_id);
+    }
+    if (imgRefSource === 'media') {
+      return Boolean(serverImgRefMediaId);
+    }
+    if (imgRefSource === 'url') {
+      return Boolean(serverImgRefUrl.trim());
+    }
+    return false;
+  }, [card.avatar_media_id, imgRefSource, serverImgRefMediaId, serverImgRefUrl]);
+
+  const selectedOnlineImageTool = useMemo(() => {
+    if (!imgPreferredTool || !imageMcpStatus?.online_tools) {
+      return null;
+    }
+    return (
+      imageMcpStatus.online_tools.find(
+        (t) =>
+          t.exposed_name === imgPreferredTool ||
+          t.raw_name === imgPreferredTool,
+      ) ?? null
+    );
+  }, [imageMcpStatus?.online_tools, imgPreferredTool]);
+
+  const availableRefParams = useMemo(() => {
+    if (selectedOnlineImageTool?.image_input_params?.length) {
+      return selectedOnlineImageTool.image_input_params;
+    }
+    const merged = new Set<string>();
+    for (const t of imageMcpStatus?.online_tools ?? []) {
+      for (const p of t.image_input_params ?? []) {
+        merged.add(p);
+      }
+    }
+    return Array.from(merged);
+  }, [imageMcpStatus?.online_tools, selectedOnlineImageTool]);
+
+  const showToolRefMismatchHint = Boolean(
+    hasEffectiveRefImage &&
+      selectedOnlineImageTool &&
+      selectedOnlineImageTool.supports_reference_image === false &&
+      !imgRefParam.trim(),
+  );
+
+  const handleSaveRefStrength = () => {
+    const raw = imgRefStrengthInput.trim();
+    if (!raw) {
+      imageGenMutation.mutate({ reference_strength: null });
+      return;
+    }
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num < 0 || num > 100) {
+      toast.error('参考图权重必须为 0 到 100 之间的数字');
+      return;
+    }
+    imageGenMutation.mutate({ reference_strength: num });
+  };
 
   const handleSaveCustomAssistLength = () => {
     const minRes = parseStrictInt(minCharsInput, '最小字数', 20, 1500);
@@ -1257,10 +1433,17 @@ function StateTrackingSection({
                 </Text>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                   {[
-                    { val: '', label: '自动优先文生图' },
+                    {
+                      val: '',
+                      label: hasEffectiveRefImage
+                        ? '自动优先图生图'
+                        : '自动优先文生图',
+                    },
                     ...imageMcpStatus.online_tools.map((t) => ({
                       val: t.exposed_name,
-                      label: t.raw_name,
+                      label: t.supports_reference_image
+                        ? `${t.raw_name}（参考图）`
+                        : t.raw_name,
                     })),
                   ].map((opt) => {
                     const active = imgPreferredTool === opt.val;
@@ -1343,6 +1526,335 @@ function StateTrackingSection({
                   );
                 })}
               </View>
+            </View>
+
+            {/* 固定参考图（图生图风格与人物一致性） */}
+            <View
+              style={{
+                gap: 10,
+                padding: 12,
+                borderRadius: radii.md,
+                backgroundColor: colors.background,
+                borderWidth: 1,
+                borderColor: colors.border,
+              }}
+            >
+              <View style={{ gap: 4 }}>
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: '600',
+                    color: colors.foreground,
+                  }}
+                >
+                  固定参考图（图生图一致性）
+                </Text>
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
+                  调用图生图工具时由后端自动注入参考图（本地图片自动转 Base64，公网链接直传），不占对话上下文。
+                </Text>
+              </View>
+
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                {(
+                  [
+                    ['none', '不使用'],
+                    ['avatar', '角色头像'],
+                    ['media', '上传图片'],
+                    ['url', '图片链接'],
+                  ] as ReadonlyArray<[ReferenceImageSource, string]>
+                ).map(([srcId, label]) => {
+                  const active = imgRefSource === srcId;
+                  return (
+                    <Pressable
+                      key={srcId}
+                      disabled={active || imageGenMutation.isPending}
+                      onPress={() =>
+                        imageGenMutation.mutate({
+                          reference_image_source: srcId,
+                        })
+                      }
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: radii.md,
+                        backgroundColor: active
+                          ? colors.primary
+                          : colors.surface1,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: active ? '600' : '500',
+                          color: active ? colors.primaryFg : colors.foreground,
+                        }}
+                      >
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              {imgRefSource === 'avatar' ? (
+                card.avatar_media_id ? (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 10,
+                    }}
+                  >
+                    <AuthImage
+                      mediaId={card.avatar_media_id}
+                      fallbackText={card.name}
+                      borderRadius={10}
+                      style={{ width: 52, height: 52 }}
+                    />
+                    <Text
+                      style={{
+                        flex: 1,
+                        fontSize: 11,
+                        color: colors.foregroundMuted,
+                      }}
+                    >
+                      已绑定当前角色卡头像作为固定参考图，更换头像后自动同步生效。
+                    </Text>
+                  </View>
+                ) : (
+                  <Text style={{ fontSize: 11, color: colors.directorWarn }}>
+                    当前角色卡尚未设置头像，请先在上方上传头像，或切换为“上传图片 / 图片链接”；未设头像时将自动回退文生图。
+                  </Text>
+                )
+              ) : null}
+
+              {imgRefSource === 'media' ? (
+                <View style={{ gap: 8 }}>
+                  {serverImgRefMediaId ? (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 10,
+                      }}
+                    >
+                      <AuthImage
+                        mediaId={serverImgRefMediaId}
+                        fallbackText="参考图"
+                        borderRadius={10}
+                        style={{ width: 56, height: 56 }}
+                      />
+                      <View style={{ flex: 1, gap: 6 }}>
+                        <View style={{ flexDirection: 'row', gap: 8 }}>
+                          <PrimaryButton
+                            label={refImgUploading ? '上传中...' : '更换图片'}
+                            variant="secondary"
+                            size="sm"
+                            loading={refImgUploading}
+                            icon={<ImagePlus size={14} color={colors.accent} />}
+                            onPress={() => void handlePickAndUploadRefImage()}
+                            style={{ flex: 1 }}
+                          />
+                          <PrimaryButton
+                            label="清除"
+                            variant="ghost"
+                            size="sm"
+                            disabled={imageGenMutation.isPending}
+                            onPress={() =>
+                              imageGenMutation.mutate({
+                                reference_image_source: 'none',
+                                reference_media_id: null,
+                              })
+                            }
+                          />
+                        </View>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: 10,
+                            color: colors.foregroundMuted,
+                          }}
+                        >
+                          媒体 ID: {serverImgRefMediaId}
+                        </Text>
+                      </View>
+                    </View>
+                  ) : (
+                    <PrimaryButton
+                      label={refImgUploading ? '上传中...' : '从相册选择参考图'}
+                      variant="secondary"
+                      size="sm"
+                      loading={refImgUploading}
+                      icon={<ImagePlus size={14} color={colors.accent} />}
+                      onPress={() => void handlePickAndUploadRefImage()}
+                    />
+                  )}
+                </View>
+              ) : null}
+
+              {imgRefSource === 'url' ? (
+                <View style={{ gap: 8 }}>
+                  <FormField
+                    label="外部图像链接（HTTP / HTTPS）"
+                    value={imgRefUrlInput}
+                    onChangeText={setImgRefUrlInput}
+                    placeholder="https://example.com/reference.png"
+                    autoCapitalize="none"
+                  />
+                  <PrimaryButton
+                    label="保存参考图链接"
+                    variant="secondary"
+                    size="sm"
+                    loading={imageGenMutation.isPending}
+                    disabled={
+                      imageGenMutation.isPending ||
+                      imgRefUrlInput.trim() === serverImgRefUrl.trim()
+                    }
+                    onPress={() =>
+                      imageGenMutation.mutate({
+                        reference_image_source: 'url',
+                        reference_image_url: imgRefUrlInput.trim(),
+                      })
+                    }
+                  />
+                  {serverImgRefUrl.trim() ? (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 10,
+                      }}
+                    >
+                      {!refUrlPreviewBroken ? (
+                        <Image
+                          source={{ uri: serverImgRefUrl }}
+                          onError={() => setRefUrlPreviewBroken(true)}
+                          style={{
+                            width: 48,
+                            height: 48,
+                            borderRadius: 8,
+                            backgroundColor: colors.surface1,
+                          }}
+                        />
+                      ) : null}
+                      <Text
+                        style={{
+                          flex: 1,
+                          fontSize: 11,
+                          color: colors.foregroundMuted,
+                        }}
+                      >
+                        {refUrlPreviewBroken
+                          ? '预览加载失败（可能受防盗链限制），不影响服务端向生图 MCP 传入该链接。'
+                          : '已绑定外部参考图链接，调用图生图工具时将自动传入。'}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {imgRefSource !== 'none' ? (
+                <View style={{ gap: 8 }}>
+                  {availableRefParams.length > 0 ? (
+                    <View style={{ gap: 6 }}>
+                      <Text
+                        style={{ fontSize: 12, color: colors.foregroundMuted }}
+                      >
+                        参考图参数名（可选覆写）：
+                      </Text>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          flexWrap: 'wrap',
+                          gap: 6,
+                        }}
+                      >
+                        {[
+                          { val: '', label: '自动识别' },
+                          ...availableRefParams.map((p) => ({
+                            val: p,
+                            label: p,
+                          })),
+                        ].map((opt) => {
+                          const active = imgRefParam === opt.val;
+                          return (
+                            <Pressable
+                              key={opt.val || '__auto_ref_param__'}
+                              disabled={active || imageGenMutation.isPending}
+                              onPress={() =>
+                                imageGenMutation.mutate({
+                                  reference_image_param: opt.val || null,
+                                })
+                              }
+                              style={{
+                                paddingHorizontal: 10,
+                                paddingVertical: 5,
+                                borderRadius: radii.md,
+                                backgroundColor: active
+                                  ? colors.primary
+                                  : colors.surface1,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: active ? '600' : '500',
+                                  color: active
+                                    ? colors.primaryFg
+                                    : colors.foreground,
+                                }}
+                              >
+                                {opt.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  ) : null}
+
+                  <FormField
+                    label="参考图权重（可选，0~100，留空用服务端默认）"
+                    value={imgRefStrengthInput}
+                    onChangeText={setImgRefStrengthInput}
+                    placeholder="例如 1.0"
+                    keyboardType="decimal-pad"
+                  />
+                  <PrimaryButton
+                    label="保存参考图权重"
+                    variant="secondary"
+                    size="sm"
+                    loading={imageGenMutation.isPending}
+                    disabled={
+                      imageGenMutation.isPending ||
+                      imgRefStrengthInput.trim() ===
+                        (serverImgRefStrength !== null &&
+                        serverImgRefStrength !== undefined
+                          ? String(serverImgRefStrength)
+                          : '')
+                    }
+                    onPress={handleSaveRefStrength}
+                  />
+                </View>
+              ) : null}
+
+              {showToolRefMismatchHint ? (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'flex-start',
+                    gap: 6,
+                    padding: 8,
+                    borderRadius: radii.sm,
+                    backgroundColor: colors.warnSoft,
+                  }}
+                >
+                  <AlertTriangle size={14} color={colors.directorWarn} />
+                  <Text style={{ flex: 1, fontSize: 11, color: colors.directorWarn }}>
+                    当前选中的优先工具未检测到参考图参数，建议切换为“自动优先图生图”或选择带“参考图”标注的工具。
+                  </Text>
+                </View>
+              ) : null}
             </View>
 
             {imgMode === 'every_turn' ? (

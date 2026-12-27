@@ -24,6 +24,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.types.jsonrpc import CONNECTION_CLOSED, INVALID_REQUEST, REQUEST_TIMEOUT
 from pydantic import BaseModel, Field
 
+from app.sandbox.image_schema import detect_image_input_params, detect_strength_param
 from app.sandbox.script_runner import is_sensitive_env_var, truncate_output_head_tail
 
 logger = logging.getLogger(__name__)
@@ -1413,6 +1414,9 @@ class MCPHub:
                     "server_id": t.server_id,
                     "raw_name": t.raw_name,
                     "description": t.description,
+                    "image_input_params": (img_params := detect_image_input_params(t.input_schema)),
+                    "supports_reference_image": bool(img_params),
+                    "strength_param": detect_strength_param(t.input_schema),
                 }
                 for t in online_tools
             ],

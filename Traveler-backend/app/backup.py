@@ -640,6 +640,45 @@ async def import_card_zip(
         old_avatar = orig_card.get("avatar_media_id")
         if isinstance(old_avatar, str) and old_avatar in media_id_map:
             orig_card["avatar_media_id"] = media_id_map[old_avatar]
+
+        # 同步重映射 image_gen_config 中的 reference_media_id（SQLite 与工作区 card.yaml 保持一致）
+        raw_img_cfg = orig_card.get("image_gen_config_json")
+        if isinstance(raw_img_cfg, str) and raw_img_cfg.strip():
+            try:
+                parsed_img_cfg = json.loads(raw_img_cfg)
+            except Exception:
+                parsed_img_cfg = None
+            if isinstance(parsed_img_cfg, dict):
+                old_ref_mid = parsed_img_cfg.get("reference_media_id")
+                if isinstance(old_ref_mid, str) and old_ref_mid in media_id_map:
+                    new_ref_mid = media_id_map[old_ref_mid]
+                    parsed_img_cfg["reference_media_id"] = new_ref_mid
+                    orig_card["image_gen_config_json"] = json.dumps(
+                        parsed_img_cfg, ensure_ascii=False
+                    )
+                    yaml_path = card_dir / "card.yaml"
+                    if yaml_path.is_file():
+                        try:
+                            meta = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+                            if isinstance(meta, dict) and isinstance(
+                                meta.get("image_gen_config"), dict
+                            ):
+                                if meta["image_gen_config"].get("reference_media_id") == old_ref_mid:
+                                    meta["image_gen_config"]["reference_media_id"] = new_ref_mid
+                                    yaml_path.write_text(
+                                        yaml.safe_dump(
+                                            meta,
+                                            allow_unicode=True,
+                                            sort_keys=False,
+                                        ),
+                                        encoding="utf-8",
+                                    )
+                        except Exception as exc:
+                            logger.warning(
+                                "导入重映射 card.yaml 中的 reference_media_id 失败 (card=%s): %s",
+                                target_card_id,
+                                exc,
+                            )
     else:
         orig_card["id"] = target_card_id
 

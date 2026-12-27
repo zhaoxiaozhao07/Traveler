@@ -22,9 +22,21 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from app.config import Settings
-from app.db.models import ImageGenConfig, MediaAssetRecord, new_uuid7, now_ts
+from app.db.models import (
+    ImageGenConfig,
+    MediaAssetRecord,
+    has_effective_reference_image,
+    new_uuid7,
+    now_ts,
+)
 from app.db.repositories import Repository
 from app.llm.utils import get_default_ssl_context
+from app.sandbox.image_schema import (
+    detect_image_input_params,
+    detect_strength_param,
+    ensure_required_negative_prompt,
+    pick_reference_param_for_source,
+)
 from app.sandbox.mcp_hub import MCPHub
 from app.transport.ws_manager import WSManager
 
@@ -163,16 +175,19 @@ def is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
     return False
 
 
-async def _validate_remote_image_url(url: str) -> None:
-    """SSRF 防护：校验协议、主机名与 DNS 解析后的全部 IP 地址均属于公网安全地址。"""
-    parsed = urlparse(url)
+def validate_reference_image_url_static(url: str) -> str:
+    """静态校验参考图外部链接的协议、主机名与字面量 IP（不发起阻塞 DNS，用于配置入口防 SSRF）。"""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("参考图链接不能为空")
+    parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
-        raise PermissionError(f"禁止非 HTTP(S) 图片下载协议: {scheme!r}")
+        raise PermissionError(f"参考图链接仅允许 http/https 协议，收到: {scheme or '无'}")
 
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
-        raise PermissionError("图片下载链接缺少合法主机名")
+        raise PermissionError("参考图链接缺少合法主机名")
     if (
         hostname in _BLOCKED_HOSTNAMES
         or hostname.endswith(".localhost")
@@ -181,16 +196,28 @@ async def _validate_remote_image_url(url: str) -> None:
     ):
         raise PermissionError(f"SSRF 防护拦截敏感内部主机名: {hostname}")
 
-    # 1. 若主机名本身是 IP 字面量，直接按安全网段校验
     try:
         ip_literal = ipaddress.ip_address(hostname)
     except ValueError:
         ip_literal = None
+    if ip_literal is not None and is_blocked_ip(ip_literal):
+        raise PermissionError(f"SSRF 防护拦截非公网目标地址: {ip_literal}")
+    return cleaned
 
-    if ip_literal is not None:
-        if is_blocked_ip(ip_literal):
-            raise PermissionError(f"SSRF 防护拦截非公网目标地址: {ip_literal}")
+
+async def _validate_remote_image_url(url: str) -> None:
+    """SSRF 防护：校验协议、主机名与 DNS 解析后的全部 IP 地址均属于公网安全地址。"""
+    cleaned = validate_reference_image_url_static(url)
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+
+    # 1. 若主机名本身是 IP 字面量，静态校验阶段已完成公网网段核查
+    try:
+        ipaddress.ip_address(hostname)
         return
+    except ValueError:
+        pass
 
     # 2. 对域名执行真实 DNS 解析，确保所有解析出的 IPv4/IPv6 地址均不在禁区
     port = parsed.port or (443 if scheme == "https" else 80)
@@ -566,6 +593,105 @@ class MediaWorker:
             card_id=card_id,
         )
 
+    async def _prepare_mcp_call_arguments(
+        self,
+        *,
+        card_id: str,
+        exposed_tool_name: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        """在后台实际调用 MCP 前按单卡参考图配置动态注入图像载荷、参考权重与必填反向提示词。"""
+        call_args: dict[str, Any] = dict(arguments or {})
+        get_tool_fn = getattr(self.mcp_hub, "get_exposed_tool", None)
+        tool_def = get_tool_fn(exposed_tool_name) if callable(get_tool_fn) else None
+        if tool_def is None:
+            return call_args
+
+        input_schema = getattr(tool_def, "input_schema", None) or {}
+        call_args = ensure_required_negative_prompt(input_schema, call_args)
+
+        get_card_fn = getattr(self.repo, "get_card", None)
+        card = await get_card_fn(card_id) if callable(get_card_fn) else None
+        if card is None:
+            return call_args
+
+        cfg = card.image_gen_config
+        if not has_effective_reference_image(cfg, avatar_media_id=card.avatar_media_id):
+            return call_args
+
+        source = cfg.reference_image_source
+        target_param: str | None = None
+        is_array = False
+        payload_str: str | None = None
+
+        if source in ("avatar", "media"):
+            ref_mid = card.avatar_media_id if source == "avatar" else cfg.reference_media_id
+            if not ref_mid:
+                return call_args
+            target_param, is_array, encoding_mode = pick_reference_param_for_source(
+                input_schema,
+                is_local_bytes=True,
+                explicit_param=cfg.reference_image_param,
+            )
+            if target_param is None:
+                return call_args
+
+            asset = await self.repo.get_media_asset(ref_mid)
+            if asset is None or asset.card_id != card_id or asset.status != "ready":
+                raise RuntimeError(f"参考图媒体资源不可用或不属于当前角色卡: {ref_mid}")
+
+            media_root = self.settings.media_dir.resolve()
+            abs_path = (media_root / asset.rel_path).resolve()
+            try:
+                abs_path.relative_to(media_root)
+            except ValueError as exc:
+                raise PermissionError("参考图媒体路径非法（检测到目录穿越）") from exc
+            if not abs_path.is_file():
+                raise RuntimeError(f"参考图媒体文件已丢失: {ref_mid}")
+
+            raw_bytes = await asyncio.to_thread(abs_path.read_bytes)
+            valid_bytes, real_mime = _ensure_valid_image_bytes(raw_bytes)
+            raw_b64 = base64.b64encode(valid_bytes).decode("ascii")
+            payload_str = (
+                raw_b64 if encoding_mode == "raw_base64" else f"data:{real_mime};base64,{raw_b64}"
+            )
+        elif source == "url":
+            ref_url = cfg.reference_image_url.strip()
+            if not ref_url:
+                return call_args
+            target_param, is_array, encoding_mode = pick_reference_param_for_source(
+                input_schema,
+                is_local_bytes=False,
+                explicit_param=cfg.reference_image_param,
+            )
+            if target_param is None:
+                return call_args
+
+            await _validate_remote_image_url(ref_url)
+            if encoding_mode == "url":
+                payload_str = ref_url
+            else:
+                raw_bytes, real_mime = await self._download_image_url(ref_url)
+                raw_b64 = base64.b64encode(raw_bytes).decode("ascii")
+                payload_str = (
+                    raw_b64
+                    if encoding_mode == "raw_base64"
+                    else f"data:{real_mime};base64,{raw_b64}"
+                )
+
+        if target_param is not None and payload_str is not None:
+            # 清理全部互斥参考图字段，杜绝与目标字段同时出现导致 MCP 报错
+            for conflict_key in detect_image_input_params(input_schema):
+                call_args.pop(conflict_key, None)
+            call_args[target_param] = [payload_str] if is_array else payload_str
+
+            if cfg.reference_strength is not None:
+                strength_key = detect_strength_param(input_schema)
+                if strength_key is not None and call_args.get(strength_key) is None:
+                    call_args[strength_key] = float(cfg.reference_strength)
+
+        return call_args
+
     async def _run_generation(
         self,
         *,
@@ -581,6 +707,11 @@ class MediaWorker:
         attempt_errors: list[dict[str, Any]] = []
 
         try:
+            effective_args = await self._prepare_mcp_call_arguments(
+                card_id=card_id,
+                exposed_tool_name=exposed_tool_name,
+                arguments=arguments,
+            )
             img_bytes: bytes | None = None
             mime_type = "image/png"
             attempts_used = 0
@@ -590,7 +721,7 @@ class MediaWorker:
                 try:
                     res = await self.mcp_hub.call_exposed_tool(
                         exposed_tool_name,
-                        arguments,
+                        effective_args,
                         timeout=300.0,
                     )
                     if res.is_error:

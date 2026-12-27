@@ -28,8 +28,20 @@ from typing import Any, Literal, Protocol
 from croniter import croniter
 
 from app.config import Settings
-from app.db.models import CardRecord, HeartbeatConfig, ScheduledJobRecord, TurnRecord, now_ts
+from app.db.models import (
+    CardRecord,
+    HeartbeatConfig,
+    ScheduledJobRecord,
+    TurnRecord,
+    has_effective_reference_image,
+    now_ts,
+)
 from app.db.repositories import Repository
+from app.engine.context_assembler import select_preferred_image_tool
+from app.sandbox.image_schema import (
+    ensure_required_negative_prompt,
+    strip_managed_reference_image_params,
+)
 from app.sandbox.vfs import CardVFS
 from app.transport.ws_manager import WSManager
 from app.workers.compactor import ContextCompactor
@@ -58,32 +70,46 @@ _IMAGE_PROMPT_PARAM_CANDIDATES: tuple[str, ...] = (
 
 
 def build_image_tool_arguments(tool: Any, image_prompt: str) -> dict[str, Any]:
-    """根据 MCP 生图工具的 input_schema 动态匹配提示词参数名，避免硬编码 {'prompt': ...} 失效。"""
-    schema = getattr(tool, "input_schema", None)
+    """根据 MCP 生图工具的 input_schema 动态匹配提示词参数名，并补齐必填反向提示词。"""
+    raw_schema = getattr(tool, "input_schema", None)
+    schema = (
+        strip_managed_reference_image_params(raw_schema)
+        if isinstance(raw_schema, dict)
+        else raw_schema
+    )
+    matched: dict[str, Any] = {"prompt": image_prompt}
     if isinstance(schema, dict):
         props = schema.get("properties")
         if isinstance(props, dict) and props:
             # 1. 优先匹配常见提示词字段名（保留 schema 原始大小写）
             lower_to_orig = {str(k).lower(): str(k) for k in props.keys()}
+            found = False
             for candidate in _IMAGE_PROMPT_PARAM_CANDIDATES:
                 if candidate in lower_to_orig:
-                    return {lower_to_orig[candidate]: image_prompt}
+                    matched = {lower_to_orig[candidate]: image_prompt}
+                    found = True
+                    break
 
             # 2. 次优匹配 required 中的首个字符串字段
-            required = schema.get("required")
-            if isinstance(required, list):
-                for req_key in required:
-                    if isinstance(req_key, str) and req_key in props:
-                        spec = props.get(req_key)
-                        if isinstance(spec, dict) and spec.get("type") in (None, "string"):
-                            return {req_key: image_prompt}
+            if not found:
+                required = schema.get("required")
+                if isinstance(required, list):
+                    for req_key in required:
+                        if isinstance(req_key, str) and req_key in props:
+                            spec = props.get(req_key)
+                            if isinstance(spec, dict) and spec.get("type") in (None, "string"):
+                                matched = {req_key: image_prompt}
+                                found = True
+                                break
 
             # 3. 兜底匹配任意首个字符串类型字段
-            for prop_name, spec in props.items():
-                if isinstance(spec, dict) and spec.get("type") == "string":
-                    return {str(prop_name): image_prompt}
+            if not found:
+                for prop_name, spec in props.items():
+                    if isinstance(spec, dict) and spec.get("type") == "string":
+                        matched = {str(prop_name): image_prompt}
+                        break
 
-    return {"prompt": image_prompt}
+    return ensure_required_negative_prompt(raw_schema if isinstance(raw_schema, dict) else None, matched)
 
 
 def _supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
@@ -1107,18 +1133,40 @@ class IdleScheduler:
             cron_expr=effective_cron,
         )
 
-    def _find_image_tool(self) -> Any | None:
-        """从 MediaWorker 绑定的 MCPHub 查找可用的已连接生图工具定义对象。"""
+    def _list_image_tools(self) -> list[Any]:
+        """从 MediaWorker 绑定的 MCPHub 收集去重后的已连接生图工具定义列表。"""
         if self.media_worker is None:
-            return None
+            return []
         mcp_hub = getattr(self.media_worker, "mcp_hub", None)
         if mcp_hub is None:
-            return None
+            return []
+        seen: set[str] = set()
+        tools: list[Any] = []
         for role in ("media_worker", "back", "main"):
             for tool in mcp_hub.list_tools_for_agent(role):
                 if getattr(tool, "is_image_tool", False):
-                    return tool
-        return None
+                    exp_name = str(getattr(tool, "exposed_name", ""))
+                    if exp_name and exp_name not in seen:
+                        seen.add(exp_name)
+                        tools.append(tool)
+        return tools
+
+    def _find_image_tool(self, card: CardRecord | None = None) -> Any | None:
+        """从 MediaWorker 绑定的 MCPHub 查找最匹配的已连接生图工具（遵循单卡画风与参考图策略）。"""
+        tools = self._list_image_tools()
+        if not tools:
+            return None
+        if card is None:
+            return tools[0]
+        ref_active = has_effective_reference_image(
+            card.image_gen_config,
+            avatar_media_id=card.avatar_media_id,
+        )
+        return select_preferred_image_tool(
+            tools,
+            card.image_gen_config.preferred_tool,
+            prefer_reference_tool=ref_active,
+        )
 
     def _find_image_tool_name(self) -> str | None:
         """从 MediaWorker 绑定的 MCPHub 查找可用的已连接生图工具名称。"""
@@ -1137,13 +1185,22 @@ class IdleScheduler:
         log_prefix: str = "Heartbeat",
     ) -> tuple[TurnRecord | None, str | None]:
         """在已持有单卡锁的前提下派发主动消息与可选配图（优先先建 running Turn 再绑定真实 turn_id）。"""
+        card = await self.repo.get_card(card_id)
+        card_allows_image = card is None or card.image_gen_config.mode != "off"
         should_enqueue_image = (
             request_image
             and allow_image
+            and card_allows_image
             and bool(image_prompt)
             and self.media_worker is not None
         )
-        img_tool = self._find_image_tool() if should_enqueue_image else None
+        img_tool = self._find_image_tool(card) if should_enqueue_image else None
+
+        effective_image_prompt = image_prompt
+        if card is not None and img_tool is not None:
+            style_prompt = (card.image_gen_config.style_prompt or "").strip()
+            if style_prompt and style_prompt not in effective_image_prompt:
+                effective_image_prompt = f"{style_prompt}，{effective_image_prompt}"
 
         if self.proactive_runner is None:
             logger.warning(
@@ -1158,13 +1215,13 @@ class IdleScheduler:
         async def _enqueue_for_turn(real_turn_id: str | None) -> str | None:
             if img_tool is None or self.media_worker is None:
                 return None
-            matched_args = build_image_tool_arguments(img_tool, image_prompt)
+            matched_args = build_image_tool_arguments(img_tool, effective_image_prompt)
             enqueue_res = await self.media_worker.enqueue_image_generation(
                 card_id=card_id,
                 turn_id=real_turn_id,
                 exposed_tool_name=str(img_tool.exposed_name),
                 arguments=matched_args,
-                prompt_summary=image_prompt,
+                prompt_summary=effective_image_prompt,
             )
             if enqueue_res.get("status") == "queued":
                 mid = str(enqueue_res.get("media_id") or "") or None

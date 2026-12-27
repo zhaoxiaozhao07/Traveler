@@ -54,6 +54,7 @@ import type {
   PacingStyle,
   PlayerAssistConfig,
   PlayerAssistLengthPreset,
+  ReferenceImageSource,
 } from '@/api/types';
 import { AuthImage } from '@/components/common/AuthImage';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
@@ -331,6 +332,15 @@ function StateTrackingSection({
     card.image_gen_config?.cooldown_turns ?? null;
   const currentImgEnforceFallback =
     card.image_gen_config?.enforce_fallback ?? true;
+  const currentImgRefSource: ReferenceImageSource =
+    card.image_gen_config?.reference_image_source ?? 'none';
+  const currentImgRefMediaId =
+    card.image_gen_config?.reference_media_id ?? null;
+  const currentImgRefUrl = card.image_gen_config?.reference_image_url ?? '';
+  const currentImgRefParam = card.image_gen_config?.reference_image_param ?? '';
+  const currentImgRefStrength =
+    card.image_gen_config?.reference_strength ?? null;
+
   const [optimisticImgMode, setOptimisticImgMode] =
     useState<ImageGenMode>(currentImgMode);
   const [imgStylePromptInput, setImgStylePromptInput] = useState<string>(
@@ -345,6 +355,19 @@ function StateTrackingSection({
   const [optimisticImgFallback, setOptimisticImgFallback] = useState<boolean>(
     currentImgEnforceFallback,
   );
+  const [optimisticImgRefSource, setOptimisticImgRefSource] =
+    useState<ReferenceImageSource>(currentImgRefSource);
+  const [imgRefUrlInput, setImgRefUrlInput] =
+    useState<string>(currentImgRefUrl);
+  const [imgRefParamInput, setImgRefParamInput] =
+    useState<string>(currentImgRefParam);
+  const [imgRefStrengthInput, setImgRefStrengthInput] = useState<string>(
+    currentImgRefStrength !== null && currentImgRefStrength !== undefined
+      ? String(currentImgRefStrength)
+      : '',
+  );
+  const [refUrlPreviewBroken, setRefUrlPreviewBroken] = useState(false);
+  const refImageFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setOptimisticEnabled(currentEnabled);
@@ -379,12 +402,25 @@ function StateTrackingSection({
     setImgPreferredToolInput(currentImgPreferredTool);
     setOptimisticImgCooldown(currentImgCooldownTurns);
     setOptimisticImgFallback(currentImgEnforceFallback);
+    setOptimisticImgRefSource(currentImgRefSource);
+    setImgRefUrlInput(currentImgRefUrl);
+    setImgRefParamInput(currentImgRefParam);
+    setImgRefStrengthInput(
+      currentImgRefStrength !== null && currentImgRefStrength !== undefined
+        ? String(currentImgRefStrength)
+        : '',
+    );
+    setRefUrlPreviewBroken(false);
   }, [
     card.id,
     currentImgCooldownTurns,
     currentImgEnforceFallback,
     currentImgMode,
     currentImgPreferredTool,
+    currentImgRefParam,
+    currentImgRefSource,
+    currentImgRefStrength,
+    currentImgRefUrl,
     currentImgStylePrompt,
   ]);
 
@@ -557,6 +593,9 @@ function StateTrackingSection({
       if (patch.enforce_fallback !== undefined) {
         setOptimisticImgFallback(patch.enforce_fallback);
       }
+      if (patch.reference_image_source !== undefined) {
+        setOptimisticImgRefSource(patch.reference_image_source);
+      }
     },
     onSuccess: (updatedCard, patch) => {
       queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
@@ -575,7 +614,7 @@ function StateTrackingSection({
       } else if (patch.style_prompt !== undefined) {
         toast.success('已保存固定画风与视觉约束（不破坏前缀缓存）');
       } else if (patch.preferred_tool !== undefined) {
-        toast.success('已更新优先文生图工具');
+        toast.success('已更新优先调用生图工具');
       } else if (patch.cooldown_turns !== undefined) {
         toast.success('已更新单卡生图间隔轮次');
       } else if (patch.enforce_fallback !== undefined) {
@@ -584,15 +623,133 @@ function StateTrackingSection({
             ? '已开启漏调后台异步补图兜底'
             : '已关闭漏调后台异步补图兜底',
         );
+      } else if (patch.reference_image_url !== undefined) {
+        toast.success(
+          patch.reference_image_url
+            ? '已保存参考图外部链接'
+            : '已清空参考图外部链接',
+        );
+      } else if (patch.reference_image_param !== undefined) {
+        toast.success(
+          patch.reference_image_param
+            ? `已指定参考图参数名：${patch.reference_image_param}`
+            : '已恢复自动识别工具参考图参数',
+        );
+      } else if (patch.reference_strength !== undefined) {
+        toast.success(
+          patch.reference_strength !== null
+            ? `已保存参考图权重：${patch.reference_strength}`
+            : '已恢复服务端默认参考图权重',
+        );
+      } else if (patch.reference_image_source !== undefined) {
+        const srcLabelMap: Record<ReferenceImageSource, string> = {
+          none: '不使用固定参考图',
+          avatar: '复用当前角色卡头像',
+          media: '使用本地上传参考图',
+          url: '使用外部图像链接',
+        };
+        toast.success(
+          `参考图来源已切换：${srcLabelMap[patch.reference_image_source]}`,
+        );
       }
     },
     onError: (err) => {
       setOptimisticImgMode(currentImgMode);
       setOptimisticImgCooldown(currentImgCooldownTurns);
       setOptimisticImgFallback(currentImgEnforceFallback);
+      setOptimisticImgRefSource(currentImgRefSource);
       toast.error(err instanceof Error ? err.message : '更新自动生图配置失败');
     },
   });
+
+  const refMediaUploadMutation = useMutation({
+    mutationFn: async (file: File) => {
+      const asset = await uploadMedia(card.id, file);
+      return patchCardConfig(card.id, {
+        image_gen_config: {
+          reference_image_source: 'media',
+          reference_media_id: asset.id,
+        },
+      });
+    },
+    onSuccess: (updatedCard) => {
+      queryClient.setQueryData<CardRecord[]>(queryKeys.cards, (prev) =>
+        prev?.map((item) => (item.id === updatedCard.id ? updatedCard : item)),
+      );
+      queryClient.setQueryData(queryKeys.card(updatedCard.id), updatedCard);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.cards });
+      void queryClient.invalidateQueries({ queryKey: ['media'] });
+      toast.success('已上传并绑定固定参考图');
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : '上传参考图失败');
+    },
+  });
+
+  const hasEffectiveRefImage = useMemo(() => {
+    if (optimisticImgRefSource === 'avatar') {
+      return Boolean(card.avatar_media_id);
+    }
+    if (optimisticImgRefSource === 'media') {
+      return Boolean(currentImgRefMediaId);
+    }
+    if (optimisticImgRefSource === 'url') {
+      return Boolean(currentImgRefUrl.trim());
+    }
+    return false;
+  }, [
+    card.avatar_media_id,
+    currentImgRefMediaId,
+    currentImgRefUrl,
+    optimisticImgRefSource,
+  ]);
+
+  const selectedOnlineImageTool = useMemo(() => {
+    if (!imgPreferredToolInput || !imageMcpStatus?.online_tools) {
+      return null;
+    }
+    return (
+      imageMcpStatus.online_tools.find(
+        (t) =>
+          t.exposed_name === imgPreferredToolInput ||
+          t.raw_name === imgPreferredToolInput,
+      ) ?? null
+    );
+  }, [imageMcpStatus?.online_tools, imgPreferredToolInput]);
+
+  const availableRefParams = useMemo(() => {
+    if (selectedOnlineImageTool?.image_input_params?.length) {
+      return selectedOnlineImageTool.image_input_params;
+    }
+    const merged = new Set<string>();
+    for (const t of imageMcpStatus?.online_tools ?? []) {
+      for (const p of t.image_input_params ?? []) {
+        merged.add(p);
+      }
+    }
+    return Array.from(merged);
+  }, [imageMcpStatus?.online_tools, selectedOnlineImageTool]);
+
+  const showToolRefMismatchHint = Boolean(
+    hasEffectiveRefImage &&
+      selectedOnlineImageTool &&
+      selectedOnlineImageTool.supports_reference_image === false &&
+      !imgRefParamInput.trim(),
+  );
+
+  const handleSaveRefStrength = () => {
+    const raw = imgRefStrengthInput.trim();
+    if (!raw) {
+      imageGenMutation.mutate({ reference_strength: null });
+      return;
+    }
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num < 0 || num > 100) {
+      toast.error('参考图权重必须为 0 到 100 之间的有效数字');
+      return;
+    }
+    imageGenMutation.mutate({ reference_strength: num });
+  };
 
   const handleSaveCustomAssistLength = () => {
     const minRes = parseStrictInt(minCharsInput, '最小字数', 20, 1500);
@@ -1382,10 +1539,15 @@ function StateTrackingSection({
                     }}
                     className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                   >
-                    <option value="">自动优先文生图工具</option>
+                    <option value="">
+                      {hasEffectiveRefImage
+                        ? '自动优先图生图工具'
+                        : '自动优先文生图工具'}
+                    </option>
                     {imageMcpStatus?.online_tools.map((t) => (
                       <option key={t.exposed_name} value={t.exposed_name}>
                         {t.exposed_name}
+                        {t.supports_reference_image ? '（支持参考图）' : ''}
                       </option>
                     ))}
                     {imgPreferredToolInput &&
@@ -1441,6 +1603,285 @@ function StateTrackingSection({
                   })}
                 </div>
               </div>
+            </div>
+
+            {/* 固定参考图（图生图风格一致性） */}
+            <div className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+              <div className="space-y-0.5">
+                <div className="text-xs font-medium text-[var(--text-primary)]">
+                  固定参考图（图生图风格与人物一致性）
+                </div>
+                <div className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                  开启后系统将在后台调用图生图工具时自动注入固定参考图（本地图片自动转 Base64，外部链接直传），不占对话上下文且不污染工具记录。
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    ['none', '不使用'],
+                    ['avatar', '角色头像'],
+                    ['media', '上传图片'],
+                    ['url', '图片链接'],
+                  ] as ReadonlyArray<[ReferenceImageSource, string]>
+                ).map(([srcId, label]) => {
+                  const active = optimisticImgRefSource === srcId;
+                  return (
+                    <button
+                      key={srcId}
+                      type="button"
+                      aria-pressed={active}
+                      disabled={active || imageGenMutation.isPending}
+                      onClick={() =>
+                        imageGenMutation.mutate({
+                          reference_image_source: srcId,
+                        })
+                      }
+                      className={cn(
+                        'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+                        active
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]',
+                      )}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {optimisticImgRefSource === 'avatar' && (
+                <div className="flex items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+                  {card.avatar_media_id ? (
+                    <>
+                      <AuthImage
+                        mediaId={card.avatar_media_id}
+                        alt="角色头像参考图"
+                        className="h-14 w-14 shrink-0 rounded-lg border border-[var(--border-subtle)] object-cover"
+                      />
+                      <div className="min-w-0 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                        已绑定当前角色卡头像作为固定参考图，后续在上方更换头像时会自动同步生效。
+                      </div>
+                    </>
+                  ) : (
+                    <div className="text-[11px] leading-relaxed text-[var(--warning)]">
+                      当前角色卡尚未上传头像，请先在上方基础信息中上传头像，或切换为“上传图片 / 图片链接”；未设置头像时将自动回退为文生图。
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {optimisticImgRefSource === 'media' && (
+                <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+                  <input
+                    ref={refImageFileInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (file) {
+                        refMediaUploadMutation.mutate(file);
+                      }
+                    }}
+                  />
+                  {currentImgRefMediaId ? (
+                    <div className="flex flex-wrap items-center gap-3">
+                      <AuthImage
+                        mediaId={currentImgRefMediaId}
+                        alt="已上传参考图"
+                        className="h-16 w-16 shrink-0 rounded-lg border border-[var(--border-subtle)] object-cover"
+                      />
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                          媒体 ID: {currentImgRefMediaId}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={refMediaUploadMutation.isPending}
+                            onClick={() =>
+                              refImageFileInputRef.current?.click()
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          >
+                            {refMediaUploadMutation.isPending ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Camera className="h-3 w-3" />
+                            )}
+                            <span>更换图片</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={imageGenMutation.isPending}
+                            onClick={() =>
+                              imageGenMutation.mutate({
+                                reference_image_source: 'none',
+                                reference_media_id: null,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>清除并停用</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-[var(--text-secondary)]">
+                        支持 PNG、JPEG、WEBP、GIF 格式图片（单张上限 20MB）。
+                      </span>
+                      <button
+                        type="button"
+                        disabled={refMediaUploadMutation.isPending}
+                        onClick={() => refImageFileInputRef.current?.click()}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 dark:text-[#131314]"
+                      >
+                        {refMediaUploadMutation.isPending ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <ImageIcon className="h-3.5 w-3.5" />
+                        )}
+                        <span>上传参考图片</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {optimisticImgRefSource === 'url' && (
+                <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="url"
+                      value={imgRefUrlInput}
+                      onChange={(e) => setImgRefUrlInput(e.target.value)}
+                      maxLength={2048}
+                      placeholder="https://example.com/character-reference.png"
+                      className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    />
+                    <button
+                      type="button"
+                      disabled={
+                        imageGenMutation.isPending ||
+                        imgRefUrlInput.trim() === currentImgRefUrl.trim()
+                      }
+                      onClick={() =>
+                        imageGenMutation.mutate({
+                          reference_image_source: 'url',
+                          reference_image_url: imgRefUrlInput.trim(),
+                        })
+                      }
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-45 dark:text-[#131314]"
+                    >
+                      保存
+                    </button>
+                  </div>
+                  {currentImgRefUrl.trim() && (
+                    <div className="flex items-center gap-3 pt-1">
+                      {!refUrlPreviewBroken ? (
+                        <img
+                          src={currentImgRefUrl}
+                          alt="外部参考图预览"
+                          referrerPolicy="no-referrer"
+                          onError={() => setRefUrlPreviewBroken(true)}
+                          className="h-14 w-14 shrink-0 rounded-lg border border-[var(--border-subtle)] object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[10px] text-[var(--text-secondary)]">
+                          无法预览
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                        {refUrlPreviewBroken
+                          ? '浏览器预览加载失败（可能受防盗链限制），不影响服务端向生图 MCP 传递该链接。'
+                          : '已绑定公网参考图链接，生图时将自动注入目标图生图工具。'}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {optimisticImgRefSource !== 'none' && (
+                <div className="grid grid-cols-1 gap-2.5 border-t border-[var(--border-subtle)] pt-2.5 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[var(--text-primary)]">
+                      参考图参数名（可选覆写）
+                    </label>
+                    <select
+                      value={imgRefParamInput}
+                      disabled={imageGenMutation.isPending}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setImgRefParamInput(val);
+                        imageGenMutation.mutate({
+                          reference_image_param: val ? val : null,
+                        });
+                      }}
+                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    >
+                      <option value="">自动匹配工具 Schema</option>
+                      {availableRefParams.map((p) => (
+                        <option key={p} value={p}>
+                          {p}
+                        </option>
+                      ))}
+                      {imgRefParamInput &&
+                        !availableRefParams.includes(imgRefParamInput) && (
+                          <option value={imgRefParamInput}>
+                            {imgRefParamInput}（自定义）
+                          </option>
+                        )}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[var(--text-primary)]">
+                      参考图权重（可选，0~100）
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step={0.1}
+                        value={imgRefStrengthInput}
+                        onChange={(e) => setImgRefStrengthInput(e.target.value)}
+                        placeholder="留空使用服务端默认"
+                        className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={
+                          imageGenMutation.isPending ||
+                          imgRefStrengthInput.trim() ===
+                            (currentImgRefStrength !== null &&
+                            currentImgRefStrength !== undefined
+                              ? String(currentImgRefStrength)
+                              : '')
+                        }
+                        onClick={handleSaveRefStrength}
+                        className="inline-flex shrink-0 items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                      >
+                        保存
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {showToolRefMismatchHint && (
+                <div className="flex items-start gap-1.5 rounded-lg border border-[var(--warning)]/30 bg-[var(--warning-bg)] px-2.5 py-2 text-[11px] text-[var(--warning)]">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    当前选中的优先工具未检测到参考图参数，建议切换为“自动优先图生图工具”或选择带“支持参考图”标注的工具。
+                  </span>
+                </div>
+              )}
             </div>
 
             {/* 每轮模式下的漏调后台补图兜底 */}

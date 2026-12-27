@@ -991,5 +991,380 @@ async def test_every_turn_image_gen_directive_fallback_and_offline_degradation(t
         await db.close()
 
 
+async def test_reference_image_schema_stripping_and_media_worker_injection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 MainAgent 剥离参考图参数以及 MediaWorker 针对头像/本地图/公网 URL/数组字段与权重的透明注入。"""
+    import base64
+
+    from app.db.models import CardRecord, ImageGenConfig
+    from app.engine.main_agent import MainAgentExecutor
+    from app.llm.registry import LLMRegistry
+    from app.sandbox.mcp_hub import MCPCallResult, MCPExposedTool
+    from app.sandbox.script_runner import ScriptRunner
+    from app.workers import media_worker as mw_mod
+
+    i2i_tool = MCPExposedTool(
+        exposed_name="image-mcp__image_to_image",
+        server_id="image-mcp",
+        raw_name="image_to_image",
+        description="图生图编辑",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string"},
+                "negative_prompt": {"type": "string"},
+                "image_url": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+                "image_base64": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+                "image_urls": {
+                    "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}],
+                    "default": None,
+                },
+                "image_strength": {"anyOf": [{"type": "number"}, {"type": "null"}], "default": None},
+            },
+            "required": ["prompt", "negative_prompt"],
+        },
+        expose_to=("main", "media_worker"),
+        is_image_tool=True,
+    )
+    array_only_tool = MCPExposedTool(
+        exposed_name="image-mcp__multi_ref_edit",
+        server_id="image-mcp",
+        raw_name="multi_ref_edit",
+        description="多图编辑",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string"},
+                "image_urls": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["prompt", "image_urls"],
+        },
+        expose_to=("main", "media_worker"),
+        is_image_tool=True,
+    )
+
+    class _FakeRefMCPHub:
+        def __init__(self) -> None:
+            self.tools = [i2i_tool, array_only_tool]
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def list_tools_for_agent(self, agent_role: str) -> list[MCPExposedTool]:
+            return [t for t in self.tools if agent_role in t.expose_to]
+
+        def get_exposed_tool(self, exposed_name: str) -> MCPExposedTool | None:
+            for t in self.tools:
+                if t.exposed_name == exposed_name:
+                    return t
+            return None
+
+        async def call_exposed_tool(
+            self,
+            exposed_name: str,
+            arguments: dict[str, Any] | None = None,
+            *,
+            timeout: float | None = None,
+        ) -> MCPCallResult:
+            _ = timeout
+            self.calls.append((exposed_name, dict(arguments or {})))
+            return MCPCallResult(text="ok", images=[(MINI_PNG_BYTES, "image/png")], is_error=False)
+
+    settings = Settings(workspace_dir=tmp_path / "ws_ref_inject")
+    settings.ensure_workspace_layout()
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        repo = Repository(db)
+        ws = WSManager()
+        hub = _FakeRefMCPHub()
+        worker = MediaWorker(
+            settings=settings,
+            repo=repo,
+            mcp_hub=hub,  # type: ignore[arg-type]
+            ws_manager=ws,
+            max_retries=0,
+        )
+        registry = LLMRegistry(fernet=settings.get_fernet(), drivers={})
+        main_agent = MainAgentExecutor(
+            settings=settings,
+            llm_registry=registry,
+            ws_manager=ws,
+            script_runner=ScriptRunner(),
+            mcp_hub=hub,  # type: ignore[arg-type]
+            media_worker=worker,
+        )
+
+        card_id = "card_ref_test"
+        await repo.upsert_card(
+            CardRecord(
+                id=card_id,
+                name="苏璃",
+                role_contract=make_role_contract("苏璃"),
+            )
+        )
+        uploaded_ref = await worker.save_uploaded_media(
+            card_id=card_id,
+            data=MINI_PNG_BYTES,
+            mime_type="image/png",
+        )
+        avatar_asset = await worker.save_uploaded_media(
+            card_id=card_id,
+            data=MINI_PNG_BYTES,
+            mime_type="image/png",
+        )
+
+        # 1. 本地上传参考图模式：MainAgent ToolDef 剥离互斥参考图参数（含 required 中的 image_urls）
+        card_media = await repo.update_card_fields(
+            card_id,
+            avatar_media_id=avatar_asset.id,
+            image_gen_config=ImageGenConfig(
+                mode="every_turn",
+                reference_image_source="media",
+                reference_media_id=uploaded_ref.id,
+                reference_strength=1.25,
+            ),
+        )
+        assert card_media is not None
+        tool_defs = {t.name: t for t in main_agent.build_tool_defs(card=card_media)}
+        i2i_def = tool_defs["image-mcp__image_to_image"]
+        assert "image_url" not in i2i_def.parameters["properties"]
+        assert "image_base64" not in i2i_def.parameters["properties"]
+        assert "image_urls" not in i2i_def.parameters["properties"]
+        assert "prompt" in i2i_def.parameters["properties"]
+        assert "系统托管说明" in i2i_def.description
+
+        multi_def = tool_defs["image-mcp__multi_ref_edit"]
+        assert "image_urls" not in multi_def.parameters["properties"]
+        assert "image_urls" not in multi_def.parameters.get("required", [])
+
+        # 2. MediaWorker 后台执行：本地参考图注入 image_base64、清除冲突 image_url、注入 image_strength 与必填 negative_prompt
+        res_media = await worker.enqueue_image_generation(
+            card_id=card_id,
+            turn_id=None,
+            exposed_tool_name="image-mcp__image_to_image",
+            arguments={"prompt": "夜色海边散步", "image_url": "https://spoofed.invalid/a.png"},
+            prompt_summary="夜色海边散步",
+            bypass_cooldown=True,
+        )
+        assert res_media["status"] == "queued"
+        await worker.wait_all()
+        assert len(hub.calls) == 1
+        called_name, called_args = hub.calls[0]
+        assert called_name == "image-mcp__image_to_image"
+        assert "image_url" not in called_args
+        assert called_args["image_base64"] == base64.b64encode(MINI_PNG_BYTES).decode("ascii")
+        assert called_args["image_strength"] == 1.25
+        assert isinstance(called_args.get("negative_prompt"), str) and called_args["negative_prompt"].strip()
+
+        # 3. 角色头像模式：注入多图 array 字段时自动以 data URI 包装为单元素列表
+        await repo.update_card_fields(
+            card_id,
+            image_gen_config=ImageGenConfig(
+                mode="every_turn",
+                reference_image_source="avatar",
+            ),
+        )
+        res_avatar = await worker.enqueue_image_generation(
+            card_id=card_id,
+            turn_id=None,
+            exposed_tool_name="image-mcp__multi_ref_edit",
+            arguments={"prompt": "雨中执伞"},
+            prompt_summary="雨中执伞",
+            bypass_cooldown=True,
+        )
+        assert res_avatar["status"] == "queued"
+        await worker.wait_all()
+        assert len(hub.calls) == 2
+        _, avatar_args = hub.calls[1]
+        assert isinstance(avatar_args["image_urls"], list)
+        assert len(avatar_args["image_urls"]) == 1
+        assert avatar_args["image_urls"][0].startswith("data:image/png;base64,")
+
+        # 4. 外部公网 URL 模式：直传 image_url，清理冲突字段
+        async def _fake_validate_public_url(url: str) -> None:
+            if "127.0.0.1" in url:
+                raise PermissionError("SSRF 拦截")
+
+        monkeypatch.setattr(mw_mod, "_validate_remote_image_url", _fake_validate_public_url)
+        await repo.update_card_fields(
+            card_id,
+            image_gen_config=ImageGenConfig(
+                mode="every_turn",
+                reference_image_source="url",
+                reference_image_url="https://cdn.example.com/char.png",
+            ),
+        )
+        res_url = await worker.enqueue_image_generation(
+            card_id=card_id,
+            turn_id=None,
+            exposed_tool_name="image-mcp__image_to_image",
+            arguments={"prompt": "咖啡馆窗边"},
+            prompt_summary="咖啡馆窗边",
+            bypass_cooldown=True,
+        )
+        assert res_url["status"] == "queued"
+        await worker.wait_all()
+        assert len(hub.calls) == 3
+        _, url_args = hub.calls[2]
+        assert url_args["image_url"] == "https://cdn.example.com/char.png"
+        assert "image_base64" not in url_args
+
+        # 5. 内网 SSRF URL 在运行时同样被拦截至 failed 状态，不会发给 MCP
+        await repo.update_card_fields(
+            card_id,
+            image_gen_config=ImageGenConfig(
+                mode="every_turn",
+                reference_image_source="url",
+                reference_image_url="http://127.0.0.1:8080/secret.png",
+            ),
+        )
+        res_ssrf = await worker.enqueue_image_generation(
+            card_id=card_id,
+            turn_id=None,
+            exposed_tool_name="image-mcp__image_to_image",
+            arguments={"prompt": "测试拦截"},
+            prompt_summary="测试拦截",
+            bypass_cooldown=True,
+        )
+        assert res_ssrf["status"] == "queued"
+        await worker.wait_all()
+        assert len(hub.calls) == 3
+        failed_asset = await repo.get_media_asset(res_ssrf["media_id"])
+        assert failed_asset is not None and failed_asset.status == "failed"
+    finally:
+        await db.close()
+
+
+async def test_reference_image_rest_security_delete_unbind_and_backup_remap(tmp_path: Path) -> None:
+    """验证 REST 跨卡参考图防越权、SSRF 链接拦截、删图自动解绑与单卡备份重命名导入重映射。"""
+    import httpx
+    import yaml
+
+    from app.backup import export_card_zip, import_card_zip
+    from app.db.models import CardRecord
+    from app.main import create_app
+    from tests.factories import ensure_role_identity, role_yaml
+
+    settings = Settings(
+        workspace_dir=tmp_path / "ws_ref_rest",
+        auth_token="",
+        enable_scheduler=False,
+    )
+    settings.ensure_workspace_layout()
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        rt = app.state.runtime
+        card_a = "card_ref_a"
+        card_b = "card_ref_b"
+        for cid, cname in ((card_a, "角色甲"), (card_b, "角色乙")):
+            vfs = rt.orchestrator.get_card_vfs(cid)
+            await vfs.ensure_card_workspace_scaffold(cname)
+            (vfs.card_dir / "card.yaml").write_text(
+                role_yaml(cname, card_id=cid),
+                encoding="utf-8",
+            )
+            ensure_role_identity(vfs.card_dir, cname)
+            await rt.orchestrator.get_git_tracker(cid).ensure_repo()
+            await rt.repo.upsert_card(
+                CardRecord(id=cid, name=cname, role_contract=make_role_contract(cname))
+            )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            up_a = await client.post(
+                "/api/v1/media/upload",
+                data={"card_id": card_a},
+                files={"file": ("ref_a.png", MINI_PNG_BYTES, "image/png")},
+            )
+            assert up_a.status_code == 201, up_a.text
+            media_a_id = up_a.json()["id"]
+
+            up_b = await client.post(
+                "/api/v1/media/upload",
+                data={"card_id": card_b},
+                files={"file": ("ref_b.png", MINI_PNG_BYTES, "image/png")},
+            )
+            assert up_b.status_code == 201, up_b.text
+            media_b_id = up_b.json()["id"]
+
+            # 1. 禁止跨卡绑定 reference_media_id
+            cross_resp = await client.patch(
+                f"/api/v1/cards/{card_a}/config",
+                json={
+                    "image_gen_config": {
+                        "reference_image_source": "media",
+                        "reference_media_id": media_b_id,
+                    }
+                },
+            )
+            assert cross_resp.status_code == 422, cross_resp.text
+
+            # 2. 禁止非法协议与内网 SSRF URL
+            for bad_url in (
+                "file:///etc/passwd",
+                "http://127.0.0.1:8000/a.png",
+                "http://169.254.169.254/latest",
+            ):
+                bad_resp = await client.patch(
+                    f"/api/v1/cards/{card_a}/config",
+                    json={
+                        "image_gen_config": {
+                            "reference_image_source": "url",
+                            "reference_image_url": bad_url,
+                        }
+                    },
+                )
+                assert bad_resp.status_code == 422, f"{bad_url}: {bad_resp.text}"
+
+            # 3. 合法绑定本卡参考图成功，导出整卡 ZIP 并冲突重命名导入时自动重映射 reference_media_id
+            ok_resp = await client.patch(
+                f"/api/v1/cards/{card_a}/config",
+                json={
+                    "image_gen_config": {
+                        "mode": "every_turn",
+                        "reference_image_source": "media",
+                        "reference_media_id": media_a_id,
+                        "reference_strength": 1.5,
+                    }
+                },
+            )
+            assert ok_resp.status_code == 200, ok_resp.text
+            zip_path, _zip_name = await export_card_zip(rt, card_a)
+            try:
+                zip_bytes = zip_path.read_bytes()
+            finally:
+                zip_path.unlink(missing_ok=True)
+            import_res = await import_card_zip(rt, zip_bytes, conflict_strategy="rename")
+            cloned_id = import_res["imported_card_id"]
+            assert cloned_id != card_a
+            cloned_card = await rt.repo.get_card(cloned_id)
+            assert cloned_card is not None
+            assert cloned_card.image_gen_config.reference_image_source == "media"
+            new_ref_mid = cloned_card.image_gen_config.reference_media_id
+            assert new_ref_mid is not None and new_ref_mid != media_a_id
+            remapped_asset = await rt.repo.get_media_asset(new_ref_mid)
+            assert remapped_asset is not None and remapped_asset.card_id == cloned_id
+            cloned_yaml = yaml.safe_load(
+                (rt.settings.cards_dir / cloned_id / "card.yaml").read_text(encoding="utf-8")
+            )
+            assert cloned_yaml["image_gen_config"]["reference_media_id"] == new_ref_mid
+
+            # 4. 删除媒体时自动解绑 card_a 的 reference_media_id 并重置为 none
+            del_resp = await client.delete(f"/api/v1/media/{media_a_id}")
+            assert del_resp.status_code == 200, del_resp.text
+            assert card_a in del_resp.json()["affected_card_ids"]
+            reloaded_a = await rt.repo.get_card(card_a)
+            assert reloaded_a is not None
+            assert reloaded_a.image_gen_config.reference_media_id is None
+            assert reloaded_a.image_gen_config.reference_image_source == "none"
+            reloaded_yaml = yaml.safe_load(
+                (rt.settings.cards_dir / card_a / "card.yaml").read_text(encoding="utf-8")
+            )
+            assert reloaded_yaml["image_gen_config"]["reference_media_id"] is None
+            assert reloaded_yaml["image_gen_config"]["reference_image_source"] == "none"
+
+
+
 
 

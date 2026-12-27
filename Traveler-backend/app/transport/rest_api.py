@@ -141,6 +141,7 @@ from app.transport.relay_identity import (
     save_relay_runtime_config,
 )
 from app.transport.ws_manager import ChannelSessionHandler, FastAPIWebSocketChannel
+from app.workers.media_worker import validate_reference_image_url_static
 
 logger = logging.getLogger(__name__)
 
@@ -1221,6 +1222,31 @@ def build_api_router() -> APIRouter:
                 raise HTTPException(
                     status_code=422, detail=f"image_gen_config 配置非法: {exc}"
                 ) from exc
+            if merged_img.reference_media_id:
+                ref_asset = await rt.repo.get_media_asset(merged_img.reference_media_id)
+                if ref_asset is None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"参考图媒体资源不存在: {merged_img.reference_media_id}",
+                    )
+                if ref_asset.card_id != card_id:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="参考图媒体资源不属于当前角色卡，禁止跨卡引用",
+                    )
+                if ref_asset.status != "ready":
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"参考图媒体资源尚未就绪（状态: {ref_asset.status}）",
+                    )
+            if merged_img.reference_image_url:
+                try:
+                    validate_reference_image_url_static(merged_img.reference_image_url)
+                except (ValueError, PermissionError) as exc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"参考图外部链接非法: {exc}",
+                    ) from exc
             updates["image_gen_config"] = merged_img
 
         identity_change = {'role_contract', 'name', 'narrative_mode', 'player_name'} & fields_set
@@ -3201,10 +3227,28 @@ def build_api_router() -> APIRouter:
                 pass
 
         for cid in affected_cards:
+            # 同步将解绑后的最新 image_gen_config 写回工作区 card.yaml（若存在），确保与 SQLite 一致
+            try:
+                refreshed_card = await rt.repo.get_card(cid)
+                if refreshed_card is not None:
+                    async with rt.orchestrator.get_card_lock(cid):
+                        vfs = rt.orchestrator.get_card_vfs(cid)
+                        raw_yaml = await vfs.read_file(AgentRole.ADMIN, "card.yaml")
+                        meta = yaml.safe_load(raw_yaml)
+                        if isinstance(meta, dict) and isinstance(meta.get("image_gen_config"), dict):
+                            meta["image_gen_config"] = refreshed_card.image_gen_config.model_dump()
+                            await vfs.write_file(
+                                AgentRole.ADMIN,
+                                "card.yaml",
+                                yaml.safe_dump(meta, allow_unicode=True, sort_keys=False),
+                            )
+            except Exception as exc:
+                logger.debug("删除媒体后同步 card.yaml image_gen_config 跳过 (card=%s): %s", cid, exc)
+
             await rt.ws_manager.emit_sync_event(
                 rt.repo,
                 "card_updated",
-                {"card_id": cid, "reason": "avatar_cleared"},
+                {"card_id": cid, "reason": "media_binding_cleared"},
                 card_id=cid,
             )
 

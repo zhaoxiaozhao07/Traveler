@@ -364,12 +364,24 @@ export interface CardConfigPatchRequest {
 
 export type ImageGenMode = 'off' | 'auto' | 'every_turn';
 
+export type ReferenceImageSource = 'none' | 'avatar' | 'media' | 'url';
+
 export interface ImageGenConfig {
   mode: ImageGenMode;
   style_prompt: string;
   preferred_tool: string | null;
   cooldown_turns: number | null;
   enforce_fallback: boolean;
+  /** 固定参考图来源：不使用 / 复用角色卡头像 / 上传本地参考图 / 外部图像链接 */
+  reference_image_source?: ReferenceImageSource;
+  /** 上传至本卡媒体库的固定参考图 media_id */
+  reference_media_id?: string | null;
+  /** 外部公网 HTTP(S) 参考图链接 */
+  reference_image_url?: string;
+  /** 可选：手动覆写目标图生图 MCP 工具的参考图参数名（为空则自动匹配 Schema） */
+  reference_image_param?: string | null;
+  /** 可选：参考图权重 / 重绘幅度（0~100，留空使用服务端默认） */
+  reference_strength?: number | null;
 }
 
 export type PlayerAssistLengthPreset = 'short' | 'medium' | 'long' | 'custom';
@@ -1116,6 +1128,12 @@ export interface ImageMcpOnlineTool {
   server_id: string;
   raw_name: string;
   description: string;
+  /** 该生图工具是否检测到参考图入参（支持图生图一致性） */
+  supports_reference_image?: boolean;
+  /** 工具 Schema 中识别出的候选参考图参数名列表 */
+  image_input_params?: string[];
+  /** 工具 Schema 中识别出的参考图权重 / 重绘幅度参数名 */
+  strength_param?: string | null;
 }
 
 export interface ImageMcpRuntimeStatus {

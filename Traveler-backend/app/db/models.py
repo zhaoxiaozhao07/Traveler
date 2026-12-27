@@ -175,6 +175,7 @@ class StateConfig(BaseModel):
 
 
 ImageGenMode = Literal["off", "auto", "every_turn"]
+ReferenceImageSource = Literal["none", "avatar", "media", "url"]
 
 
 class ImageGenConfig(BaseModel):
@@ -185,6 +186,11 @@ class ImageGenConfig(BaseModel):
     preferred_tool: str | None = Field(default=None, max_length=128)
     cooldown_turns: int | None = Field(default=None, ge=0, le=50)
     enforce_fallback: bool = True
+    reference_image_source: ReferenceImageSource = "none"
+    reference_media_id: str | None = Field(default=None, max_length=128)
+    reference_image_url: str = Field(default="", max_length=2048)
+    reference_image_param: str | None = Field(default=None, max_length=128)
+    reference_strength: float | None = Field(default=None, ge=0.0, le=100.0)
 
     @field_validator("style_prompt")
     @classmethod
@@ -200,6 +206,39 @@ class ImageGenConfig(BaseModel):
             return None
         cleaned = value.strip()
         return cleaned or None
+
+    @field_validator("reference_media_id", "reference_image_param")
+    @classmethod
+    def _clean_optional_ref_fields(cls, value: str | None) -> str | None:
+        """将参考图可选标识中的空白字符串归一化为 None。"""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("reference_image_url")
+    @classmethod
+    def _clean_reference_image_url(cls, value: str) -> str:
+        """去除参考图外部链接首尾空白（安全协议与 SSRF 校验在入口边界与运行时执行）。"""
+        return (value or "").strip()
+
+
+def has_effective_reference_image(
+    config: ImageGenConfig | None,
+    *,
+    avatar_media_id: str | None = None,
+) -> bool:
+    """判断单卡生图配置当前是否具备实际可用的固定参考图来源。"""
+    if config is None:
+        return False
+    source = config.reference_image_source
+    if source == "avatar":
+        return bool((avatar_media_id or "").strip())
+    if source == "media":
+        return bool((config.reference_media_id or "").strip())
+    if source == "url":
+        return bool((config.reference_image_url or "").strip())
+    return False
 
 
 PlayerAssistLengthPreset = Literal["short", "medium", "long", "custom"]

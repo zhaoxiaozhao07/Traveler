@@ -980,4 +980,137 @@ async def test_image_gen_directive_tail_injection_preserves_frozen_prefix(tmp_pa
         await db.close()
 
 
+def test_reference_image_tool_selection_and_directive() -> None:
+    """验证 anyOf Schema 参考图参数探测、启用参考图时自动优选图生图工具及尾部指令拼装。"""
+    from app.db.models import ImageGenConfig, has_effective_reference_image
+    from app.engine.context_assembler import (
+        build_image_gen_directive_text,
+        select_preferred_image_tool,
+    )
+    from app.sandbox.image_schema import (
+        detect_image_input_params,
+        detect_strength_param,
+        pick_reference_param_for_source,
+        strip_managed_reference_image_params,
+    )
+    from app.sandbox.mcp_hub import MCPExposedTool
+
+    i2i_schema = {
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string"},
+            "negative_prompt": {"type": "string"},
+            "image_url": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+            "image_base64": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+            "image_urls": {
+                "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}],
+                "default": None,
+            },
+            "image_base64s": {
+                "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}],
+                "default": None,
+            },
+            "image_strength": {"anyOf": [{"type": "number"}, {"type": "null"}], "default": None},
+        },
+        "required": ["prompt", "negative_prompt"],
+    }
+    t2i_schema = {
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string"},
+            "negative_prompt": {"type": "string"},
+            "image_prompt": {"type": "string"},
+        },
+        "required": ["prompt", "negative_prompt"],
+    }
+
+    # 1. anyOf 类型准确探测且不误判 image_strength / image_prompt
+    assert detect_image_input_params(i2i_schema) == [
+        "image_url",
+        "image_base64",
+        "image_urls",
+        "image_base64s",
+    ]
+    assert detect_strength_param(i2i_schema) == "image_strength"
+    assert detect_image_input_params(t2i_schema) == []
+    assert pick_reference_param_for_source(i2i_schema, is_local_bytes=True) == (
+        "image_base64",
+        False,
+        "raw_base64",
+    )
+    assert pick_reference_param_for_source(i2i_schema, is_local_bytes=False) == (
+        "image_url",
+        False,
+        "url",
+    )
+    assert pick_reference_param_for_source(
+        i2i_schema, is_local_bytes=False, explicit_param="image_urls"
+    ) == ("image_urls", True, "url")
+
+    stripped = strip_managed_reference_image_params(i2i_schema)
+    assert "image_url" not in stripped["properties"]
+    assert "image_base64" not in stripped["properties"]
+    assert "image_urls" not in stripped["properties"]
+    assert "image_base64s" not in stripped["properties"]
+    assert "prompt" in stripped["properties"]
+    assert "image_strength" in stripped["properties"]
+
+    t_i2i = MCPExposedTool(
+        exposed_name="image-mcp__image_to_image",
+        server_id="image-mcp",
+        raw_name="image_to_image",
+        description="图生图",
+        input_schema=i2i_schema,
+        expose_to=("main",),
+        is_image_tool=True,
+    )
+    t_t2i = MCPExposedTool(
+        exposed_name="image-mcp__text_to_image",
+        server_id="image-mcp",
+        raw_name="text_to_image",
+        description="文生图",
+        input_schema=t2i_schema,
+        expose_to=("main",),
+        is_image_tool=True,
+    )
+
+    # 2. 启用参考图自动优选图生图，未启用或头像缺失时回退文生图
+    assert select_preferred_image_tool([t_t2i, t_i2i], prefer_reference_tool=False) == t_t2i
+    assert select_preferred_image_tool([t_t2i, t_i2i], prefer_reference_tool=True) == t_i2i
+
+    cfg_avatar = ImageGenConfig(mode="every_turn", reference_image_source="avatar")
+    assert has_effective_reference_image(cfg_avatar, avatar_media_id=None) is False
+    assert has_effective_reference_image(cfg_avatar, avatar_media_id="mid-avatar-1") is True
+
+    dir_no_avatar = build_image_gen_directive_text(
+        config=cfg_avatar,
+        available_image_tools=[t_t2i, t_i2i],
+        avatar_media_id=None,
+    )
+    assert "image-mcp__text_to_image" in dir_no_avatar
+    assert "自动绑定固定参考图" not in dir_no_avatar
+
+    dir_with_avatar = build_image_gen_directive_text(
+        config=cfg_avatar,
+        available_image_tools=[t_t2i, t_i2i],
+        avatar_media_id="mid-avatar-1",
+    )
+    assert "image-mcp__image_to_image" in dir_with_avatar
+    assert "自动绑定固定参考图" in dir_with_avatar
+
+    # 3. auto 模式下开启外部参考图同样输出轻量一致性提醒
+    cfg_auto_url = ImageGenConfig(
+        mode="auto",
+        reference_image_source="url",
+        reference_image_url="https://cdn.example.com/ref.png",
+    )
+    dir_auto = build_image_gen_directive_text(
+        config=cfg_auto_url,
+        available_image_tools=[t_t2i, t_i2i],
+    )
+    assert "image-mcp__image_to_image" in dir_auto
+    assert "自动绑定固定参考图" in dir_auto
+
+
+
 

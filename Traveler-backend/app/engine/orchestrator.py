@@ -24,6 +24,7 @@ from app.db.models import (
     SlotName,
     TurnRecord,
     card_settings_from_yaml,
+    has_effective_reference_image,
     parse_optional_bool,
 )
 from app.db.repositories import Repository
@@ -42,6 +43,11 @@ from app.llm.registry import LLMRegistry, SlotResolutionError
 from app.llm.types import ApiType, LLMContext, StreamOptions, TextBlock, UserMessage
 from app.llm.utils import AbortError, parse_json_with_repair
 from app.narrative import RoleSnapshot, prose_error, role_fields
+from app.sandbox.image_schema import (
+    detect_image_input_params,
+    ensure_required_negative_prompt,
+    strip_managed_reference_image_params,
+)
 from app.sandbox.mcp_hub import MCPExposedTool, MCPHub
 from app.sandbox.script_runner import ScriptRunner
 from app.sandbox.skill_loader import sync_shared_symlinks
@@ -567,6 +573,7 @@ class TurnOrchestrator:
             config=img_cfg,
             available_image_tools=online_tools,
             cooldown_allowed=cooldown_allowed,
+            avatar_media_id=card.avatar_media_id,
         )
         return online_tools, cooldown_allowed, directive
 
@@ -612,12 +619,33 @@ class TurnOrchestrator:
         target_tool: MCPExposedTool,
     ) -> tuple[dict[str, Any], str]:
         """利用极轻量非思考模型（或确定性保底）将本轮正文与画风约束提炼为生图 MCP 入参。"""
-        prompt_field, other_required = self._pick_image_prompt_field(target_tool.input_schema)
+        ref_active = has_effective_reference_image(
+            card.image_gen_config,
+            avatar_media_id=card.avatar_media_id,
+        )
+        tool_uses_managed_ref = ref_active and bool(
+            detect_image_input_params(target_tool.input_schema)
+            or (card.image_gen_config.reference_image_param or "").strip()
+        )
+        effective_schema = (
+            strip_managed_reference_image_params(
+                target_tool.input_schema,
+                explicit_param=card.image_gen_config.reference_image_param,
+            )
+            if tool_uses_managed_ref
+            else target_tool.input_schema
+        )
+
+        prompt_field, other_required = self._pick_image_prompt_field(effective_schema)
         style_prompt = (card.image_gen_config.style_prompt or "").strip()
         scene_excerpt = assistant_text.strip()[-1600:]
         fallback_plain = (
             f"{style_prompt}，{scene_excerpt[:240]}" if style_prompt else scene_excerpt[:280]
         ).strip()
+        fallback_args = ensure_required_negative_prompt(
+            effective_schema,
+            {prompt_field: fallback_plain},
+        )
 
         identity_excerpt = ""
         try:
@@ -636,7 +664,14 @@ class TurnOrchestrator:
                 continue
 
         if chosen_slot is None:
-            return {prompt_field: fallback_plain}, fallback_plain[:500]
+            return fallback_args, fallback_plain[:500]
+
+        ref_hint = (
+            "固定参考图说明：系统已在后台自动绑定角色与画风参考图，无需在入参中填写图片链接或 Base64；"
+            "请在提示词中保持参考图的角色外观与画风一致，重点描述当下场景的动作、神态、环境与光线构图。\n"
+            if tool_uses_managed_ref
+            else ""
+        )
 
         if other_required:
             sys_prompt = (
@@ -645,8 +680,9 @@ class TurnOrchestrator:
             )
             user_prompt = (
                 f"目标工具：{target_tool.exposed_name}\n"
-                f"参数 Schema：{json.dumps(target_tool.input_schema, ensure_ascii=False)[:1200]}\n"
+                f"参数 Schema：{json.dumps(effective_schema, ensure_ascii=False)[:1200]}\n"
                 f"固定画风要求：{style_prompt or '贴合当前剧情氛围的高质量场景插画'}\n"
+                + ref_hint
                 + (f"角色外貌参考：\n{identity_excerpt}\n\n" if identity_excerpt else "")
                 + f"本轮最新剧情正文：\n{scene_excerpt}\n\n"
                 f"请输出 JSON 对象，确保 `{prompt_field}` 清晰描绘本轮最具画面感的瞬间，包含人物外貌、穿着、动作神态、场景环境、光线氛围与指定画风。"
@@ -658,6 +694,7 @@ class TurnOrchestrator:
             )
             user_prompt = (
                 f"固定画风要求：{style_prompt or '贴合当前剧情氛围的高质量场景插画'}\n"
+                + ref_hint
                 + (f"角色外貌参考：\n{identity_excerpt}\n\n" if identity_excerpt else "")
                 + f"本轮最新剧情正文：\n{scene_excerpt}"
             )
@@ -689,7 +726,7 @@ class TurnOrchestrator:
                 b.text for b in reply.content if isinstance(b, TextBlock) and b.text
             ).strip()
             if reply.stop_reason in ("error", "aborted") or not raw_text:
-                return {prompt_field: fallback_plain}, fallback_plain[:500]
+                return fallback_args, fallback_plain[:500]
 
             if other_required:
                 parsed = parse_json_with_repair(raw_text)
@@ -698,17 +735,17 @@ class TurnOrchestrator:
                     if style_prompt and style_prompt not in prompt_val:
                         prompt_val = f"{style_prompt}，{prompt_val}"
                     parsed[prompt_field] = prompt_val[:800]
-                    return parsed, prompt_val[:500]
-                return {prompt_field: fallback_plain}, fallback_plain[:500]
+                    return ensure_required_negative_prompt(effective_schema, parsed), prompt_val[:500]
+                return fallback_args, fallback_plain[:500]
 
             cleaned = raw_text.strip().strip("\"'`")
             if style_prompt and style_prompt not in cleaned:
                 cleaned = f"{style_prompt}，{cleaned}"
             cleaned = cleaned[:800]
-            return {prompt_field: cleaned}, cleaned[:500]
+            return ensure_required_negative_prompt(effective_schema, {prompt_field: cleaned}), cleaned[:500]
         except Exception as exc:
             logger.debug("后台补图提示词提炼降级使用正文摘要 (card=%s): %s", card.id, exc)
-            return {prompt_field: fallback_plain}, fallback_plain[:500]
+            return fallback_args, fallback_plain[:500]
 
     def _maybe_schedule_fallback_image_generation(
         self,
@@ -733,7 +770,15 @@ class TurnOrchestrator:
         if not assistant_text:
             return None
 
-        target_tool = select_preferred_image_tool(online_image_tools, img_cfg.preferred_tool)
+        ref_active = has_effective_reference_image(
+            img_cfg,
+            avatar_media_id=card.avatar_media_id,
+        )
+        target_tool = select_preferred_image_tool(
+            online_image_tools,
+            img_cfg.preferred_tool,
+            prefer_reference_tool=ref_active,
+        )
         if target_tool is None:
             return None
 
@@ -1725,6 +1770,7 @@ class TurnOrchestrator:
                 tools=self.main_agent.build_tool_defs(
                     vfs=vfs,
                     allow_image_tools=allow_image_tools,
+                    card=card,
                 ),
                 provider_api_map=self._build_provider_api_map(),
                 max_recall_tokens=effective_recall_tokens,
@@ -2065,7 +2111,11 @@ class TurnOrchestrator:
                 global_skills_dir=self.settings.global_skills_dir,
                 current_user_blocks=proactive_user_blocks,
                 director_note=effective_note or "请以角色自然口吻主动向用户发起一段轻松问候。",
-                tools=self.main_agent.build_tool_defs(vfs=vfs),
+                tools=self.main_agent.build_tool_defs(
+                    vfs=vfs,
+                    allow_image_tools=card.image_gen_config.mode != "off",
+                    card=card,
+                ),
                 provider_api_map=self._build_provider_api_map(),
                 max_recall_tokens=effective_recall_tokens_p,
                 recall_top_k=self.settings.fts_recall_top_k,
@@ -2445,6 +2495,7 @@ class TurnOrchestrator:
                 tools=self.main_agent.build_tool_defs(
                     vfs=vfs,
                     allow_image_tools=allow_image_tools_r,
+                    card=card,
                 ),
                 provider_api_map=self._build_provider_api_map(),
                 max_recall_tokens=effective_recall_tokens_r,

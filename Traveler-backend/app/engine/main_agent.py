@@ -17,7 +17,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from app.config import Settings
-from app.db.models import CardRecord
+from app.db.models import CardRecord, has_effective_reference_image
 from app.llm.registry import LLMRegistry
 from app.llm.types import (
     ApiType,
@@ -42,6 +42,11 @@ from app.llm.types import (
 )
 from app.llm.utils import AbortError
 from app.narrative import prose_error
+from app.sandbox.image_schema import (
+    detect_image_input_params,
+    ensure_required_negative_prompt,
+    strip_managed_reference_image_params,
+)
 from app.sandbox.mcp_hub import MCPExposedTool, MCPHub
 from app.sandbox.script_runner import ScriptRunner
 from app.sandbox.skill_loader import SkillMeta, discover_skills, load_l2_skill
@@ -428,12 +433,14 @@ class MainAgentExecutor:
         vfs: CardVFS | None = None,
         card_dir: Path | None = None,
         allow_image_tools: bool = True,
+        card: CardRecord | None = None,
     ) -> list[ToolDef]:
         """动态构造当前可供 MainAgent 调用的全部工具定义（内置工具 + 按需技能工具 + 授权 MCP 工具）。"""
         resolved_card_dir = card_dir if card_dir is not None else (vfs.card_dir if vfs is not None else None)
         tool_defs, _ = self._collect_tools(
             card_dir=resolved_card_dir,
             allow_image_tools=allow_image_tools,
+            card=card,
         )
         return tool_defs
 
@@ -442,21 +449,51 @@ class MainAgentExecutor:
         *,
         card_dir: Path | None = None,
         allow_image_tools: bool = True,
+        card: CardRecord | None = None,
     ) -> tuple[list[ToolDef], dict[str, MCPExposedTool]]:
         """收集 MainAgent 动态内置工具及 mcp_hub 暴露给 main 角色的工具映射。"""
         skills = self._discover_main_skills(card_dir)
         tool_defs = _build_builtin_main_tools(list(skills.keys()))
         mcp_map: dict[str, MCPExposedTool] = {}
+        ref_active = (
+            has_effective_reference_image(
+                card.image_gen_config,
+                avatar_media_id=card.avatar_media_id,
+            )
+            if card is not None
+            else False
+        )
+        explicit_ref_param = (
+            card.image_gen_config.reference_image_param if card is not None else None
+        )
         if self.mcp_hub is not None:
             for mcp_tool in self.mcp_hub.list_tools_for_agent("main"):
                 if not allow_image_tools and mcp_tool.is_image_tool:
                     continue
                 mcp_map[mcp_tool.exposed_name] = mcp_tool
+                tool_desc = mcp_tool.description
+                tool_params = dict(mcp_tool.input_schema)
+                if (
+                    mcp_tool.is_image_tool
+                    and ref_active
+                    and (
+                        detect_image_input_params(mcp_tool.input_schema)
+                        or (explicit_ref_param or "").strip()
+                    )
+                ):
+                    tool_params = strip_managed_reference_image_params(
+                        mcp_tool.input_schema,
+                        explicit_param=explicit_ref_param,
+                    )
+                    tool_desc = (
+                        f"{tool_desc}\n"
+                        "[系统托管说明：固定参考图已由宿主在后台自动绑定注入，调用时仅需填写画面描述及相关生成参数，无需提供参考图参数。]"
+                    )
                 tool_defs.append(
                     ToolDef(
                         name=mcp_tool.exposed_name,
-                        description=mcp_tool.description,
-                        parameters=dict(mcp_tool.input_schema),
+                        description=tool_desc,
+                        parameters=tool_params,
                     )
                 )
         return tool_defs, mcp_map
@@ -669,7 +706,11 @@ class MainAgentExecutor:
                 if mcp_tool.is_image_tool:
                     if card.image_gen_config.mode == "off":
                         raise PermissionError("当前角色卡已关闭生图工具调用")
-                    prompt_summary = _extract_image_prompt_summary(args)
+                    sanitized_args = ensure_required_negative_prompt(
+                        mcp_tool.input_schema,
+                        dict(args),
+                    )
+                    prompt_summary = _extract_image_prompt_summary(sanitized_args)
                     bypass_cd, override_turns = resolve_card_image_cooldown_policy(
                         card.image_gen_config
                     )
@@ -677,7 +718,7 @@ class MainAgentExecutor:
                         "card_id": card.id,
                         "turn_id": turn_id,
                         "exposed_tool_name": mcp_tool.exposed_name,
-                        "arguments": args,
+                        "arguments": sanitized_args,
                         "prompt_summary": prompt_summary,
                     }
                     if _accepts_kwarg(self.media_worker.enqueue_image_generation, "bypass_cooldown"):
@@ -697,17 +738,27 @@ class MainAgentExecutor:
                             "media_id": str(enqueue_res["media_id"]),
                             "status": "pending",
                         }
-                    trace_entry = {
+                    trace_entry: dict[str, Any] = {
                         "agent": "main",
                         "tool_call_id": tool_call.id,
                         "tool_name": name,
-                        "arguments": args,
+                        "arguments": sanitized_args,
                         "is_error": False,
                         "is_image_tool": True,
                         "media_status": enqueue_res.get("status"),
                         "media_id": enqueue_res.get("media_id"),
                         "result_preview": res_text[:300],
                     }
+                    if has_effective_reference_image(
+                        card.image_gen_config,
+                        avatar_media_id=card.avatar_media_id,
+                    ) and (
+                        detect_image_input_params(mcp_tool.input_schema)
+                        or (card.image_gen_config.reference_image_param or "").strip()
+                    ):
+                        trace_entry["reference_image_source"] = (
+                            card.image_gen_config.reference_image_source
+                        )
                     return (
                         ToolResultMessage(
                             tool_call_id=tool_call.id,
@@ -841,6 +892,7 @@ class MainAgentExecutor:
         builtin_and_mcp_defs, mcp_map = self._collect_tools(
             card_dir=vfs.card_dir,
             allow_image_tools=allow_img_tools,
+            card=card,
         )
         active_tools = list(context.tools) if context.tools else builtin_and_mcp_defs
         working_messages: list[Message] = list(context.messages)

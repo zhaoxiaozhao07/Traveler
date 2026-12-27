@@ -41,6 +41,7 @@ from app.sandbox.vfs import (
 )
 from app.state.schema import StateCurrent, StateSchema, is_finite_number, validate_role_bindings
 from app.transport.ws_manager import WSManager
+from app.workers.media_worker import validate_reference_image_url_static
 
 # 需要触发前置 VFS 威胁扫描的核心常驻文件名（大小写不敏感）
 CORE_SCANNED_FILENAMES_UPPER: frozenset[str] = frozenset(
@@ -86,7 +87,18 @@ _ALLOWED_PLAYER_ASSIST_CONFIG_KEYS: frozenset[str] = frozenset(
     }
 )
 _ALLOWED_IMAGE_GEN_CONFIG_KEYS: frozenset[str] = frozenset(
-    {"mode", "style_prompt", "preferred_tool", "cooldown_turns", "enforce_fallback"}
+    {
+        "mode",
+        "style_prompt",
+        "preferred_tool",
+        "cooldown_turns",
+        "enforce_fallback",
+        "reference_image_source",
+        "reference_media_id",
+        "reference_image_url",
+        "reference_image_param",
+        "reference_strength",
+    }
 )
 _ALLOWED_NARRATIVE_MODES: frozenset[str] = frozenset(
     {"first_person", "third_person_limited", "third_person_ensemble"}
@@ -776,14 +788,23 @@ def _validate_card_yaml_content(content: str) -> dict[str, Any]:
             raise DraftValidationError(
                 f"card.yaml image_gen_config 包含不支持的字段 {unknown_img}；"
                 "仅允许字段: mode (off|auto|every_turn), style_prompt (str), "
-                "preferred_tool (str|null), cooldown_turns (int 0..50|null), enforce_fallback (bool)"
+                "preferred_tool (str|null), cooldown_turns (int 0..50|null), enforce_fallback (bool), "
+                "reference_image_source (none|avatar|media|url), reference_media_id (str|null), "
+                "reference_image_url (str), reference_image_param (str|null), reference_strength (float 0..100|null)"
             )
         try:
-            ImageGenConfig.model_validate(parsed["image_gen_config"])
+            validated_img = ImageGenConfig.model_validate(parsed["image_gen_config"])
         except ValidationError as exc:
             raise DraftValidationError(
                 f"card.yaml image_gen_config 校验失败: {exc}"
             ) from exc
+        if validated_img.reference_image_url:
+            try:
+                validate_reference_image_url_static(validated_img.reference_image_url)
+            except (ValueError, PermissionError) as exc:
+                raise DraftValidationError(
+                    f"card.yaml image_gen_config.reference_image_url 非法: {exc}"
+                ) from exc
 
     return parsed
 

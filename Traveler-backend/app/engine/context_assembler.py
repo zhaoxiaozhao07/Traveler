@@ -24,6 +24,7 @@ from app.db.models import (
     ImageGenConfig,
     MediaAssetRecord,
     TurnRecord,
+    has_effective_reference_image,
 )
 from app.db.repositories import Repository
 from app.llm.types import (
@@ -42,6 +43,7 @@ from app.llm.types import (
 )
 from app.narrative import RoleContract, RoleSnapshot, without_stale_rules
 from app.sandbox import vfs as vfs_module
+from app.sandbox.image_schema import detect_image_input_params
 from app.sandbox.mcp_hub import MCPExposedTool
 from app.sandbox.skill_loader import discover_skills, render_l1_catalog
 from app.sandbox.vfs import AgentRole, CardVFS
@@ -957,27 +959,51 @@ def sanitize_user_input_for_xml(user_text: str) -> str:
 def select_preferred_image_tool(
     available_image_tools: Sequence[MCPExposedTool],
     preferred_tool: str | None = None,
+    *,
+    prefer_reference_tool: bool = False,
 ) -> MCPExposedTool | None:
-    """从当前实时在线的生图 MCP 工具中挑选最合适的目标工具（优先单卡指定，其次文生图）。"""
+    """从当前实时在线的生图 MCP 工具中挑选最合适的目标工具。
+
+    - 若单卡显式指定了 preferred_tool 且当前在线，优先使用；
+    - 否则当 prefer_reference_tool=True（已启用有效参考图）时，优先挑选支持参考图参数的图生图工具；
+    - 未启用参考图（或无在线图生图工具可降级时），默认优先挑选文生图工具。
+    """
     if not available_image_tools:
         return None
     pref = (preferred_tool or "").strip()
     if pref:
         for tool in available_image_tools:
-            if tool.exposed_name == pref or tool.raw_name == pref:
+            exposed = str(getattr(tool, "exposed_name", ""))
+            raw = str(getattr(tool, "raw_name", ""))
+            if exposed == pref or raw == pref:
+                return tool
+
+    text_to_img_tokens = ("text_to_image", "txt2img", "text2img", "t2i", "generate_image")
+    img_to_img_tokens = ("image_to_image", "img2img", "i2i", "edit_image")
+
+    if prefer_reference_tool:
+        for tool in available_image_tools:
+            low = str(getattr(tool, "raw_name", "")).lower()
+            has_ref_param = bool(detect_image_input_params(getattr(tool, "input_schema", None)))
+            if has_ref_param and any(tok in low for tok in img_to_img_tokens):
+                return tool
+        for tool in available_image_tools:
+            if detect_image_input_params(getattr(tool, "input_schema", None)):
+                return tool
+        for tool in available_image_tools:
+            low = str(getattr(tool, "raw_name", "")).lower()
+            if any(tok in low for tok in img_to_img_tokens):
                 return tool
 
     # 默认优先文生图工具，避免在 text_to_image 与 image_to_image 并存时误选图生图
-    text_to_img_tokens = ("text_to_image", "txt2img", "text2img", "t2i", "generate_image")
-    img_to_img_tokens = ("image_to_image", "img2img", "i2i", "edit_image")
     for tool in available_image_tools:
-        low = tool.raw_name.lower()
+        low = str(getattr(tool, "raw_name", "")).lower()
         if any(tok in low for tok in text_to_img_tokens) and not any(
             tok in low for tok in img_to_img_tokens
         ):
             return tool
     for tool in available_image_tools:
-        low = tool.raw_name.lower()
+        low = str(getattr(tool, "raw_name", "")).lower()
         if not any(tok in low for tok in img_to_img_tokens):
             return tool
     return available_image_tools[0]
@@ -988,6 +1014,7 @@ def build_image_gen_directive_text(
     config: ImageGenConfig,
     available_image_tools: Sequence[MCPExposedTool],
     cooldown_allowed: bool = True,
+    avatar_media_id: str | None = None,
 ) -> str:
     """按单卡生图策略与实时在线工具构造缓存安全的当轮尾部生图协同指令。
 
@@ -999,32 +1026,53 @@ def build_image_gen_directive_text(
     if not cooldown_allowed:
         return ""
 
-    target_tool = select_preferred_image_tool(available_image_tools, config.preferred_tool)
+    ref_active = has_effective_reference_image(config, avatar_media_id=avatar_media_id)
+    target_tool = select_preferred_image_tool(
+        available_image_tools,
+        config.preferred_tool,
+        prefer_reference_tool=ref_active,
+    )
     if target_tool is None:
         return ""
 
+    tool_supports_ref = ref_active and bool(
+        detect_image_input_params(getattr(target_tool, "input_schema", None))
+        or (config.reference_image_param or "").strip()
+    )
     style = (config.style_prompt or "").strip()
+
     if config.mode == "every_turn":
         lines = [
             f"本轮异步生图工具实时在线可用（优先调用工具：`{target_tool.exposed_name}`）。",
             "硬性执行要求：即使此前多轮历史对话均为纯文字，你本轮仍必须主动调用一次该生图工具，为本轮剧情生成 1 张贴合当下场景的插画。",
         ]
+        if tool_supports_ref:
+            lines.append(
+                "参考图锚定说明：系统已在后台为该图生图工具自动绑定固定参考图，调用时无需且不可传入图片链接或 Base64 参数；"
+                "请在提示词中保持参考图的角色外观与画风质感一致，重点描绘本轮当下场景的人物动作、神态、服饰变化、环境与光线构图。"
+            )
         if style:
             lines.append(f"固定画风与视觉约束：{style}")
         lines.append(
             "画面构图要求：结合在场角色外貌特征、当前穿着、关键动作神态、场景环境与光线氛围组织清晰画面描述；"
-            "调用生图工具后正常写出完整沉浸剧情正文，严禁在正文中提及生图工具、画风指令、提示词参数或生成进度。"
+            "调用生图工具后正常写出完整沉浸剧情正文，严禁在正文中提及生图工具、参考图绑定、画风指令、提示词参数或生成进度。"
         )
         return "\n".join(lines)
 
-    # auto 模式：仅当用户配置了固定画风或首选工具时轻量提醒画风一致性，不强迫每轮调用
-    if style or config.preferred_tool:
+    # auto 模式：当用户配置了固定画风、首选工具或固定参考图时轻量提醒一致性，不强迫每轮调用
+    if style or config.preferred_tool or ref_active:
+        tool_kind = "图生图工具" if tool_supports_ref else "文生图工具"
         lines = [
-            f"当前生图工具在线可用（推荐文生图工具：`{target_tool.exposed_name}`）。"
+            f"当前生图工具在线可用（推荐{tool_kind}：`{target_tool.exposed_name}`）。"
         ]
+        if tool_supports_ref:
+            lines.append(
+                "参考图锚定说明：系统已在后台为该图生图工具自动绑定固定参考图，调用时无需且不可传入图片链接或 Base64 参数；"
+                "若本轮需要配图，请基于参考图的角色外观与画风质感描绘当下场景、动作与环境光影。"
+            )
         if style:
             lines.append(f"若本轮需要调用生图工具配图，默认画风与视觉约束必须遵循：{style}")
-        lines.append("严禁在正文中提及生图工具或画风指令。")
+        lines.append("严禁在正文中提及生图工具、参考图或画风指令。")
         return "\n".join(lines)
     return ""
 
