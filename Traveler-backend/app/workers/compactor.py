@@ -30,6 +30,7 @@ from app.engine.context_assembler import (
     extract_plain_text_from_blocks,
 )
 from app.llm.registry import LLMRegistry, SlotResolutionError
+from app.llm.st_preset_parser import compile_effective_preset_blocks
 from app.llm.types import LLMContext, SlotName, StreamOptions, UserMessage
 from app.llm.utils import parse_json_with_repair
 from app.state.ownership import transfer_error
@@ -56,6 +57,7 @@ EXPANSION_GUARD_MAX_RATIO = 0.85
 # 严格清洗待压缩历史中的内部系统标签
 _DIRECTOR_NOTE_RE = re.compile(r"<director_note\b[^>]*>.*?</director_note>", re.IGNORECASE | re.DOTALL)
 _WORLD_RECALL_RE = re.compile(r"<world_recall\b[^>]*>.*?</world_recall>", re.IGNORECASE | re.DOTALL)
+_STYLE_PRESET_POST_RE = re.compile(r"<style_preset_post\b[^>]*>.*?</style_preset_post>", re.IGNORECASE | re.DOTALL)
 _USER_INPUT_RE = re.compile(r"<user_input>\s*(.*?)\s*</user_input>", re.IGNORECASE | re.DOTALL)
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.IGNORECASE | re.DOTALL)
@@ -119,11 +121,12 @@ class ParsedCompactionOutput:
 
 
 def strip_internal_tags(text: str) -> str:
-    """剥离历史文本中可能残留的 <director_note>、<world_recall> 内部标签与 <user_input> 外壳。"""
+    """剥离历史文本中可能残留的 <director_note>、<world_recall>、<style_preset_post> 内部标签与 <user_input> 外壳。"""
     if not text:
         return ""
     cleaned = _DIRECTOR_NOTE_RE.sub("", sanitize_actor_text(text))
     cleaned = _WORLD_RECALL_RE.sub("", cleaned)
+    cleaned = _STYLE_PRESET_POST_RE.sub("", cleaned)
     cleaned = _USER_INPUT_RE.sub(r"\1", cleaned)
     cleaned = _MULTI_NEWLINE_RE.sub("\n\n", cleaned)
     return cleaned.strip()
@@ -430,10 +433,19 @@ class ContextCompactor:
             if card.use_pinned_system_prompts
             else (card.frozen_system_prompt or "")
         )
+        preset_post_tail = ""
+        resolver = getattr(self.repo, "resolve_effective_style_preset", None)
+        if callable(resolver):
+            eff_preset = await resolver(card)
+            if eff_preset is not None:
+                compiled_p = compile_effective_preset_blocks(eff_preset, card.role_contract)
+                if compiled_p is not None:
+                    preset_post_tail = compiled_p.post_history_text
         estimated = estimate_active_context_tokens(
             system_prompt=effective_main_system_prompt,
             compactions=compactions,
             active_turns=active_turns,
+            current_user_text=preset_post_tail,
             retain_director_notes=card.retain_director_notes,
             summary_token_budget=summary_budget,
         )

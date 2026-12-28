@@ -423,6 +423,20 @@ class OpenAICompletionsDriver(BaseDriver):
 
         if options.temperature is not None:
             body["temperature"] = options.temperature
+        # OpenAI o1/o3/o4 推理系列严格限制部分采样参数，其余模型按需安全透传
+        _lower_m = model.model_name.lower()
+        _is_strict_o_series = (
+            model.supports_reasoning
+            and thinking_level != "off"
+            and (_lower_m.startswith(("o1", "o3", "o4")) or "/o1" in _lower_m or "/o3" in _lower_m or "/o4" in _lower_m)
+        )
+        if not _is_strict_o_series:
+            if options.top_p is not None:
+                body["top_p"] = options.top_p
+            if options.frequency_penalty is not None:
+                body["frequency_penalty"] = options.frequency_penalty
+            if options.presence_penalty is not None:
+                body["presence_penalty"] = options.presence_penalty
 
         # 工具定义
         has_tool_history = any(

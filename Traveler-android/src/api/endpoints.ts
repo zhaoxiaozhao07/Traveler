@@ -88,6 +88,9 @@ import type {
   SkillUploadItem,
   SkillsRefreshResponse,
   StateManualPatchRequest,
+  StylePresetDetail,
+  StylePresetListResponse,
+  StylePresetPatchRequest,
   SubmitTurnRequest,
   SyncEventsResponse,
   TurnRecord,
@@ -127,6 +130,8 @@ export const queryKeys = {
   modelSlots: (scopeId: string) => ['model-slots', scopeId] as const,
   runtimeSettings: ['settings', 'runtime'] as const,
   agentPrompts: ['settings', 'agent-prompts'] as const,
+  stylePresets: ['style-presets'] as const,
+  stylePresetDetail: (presetId: string) => ['style-presets', presetId] as const,
   relayStatus: ['relay', 'status'] as const,
   relayPairingOfferPrefix: ['relay', 'pairing-offer'] as const,
   relayPairingOffer: (params: RelayPairingOfferParams) =>
@@ -517,6 +522,85 @@ export function patchAgentPinnedPrompts(
   return transportManager.requestJson<AgentPinnedPromptsResponse>(
     '/api/v1/settings/agent-prompts',
     { method: 'PATCH', body },
+  );
+}
+
+// =============================================================================
+// 4.2 酒馆文风预设（Style Presets）
+// =============================================================================
+
+export function listStylePresets(): Promise<StylePresetListResponse> {
+  return transportManager.requestJson<StylePresetListResponse>(
+    '/api/v1/style-presets',
+    { method: 'GET' },
+  );
+}
+
+export function getStylePresetDetail(
+  presetId: string,
+): Promise<StylePresetDetail> {
+  return transportManager.requestJson<StylePresetDetail>(
+    `/api/v1/style-presets/${encodeURIComponent(presetId)}`,
+    { method: 'GET' },
+  );
+}
+
+export function importStylePresetFile(
+  file: Omit<MultipartFilePart, 'fieldName'> & { fieldName?: string },
+  options?: { name?: string; setAsDefault?: boolean },
+): Promise<StylePresetDetail> {
+  const fields: Record<string, string> = {};
+  if (options?.name) {
+    fields.name = options.name;
+  }
+  if (options?.setAsDefault !== undefined) {
+    fields.set_as_default = options.setAsDefault ? 'true' : 'false';
+  }
+  return transportManager.uploadMultipart<StylePresetDetail>(
+    '/api/v1/style-presets/import',
+    {
+      method: 'POST',
+      fields,
+      files: [
+        {
+          fieldName: file.fieldName ?? 'file',
+          fileUri: file.fileUri,
+          bytes: file.bytes,
+          fileName: file.fileName || 'preset.json',
+          mimeType: file.mimeType || 'application/json',
+          sizeBytes: file.sizeBytes,
+        },
+      ],
+    },
+  );
+}
+
+export function patchStylePreset(
+  presetId: string,
+  body: StylePresetPatchRequest,
+): Promise<StylePresetDetail> {
+  return transportManager.requestJson<StylePresetDetail>(
+    `/api/v1/style-presets/${encodeURIComponent(presetId)}`,
+    { method: 'PATCH', body },
+  );
+}
+
+export function deleteStylePreset(
+  presetId: string,
+): Promise<{ deleted: boolean; id: string }> {
+  return transportManager.requestJson<{ deleted: boolean; id: string }>(
+    `/api/v1/style-presets/${encodeURIComponent(presetId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function downloadStylePresetToFile(
+  presetId: string,
+  destUri: string,
+) {
+  return transportManager.downloadToFile(
+    `/api/v1/style-presets/${encodeURIComponent(presetId)}/export`,
+    destUri,
   );
 }
 

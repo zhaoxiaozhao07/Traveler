@@ -161,6 +161,8 @@ class OpenAIResponsesDriver(BaseDriver):
 
         if options.temperature is not None:
             body["temperature"] = options.temperature
+        if options.top_p is not None and not (model.supports_reasoning and thinking_level != "off"):
+            body["top_p"] = options.top_p
 
         # 推理与无状态加密推理回放配置
         if model.supports_reasoning:

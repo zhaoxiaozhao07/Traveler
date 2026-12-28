@@ -39,6 +39,7 @@ FULL_BACKUP_TABLES: tuple[str, ...] = (
     "models",
     "model_slots",
     "app_settings",
+    "style_presets",
     "cards",
     "turns",
     "turn_memory_facts",
@@ -425,6 +426,19 @@ async def export_card_zip(rt: Any, card_id: str) -> tuple[Path, str]:
             )
         ]
 
+        # 若该卡存在显式绑定或当前生效的文风预设，将其完整行快照随单卡打包以便跨机无损迁移
+        embedded_preset_row: dict[str, Any] | None = None
+        target_preset_id = card.style_preset_id if card.style_preset_mode == "custom" else None
+        if target_preset_id is None and card.style_preset_mode == "inherit":
+            target_preset_id = await rt.repo.get_default_style_preset_id()
+        if target_preset_id:
+            p_row = await rt.db.fetchone(
+                "SELECT * FROM style_presets WHERE id = ?",
+                (target_preset_id,),
+            )
+            if p_row is not None:
+                embedded_preset_row = dict(p_row)
+
         card_dir = rt.settings.cards_dir / cid
         media_card_dir = rt.settings.media_dir / cid
 
@@ -443,6 +457,11 @@ async def export_card_zip(rt: Any, card_id: str) -> tuple[Path, str]:
                         "compactions": compaction_rows,
                         "media_assets": media_rows,
                         "model_slots": slot_rows,
+                        **(
+                            {"embedded_style_preset": embedded_preset_row}
+                            if embedded_preset_row is not None
+                            else {}
+                        ),
                     }
                     zf.writestr(
                         "db.json",
@@ -695,9 +714,27 @@ async def import_card_zip(
 
     orig_card["prefix_dirty"] = 1
     orig_card["frozen_system_prompt"] = None
+    orig_card["frozen_preset_fingerprint"] = ""
     orig_card["updated_at"] = now_ts()
 
+    embedded_preset = db_data.get("embedded_style_preset")
+    embedded_preset_to_insert: list[dict[str, Any]] = []
+    if isinstance(embedded_preset, dict) and str(embedded_preset.get("id") or "").strip():
+        ep_id = str(embedded_preset["id"]).strip()
+        if await rt.repo.get_style_preset(ep_id) is None:
+            embedded_preset_to_insert.append(dict(embedded_preset))
+        # 若原卡原本靠 inherit 继承源机器的默认预设，在目标机转为 custom 显式绑定该内嵌预设以确保文风不走样
+        if orig_card.get("style_preset_mode") == "inherit" and not orig_card.get("style_preset_id"):
+            target_default = await rt.repo.get_default_style_preset_id()
+            if target_default != ep_id:
+                orig_card["style_preset_mode"] = "custom"
+                orig_card["style_preset_id"] = ep_id
+
     async with rt.db.transaction() as conn:
+        if embedded_preset_to_insert:
+            await _insert_rows_dynamic(
+                conn, "style_presets", embedded_preset_to_insert, or_replace=False, or_ignore=True
+            )
         await _insert_rows_dynamic(conn, "cards", [orig_card], or_replace=True)
         await _insert_rows_dynamic(conn, "turns", raw_turns, or_replace=True)
         await _insert_rows_dynamic(conn, "turn_memory_facts", raw_facts, or_replace=True)
@@ -1001,6 +1038,7 @@ async def import_full_backup_zip(
         c["id"] = cid
         c["prefix_dirty"] = 1
         c["frozen_system_prompt"] = None
+        c["frozen_preset_fingerprint"] = ""
         imported_card_ids.add(cid)
         filtered_cards.append(c)
     if skipped_card_ids:
@@ -1115,6 +1153,7 @@ async def import_full_backup_zip(
                 "turn_memory_facts",
                 "turns",
                 "cards",
+                "style_presets",
                 "model_slots",
                 "models",
                 "providers",
@@ -1128,6 +1167,13 @@ async def import_full_backup_zip(
         await _insert_rows_dynamic(conn, "models", tables_data["models"], or_replace=True)
         await _insert_rows_dynamic(conn, "model_slots", filtered_slots, or_replace=True)
         await _insert_rows_dynamic(conn, "app_settings", filtered_settings, or_replace=True)
+        await _insert_rows_dynamic(
+            conn,
+            "style_presets",
+            tables_data.get("style_presets", []),
+            or_replace=(mode == "replace"),
+            or_ignore=(mode == "merge"),
+        )
         await _insert_rows_dynamic(conn, "cards", filtered_cards, or_replace=True)
         await _insert_rows_dynamic(conn, "turns", filtered_turns, or_replace=True)
         await _insert_rows_dynamic(conn, "turn_memory_facts", filtered_facts, or_replace=True)

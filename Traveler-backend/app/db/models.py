@@ -11,6 +11,15 @@ from typing import Any, Literal
 from croniter import croniter
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.llm.st_preset_parser import (
+    CardStylePresetOverrides as CardStylePresetOverrides,
+)
+from app.llm.st_preset_parser import (
+    StylePresetMode as StylePresetMode,
+)
+from app.llm.st_preset_parser import (
+    StylePresetRecord as StylePresetRecord,
+)
 from app.llm.types import OptionalThinkingLevel as OptionalThinkingLevel
 from app.llm.types import ThinkingLevel as ThinkingLevel
 from app.narrative import NarrativeMode as NarrativeMode
@@ -331,6 +340,12 @@ class CardRecord(BaseModel):
     compact_max_tokens: int | None = None
     retain_director_notes: bool = True
     use_pinned_system_prompts: bool = True
+    style_preset_mode: StylePresetMode = "inherit"
+    style_preset_id: str | None = None
+    style_preset_overrides: CardStylePresetOverrides = Field(
+        default_factory=CardStylePresetOverrides
+    )
+    frozen_preset_fingerprint: str = ""
     turns_since_back: int = 0
     next_back_threshold: int = 3
     unread_proactive_count: int = 0

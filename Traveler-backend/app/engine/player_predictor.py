@@ -33,6 +33,11 @@ from app.engine.context_assembler import (
     select_compaction_variants,
 )
 from app.llm.registry import LLMRegistry, SlotResolutionError
+from app.llm.st_preset_parser import (
+    StylePresetRecord,
+    clean_assistant_output_with_preset,
+    compile_player_assist_preset_blocks,
+)
 from app.llm.types import LLMContext, ResolvedSlot, StreamOptions, TextBlock, UserMessage
 from app.state.schema import (
     filter_state_for_view,
@@ -64,7 +69,7 @@ _WRAPPER_TAG_RE = re.compile(
 )
 _SPOOFED_TAG_RE = re.compile(
     r"<(?=\s*/?\s*(?:player_brief|public_state|conversation_summary|earlier_recent_turns|"
-    r"recent_dialogue|player_style_samples|player_draft_intent|previous_suggestion_to_avoid)\b)",
+    r"recent_dialogue|player_style_samples|shared_style_preset|player_draft_intent|previous_suggestion_to_avoid)\b)",
     re.IGNORECASE,
 )
 
@@ -154,6 +159,7 @@ def build_player_predictor_system_prompt(
     max_chars: int = 260,
     follow_player_length: bool = False,
     style_hint: str = "",
+    preset_system_text: str = "",
 ) -> str:
     """动态构建帮写师系统提示词，按目标篇幅档位提供差异化展开策略并打破短回复惯性。"""
     if follow_player_length:
@@ -192,6 +198,12 @@ def build_player_predictor_system_prompt(
         if cleaned_hint
         else ""
     )
+    cleaned_preset_sys = (preset_system_text or "").strip()
+    preset_sys_block = (
+        f"\n\n## 共享文风与叙事基座（与主对话同步）\n{cleaned_preset_sys}"
+        if cleaned_preset_sys
+        else ""
+    )
 
     return (
         "你是互动叙事角色扮演中的「玩家视角代笔助手」。\n"
@@ -203,7 +215,7 @@ def build_player_predictor_system_prompt(
         f"{style_rule}"
         f"{length_rule}"
         "5. 严禁输出任何模板占位符（如 {{user}} / {{char}}）、说话人前缀（如“玩家：”“用户：”）、字数统计说明、Markdown 代码块或额外解释；"
-        f"直接输出可供玩家发送的正文内容本身。{extra_rule}"
+        f"直接输出可供玩家发送的正文内容本身。{extra_rule}{preset_sys_block}"
     )
 
 
@@ -343,8 +355,17 @@ async def assemble_player_predictor_context(
     max_chars: int | None = None,
     summary_token_budget: int = DEFAULT_SUMMARY_TOKEN_BUDGET,
     mid_turns_token_budget: int = DEFAULT_MID_TURNS_TOKEN_BUDGET,
+    style_preset: StylePresetRecord | None = None,
+    resolve_preset_from_repo: bool = True,
+    model_thinking_active: bool = False,
 ) -> AssembledPlayerContext:
-    """按纯玩家已知视角与三段式漏斗结构装配玩家代笔上下文（严格防剧透）。"""
+    """按纯玩家已知视角与三段式漏斗结构装配玩家代笔上下文（严格防剧透，同步加载主对话文风预设）。"""
+    eff_style_preset = style_preset
+    if eff_style_preset is None and resolve_preset_from_repo:
+        resolver = getattr(repo, "resolve_effective_style_preset", None)
+        if callable(resolver):
+            eff_style_preset = await resolver(card)
+
     mode, clean_draft, clean_prev = _resolve_mode(draft_hint, exclude_previous)
     eff_preset, target_min, target_max = resolve_player_assist_length_bounds(
         card.player_assist_config,
@@ -447,6 +468,10 @@ async def assemble_player_predictor_context(
         for turn in reversed(mid_turns):
             u_text = strip_internal_tags(extract_plain_text_from_blocks(turn.user_content))
             a_text = strip_internal_tags(extract_plain_text_from_blocks(turn.assistant_content))
+            if a_text and eff_style_preset is not None:
+                a_text = clean_assistant_output_with_preset(
+                    a_text, eff_style_preset, for_history_prompt_only=True
+                )
             if not u_text and not a_text:
                 continue
             u_short = (u_text[:160].rstrip() + "…") if len(u_text) > 160 else u_text
@@ -478,6 +503,10 @@ async def assemble_player_predictor_context(
         for turn in recent_turns:
             u_text = strip_internal_tags(extract_plain_text_from_blocks(turn.user_content))
             a_text = strip_internal_tags(extract_plain_text_from_blocks(turn.assistant_content))
+            if a_text and eff_style_preset is not None:
+                a_text = clean_assistant_output_with_preset(
+                    a_text, eff_style_preset, for_history_prompt_only=True
+                )
             if u_text:
                 style_samples.append(u_text[:500])
                 u_display = _clip_head_tail(u_text, MAX_SINGLE_RECENT_USER_CHARS, 500, 600)
@@ -502,6 +531,10 @@ async def assemble_player_predictor_context(
         active_greeting = await asyncio.to_thread(_read_active_greeting_sync, card_dir)
         if active_greeting:
             clean_greeting = strip_internal_tags(active_greeting)
+            if clean_greeting and eff_style_preset is not None:
+                clean_greeting = clean_assistant_output_with_preset(
+                    clean_greeting, eff_style_preset, for_history_prompt_only=True
+                )
             recent_entries.append(
                 "[开场情境 / 角色开场白]\n"
                 f"{_escape_context_tags(_clip_head_tail(clean_greeting, MAX_SINGLE_RECENT_ASSISTANT_CHARS, 800, 1500))}"
@@ -523,6 +556,19 @@ async def assemble_player_predictor_context(
             "<player_style_samples>\n"
             + "\n".join(sample_lines)
             + "\n</player_style_samples>"
+        )
+
+    # 3.5 同源酒馆文风预设尾部质检区（紧贴任务指令前，保证文风统一且不覆盖最终字数锚点）
+    compiled_preset = compile_player_assist_preset_blocks(
+        eff_style_preset,
+        roles,
+        model_thinking_active=model_thinking_active,
+    )
+    if compiled_preset is not None and compiled_preset.tail_style_text:
+        sections.append(
+            "<shared_style_preset>\n"
+            f"{_escape_context_tags(compiled_preset.tail_style_text)}\n"
+            "</shared_style_preset>"
         )
 
     # 4. 按触发模式附加任务指令（尾部锚定最终篇幅要求，增强长段扩写稳定性）
@@ -556,6 +602,7 @@ async def assemble_player_predictor_context(
         max_chars=target_max,
         follow_player_length=card.player_assist_config.follow_player_length,
         style_hint=card.player_assist_config.style_hint,
+        preset_system_text=(compiled_preset.system_style_text if compiled_preset else ""),
     )
     user_prompt = "\n\n".join(sections)
     llm_context = LLMContext(
@@ -617,16 +664,6 @@ class PlayerPredictorExecutor:
     ) -> PlayerPredictionResult:
         """执行单次玩家输入预测或草稿扩写，返回可直接填入输入框的纯净建议文本。"""
         slot_name, resolved = self.resolve_predictor_slot(card.id)
-        assembled = await assemble_player_predictor_context(
-            repo=self.repo,
-            card=card,
-            card_dir=card_dir,
-            draft_hint=draft_hint,
-            exclude_previous=exclude_previous,
-            length_preset=length_preset,
-            min_chars=min_chars,
-            max_chars=max_chars,
-        )
 
         # 命中独立 player 槽位时尊重其配置（未在槽位显式指定思考档位时默认 off 加速）；
         # 回退至 main 槽位时默认关闭深度思考并设合适创作温度，避免拖慢交互响应。
@@ -641,6 +678,35 @@ class PlayerPredictorExecutor:
             eff_temperature = DEFAULT_FALLBACK_TEMPERATURE
             eff_thinking = "off"
 
+        thinking_active = bool(resolved.model.supports_reasoning and eff_thinking != "off")
+        effective_preset = await self.repo.resolve_effective_style_preset(card)
+
+        assembled = await assemble_player_predictor_context(
+            repo=self.repo,
+            card=card,
+            card_dir=card_dir,
+            draft_hint=draft_hint,
+            exclude_previous=exclude_previous,
+            length_preset=length_preset,
+            min_chars=min_chars,
+            max_chars=max_chars,
+            style_preset=effective_preset,
+            resolve_preset_from_repo=False,
+            model_thinking_active=thinking_active,
+        )
+
+        # 若生效文风预设显式启用采样参数覆写，与 MainAgent 保持一致透传
+        eff_top_p: float | None = None
+        eff_freq_penalty: float | None = None
+        eff_pres_penalty: float | None = None
+        if effective_preset is not None and effective_preset.sampling.apply_sampling:
+            sp = effective_preset.sampling
+            if sp.temperature is not None:
+                eff_temperature = sp.temperature
+            eff_top_p = sp.top_p
+            eff_freq_penalty = sp.frequency_penalty
+            eff_pres_penalty = sp.presence_penalty
+
         eff_max_tokens = compute_predictor_max_tokens(
             target_max_chars=assembled.target_max_chars,
             thinking_level=eff_thinking,
@@ -654,6 +720,9 @@ class PlayerPredictorExecutor:
         )
         opts = StreamOptions(
             temperature=eff_temperature,
+            top_p=eff_top_p,
+            frequency_penalty=eff_freq_penalty,
+            presence_penalty=eff_pres_penalty,
             max_tokens=eff_max_tokens,
             thinking_level=eff_thinking,  # type: ignore[arg-type]
             cache_retention="none",
@@ -695,6 +764,8 @@ class PlayerPredictorExecutor:
             )
 
         raw_text = _extract_reply_text(reply.content)
+        if effective_preset is not None:
+            raw_text = clean_assistant_output_with_preset(raw_text, effective_preset)
         suggestion = clean_predicted_reply(raw_text, card.role_contract.player.name)
         if not suggestion:
             raise PlayerPredictorError("模型未返回有效回复建议，请点击重试")

@@ -327,6 +327,15 @@ export interface CardRecord {
   retain_director_notes: boolean;
   /** 单卡是否启用全局 Agent 置顶系统提示词（默认 true） */
   use_pinned_system_prompts?: boolean;
+  /** 单卡酒馆文风预设绑定模式（inherit 继承全局 / custom 专属预设 / off 停用） */
+  style_preset_mode?: StylePresetMode;
+  /** 当 style_preset_mode === 'custom' 时绑定的文风预设 ID */
+  style_preset_id?: string | null;
+  /** 单卡级预设档位局部覆写 */
+  style_preset_overrides?: CardStylePresetOverrides;
+  /** 后端计算返回的当前实际生效文风预设 ID 与名称 */
+  effective_style_preset_id?: string | null;
+  effective_style_preset_name?: string | null;
   turns_since_back: number;
   next_back_threshold: number;
   /** 后台心跳熔断未读计数（仅用户发言回复时清零） */
@@ -360,6 +369,9 @@ export interface CardConfigPatchRequest {
   compact_max_tokens?: number | null;
   retain_director_notes?: boolean;
   use_pinned_system_prompts?: boolean;
+  style_preset_mode?: StylePresetMode;
+  style_preset_id?: string | null;
+  style_preset_overrides?: CardStylePresetOverrides;
 }
 
 export type ImageGenMode = 'off' | 'auto' | 'every_turn';
@@ -834,6 +846,7 @@ export interface RuntimeSettings {
   fts_recall_max_tokens?: number;
   llm_timeout_seconds?: number;
   state_agent_timeout_seconds?: number;
+  default_style_preset_id?: string | null;
 }
 
 export interface RuntimeSettingsPatchRequest {
@@ -842,6 +855,136 @@ export interface RuntimeSettingsPatchRequest {
   fts_recall_max_tokens?: number;
   llm_timeout_seconds?: number;
   state_agent_timeout_seconds?: number;
+  default_style_preset_id?: string | null;
+}
+
+// =============================================================================
+// 酒馆文风预设（Style Presets）契约
+// =============================================================================
+
+export type StylePresetMode = 'inherit' | 'custom' | 'off';
+export type StylePresetSection =
+  | 'pre_char'
+  | 'post_char'
+  | 'post_history'
+  | 'in_chat_depth'
+  | 'marker';
+export type StylePresetSlotOverride =
+  | 'auto'
+  | 'pre_char'
+  | 'post_char'
+  | 'post_history';
+
+export interface StylePresetPromptItem {
+  identifier: string;
+  name: string;
+  enabled: boolean;
+  default_enabled: boolean;
+  marker: boolean;
+  is_separator: boolean;
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+  section_hint: StylePresetSection;
+  slot_override: StylePresetSlotOverride;
+  injection_position?: number | null;
+  injection_depth?: number | null;
+  injection_order?: number | null;
+  auto_disabled_reason?: string | null;
+}
+
+export interface StylePresetGroupOption {
+  identifier: string;
+  label: string;
+}
+
+export interface StylePresetUIGroup {
+  id: string;
+  title: string;
+  kind: 'radio' | 'checkbox' | 'adult';
+  collapsed_by_default: boolean;
+  items: StylePresetGroupOption[];
+}
+
+export interface StylePresetSampling {
+  apply_sampling: boolean;
+  temperature: number | null;
+  top_p: number | null;
+  frequency_penalty: number | null;
+  presence_penalty: number | null;
+}
+
+export interface StylePresetRegexRule {
+  id: string;
+  name: string;
+  pattern: string;
+  flags: string;
+  replace: string;
+  enabled: boolean;
+  prompt_only: boolean;
+  markdown_only: boolean;
+  compatible: boolean;
+  skip_reason?: string | null;
+}
+
+export interface StylePresetPolicy {
+  post_history_placement: 'tail_ephemeral' | 'system_end';
+  depth_injection_policy: 'clamp_to_tail' | 'strict_depth';
+  enforce_chinese_reasoning: boolean;
+  auto_unwrap_output_blocks: boolean;
+}
+
+export interface CardStylePresetOverrides {
+  enabled_identifiers: string[];
+  disabled_identifiers: string[];
+  content_overrides: Record<string, string>;
+  policy_overrides: Record<string, unknown>;
+}
+
+export interface StylePresetSummary {
+  id: string;
+  name: string;
+  description: string;
+  source_format: 'sillytavern_oai' | 'native';
+  is_default: boolean;
+  total_entries: number;
+  enabled_entries: number;
+  radio_groups_count: number;
+  has_lite_profile: boolean;
+  pre_chat_tokens_est: number;
+  post_history_tokens_est: number;
+  apply_sampling: boolean;
+  post_history_placement: 'tail_ephemeral' | 'system_end';
+  enforce_chinese_reasoning: boolean;
+  updated_at: number;
+  created_at: number;
+}
+
+export interface StylePresetDetail extends StylePresetSummary {
+  prompts: StylePresetPromptItem[];
+  ui_groups: StylePresetUIGroup[];
+  lite_identifiers: string[];
+  sampling: StylePresetSampling;
+  regex_rules: StylePresetRegexRule[];
+  policy: StylePresetPolicy;
+  import_report: Record<string, unknown>;
+}
+
+export interface StylePresetListResponse {
+  presets: StylePresetSummary[];
+  default_style_preset_id: string | null;
+}
+
+export interface StylePresetPatchRequest {
+  name?: string;
+  description?: string;
+  prompts?: StylePresetPromptItem[];
+  toggle_map?: Record<string, boolean>;
+  content_map?: Record<string, string>;
+  slot_override_map?: Record<string, StylePresetSlotOverride>;
+  apply_profile?: 'default' | 'lite';
+  sampling?: Partial<StylePresetSampling>;
+  policy?: Partial<StylePresetPolicy>;
+  regex_rules?: StylePresetRegexRule[];
 }
 
 export interface AgentPinnedPromptsResponse {

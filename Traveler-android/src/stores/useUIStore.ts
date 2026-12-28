@@ -29,6 +29,7 @@ export type GlobalSettingsTab =
   | 'providers'
   | 'slots'
   | 'prompts'
+  | 'presets'
   | 'runtime'
   | 'usage'
   | 'backup'

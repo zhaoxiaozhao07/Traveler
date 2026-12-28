@@ -58,6 +58,7 @@ from app.db.models import (
     ArchitectReviewStatus,
     CacheRetention,
     CardRecord,
+    CardStylePresetOverrides,
     DreamConfig,
     HeartbeatConfig,
     ImageGenConfig,
@@ -73,13 +74,15 @@ from app.db.models import (
     SlotName,
     StateConfig,
     STCardGalleryRecord,
+    StylePresetMode,
+    StylePresetRecord,
     ThinkingLevel,
     TriggerConfig,
     TurnRecord,
     card_settings_from_yaml,
     now_ts,
 )
-from app.engine.context_assembler import ensure_frozen_system_prompt
+from app.engine.context_assembler import ensure_frozen_system_prompt, estimate_tokens
 from app.engine.orchestrator import (
     CardLockTimeoutError,
     CardNotFoundError,
@@ -103,6 +106,15 @@ from app.llm.registry import (
     SlotResolutionError,
     encrypt_api_key,
     normalize_pinned_system_prompts,
+)
+from app.llm.st_preset_parser import (
+    MAX_ST_PRESET_BYTES,
+    STPresetParseError,
+    StylePresetPolicy,
+    StylePresetPromptItem,
+    StylePresetRegexRule,
+    StylePresetSampling,
+    parse_sillytavern_preset,
 )
 from app.llm.types import ALL_SLOT_NAMES, ProviderConfig
 from app.narrative import RoleContract
@@ -188,6 +200,9 @@ class CardConfigPatchRequest(BaseModel):
     compact_max_tokens: int | None = Field(default=None, ge=1000)
     retain_director_notes: bool | None = None
     use_pinned_system_prompts: bool | None = None
+    style_preset_mode: StylePresetMode | None = None
+    style_preset_id: str | None = None
+    style_preset_overrides: dict[str, Any] | None = None
 
 
 class SelectCardGreetingRequest(BaseModel):
@@ -204,6 +219,22 @@ class RuntimeSettingsPatchRequest(BaseModel):
     fts_recall_max_tokens: int | None = Field(default=None, ge=800, le=12000)
     llm_timeout_seconds: int | None = Field(default=None, ge=30, le=1800)
     state_agent_timeout_seconds: int | None = Field(default=None, ge=15, le=600)
+    default_style_preset_id: str | None = None
+
+
+class StylePresetPatchRequest(BaseModel):
+    """局部更新文风预设名称、条目开关、内容、策略、采样与正则配置的请求体。"""
+
+    name: str | None = Field(default=None, max_length=120)
+    description: str | None = Field(default=None, max_length=500)
+    prompts: list[dict[str, Any]] | None = None
+    toggle_map: dict[str, bool] | None = None
+    content_map: dict[str, str] | None = None
+    slot_override_map: dict[str, Literal["auto", "pre_char", "post_char", "post_history"]] | None = None
+    apply_profile: Literal["default", "lite"] | None = None
+    sampling: dict[str, Any] | None = None
+    policy: dict[str, Any] | None = None
+    regex_rules: list[dict[str, Any]] | None = None
 
 
 class AgentPinnedPromptsPatchRequest(BaseModel):
@@ -639,8 +670,10 @@ def _serialize_card(
     selected_greeting_index: int = 0,
     can_switch_greeting: bool = False,
     player_brief: str | None = None,
+    effective_style_preset_id: str | None = None,
+    effective_style_preset_name: str | None = None,
 ) -> dict[str, Any]:
-    """序列化角色卡响应，确保附带 ui_unread_proactive_count、player_name、player_brief、多开局与 effective_compact_ratio。"""
+    """序列化角色卡响应，确保附带 ui_unread_proactive_count、player_name、player_brief、多开局、生效文风预设与 effective_compact_ratio。"""
     data = card.model_dump()
     if card.compact_ratio is not None and 0.0 < float(card.compact_ratio) <= 1.0:
         effective_ratio = float(card.compact_ratio)
@@ -652,17 +685,20 @@ def _serialize_card(
     data["greetings"] = greetings if greetings is not None else []
     data["selected_greeting_index"] = int(selected_greeting_index)
     data["can_switch_greeting"] = bool(can_switch_greeting)
+    data["effective_style_preset_id"] = effective_style_preset_id
+    data["effective_style_preset_name"] = effective_style_preset_name
     return data
 
 
 async def _serialize_card_rich(rt: Any, card: CardRecord, default_compact_ratio: float) -> dict[str, Any]:
-    """附带磁盘多开局清单、玩家前情背景与首聊切换状态的完整角色卡序列化。"""
+    """附带磁盘多开局清单、玩家前情背景、生效文风预设与首聊切换状态的完整角色卡序列化。"""
     card_dir = rt.settings.cards_dir / card.id
     greetings, sel_idx, player_brief = await asyncio.to_thread(_read_card_ui_meta, card_dir)
     can_switch = False
     if len(greetings) > 1:
         started = await rt.repo.has_user_started_chat(card.id)
         can_switch = not started
+    eff_preset = await rt.repo.resolve_effective_style_preset(card)
     return _serialize_card(
         card,
         default_compact_ratio,
@@ -670,7 +706,66 @@ async def _serialize_card_rich(rt: Any, card: CardRecord, default_compact_ratio:
         selected_greeting_index=sel_idx,
         can_switch_greeting=can_switch,
         player_brief=player_brief,
+        effective_style_preset_id=eff_preset.id if eff_preset is not None else None,
+        effective_style_preset_name=eff_preset.name if eff_preset is not None else None,
     )
+
+
+def _serialize_style_preset_summary(
+    preset: StylePresetRecord,
+    *,
+    default_preset_id: str | None = None,
+) -> dict[str, Any]:
+    """序列化文风预设摘要卡片信息（含启用条目数、前/后区估算 Token 与单选组数）。"""
+    effective_items = [p for p in preset.prompts if not p.marker and not p.is_separator]
+    enabled_items = [p for p in effective_items if p.enabled]
+    pre_tokens = sum(
+        estimate_tokens(p.content)
+        for p in enabled_items
+        if (p.slot_override if p.slot_override != "auto" else p.section_hint) in ("pre_char", "post_char")
+    )
+    post_tokens = sum(
+        estimate_tokens(p.content)
+        for p in enabled_items
+        if (p.slot_override if p.slot_override != "auto" else p.section_hint) not in ("pre_char", "post_char")
+    )
+    return {
+        "id": preset.id,
+        "name": preset.name,
+        "description": preset.description,
+        "source_format": preset.source_format,
+        "is_default": preset.id == default_preset_id,
+        "total_entries": len(effective_items),
+        "enabled_entries": len(enabled_items),
+        "radio_groups_count": sum(1 for g in preset.ui_groups if g.kind == "radio"),
+        "has_lite_profile": len(preset.lite_identifiers) > 0,
+        "pre_chat_tokens_est": pre_tokens,
+        "post_history_tokens_est": post_tokens,
+        "apply_sampling": preset.sampling.apply_sampling,
+        "post_history_placement": preset.policy.post_history_placement,
+        "enforce_chinese_reasoning": preset.policy.enforce_chinese_reasoning,
+        "updated_at": preset.updated_at,
+        "created_at": preset.created_at,
+    }
+
+
+def _serialize_style_preset_detail(
+    preset: StylePresetRecord,
+    *,
+    default_preset_id: str | None = None,
+) -> dict[str, Any]:
+    """序列化文风预设完整详情（供前端分组档位编辑与全量条目编辑）。"""
+    summary = _serialize_style_preset_summary(preset, default_preset_id=default_preset_id)
+    return {
+        **summary,
+        "prompts": [p.model_dump() for p in preset.prompts],
+        "ui_groups": [g.model_dump() for g in preset.ui_groups],
+        "lite_identifiers": list(preset.lite_identifiers),
+        "sampling": preset.sampling.model_dump(),
+        "regex_rules": [r.model_dump() for r in preset.regex_rules],
+        "policy": preset.policy.model_dump(),
+        "import_report": dict(preset.import_report or {}),
+    }
 
 
 def _serialize_gallery_item(item: STCardGalleryRecord, *, include_metadata: bool = False) -> dict[str, Any]:
@@ -1163,6 +1258,46 @@ def build_api_router() -> APIRouter:
             if body.use_pinned_system_prompts is None:
                 raise HTTPException(status_code=422, detail="use_pinned_system_prompts 必须为布尔值")
             updates["use_pinned_system_prompts"] = body.use_pinned_system_prompts
+
+        preset_binding_changed = False
+        if "style_preset_mode" in fields_set:
+            if body.style_preset_mode not in ("inherit", "custom", "off"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="style_preset_mode 必须为 inherit、custom 或 off",
+                )
+            updates["style_preset_mode"] = body.style_preset_mode
+            preset_binding_changed = True
+
+        if "style_preset_id" in fields_set:
+            cleaned_pid = (body.style_preset_id or "").strip() or None
+            if cleaned_pid is not None:
+                target_preset = await rt.repo.get_style_preset(cleaned_pid)
+                if target_preset is None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"指定的文风预设不存在: {cleaned_pid}",
+                    )
+            updates["style_preset_id"] = cleaned_pid
+            preset_binding_changed = True
+
+        if "style_preset_overrides" in fields_set:
+            raw_ov = body.style_preset_overrides if body.style_preset_overrides is not None else {}
+            try:
+                validated_ov = CardStylePresetOverrides.model_validate(raw_ov)
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"style_preset_overrides 配置非法: {exc}",
+                ) from exc
+            updates["style_preset_overrides"] = validated_ov
+            preset_binding_changed = True
+
+        if preset_binding_changed:
+            # 预设绑定或单卡覆写变更后置空冻结前缀与指纹，确保下一轮按新前区自动重建
+            updates["frozen_system_prompt"] = None
+            updates["frozen_preset_fingerprint"] = ""
+            updates["prefix_dirty"] = True
 
         if "trigger_config" in fields_set and body.trigger_config is not None:
             merged_trigger_raw = {**existing.trigger_config.model_dump(), **body.trigger_config}
@@ -2551,12 +2686,14 @@ def build_api_router() -> APIRouter:
             if isinstance(saved_state_timeout, (int, float)) and 15 <= float(saved_state_timeout) <= 600
             else int(round(rt.settings.state_agent_timeout_seconds))
         )
+        default_style_preset_id = await rt.repo.get_default_style_preset_id()
         return {
             "default_dream_cron": default_dream_cron,
             "default_compact_ratio": default_compact_ratio,
             "fts_recall_max_tokens": fts_recall_max_tokens,
             "llm_timeout_seconds": llm_timeout_seconds,
             "state_agent_timeout_seconds": state_agent_timeout_seconds,
+            "default_style_preset_id": default_style_preset_id,
         }
 
     @router.patch("/settings/runtime")
@@ -2617,6 +2754,21 @@ def build_api_router() -> APIRouter:
             if hasattr(rt.orchestrator, "state_agent") and rt.orchestrator.state_agent is not None:
                 rt.orchestrator.state_agent.timeout_seconds = float(val_state)
 
+        if "default_style_preset_id" in updates:
+            raw_pid = updates["default_style_preset_id"]
+            cleaned_pid = (str(raw_pid).strip() or None) if raw_pid is not None else None
+            if cleaned_pid is not None:
+                found = await rt.repo.get_style_preset(cleaned_pid)
+                if found is None:
+                    raise HTTPException(status_code=404, detail=f"文风预设不存在: {cleaned_pid}")
+            await rt.repo.set_default_style_preset_id(cleaned_pid)
+            await rt.ws_manager.emit_sync_event(
+                rt.repo,
+                "card_updated",
+                {"reason": "default_style_preset_changed", "default_style_preset_id": cleaned_pid},
+                card_id=None,
+            )
+
         return await get_runtime_settings(request)
 
     @router.get("/settings/agent-prompts")
@@ -2664,6 +2816,280 @@ def build_api_router() -> APIRouter:
         await rt.repo.set_app_setting(AGENT_PINNED_SYSTEM_PROMPTS_SETTING_KEY, normalized)
         rt.llm_registry.set_pinned_system_prompts(normalized)
         return {"prompts": normalized}
+
+    # =========================================================================
+    # 酒馆文风预设库管理（Style Presets CRUD / 导入 / 导出）
+    # =========================================================================
+
+    @router.get("/style-presets")
+    async def list_style_presets(request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        presets = await rt.repo.list_style_presets()
+        default_id = await rt.repo.get_default_style_preset_id()
+        return {
+            "presets": [
+                _serialize_style_preset_summary(p, default_preset_id=default_id)
+                for p in presets
+            ],
+            "default_style_preset_id": default_id,
+        }
+
+    @router.get("/style-presets/{preset_id}")
+    async def get_style_preset(preset_id: str, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        preset = await rt.repo.get_style_preset(preset_id)
+        if preset is None:
+            raise HTTPException(status_code=404, detail=f"文风预设不存在: {preset_id}")
+        default_id = await rt.repo.get_default_style_preset_id()
+        return _serialize_style_preset_detail(preset, default_preset_id=default_id)
+
+    @router.post("/style-presets/import")
+    async def import_style_preset_file(
+        request: Request,
+        file: UploadFile = File(...),
+        name: str | None = Form(default=None),
+        set_as_default: bool = Form(default=False),
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        raw_bytes = await _read_upload_bounded(
+            file,
+            max_bytes=MAX_ST_PRESET_BYTES,
+            label="酒馆文风预设文件",
+        )
+        try:
+            parsed = parse_sillytavern_preset(
+                raw_bytes,
+                filename=file.filename or "",
+                preset_name_override=(name.strip() if isinstance(name, str) and name.strip() else None),
+            )
+        except STPresetParseError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        saved = await rt.repo.upsert_style_preset(parsed)
+        if set_as_default:
+            await rt.repo.set_default_style_preset_id(saved.id)
+        default_id = await rt.repo.get_default_style_preset_id()
+        await rt.ws_manager.emit_sync_event(
+            rt.repo,
+            "card_updated",
+            {"reason": "style_preset_imported", "preset_id": saved.id},
+            card_id=None,
+        )
+        return _serialize_style_preset_detail(saved, default_preset_id=default_id)
+
+    @router.patch("/style-presets/{preset_id}")
+    async def patch_style_preset(
+        preset_id: str,
+        body: StylePresetPatchRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        existing = await rt.repo.get_style_preset(preset_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"文风预设不存在: {preset_id}")
+
+        fields_set = body.model_fields_set
+        next_name = existing.name
+        next_desc = existing.description
+        next_prompts = list(existing.prompts)
+        next_sampling = existing.sampling
+        next_policy = existing.policy
+        next_regex = list(existing.regex_rules)
+
+        if "name" in fields_set:
+            if not body.name or not body.name.strip():
+                raise HTTPException(status_code=422, detail="文风预设名称不能为空")
+            next_name = body.name.strip()
+
+        if "description" in fields_set and body.description is not None:
+            next_desc = body.description.strip()
+
+        if "prompts" in fields_set and body.prompts is not None:
+            try:
+                next_prompts = [StylePresetPromptItem.model_validate(x) for x in body.prompts]
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=f"prompts 列表格式非法: {exc}") from exc
+
+        if "apply_profile" in fields_set and body.apply_profile is not None:
+            if body.apply_profile == "default":
+                next_prompts = [
+                    p.model_copy(update={"enabled": p.default_enabled}) for p in next_prompts
+                ]
+            elif body.apply_profile == "lite" and existing.lite_identifiers:
+                lite_set = set(existing.lite_identifiers)
+                voice_group_ids: set[str] = set()
+                for g in existing.ui_groups:
+                    if g.id.startswith("voice_"):
+                        for opt in g.items:
+                            voice_group_ids.add(opt.identifier)
+                if voice_group_ids:
+                    next_prompts = [
+                        p.model_copy(update={"enabled": p.identifier in lite_set})
+                        if p.identifier in voice_group_ids
+                        else p
+                        for p in next_prompts
+                    ]
+
+        if "toggle_map" in fields_set and body.toggle_map:
+            tmap = body.toggle_map
+            # 维护单选组互斥：若某个单选组内有项被显式设为 True，自动关闭同组其余未显式设 True 的项
+            auto_off: set[str] = set()
+            for g in existing.ui_groups:
+                if g.kind != "radio":
+                    continue
+                g_ids = [opt.identifier for opt in g.items]
+                turned_on = [gid for gid in g_ids if tmap.get(gid) is True]
+                if turned_on:
+                    for gid in g_ids:
+                        if gid not in turned_on:
+                            auto_off.add(gid)
+            updated_prompts: list[StylePresetPromptItem] = []
+            for p in next_prompts:
+                if p.identifier in tmap:
+                    updated_prompts.append(p.model_copy(update={"enabled": bool(tmap[p.identifier])}))
+                elif p.identifier in auto_off:
+                    updated_prompts.append(p.model_copy(update={"enabled": False}))
+                else:
+                    updated_prompts.append(p)
+            next_prompts = updated_prompts
+
+        if "content_map" in fields_set and body.content_map:
+            cmap = body.content_map
+            next_prompts = [
+                p.model_copy(update={"content": cmap[p.identifier]})
+                if p.identifier in cmap
+                else p
+                for p in next_prompts
+            ]
+
+        if "slot_override_map" in fields_set and body.slot_override_map:
+            smap = body.slot_override_map
+            next_prompts = [
+                p.model_copy(update={"slot_override": smap[p.identifier]})
+                if p.identifier in smap
+                else p
+                for p in next_prompts
+            ]
+
+        if "sampling" in fields_set and body.sampling is not None:
+            merged_sampling = {**existing.sampling.model_dump(), **body.sampling}
+            try:
+                next_sampling = StylePresetSampling.model_validate(merged_sampling)
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=f"sampling 配置非法: {exc}") from exc
+
+        if "policy" in fields_set and body.policy is not None:
+            merged_policy = {**existing.policy.model_dump(), **body.policy}
+            try:
+                next_policy = StylePresetPolicy.model_validate(merged_policy)
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=f"policy 配置非法: {exc}") from exc
+
+        if "regex_rules" in fields_set and body.regex_rules is not None:
+            try:
+                next_regex = [StylePresetRegexRule.model_validate(r) for r in body.regex_rules]
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=f"regex_rules 配置非法: {exc}") from exc
+
+        updated = await rt.repo.upsert_style_preset(
+            existing.model_copy(
+                update={
+                    "name": next_name,
+                    "description": next_desc,
+                    "prompts": next_prompts,
+                    "sampling": next_sampling,
+                    "policy": next_policy,
+                    "regex_rules": next_regex,
+                }
+            )
+        )
+        await rt.repo.invalidate_cards_frozen_prompt_for_preset(updated.id)
+        await rt.ws_manager.emit_sync_event(
+            rt.repo,
+            "card_updated",
+            {"reason": "style_preset_updated", "preset_id": updated.id},
+            card_id=None,
+        )
+        default_id = await rt.repo.get_default_style_preset_id()
+        return _serialize_style_preset_detail(updated, default_preset_id=default_id)
+
+    @router.delete("/style-presets/{preset_id}")
+    async def delete_style_preset(preset_id: str, request: Request) -> dict[str, Any]:
+        rt = _get_runtime(request)
+        deleted = await rt.repo.delete_style_preset(preset_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"文风预设不存在: {preset_id}")
+        await rt.ws_manager.emit_sync_event(
+            rt.repo,
+            "card_updated",
+            {"reason": "style_preset_deleted", "preset_id": preset_id},
+            card_id=None,
+        )
+        return {"deleted": True, "id": preset_id}
+
+    @router.get("/style-presets/{preset_id}/export")
+    async def export_style_preset_json(preset_id: str, request: Request) -> Response:
+        rt = _get_runtime(request)
+        preset = await rt.repo.get_style_preset(preset_id)
+        if preset is None:
+            raise HTTPException(status_code=404, detail=f"文风预设不存在: {preset_id}")
+        # 导出为标准 SillyTavern 兼容结构（便于二次导入或跨端迁移）
+        export_payload: dict[str, Any] = {
+            "name": preset.name,
+            "prompts": [
+                {
+                    "identifier": p.identifier,
+                    "name": p.name,
+                    "role": p.role,
+                    "content": p.content,
+                    "marker": p.marker,
+                    "enabled": p.enabled,
+                    **(
+                        {"injection_position": p.injection_position}
+                        if p.injection_position is not None
+                        else {}
+                    ),
+                    **(
+                        {"injection_depth": p.injection_depth}
+                        if p.injection_depth is not None
+                        else {}
+                    ),
+                    **(
+                        {"injection_order": p.injection_order}
+                        if p.injection_order is not None
+                        else {}
+                    ),
+                }
+                for p in preset.prompts
+            ],
+            "prompt_order": [
+                {
+                    "character_id": 100001,
+                    "order": [
+                        {"identifier": p.identifier, "enabled": p.enabled}
+                        for p in preset.prompts
+                    ],
+                }
+            ],
+        }
+        if preset.sampling.temperature is not None:
+            export_payload["temperature"] = preset.sampling.temperature
+        if preset.sampling.top_p is not None:
+            export_payload["top_p"] = preset.sampling.top_p
+        if preset.sampling.frequency_penalty is not None:
+            export_payload["frequency_penalty"] = preset.sampling.frequency_penalty
+        if preset.sampling.presence_penalty is not None:
+            export_payload["presence_penalty"] = preset.sampling.presence_penalty
+
+        raw = json.dumps(export_payload, ensure_ascii=False, indent=2).encode("utf-8")
+        safe_fname = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", preset.name).strip(". ") or preset.id
+        encoded_name = quote(f"{safe_fname}.json")
+        return Response(
+            content=raw,
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"preset.json\"; filename*=UTF-8''{encoded_name}"
+            },
+        )
 
     def _scan_skills_payload(
         rt: Any,

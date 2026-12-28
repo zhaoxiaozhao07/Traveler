@@ -1457,6 +1457,14 @@ class TurnOrchestrator:
         except Exception:
             return None
 
+    def _is_main_thinking_active(self, card_id: str) -> bool:
+        """判定当前卡片 main 槽位是否处于启用推理/思考链状态。"""
+        try:
+            resolved = self.llm_registry.resolve_slot(card_id, "main")
+            return bool(resolved.model.supports_reasoning and resolved.thinking_level != "off")
+        except Exception:
+            return False
+
     async def _invoke_turn_completed_hook(self, card_id: str, turn_id: str) -> None:
         """在锁外安全触发 on_turn_completed 后置回调，异常仅记日志不影响前台响应。"""
         if self.on_turn_completed is None:
@@ -1997,6 +2005,7 @@ class TurnOrchestrator:
             )
             allow_image_tools = card.image_gen_config.mode != "off"
             effective_recall_tokens = await self._get_effective_fts_recall_max_tokens()
+            effective_preset = await self.repo.resolve_effective_style_preset(card)
             assembled = await assemble_main_context(
                 repo=self.repo,
                 card=card,
@@ -2021,6 +2030,8 @@ class TurnOrchestrator:
                 context_window=self._resolve_main_context_window(card_id),
                 has_image_tools=bool(online_image_tools) and allow_image_tools,
                 image_gen_directive=image_gen_directive or None,
+                model_thinking_active=self._is_main_thinking_active(card_id),
+                style_preset=effective_preset,
             )
 
             base_trace: list[dict[str, Any]] = []
@@ -2052,6 +2063,7 @@ class TurnOrchestrator:
                     turn_id=turn.id,
                     pending_offers=assembled.role_snapshot.pending_offers,
                     user_text=user_text,
+                    style_preset=effective_preset,
                     abort_event=abort_event,
                 ),
             )
@@ -2346,6 +2358,7 @@ class TurnOrchestrator:
                 effective_note = f"{effective_note}\n{img_hint}" if effective_note else img_hint
 
             effective_recall_tokens_p = await self._get_effective_fts_recall_max_tokens()
+            effective_preset_p = await self.repo.resolve_effective_style_preset(card)
             assembled = await assemble_main_context(
                 repo=self.repo,
                 card=card,
@@ -2368,6 +2381,8 @@ class TurnOrchestrator:
                 media_dir=self.settings.media_dir,
                 context_window=self._resolve_main_context_window(card_id),
                 has_image_tools=self.has_main_image_tools(),
+                model_thinking_active=self._is_main_thinking_active(card_id),
+                style_preset=effective_preset_p,
             )
 
             main_result = await self._run_tracked_stage(
@@ -2379,6 +2394,7 @@ class TurnOrchestrator:
                     context=assembled.llm_context,
                     turn_id=turn.id,
                     pending_offers=assembled.role_snapshot.pending_offers,
+                    style_preset=effective_preset_p,
                     abort_event=abort_event,
                 ),
             )
@@ -2728,6 +2744,7 @@ class TurnOrchestrator:
                 for item in preserved_back_trace
                 if item.get("pending_unlock") and item.get("wrote_file")
             ]
+            effective_preset_r = await self.repo.resolve_effective_style_preset(card)
             assembled = await assemble_main_context(
                 repo=self.repo,
                 card=card,
@@ -2752,6 +2769,8 @@ class TurnOrchestrator:
                 context_window=self._resolve_main_context_window(card_id),
                 has_image_tools=bool(online_image_tools_r) and allow_image_tools_r,
                 image_gen_directive=image_gen_directive_r or None,
+                model_thinking_active=self._is_main_thinking_active(card_id),
+                style_preset=effective_preset_r,
             )
 
             main_result = await self._run_tracked_stage(
@@ -2764,6 +2783,7 @@ class TurnOrchestrator:
                     pending_offers=assembled.role_snapshot.pending_offers,
                     user_text=extract_plain_text_from_blocks(last_turn.user_content),
                     turn_id=last_turn.id,
+                    style_preset=effective_preset_r,
                     abort_event=abort_event,
                 ),
             )

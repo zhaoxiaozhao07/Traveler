@@ -59,6 +59,7 @@ import type {
 import { AuthImage } from '@/components/common/AuthImage';
 import { ConfirmDialog } from '@/components/common/ConfirmDialog';
 import { toast } from '@/components/common/Toast';
+import { CardStylePresetSection } from '@/components/settings/CardStylePresetSection';
 import { ModelSlotSelector } from '@/components/settings/ModelSlotSelector';
 import { cleanupDeletedCardState } from '@/lib/cardCleanup';
 import {
@@ -1142,6 +1143,14 @@ function StateTrackingSection({
           </div>
         </div>
       </section>
+      {/* 酒馆文风预设单卡配置与局部覆写 */}
+      <CardStylePresetSection
+        card={card}
+        pinnedMainPromptChars={(globalPinnedPromptsData?.prompts?.main ?? '').trim().length}
+        pinnedPromptsEnabled={optimisticPinnedEnabled}
+        onDisablePinnedPrompts={() => togglePinnedPromptsMutation.mutate(false)}
+      />
+
       {/* 全局置顶系统提示词单卡开关 */}
       <div className="flex items-start justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4">
         <div className="min-w-0 space-y-1">

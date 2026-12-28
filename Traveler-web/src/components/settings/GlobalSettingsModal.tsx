@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   Archive,
   BarChart3,
+  BookOpen,
   Brain,
   Check,
   ChevronDown,
@@ -82,6 +83,7 @@ import { AgentPinnedPromptsTab } from '@/components/settings/AgentPinnedPromptsT
 import { BackupMigrationTab } from '@/components/settings/BackupMigrationTab';
 import { ModelSlotSelector } from '@/components/settings/ModelSlotSelector';
 import { RelayPairingCard } from '@/components/settings/RelayPairingCard';
+import { StylePresetsTab } from '@/components/settings/StylePresetsTab';
 import { UsageStatsTab } from '@/components/settings/UsageStatsTab';
 import {
   cn,
@@ -122,6 +124,13 @@ const NAV_TABS: ReadonlyArray<{
     shortLabel: '默认槽位',
     description: '管理全局 7 个角色分工的默认模型',
     icon: Cpu,
+  },
+  {
+    id: 'presets',
+    label: '文风预设',
+    shortLabel: '文风预设',
+    description: '导入酒馆预设并管理模块化单选与文风开关',
+    icon: BookOpen,
   },
   {
     id: 'prompts',
@@ -4355,6 +4364,8 @@ export function GlobalSettingsModal() {
                     />
                   </div>
                 )}
+
+                {activeTab === 'presets' && <StylePresetsTab />}
 
                 {activeTab === 'prompts' && (
                   <AgentPinnedPromptsTab onDirtyChange={setPromptsDirty} />

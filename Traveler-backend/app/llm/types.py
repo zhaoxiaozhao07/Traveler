@@ -386,6 +386,9 @@ class StreamOptions(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     temperature: float | None = None
+    top_p: float | None = None
+    frequency_penalty: float | None = None
+    presence_penalty: float | None = None
     max_tokens: int | None = None
     thinking_level: OptionalThinkingLevel = None
     thinking_budget_tokens: int | None = None

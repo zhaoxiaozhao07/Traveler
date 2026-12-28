@@ -288,9 +288,11 @@ class AnthropicMessagesDriver(BaseDriver):
                 "schema": native_json_schema,
             }
 
-        # temperature 与 thinking 严格互斥防护
+        # temperature / top_p 与 thinking 严格互斥防护（且 Anthropic Claude 4.x 禁止同时传 temperature 与 top_p）
         if options.temperature is not None and not thinking_enabled and compat.supports_temperature:
             body["temperature"] = options.temperature
+        elif options.top_p is not None and not thinking_enabled:
+            body["top_p"] = options.top_p
 
         if compat.extra_body:
             body.update(compat.extra_body)

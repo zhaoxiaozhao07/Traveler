@@ -57,3 +57,10 @@ export {
 export { UsageStatsPanel } from './UsageStatsPanel';
 
 export { BackupMigrationPanel } from './BackupMigrationPanel';
+
+export { StylePresetsPanel } from './StylePresetsPanel';
+
+export {
+  CardStylePresetPanel,
+  type CardStylePresetPanelProps,
+} from './CardStylePresetPanel';

@@ -250,6 +250,12 @@ class GoogleGenAIDriver(BaseDriver):
         }
         if options.temperature is not None:
             gen_config["temperature"] = options.temperature
+        if options.top_p is not None:
+            gen_config["topP"] = options.top_p
+        if options.frequency_penalty is not None:
+            gen_config["frequencyPenalty"] = options.frequency_penalty
+        if options.presence_penalty is not None:
+            gen_config["presencePenalty"] = options.presence_penalty
 
         # Thinking 双体制配置（Gemini 3+/4+ thinkingLevel vs Gemini 2.5 thinkingBudget，按模型系列裁剪）
         if model.supports_reasoning:

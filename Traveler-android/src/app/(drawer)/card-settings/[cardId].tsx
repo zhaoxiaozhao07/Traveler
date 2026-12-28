@@ -80,7 +80,7 @@ import {
   LoadingSpinner,
   toast,
 } from '@/components/common';
-import { ModelSlotSelector } from '@/components/settings';
+import { CardStylePresetPanel, ModelSlotSelector } from '@/components/settings';
 import {
   BottomSheetModal,
   EmptyState,
@@ -1130,6 +1130,14 @@ function StateTrackingSection({
           onValueChange={(next) => togglePinnedPromptsMutation.mutate(next)}
         />
       </SurfaceCard>
+      <CardStylePresetPanel
+        card={card}
+        pinnedMainPromptChars={
+          (globalPinnedPromptsData?.prompts?.main ?? '').trim().length
+        }
+        pinnedPromptsEnabled={pinnedEnabled}
+        onDisablePinnedPrompts={() => togglePinnedPromptsMutation.mutate(false)}
+      />
       <SurfaceCard variant="card" padded={false} style={{ paddingHorizontal: 14 }}>
         <SwitchRow
           testID="card-player-assist-enabled-switch"

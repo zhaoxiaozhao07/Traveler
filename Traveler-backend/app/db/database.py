@@ -67,6 +67,10 @@ CREATE TABLE IF NOT EXISTS cards (
     compact_max_tokens          INTEGER,
     retain_director_notes       INTEGER DEFAULT 1,
     use_pinned_system_prompts   INTEGER NOT NULL DEFAULT 1,
+    style_preset_mode           TEXT NOT NULL DEFAULT 'inherit',
+    style_preset_id             TEXT,
+    style_preset_overrides_json TEXT NOT NULL DEFAULT '{}',
+    frozen_preset_fingerprint   TEXT NOT NULL DEFAULT '',
     turns_since_back            INTEGER DEFAULT 0,
     next_back_threshold         INTEGER DEFAULT 3,
     unread_proactive_count      INTEGER DEFAULT 0,
@@ -249,6 +253,24 @@ CREATE TABLE IF NOT EXISTS st_card_gallery (
 );
 CREATE INDEX IF NOT EXISTS idx_st_card_gallery_created ON st_card_gallery(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_st_card_gallery_sha256 ON st_card_gallery(sha256);
+
+-- 15. 酒馆文风预设库表（全局预设定义与模块化分组开关，仅作用于 MainAgent）
+CREATE TABLE IF NOT EXISTS style_presets (
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    source_format       TEXT NOT NULL DEFAULT 'sillytavern_oai',
+    prompts_json        TEXT NOT NULL DEFAULT '[]',
+    ui_groups_json      TEXT NOT NULL DEFAULT '[]',
+    lite_ids_json       TEXT NOT NULL DEFAULT '[]',
+    sampling_json       TEXT NOT NULL DEFAULT '{}',
+    regex_rules_json    TEXT NOT NULL DEFAULT '[]',
+    policy_json         TEXT NOT NULL DEFAULT '{}',
+    import_report_json  TEXT NOT NULL DEFAULT '{}',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_style_presets_updated ON style_presets(updated_at DESC);
 """
 
 
@@ -341,6 +363,29 @@ class Database:
                 """
                 ALTER TABLE cards
                 ADD COLUMN use_pinned_system_prompts INTEGER NOT NULL DEFAULT 1
+                """
+            )
+        if "style_preset_mode" not in existing_cols:
+            await conn.execute(
+                """
+                ALTER TABLE cards
+                ADD COLUMN style_preset_mode TEXT NOT NULL DEFAULT 'inherit'
+                """
+            )
+        if "style_preset_id" not in existing_cols:
+            await conn.execute("ALTER TABLE cards ADD COLUMN style_preset_id TEXT")
+        if "style_preset_overrides_json" not in existing_cols:
+            await conn.execute(
+                """
+                ALTER TABLE cards
+                ADD COLUMN style_preset_overrides_json TEXT NOT NULL DEFAULT '{}'
+                """
+            )
+        if "frozen_preset_fingerprint" not in existing_cols:
+            await conn.execute(
+                """
+                ALTER TABLE cards
+                ADD COLUMN frozen_preset_fingerprint TEXT NOT NULL DEFAULT ''
                 """
             )
         if "role_contract_json" not in existing_cols:

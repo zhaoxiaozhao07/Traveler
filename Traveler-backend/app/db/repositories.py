@@ -15,6 +15,7 @@ from app.db.models import (
     ArchitectDraftFileRecord,
     ArchitectSessionRecord,
     CardRecord,
+    CardStylePresetOverrides,
     CompactionRecord,
     DreamConfig,
     FtsDocHit,
@@ -32,10 +33,21 @@ from app.db.models import (
     SlotName,
     StateConfig,
     STCardGalleryRecord,
+    StylePresetMode,
+    StylePresetRecord,
     SyncEventRecord,
     TriggerConfig,
     TurnRecord,
+    new_uuid7,
     now_ts,
+)
+from app.llm.st_preset_parser import (
+    StylePresetPolicy,
+    StylePresetPromptItem,
+    StylePresetRegexRule,
+    StylePresetSampling,
+    StylePresetUIGroup,
+    apply_card_overrides_to_preset,
 )
 
 logger = logging.getLogger(__name__)
@@ -485,6 +497,29 @@ class Repository:
             if "use_pinned_system_prompts" in keys and row["use_pinned_system_prompts"] is not None
             else True
         )
+        raw_preset_mode = (
+            str(row["style_preset_mode"] or "inherit")
+            if "style_preset_mode" in keys
+            else "inherit"
+        )
+        style_preset_mode: StylePresetMode = (
+            raw_preset_mode if raw_preset_mode in ("inherit", "custom", "off") else "inherit"
+        )
+        style_preset_id = (
+            row["style_preset_id"]
+            if "style_preset_id" in keys and row["style_preset_id"]
+            else None
+        )
+        style_preset_overrides_raw = (
+            row["style_preset_overrides_json"]
+            if "style_preset_overrides_json" in keys
+            else None
+        )
+        frozen_preset_fp = (
+            str(row["frozen_preset_fingerprint"] or "")
+            if "frozen_preset_fingerprint" in keys and row["frozen_preset_fingerprint"] is not None
+            else ""
+        )
         contract_raw = _json_loads(row["role_contract_json"], None)
         if not isinstance(contract_raw, dict):
             raise ValueError(f"角色卡 {row['id']} 缺少 narrative/cast/player 契约，请重建后扫描")
@@ -507,6 +542,12 @@ class Repository:
             compact_max_tokens=row["compact_max_tokens"],
             retain_director_notes=bool(row["retain_director_notes"]),
             use_pinned_system_prompts=use_pinned_prompts,
+            style_preset_mode=style_preset_mode,
+            style_preset_id=style_preset_id,
+            style_preset_overrides=CardStylePresetOverrides.model_validate(
+                _json_loads(style_preset_overrides_raw, {})
+            ),
+            frozen_preset_fingerprint=frozen_preset_fp,
             turns_since_back=row["turns_since_back"],
             next_back_threshold=row["next_back_threshold"],
             unread_proactive_count=row["unread_proactive_count"],
@@ -551,11 +592,13 @@ class Repository:
                 id, name, role_contract_json, avatar_media_id, trigger_config_json, heartbeat_config_json,
                 dream_config_json, state_config_json, player_assist_config_json, image_gen_config_json,
                 compact_ratio, compact_max_tokens, retain_director_notes,
-                use_pinned_system_prompts, turns_since_back, next_back_threshold, unread_proactive_count,
+                use_pinned_system_prompts, style_preset_mode, style_preset_id,
+                style_preset_overrides_json, frozen_preset_fingerprint,
+                turns_since_back, next_back_threshold, unread_proactive_count,
                 ui_unread_proactive_count, last_user_activity_at, last_dream_at,
                 frozen_system_prompt, frozen_prompt_version,
                 prefix_dirty, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 role_contract_json = excluded.role_contract_json,
@@ -570,6 +613,10 @@ class Repository:
                 compact_max_tokens = excluded.compact_max_tokens,
                 retain_director_notes = excluded.retain_director_notes,
                 use_pinned_system_prompts = excluded.use_pinned_system_prompts,
+                style_preset_mode = excluded.style_preset_mode,
+                style_preset_id = excluded.style_preset_id,
+                style_preset_overrides_json = excluded.style_preset_overrides_json,
+                frozen_preset_fingerprint = excluded.frozen_preset_fingerprint,
                 turns_since_back = excluded.turns_since_back,
                 next_back_threshold = excluded.next_back_threshold,
                 unread_proactive_count = excluded.unread_proactive_count,
@@ -596,6 +643,10 @@ class Repository:
                 updated.compact_max_tokens,
                 1 if updated.retain_director_notes else 0,
                 1 if updated.use_pinned_system_prompts else 0,
+                updated.style_preset_mode,
+                updated.style_preset_id,
+                _json_dumps(updated.style_preset_overrides.model_dump()),
+                updated.frozen_preset_fingerprint,
                 updated.turns_since_back,
                 updated.next_back_threshold,
                 updated.unread_proactive_count,
@@ -630,6 +681,10 @@ class Repository:
             "compact_max_tokens": "compact_max_tokens",
             "retain_director_notes": "retain_director_notes",
             "use_pinned_system_prompts": "use_pinned_system_prompts",
+            "style_preset_mode": "style_preset_mode",
+            "style_preset_id": "style_preset_id",
+            "style_preset_overrides": "style_preset_overrides_json",
+            "frozen_preset_fingerprint": "frozen_preset_fingerprint",
             "turns_since_back": "turns_since_back",
             "next_back_threshold": "next_back_threshold",
             "unread_proactive_count": "unread_proactive_count",
@@ -653,6 +708,7 @@ class Repository:
                 "state_config",
                 "player_assist_config",
                 "image_gen_config",
+                "style_preset_overrides",
                 "role_contract",
             ):
                 dumped = val.model_dump() if hasattr(val, "model_dump") else val
@@ -679,20 +735,40 @@ class Repository:
             (now_ts(), card_id),
         )
 
-    async def save_frozen_system_prompt(self, card_id: str, prompt: str) -> CardRecord | None:
-        """刷新 Frozen System Prompt 快照并递增值版本号，同时清除 prefix_dirty。"""
+    async def save_frozen_system_prompt(
+        self,
+        card_id: str,
+        prompt: str,
+        *,
+        preset_fingerprint: str | None = None,
+    ) -> CardRecord | None:
+        """刷新 Frozen System Prompt 快照与预设前区指纹并递增版本号，同时清除 prefix_dirty。"""
         ts = now_ts()
-        await self.db.execute_write(
-            """
-            UPDATE cards
-            SET frozen_system_prompt = ?,
-                frozen_prompt_version = frozen_prompt_version + 1,
-                prefix_dirty = 0,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (prompt, ts, card_id),
-        )
+        if preset_fingerprint is not None:
+            await self.db.execute_write(
+                """
+                UPDATE cards
+                SET frozen_system_prompt = ?,
+                    frozen_preset_fingerprint = ?,
+                    frozen_prompt_version = frozen_prompt_version + 1,
+                    prefix_dirty = 0,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (prompt, preset_fingerprint, ts, card_id),
+            )
+        else:
+            await self.db.execute_write(
+                """
+                UPDATE cards
+                SET frozen_system_prompt = ?,
+                    frozen_prompt_version = frozen_prompt_version + 1,
+                    prefix_dirty = 0,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (prompt, ts, card_id),
+            )
         return await self.get_card(card_id)
 
     async def record_user_activity(self, card_id: str, ts: int | None = None) -> None:
@@ -2361,6 +2437,257 @@ class Repository:
         if isinstance(saved, int) and not isinstance(saved, bool) and 800 <= saved <= 12000:
             return saved
         return int(default)
+
+    # =========================================================================
+    # 11.5 Style Presets（酒馆文风预设库与全局/单卡解析）
+    # =========================================================================
+
+    @staticmethod
+    def _row_to_style_preset(row: aiosqlite.Row) -> StylePresetRecord:
+        raw_prompts = _json_loads(row["prompts_json"], [])
+        raw_groups = _json_loads(row["ui_groups_json"], [])
+        raw_lite = _json_loads(row["lite_ids_json"], [])
+        raw_sampling = _json_loads(row["sampling_json"], {})
+        raw_regex = _json_loads(row["regex_rules_json"], [])
+        raw_policy = _json_loads(row["policy_json"], {})
+        raw_report = _json_loads(row["import_report_json"], {})
+        return StylePresetRecord(
+            id=row["id"],
+            name=row["name"],
+            description=row["description"] or "",
+            source_format=(
+                row["source_format"]
+                if row["source_format"] in ("sillytavern_oai", "native")
+                else "sillytavern_oai"
+            ),
+            prompts=[
+                StylePresetPromptItem.model_validate(item)
+                for item in raw_prompts
+                if isinstance(item, dict)
+            ],
+            ui_groups=[
+                StylePresetUIGroup.model_validate(g)
+                for g in raw_groups
+                if isinstance(g, dict)
+            ],
+            lite_identifiers=[str(x) for x in raw_lite if isinstance(x, str)],
+            sampling=StylePresetSampling.model_validate(
+                raw_sampling if isinstance(raw_sampling, dict) else {}
+            ),
+            regex_rules=[
+                StylePresetRegexRule.model_validate(r)
+                for r in raw_regex
+                if isinstance(r, dict)
+            ],
+            policy=StylePresetPolicy.model_validate(
+                raw_policy if isinstance(raw_policy, dict) else {}
+            ),
+            import_report=raw_report if isinstance(raw_report, dict) else {},
+            created_at=int(row["created_at"] or 0),
+            updated_at=int(row["updated_at"] or 0),
+        )
+
+    async def list_style_presets(self) -> list[StylePresetRecord]:
+        """按最近更新时间倒序列出全部已导入或创建的文风预设。"""
+        rows = await self.db.fetchall(
+            "SELECT * FROM style_presets ORDER BY updated_at DESC, id ASC"
+        )
+        return [self._row_to_style_preset(r) for r in rows]
+
+    async def get_style_preset(self, preset_id: str) -> StylePresetRecord | None:
+        """按 ID 查询单个文风预设。"""
+        pid = (preset_id or "").strip()
+        if not pid:
+            return None
+        row = await self.db.fetchone(
+            "SELECT * FROM style_presets WHERE id = ?",
+            (pid,),
+        )
+        return self._row_to_style_preset(row) if row else None
+
+    async def upsert_style_preset(self, preset: StylePresetRecord) -> StylePresetRecord:
+        """新增或更新文风预设记录。"""
+        ts = now_ts()
+        pid = (preset.id or "").strip() or new_uuid7()
+        created = preset.created_at if preset.created_at > 0 else ts
+        updated = preset.model_copy(update={"id": pid, "created_at": created, "updated_at": ts})
+        await self.db.execute_write(
+            """
+            INSERT INTO style_presets (
+                id, name, description, source_format, prompts_json, ui_groups_json,
+                lite_ids_json, sampling_json, regex_rules_json, policy_json,
+                import_report_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                source_format = excluded.source_format,
+                prompts_json = excluded.prompts_json,
+                ui_groups_json = excluded.ui_groups_json,
+                lite_ids_json = excluded.lite_ids_json,
+                sampling_json = excluded.sampling_json,
+                regex_rules_json = excluded.regex_rules_json,
+                policy_json = excluded.policy_json,
+                import_report_json = excluded.import_report_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                updated.id,
+                updated.name,
+                updated.description,
+                updated.source_format,
+                _json_dumps([p.model_dump() for p in updated.prompts]),
+                _json_dumps([g.model_dump() for g in updated.ui_groups]),
+                _json_dumps(updated.lite_identifiers),
+                _json_dumps(updated.sampling.model_dump()),
+                _json_dumps([r.model_dump() for r in updated.regex_rules]),
+                _json_dumps(updated.policy.model_dump()),
+                _json_dumps(updated.import_report),
+                updated.created_at,
+                updated.updated_at,
+            ),
+        )
+        return updated
+
+    async def delete_style_preset(self, preset_id: str) -> bool:
+        """删除文风预设，并同步清理关联卡片引用与全局默认配置。"""
+        pid = (preset_id or "").strip()
+        if not pid:
+            return False
+        ts = now_ts()
+        async with self.db.transaction() as conn:
+            cursor = await conn.execute("DELETE FROM style_presets WHERE id = ?", (pid,))
+            if cursor.rowcount <= 0:
+                return False
+            await conn.execute(
+                """
+                UPDATE cards
+                SET style_preset_mode = 'inherit',
+                    style_preset_id = NULL,
+                    style_preset_overrides_json = '{}',
+                    frozen_system_prompt = NULL,
+                    frozen_preset_fingerprint = '',
+                    prefix_dirty = 1,
+                    updated_at = ?
+                WHERE style_preset_id = ?
+                """,
+                (ts, pid),
+            )
+            async with conn.execute(
+                "SELECT value_json FROM app_settings WHERE key = 'default_style_preset_id'"
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                try:
+                    cur_default = json.loads(row["value_json"])
+                except (TypeError, json.JSONDecodeError):
+                    cur_default = None
+                if cur_default == pid:
+                    await conn.execute(
+                        """
+                        INSERT INTO app_settings (key, value_json, updated_at)
+                        VALUES ('default_style_preset_id', 'null', ?)
+                        ON CONFLICT(key) DO UPDATE SET
+                            value_json = excluded.value_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (ts,),
+                    )
+                    await conn.execute(
+                        """
+                        UPDATE cards
+                        SET frozen_system_prompt = NULL,
+                            frozen_preset_fingerprint = '',
+                            prefix_dirty = 1,
+                            updated_at = ?
+                        WHERE style_preset_mode = 'inherit'
+                        """,
+                        (ts,),
+                    )
+        return True
+
+    async def get_default_style_preset_id(self) -> str | None:
+        """获取全局默认文风预设 ID（未配置返回 None）。"""
+        val = await self.get_app_setting("default_style_preset_id")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        return None
+
+    async def set_default_style_preset_id(self, preset_id: str | None) -> str | None:
+        """设置或清空全局默认文风预设，并自动失效继承全局的卡片冻结前缀。"""
+        cleaned = (preset_id or "").strip() or None
+        await self.set_app_setting("default_style_preset_id", cleaned)
+        await self.invalidate_cards_frozen_prompt_for_preset(inherit_only=True)
+        return cleaned
+
+    async def invalidate_cards_frozen_prompt_for_preset(
+        self,
+        preset_id: str | None = None,
+        *,
+        inherit_only: bool = False,
+    ) -> int:
+        """将受预设变更影响的卡片冻结前缀置空，确保下次请求按新前区重建并更新指纹。"""
+        ts = now_ts()
+        if inherit_only:
+            cur = await self.db.execute_write(
+                """
+                UPDATE cards
+                SET frozen_system_prompt = NULL,
+                    frozen_preset_fingerprint = '',
+                    prefix_dirty = 1,
+                    updated_at = ?
+                WHERE style_preset_mode = 'inherit'
+                """,
+                (ts,),
+            )
+            return int(cur.rowcount or 0)
+        if preset_id:
+            default_id = await self.get_default_style_preset_id()
+            if default_id == preset_id:
+                cur = await self.db.execute_write(
+                    """
+                    UPDATE cards
+                    SET frozen_system_prompt = NULL,
+                        frozen_preset_fingerprint = '',
+                        prefix_dirty = 1,
+                        updated_at = ?
+                    WHERE style_preset_id = ? OR style_preset_mode = 'inherit'
+                    """,
+                    (ts, preset_id),
+                )
+            else:
+                cur = await self.db.execute_write(
+                    """
+                    UPDATE cards
+                    SET frozen_system_prompt = NULL,
+                        frozen_preset_fingerprint = '',
+                        prefix_dirty = 1,
+                        updated_at = ?
+                    WHERE style_preset_id = ?
+                    """,
+                    (ts, preset_id),
+                )
+            return int(cur.rowcount or 0)
+        return 0
+
+    async def resolve_effective_style_preset(
+        self,
+        card: CardRecord,
+    ) -> StylePresetRecord | None:
+        """解析指定角色卡最终生效的文风预设（含单卡局部覆写合并）；停用或缺失返回 None。"""
+        if card.style_preset_mode == "off":
+            return None
+        target_id: str | None = None
+        if card.style_preset_mode == "custom":
+            target_id = card.style_preset_id
+        else:
+            target_id = await self.get_default_style_preset_id()
+        if not target_id:
+            return None
+        base_preset = await self.get_style_preset(target_id)
+        if base_preset is None:
+            return None
+        return apply_card_overrides_to_preset(base_preset, card.style_preset_overrides)
 
     # =========================================================================
     # 12. Architect Sessions & Draft Files（全局单活跃构建师草稿会话与虚拟文件表）

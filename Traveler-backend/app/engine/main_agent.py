@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from app.config import Settings
 from app.db.models import CardRecord, has_effective_reference_image
 from app.llm.registry import LLMRegistry
+from app.llm.st_preset_parser import StylePresetRecord, clean_assistant_output_with_preset
 from app.llm.types import (
     ApiType,
     AssistantContentBlock,
@@ -865,6 +866,7 @@ class MainAgentExecutor:
         turn_id: str,
         pending_offers: dict[str, str] | None = None,
         user_text: str = '',
+        style_preset: StylePresetRecord | None = None,
         abort_event: asyncio.Event | None = None,
     ) -> MainAgentResult:
         """执行 MainAgent 单轮流式对话（支持最多 6 轮工具循环、增量广播与 Abort 保留落库）。"""
@@ -963,7 +965,24 @@ class MainAgentExecutor:
                 messages=list(working_messages),
                 tools=step_tools,
             )
+            preset_sampling = (
+                style_preset.sampling
+                if (style_preset is not None and style_preset.sampling.apply_sampling)
+                else None
+            )
             opts = StreamOptions(
+                temperature=(
+                    preset_sampling.temperature
+                    if (preset_sampling is not None and preset_sampling.temperature is not None)
+                    else None
+                ),
+                top_p=preset_sampling.top_p if preset_sampling is not None else None,
+                frequency_penalty=(
+                    preset_sampling.frequency_penalty if preset_sampling is not None else None
+                ),
+                presence_penalty=(
+                    preset_sampling.presence_penalty if preset_sampling is not None else None
+                ),
                 abort_event=abort_event,
                 session_id=card.id,
                 prompt_agent="main",
@@ -1191,6 +1210,21 @@ class MainAgentExecutor:
             accumulated_non_tool_blocks.extend(non_tool_blocks)
 
             if not tool_calls or step >= MAX_MAIN_TOOL_STEPS - 1:
+                # 先按生效文风预设执行外壳解包与输出净化正则，再进入叙事契约终审
+                if style_preset is not None:
+                    cleaned_blocks: list[AssistantContentBlock] = []
+                    for blk in accumulated_non_tool_blocks:
+                        if isinstance(blk, TextBlock):
+                            cleaned_txt = clean_assistant_output_with_preset(
+                                blk.text,
+                                style_preset,
+                                for_history_prompt_only=False,
+                            )
+                            cleaned_blocks.append(blk.model_copy(update={"text": cleaned_txt}))
+                        else:
+                            cleaned_blocks.append(blk)
+                    accumulated_non_tool_blocks = cleaned_blocks
+
                 # 只重写可见正文，不重跑工具；最终 turn_completed 是持久化正文的权威版本。
                 visible = "\n".join(b.text for b in accumulated_non_tool_blocks if isinstance(b, TextBlock))
 
@@ -1215,6 +1249,19 @@ class MainAgentExecutor:
                     if corr_ctx > 0:
                         last_step_context_tokens = corr_ctx
                     fixed = [b for b in correction.content if isinstance(b, TextBlock)]
+                    if style_preset is not None:
+                        fixed = [
+                            b.model_copy(
+                                update={
+                                    "text": clean_assistant_output_with_preset(
+                                        b.text,
+                                        style_preset,
+                                        for_history_prompt_only=False,
+                                    )
+                                }
+                            )
+                            for b in fixed
+                        ]
                     fixed_text = "\n".join(b.text for b in fixed).strip()
                     if correction.stop_reason == "aborted":
                         return _make_aborted_result()

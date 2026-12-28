@@ -28,6 +28,7 @@ import {
   ArrowLeft,
   BarChart3,
   Bell,
+  BookOpen,
   Brain,
   Check,
   ChevronDown,
@@ -91,6 +92,7 @@ import {
   ProbeJsonResultSheet,
   ProviderEditorSheet,
   RelayServerCard,
+  StylePresetsPanel,
   UsageStatsPanel,
   extractDeleteConflict,
   formatConflictScopeLabel,
@@ -141,6 +143,12 @@ const GLOBAL_TABS: ReadonlyArray<{
     label: '置顶提示词',
     testID: 'settings-tab-prompts',
     icon: Pin,
+  },
+  {
+    id: 'presets',
+    label: '文风预设',
+    testID: 'settings-tab-presets',
+    icon: BookOpen,
   },
   {
     id: 'runtime',
@@ -2215,6 +2223,7 @@ export default function GlobalSettingsScreen() {
   const initialTab: GlobalSettingsTab =
     params.tab === 'slots' ||
     params.tab === 'prompts' ||
+    params.tab === 'presets' ||
     params.tab === 'runtime' ||
     params.tab === 'appearance'
       ? params.tab
@@ -2238,6 +2247,7 @@ export default function GlobalSettingsScreen() {
       params.tab === 'providers' ||
       params.tab === 'slots' ||
       params.tab === 'prompts' ||
+      params.tab === 'presets' ||
       params.tab === 'runtime' ||
       params.tab === 'appearance'
     ) {
@@ -2399,6 +2409,8 @@ export default function GlobalSettingsScreen() {
         {activeTab === 'prompts' ? (
           <AgentPinnedPromptsPanel onDirtyChange={setPromptsDirty} />
         ) : null}
+
+        {activeTab === 'presets' ? <StylePresetsPanel /> : null}
 
         {activeTab === 'runtime' ? (
           <RuntimeSettingsTab onDirtyChange={setRuntimeDirty} />

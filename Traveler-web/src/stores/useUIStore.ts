@@ -13,6 +13,7 @@ export type ActiveView =
 export type GlobalSettingsTab =
   | 'providers'
   | 'slots'
+  | 'presets'
   | 'prompts'
   | 'runtime'
   | 'usage'
