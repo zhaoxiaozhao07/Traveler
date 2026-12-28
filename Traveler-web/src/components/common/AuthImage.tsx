@@ -16,6 +16,8 @@ export interface AuthImageProps {
   disabled?: boolean;
   /** 开启后点击图片打开全屏灯箱预览 */
   zoomable?: boolean;
+  /** 按图像真实宽高比完整展示，不进行裁切（适用于对话配图与单图消息） */
+  preserveAspect?: boolean;
   /** 紧凑模式（用于头像等小尺寸容器，不显示重试文字按钮） */
   compact?: boolean;
   onClick?: () => void;
@@ -50,6 +52,7 @@ export function AuthImage({
   imgClassName,
   disabled = false,
   zoomable = false,
+  preserveAspect = false,
   compact = false,
   onClick,
 }: AuthImageProps) {
@@ -144,7 +147,12 @@ export function AuthImage({
           src={src}
           alt={alt}
           loading="lazy"
-          className={cn('h-full w-full object-cover', imgClassName)}
+          className={cn(
+            preserveAspect
+              ? 'block h-auto w-auto max-w-full object-contain'
+              : 'h-full w-full object-cover',
+            imgClassName,
+          )}
         />
         {zoomable && !compact && (
           <span className="pointer-events-none absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/55 text-white opacity-0 transition-opacity group-hover/img:opacity-100">
@@ -161,7 +169,12 @@ export function AuthImage({
         src={src}
         alt={alt}
         loading="lazy"
-        className={cn('h-full w-full object-cover', imgClassName)}
+        className={cn(
+          preserveAspect
+            ? 'block h-auto w-auto max-w-full object-contain'
+            : 'h-full w-full object-cover',
+          imgClassName,
+        )}
       />
     </div>
   );

@@ -158,10 +158,11 @@ export interface AssistantTurnProps {
  * 1. 主动消息顶部居中胶囊；
  * 2. 阶段指示器（director_thinking -> 剧情酝酿中... 等）；
  * 3. 稳定挂载的可折叠 ThinkingBlock；
- * 4. ToolCallCard（工具与异步生图卡）；
+ * 4. 普通工具调用卡（非生图工具，置于正文之前）；
  * 5. 高性能块级 Memo MarkdownBlock；
- * 6. 中断 / 异常标签与本轮状态变动微标；
- * 7. 最新一轮常驻轻量快捷操作栏，所有历史轮次支持长按或点「更多」呼出 TurnActionSheet。
+ * 6. 应景配图与异步生图卡（统一置于正文末尾，按真实比例完整展示）；
+ * 7. 中断 / 异常标签与本轮状态变动微标；
+ * 8. 最新一轮常驻轻量快捷操作栏，所有历史轮次支持长按或点「更多」呼出 TurnActionSheet。
  */
 export const AssistantTurn = memo(function AssistantTurn({
   cardId,
@@ -543,6 +544,16 @@ export const AssistantTurn = memo(function AssistantTurn({
     return items;
   }, [cardId, directorDebugMode, isLiveStreaming, parsedTurn, stream, turn?.id]);
 
+  // 拆分普通工具调用（正文前）与生图/配图卡片（正文末尾）
+  const nonImageToolItems = useMemo(
+    () => visibleToolItems.filter((item) => !item.isImageTool),
+    [visibleToolItems],
+  );
+  const imageToolItems = useMemo(
+    () => visibleToolItems.filter((item) => item.isImageTool),
+    [visibleToolItems],
+  );
+
   const phaseIndicator = useMemo(() => {
     if (
       !isLiveStreaming ||
@@ -834,10 +845,10 @@ export const AssistantTurn = memo(function AssistantTurn({
           />
         ) : null}
 
-        {/* 4. 工具调用与异步生图卡 */}
-        {visibleToolItems.length > 0 ? (
+        {/* 4. 普通工具调用卡（非生图工具置于正文前） */}
+        {nonImageToolItems.length > 0 ? (
           <View style={{ gap: 8 }}>
-            {visibleToolItems.map((toolItem) => (
+            {nonImageToolItems.map((toolItem) => (
               <ToolCallCard key={toolItem.key} item={toolItem} />
             ))}
           </View>
@@ -850,6 +861,15 @@ export const AssistantTurn = memo(function AssistantTurn({
               content={displayText}
               isStreaming={isLiveStreaming && !isMainTextSettled}
             />
+          </View>
+        ) : null}
+
+        {/* 5.2. 应景配图与异步生图卡（统一置于正文末尾） */}
+        {imageToolItems.length > 0 ? (
+          <View style={{ gap: 8, marginTop: 4 }}>
+            {imageToolItems.map((toolItem) => (
+              <ToolCallCard key={toolItem.key} item={toolItem} />
+            ))}
           </View>
         ) : null}
 

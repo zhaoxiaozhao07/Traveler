@@ -145,6 +145,8 @@ export const UserBubble = memo(function UserBubble({
               mediaId={ref.media_id}
               fallbackText="图"
               showLoadingIndicator
+              autoAspectRatio={totalImages === 1}
+              contentFit={totalImages === 1 ? 'contain' : 'cover'}
               borderRadius={radii.card}
               style={
                 totalImages === 1
@@ -162,6 +164,8 @@ export const UserBubble = memo(function UserBubble({
                 key={`user-inline-${idx}`}
                 uri={dataUri}
                 fallbackText="图"
+                autoAspectRatio={totalImages === 1}
+                contentFit={totalImages === 1 ? 'contain' : 'cover'}
                 borderRadius={radii.card}
                 style={
                   totalImages === 1
@@ -350,8 +354,7 @@ const styles = StyleSheet.create({
     maxWidth: '84%',
   },
   singleImage: {
-    width: 220,
-    height: 180,
+    width: 236,
   },
   multiImage: {
     width: 118,

@@ -602,7 +602,8 @@ function AsyncImageCard({
           mediaId={activeVariant!.mediaId}
           fallbackText="配图"
           showLoadingIndicator
-          contentFit="cover"
+          autoAspectRatio
+          contentFit="contain"
           borderRadius={0}
           style={styles.readyImage}
           onPress={() => void handleOpenLightbox()}
@@ -1361,8 +1362,6 @@ const styles = StyleSheet.create({
   },
   readyImage: {
     width: '100%',
-    aspectRatio: 4 / 3,
-    maxHeight: 340,
     alignSelf: 'center',
   },
   imageCaptionBar: {

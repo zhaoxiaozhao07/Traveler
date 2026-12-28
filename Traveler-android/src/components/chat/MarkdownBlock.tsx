@@ -634,7 +634,8 @@ const EmbeddedImageBlock = memo(function EmbeddedImageBlock({
         mediaId={mediaId}
         uri={mediaId ? undefined : src}
         fallbackText={alt || '图'}
-        contentFit="cover"
+        autoAspectRatio
+        contentFit="contain"
         borderRadius={radii.card}
         style={styles.embeddedImage}
         onPress={() => void handleOpen()}
@@ -982,8 +983,6 @@ const styles = StyleSheet.create({
   },
   embeddedImage: {
     width: '100%',
-    aspectRatio: 4 / 3,
-    maxHeight: 320,
     alignSelf: 'center',
   },
 });

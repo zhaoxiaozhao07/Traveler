@@ -594,20 +594,21 @@ function AsyncImageCard({ item, className }: AsyncImageCardProps) {
   return (
     <div
       className={cn(
-        'group mx-auto my-2.5 w-full max-w-[460px] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] transition-all',
+        'group mx-auto my-2.5 w-full max-w-[480px] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] transition-all',
         className,
       )}
     >
-      {/* 图片舞台区：悬浮磨砂页码、左右切换控件与后台新图绘制微标 */}
-      <div className="relative w-full">
+      {/* 图片舞台区：按原图真实比例完整展示（零裁切），支持多版本切换与后台新图绘制微标 */}
+      <div className="relative w-full bg-[var(--bg-surface-subtle)]/35">
         <AuthImage
           key={activeVariant.mediaId}
           mediaId={activeVariant.mediaId}
           alt={promptText || '角色生成的应景配图'}
           caption={promptText ?? undefined}
           zoomable
+          preserveAspect
           className="mx-auto flex w-full items-center justify-center"
-          imgClassName="mx-auto block max-h-[420px] w-full object-cover"
+          imgClassName="mx-auto max-h-[620px] w-full object-contain"
         />
 
         {hasMultipleReady && (

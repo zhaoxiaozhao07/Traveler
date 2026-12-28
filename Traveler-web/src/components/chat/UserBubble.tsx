@@ -125,13 +125,14 @@ export const UserBubble = memo(function UserBubble({
               mediaId={ref.media_id}
               alt="用户发送的图片"
               zoomable
+              preserveAspect={totalImages === 1}
               className={cn(
                 'overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]',
-                totalImages === 1 ? 'max-w-[320px]' : 'aspect-square w-32 sm:w-36',
+                totalImages === 1 ? 'max-w-[340px]' : 'aspect-square w-32 sm:w-36',
               )}
               imgClassName={
                 totalImages === 1
-                  ? 'max-h-[300px] w-full object-cover'
+                  ? 'max-h-[380px] max-w-full object-contain'
                   : 'h-full w-full object-cover'
               }
             />
@@ -151,7 +152,7 @@ export const UserBubble = memo(function UserBubble({
                 }
                 className={cn(
                   'group/img relative block overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]',
-                  totalImages === 1 ? 'max-w-[320px]' : 'aspect-square w-32 sm:w-36',
+                  totalImages === 1 ? 'max-w-[340px]' : 'aspect-square w-32 sm:w-36',
                 )}
               >
                 <img
@@ -160,7 +161,7 @@ export const UserBubble = memo(function UserBubble({
                   loading="lazy"
                   className={
                     totalImages === 1
-                      ? 'max-h-[300px] w-full object-cover'
+                      ? 'block h-auto w-auto max-h-[380px] max-w-full object-contain'
                       : 'h-full w-full object-cover'
                   }
                 />

@@ -416,9 +416,10 @@ export interface AssistantTurnProps {
  * 1. 主动消息标识（origin === 'proactive'）
  * 2. 阶段指示器（director_thinking / tool_running）
  * 3. 稳定挂载的可折叠流式思考块（ThinkingBlock，流式结束不卸载重挂载）
- * 4. 工具调用与异步生图卡片（ToolCallCard，支持 media_error 与历史 pending 兜底校验）
- * 5. 高性能富文本正文（MarkdownBlock）与中断/错误状态标签
- * 6. 消息操作栏（局域网兼容复制、重生成与连同导演重生成、回退到此轮、导演详情）
+ * 4. 普通工具调用卡片（非生图工具，位于正文之前）
+ * 5. 高性能富文本正文（MarkdownBlock）
+ * 6. 应景配图与异步生图卡片（位于正文末尾，按原图真实比例完整展示）与中断/错误状态标签
+ * 7. 消息操作栏（局域网兼容复制、重生成与连同导演重生成、回退到此轮、导演详情）
  */
 export const AssistantTurn = memo(function AssistantTurn({
   cardId,
@@ -818,6 +819,16 @@ export const AssistantTurn = memo(function AssistantTurn({
     return items;
   }, [cardId, directorDebugMode, isLiveStreaming, parsedTurn, stream, turn?.id]);
 
+  // 4.5 拆分普通工具调用（正文前）与生图/配图卡片（正文末尾）
+  const nonImageToolItems = useMemo(
+    () => visibleToolItems.filter((item) => !item.isImageTool),
+    [visibleToolItems],
+  );
+  const imageToolItems = useMemo(
+    () => visibleToolItems.filter((item) => item.isImageTool),
+    [visibleToolItems],
+  );
+
   // 5. 阶段指示器展示逻辑
   const phaseIndicator = useMemo(() => {
     if (
@@ -1049,10 +1060,10 @@ export const AssistantTurn = memo(function AssistantTurn({
           />
         )}
 
-        {/* 4) 工具调用与异步生图卡片 */}
-        {visibleToolItems.length > 0 && (
+        {/* 4) 普通工具调用卡片（非生图工具置于正文前） */}
+        {nonImageToolItems.length > 0 && (
           <div className="my-2 space-y-2">
-            {visibleToolItems.map((toolItem) => (
+            {nonImageToolItems.map((toolItem) => (
               <ToolCallCard key={toolItem.key} item={toolItem} />
             ))}
           </div>
@@ -1066,6 +1077,15 @@ export const AssistantTurn = memo(function AssistantTurn({
             className="mt-1.5"
           />
         ) : null}
+
+        {/* 5.2) 应景配图与异步生图卡片（统一置于正文末尾） */}
+        {imageToolItems.length > 0 && (
+          <div className="mt-3 space-y-2.5">
+            {imageToolItems.map((toolItem) => (
+              <ToolCallCard key={toolItem.key} item={toolItem} />
+            ))}
+          </div>
+        )}
 
         {/* 中断 / 异常状态柔和标签（最新轮次支持一键重试） */}
         {!isLiveStreaming && turn?.status === 'aborted' && (
