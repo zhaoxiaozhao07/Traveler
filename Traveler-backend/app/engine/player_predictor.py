@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -38,7 +40,18 @@ from app.llm.st_preset_parser import (
     clean_assistant_output_with_preset,
     compile_player_assist_preset_blocks,
 )
-from app.llm.types import LLMContext, ResolvedSlot, StreamOptions, TextBlock, UserMessage
+from app.llm.types import (
+    AssistantMessage,
+    LLMContext,
+    ResolvedSlot,
+    StreamDoneEvent,
+    StreamErrorEvent,
+    StreamOptions,
+    TextBlock,
+    TextDeltaEvent,
+    UserMessage,
+)
+from app.llm.utils import parse_json_with_repair
 from app.state.schema import (
     filter_state_for_view,
     format_state_for_prompt,
@@ -661,6 +674,7 @@ class PlayerPredictorExecutor:
         min_chars: int | None = None,
         max_chars: int | None = None,
         timeout_seconds: float | None = None,
+        on_text_delta: Callable[[str], Awaitable[None]] | None = None,
     ) -> PlayerPredictionResult:
         """执行单次玩家输入预测或草稿扩写，返回可直接填入输入框的纯净建议文本。"""
         slot_name, resolved = self.resolve_predictor_slot(card.id)
@@ -734,15 +748,27 @@ class PlayerPredictorExecutor:
         )
 
         try:
-            reply = await asyncio.wait_for(
-                self.llm_registry.complete_for_slot(
-                    card.id,
-                    slot_name,
-                    assembled.llm_context,
-                    opts,
-                ),
-                timeout=eff_timeout,
-            )
+            if on_text_delta is not None and hasattr(self.llm_registry, "stream_for_slot"):
+                reply = await asyncio.wait_for(
+                    self._stream_prediction_with_callback(
+                        card_id=card.id,
+                        slot_name=slot_name,
+                        context=assembled.llm_context,
+                        opts=opts,
+                        on_text_delta=on_text_delta,
+                    ),
+                    timeout=eff_timeout,
+                )
+            else:
+                reply = await asyncio.wait_for(
+                    self.llm_registry.complete_for_slot(
+                        card.id,
+                        slot_name,
+                        assembled.llm_context,
+                        opts,
+                    ),
+                    timeout=eff_timeout,
+                )
         except TimeoutError as exc:
             raise PlayerPredictorError(f"玩家输入预测超时（>{eff_timeout:.0f}秒），请稍后重试") from exc
 
@@ -779,3 +805,197 @@ class PlayerPredictorExecutor:
             target_min_chars=assembled.target_min_chars,
             target_max_chars=assembled.target_max_chars,
         )
+
+    async def _stream_prediction_with_callback(
+        self,
+        *,
+        card_id: str,
+        slot_name: SlotName,
+        context: LLMContext,
+        opts: StreamOptions,
+        on_text_delta: Callable[[str], Awaitable[None]],
+    ) -> AssistantMessage:
+        """流式消费玩家预测输出并按 30ms 微合批推送实时文本增量。"""
+        pending_parts: list[str] = []
+        pending_chars = 0
+        last_sent_at = 0.0
+        emitted_first = False
+        collected_chunks: list[str] = []
+        done_msg: AssistantMessage | None = None
+        err_event: StreamErrorEvent | None = None
+
+        async def _flush() -> None:
+            nonlocal pending_chars, last_sent_at
+            if not pending_parts:
+                return
+            chunk = "".join(pending_parts)
+            pending_parts.clear()
+            pending_chars = 0
+            last_sent_at = time.monotonic()
+            await on_text_delta(chunk)
+
+        async for event in self.llm_registry.stream_for_slot(card_id, slot_name, context, opts):
+            if isinstance(event, TextDeltaEvent):
+                if not event.delta:
+                    continue
+                collected_chunks.append(event.delta)
+                now_mono = time.monotonic()
+                if not emitted_first:
+                    emitted_first = True
+                    last_sent_at = now_mono
+                    await on_text_delta(event.delta)
+                    continue
+                pending_parts.append(event.delta)
+                pending_chars += len(event.delta)
+                if (now_mono - last_sent_at) >= 0.03 or pending_chars >= 48:
+                    await _flush()
+            elif isinstance(event, StreamDoneEvent):
+                done_msg = event.message
+            elif isinstance(event, StreamErrorEvent):
+                err_event = event
+                break
+
+        await _flush()
+        if err_event is not None:
+            return err_event.message
+        if done_msg is not None:
+            if not emitted_first:
+                fallback_text = _extract_reply_text(done_msg.content)
+                if fallback_text:
+                    await on_text_delta(fallback_text)
+            return done_msg
+        return AssistantMessage(
+            content=[TextBlock(text="".join(collected_chunks))],
+            provider_id="",
+            api_type="openai-completions",
+            model_name="",
+            stop_reason="stop" if collected_chunks else "error",
+            error_message=None if collected_chunks else "流提前结束",
+        )
+
+    async def suggest_directions(
+        self,
+        *,
+        card: CardRecord,
+        card_dir: Path,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """按纯玩家已知视角极速生成 3 条差异化下一步行动方向胶囊（供点击后一键定向扩写）。"""
+        slot_name, resolved = self.resolve_predictor_slot(card.id)
+        eff_temperature = 0.85 if slot_name != "player" else max(0.4, float(resolved.temperature))
+        assembled = await assemble_player_predictor_context(
+            repo=self.repo,
+            card=card,
+            card_dir=card_dir,
+            length_preset="short",
+            resolve_preset_from_repo=False,
+            model_thinking_active=False,
+        )
+        base_user_text = (
+            assembled.llm_context.messages[0].content
+            if assembled.llm_context.messages and isinstance(assembled.llm_context.messages[0].content, str)
+            else ""
+        )
+        # 替换尾部扩写任务为 3 方向灵感提取任务
+        split_marker = "\n\n任务："
+        context_prefix = base_user_text.split(split_marker)[0] if split_marker in base_user_text else base_user_text
+        direction_schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "directions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": {"type": "string"},
+                            "intent": {"type": "string"},
+                        },
+                        "required": ["label", "intent"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["directions"],
+            "additionalProperties": False,
+        }
+        system_prompt = (
+            "你是角色扮演游戏中的「玩家行动灵感顾问」。你只能基于玩家合法已知的信息（严禁编造未公开设定），"
+            "站在玩家的立场上，为下一步回复提供 3 个态度或切入点明显不同的行动方向选项"
+            "（例如：温和推进 / 追问试探 / 转换节奏或实际行动）。\n"
+            "输出严格 JSON：{\"directions\": [{\"label\": \"2~6字简短标签\", \"intent\": \"16~42字具体行动与态度描述\"}]}，"
+            "必须恰好返回 3 条，不要输出任何额外解释。"
+        )
+        user_prompt = (
+            f"{context_prefix}\n\n"
+            "请紧接最新一轮剧情，以玩家视角给出 3 个截然不同、自然贴合当前处境的下一步行动方向 JSON："
+        )
+        eff_timeout = (
+            max(1.0, float(timeout_seconds))
+            if timeout_seconds is not None
+            else min(30.0, self.timeout_seconds)
+        )
+        opts = StreamOptions(
+            temperature=eff_temperature,
+            max_tokens=600,
+            thinking_level="off",
+            cache_retention="none",
+            json_schema=direction_schema,
+            json_schema_name="player_action_directions",
+            prompt_agent="player",
+            apply_pinned_prompt=False,
+            timeout=eff_timeout,
+            max_retries=1,
+            session_id=f"{card.id}:player_dir",
+        )
+        try:
+            reply = await asyncio.wait_for(
+                self.llm_registry.complete_for_slot(
+                    card.id,
+                    slot_name,
+                    LLMContext(
+                        system_prompt=system_prompt,
+                        messages=[UserMessage(content=user_prompt)],
+                        tools=[],
+                    ),
+                    opts,
+                ),
+                timeout=eff_timeout,
+            )
+        except TimeoutError as exc:
+            raise PlayerPredictorError(f"灵感方向生成超时（>{eff_timeout:.0f}秒），请稍后重试") from exc
+
+        if reply.stop_reason in ("error", "aborted"):
+            detail = (reply.error_message or reply.stop_reason or "模型调用失败").strip()
+            raise PlayerPredictorError(f"灵感方向生成失败：{detail}")
+
+        raw_text = _extract_reply_text(reply.content)
+        parsed = parse_json_with_repair(raw_text)
+        raw_items = parsed.get("directions") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+        directions: list[dict[str, str]] = []
+        if isinstance(raw_items, list):
+            for idx, item in enumerate(raw_items):
+                if not isinstance(item, dict):
+                    continue
+                label = str(item.get("label") or "").strip()[:12]
+                intent = str(item.get("intent") or "").strip()[:120]
+                if not intent:
+                    continue
+                if not label:
+                    label = f"方向 {idx + 1}"
+                directions.append({"label": label, "intent": intent})
+                if len(directions) >= 3:
+                    break
+
+        if not directions:
+            raise PlayerPredictorError("模型未返回有效的行动方向建议，请重试")
+
+        model_used = (
+            f"{reply.provider_id}/{reply.model_name}"
+            if reply.provider_id and reply.model_name
+            else None
+        )
+        return {
+            "directions": directions,
+            "slot_used": slot_name,
+            "model_used": model_used,
+        }

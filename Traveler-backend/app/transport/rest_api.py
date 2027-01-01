@@ -265,21 +265,29 @@ class StatePatchManualRequest(BaseModel):
 
 
 class SubmitTurnRequest(BaseModel):
-    """提交新一轮用户发言的请求体。"""
+    """提交新一轮用户发言（或免输入继续剧情）的请求体。"""
 
-    content: str | list[dict[str, Any]]
+    content: str | list[dict[str, Any]] = ""
     force_director: bool = False
     hint: str | None = None
+    continue_scene: bool = False
 
 
 class PredictPlayerInputRequest(BaseModel):
-    """玩家视角输入预测/草稿扩写请求体。"""
+    """玩家视角输入预测/草稿扩写请求体（支持传入 request_id 开启 WS 瞬态流式吐字）。"""
 
     draft_hint: str | None = Field(default=None, max_length=2000)
     exclude_previous: str | None = Field(default=None, max_length=4000)
     length_preset: PlayerAssistLengthPreset | None = None
     min_chars: int | None = Field(default=None, ge=20, le=1500)
     max_chars: int | None = Field(default=None, ge=40, le=2000)
+    request_id: str | None = Field(default=None, max_length=128)
+
+
+class SelectTurnVariantRequest(BaseModel):
+    """切换最新轮重生成候选版本的请求体。"""
+
+    index: int = Field(ge=0)
 
 
 class RegenerateRequest(BaseModel):
@@ -813,13 +821,26 @@ def _sync_user_md_player_name(text: str, old_name: str, new_name: str) -> str:
 
 
 def _serialize_turn_for_view(turn: Any, *, debug: bool = False) -> dict[str, Any]:
-    """按视角序列化单轮记录：非调试模式下严格过滤 state_patches 中的隐藏字段变动。"""
+    """按视角序列化单轮记录：非调试模式下严格过滤 state_patches 与候选版本中的隐藏字段变动。"""
     data = turn.model_dump()
     if not debug:
         raw_patches = data.get("state_patches") or []
         data["state_patches"] = [
             p for p in raw_patches if isinstance(p, dict) and not bool(p.get("hidden", False))
         ]
+        raw_variants = data.get("variants")
+        if isinstance(raw_variants, list) and raw_variants:
+            sanitized_variants: list[dict[str, Any]] = []
+            for item in raw_variants:
+                if not isinstance(item, dict):
+                    continue
+                v_copy = dict(item)
+                v_patches = v_copy.get("state_patches") or []
+                v_copy["state_patches"] = [
+                    p for p in v_patches if isinstance(p, dict) and not bool(p.get("hidden", False))
+                ]
+                sanitized_variants.append(v_copy)
+            data["variants"] = sanitized_variants
     return data
 
 
@@ -1979,6 +2000,21 @@ def build_api_router() -> APIRouter:
                 and body.max_chars < body.min_chars
             ):
                 raise HTTPException(status_code=422, detail="max_chars 必须大于或等于 min_chars")
+            req_id = (body.request_id or "").strip() or None
+
+            async def _emit_predict_delta(delta_chunk: str) -> None:
+                if not req_id or not delta_chunk:
+                    return
+                await rt.ws_manager.broadcast_transient(
+                    "player_predict_delta",
+                    {
+                        "card_id": card_id,
+                        "request_id": req_id,
+                        "delta": delta_chunk,
+                    },
+                    card_id=card_id,
+                )
+
             result = await executor.predict_input(
                 card=card,
                 card_dir=vfs.card_dir,
@@ -1988,6 +2024,7 @@ def build_api_router() -> APIRouter:
                 min_chars=body.min_chars,
                 max_chars=body.max_chars,
                 timeout_seconds=timeout_sec,
+                on_text_delta=_emit_predict_delta if req_id else None,
             )
             return {
                 "card_id": card_id,
@@ -1998,6 +2035,47 @@ def build_api_router() -> APIRouter:
                 "length_preset": result.length_preset,
                 "target_min_chars": result.target_min_chars,
                 "target_max_chars": result.target_max_chars,
+            }
+        except SlotResolutionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PlayerPredictorError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
+
+    @router.post("/cards/{card_id}/predict-directions")
+    async def predict_player_directions_endpoint(
+        card_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        """以纯玩家已知视角极速生成 3 条差异化下一步行动方向胶囊，点击后供定向扩写。"""
+        rt = _get_runtime(request)
+        card = await rt.repo.get_card(card_id)
+        if card is None:
+            raise HTTPException(status_code=404, detail=f"角色卡不存在: {card_id}")
+        if not card.player_assist_config.enabled:
+            raise HTTPException(
+                status_code=400,
+                detail="当前角色卡尚未启用玩家输入预测功能，请先在角色卡设置中开启",
+            )
+        try:
+            vfs = rt.orchestrator.get_card_vfs(card_id)
+            timeout_sec = min(35.0, float(rt.settings.llm_timeout_seconds))
+            executor = PlayerPredictorExecutor(
+                repo=rt.repo,
+                llm_registry=rt.llm_registry,
+                timeout_seconds=timeout_sec,
+            )
+            res = await executor.suggest_directions(
+                card=card,
+                card_dir=vfs.card_dir,
+                timeout_seconds=timeout_sec,
+            )
+            return {
+                "card_id": card_id,
+                **res,
             }
         except SlotResolutionError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2071,12 +2149,25 @@ def build_api_router() -> APIRouter:
         debug: bool = Query(default=False),
     ) -> dict[str, Any]:
         rt = _get_runtime(request)
+        if not body.continue_scene:
+            if isinstance(body.content, str) and not body.content.strip():
+                raise HTTPException(status_code=422, detail="发送内容不能为空（若需免输入推进剧情请开启 continue_scene）")
+            if isinstance(body.content, list) and not any(
+                isinstance(b, dict)
+                and (
+                    (b.get("type") == "text" and str(b.get("text", "")).strip())
+                    or b.get("type") in ("image", "media_ref")
+                )
+                for b in body.content
+            ):
+                raise HTTPException(status_code=422, detail="发送内容不能为空（若需免输入推进剧情请开启 continue_scene）")
         try:
             turn = await rt.orchestrator.submit_user_turn(
                 card_id,
                 body.content,
                 force_director=body.force_director,
                 hint=body.hint,
+                continue_scene=body.continue_scene,
             )
             return _serialize_turn_for_view(turn, debug=debug)
         except Exception as exc:
@@ -2146,7 +2237,16 @@ def build_api_router() -> APIRouter:
             if not text_inserted:
                 new_blocks.append({"type": "text", "text": cleaned_text})
 
-            updated = await rt.repo.update_turn(turn_id, assistant_content=new_blocks)
+            updated_fields: dict[str, Any] = {"assistant_content": new_blocks}
+            if turn.variants and 0 <= turn.active_variant_index < len(turn.variants):
+                synced_variants = [dict(v) for v in turn.variants]
+                synced_variants[turn.active_variant_index] = {
+                    **synced_variants[turn.active_variant_index],
+                    "assistant_content": new_blocks,
+                }
+                updated_fields["variants"] = synced_variants
+
+            updated = await rt.repo.update_turn(turn_id, **updated_fields)
             if updated is None:
                 raise HTTPException(status_code=404, detail=f"对话轮次不存在: {turn_id}")
 
@@ -2162,6 +2262,30 @@ def build_api_router() -> APIRouter:
             card_id=card_id,
         )
         return _serialize_turn_for_view(updated, debug=debug)
+
+    @router.post("/cards/{card_id}/turns/{turn_id}/variant")
+    async def select_turn_variant_endpoint(
+        card_id: str,
+        turn_id: str,
+        body: SelectTurnVariantRequest,
+        request: Request,
+        debug: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        """在最新一轮的多个重生成候选版本间切换，并同步还原对应 Git 状态与世界书快照。"""
+        rt = _get_runtime(request)
+        try:
+            updated = await rt.orchestrator.select_turn_variant(
+                card_id,
+                turn_id,
+                body.index,
+            )
+            return _serialize_turn_for_view(updated, debug=debug)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise _map_domain_error(exc) from exc
 
     @router.post("/cards/{card_id}/rewind")
     async def rewind_card(

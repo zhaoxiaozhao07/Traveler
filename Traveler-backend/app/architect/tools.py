@@ -1509,7 +1509,7 @@ def audit_draft_workspace(
         except Exception:
             pass
 
-    # 5b. 玩家本人贴身状态字段过度隐藏提醒（非阻断，鼓励因卡制宜区分贴身现实与幕后暗线）
+    # 5b. 玩家本人贴身状态字段过度隐藏提醒 & 视角主角自身状态对演员失明提醒
     if parsed_schema_obj is not None and parsed_schema_obj.fields:
         hidden_tangible_keys: list[str] = []
         for fld in parsed_schema_obj.fields:
@@ -1523,6 +1523,22 @@ def audit_draft_workspace(
                 f"State/schema.json 中以下玩家自身贴身处境字段被设为了 hidden=true：{', '.join(hidden_tangible_keys)}；"
                 "玩家本人理应实时感知自身余额/生计/身体等基础约束，建议评估改为 hidden=false（仅隐藏他人心理数值与幕后剧情进度）。"
             )
+        if yaml_rec is not None:
+            try:
+                from app.state.schema import find_blind_protagonist_fields
+
+                _parsed_focus_yaml = yaml.safe_load(yaml_rec.draft_content)
+                if isinstance(_parsed_focus_yaml, dict):
+                    _rc_focus = role_fields(_parsed_focus_yaml)["role_contract"]
+                    blind_focus_fields = find_blind_protagonist_fields(parsed_schema_obj, _rc_focus)
+                    if blind_focus_fields and _rc_focus.focus is not None:
+                        blind_desc = ", ".join(f"{f.key}({f.label})" for f in blind_focus_fields)
+                        warnings.append(
+                            f"State/schema.json 中以下归属视角主角「{_rc_focus.focus.name}」的字段被设为了 visible_to_main=false：{blind_desc}；"
+                            "这会导致前台演员 MainAgent 看不见主角自身的心声或内心状态而与状态面板脱节，请改为 visible_to_main=true（对玩家隐藏请用 hidden=true 控制，仅场外暗线与非视角配角底牌才设 visible_to_main=false）。"
+                        )
+            except Exception:
+                pass
 
     # 6. 导演机制错位检测（误把机密档案塞进 VIBE 给前台演员看、或误写导演直接改 State）
     director_mechanism_targets = [
@@ -1581,6 +1597,30 @@ def audit_draft_workspace(
                             f"card.yaml 的 trigger_config.keywords 混入了 {len(daily_hits)} 个高频日常词 {daily_hits[:8]}，"
                             "极易在普通照护/吃饭/闲聊轮次反复击穿导演冷却间隔；请移除高频日常水词，改用 state_watch_fields 与强边界/跨区/配角词。"
                         )
+                pacing_style = str(trig.get("pacing_style") or "balanced").strip()
+                has_hidden_cast = bool(parsed_yaml.get("hidden_cast"))
+                has_back_only_wb = any(
+                    wb.rel_path[len(_BACK_WORLDBOOK_PREFIX) :].lower() not in main_wb_slugs
+                    for wb in back_wbs
+                )
+                if pacing_style == "slice_of_life" and (has_hidden_cast or has_back_only_wb):
+                    warnings.append(
+                        "card.yaml 的 trigger_config.pacing_style 被设为 slice_of_life（纯无暗线日常），"
+                        "但本卡包含 hidden_cast 或导演独占待解封世界书；这会抑制导演推进配角登场与暗线切入，建议改为 slow_burn。"
+                    )
+                if back_agents_rec is not None:
+                    yaml_cooldown = int(trig.get("min_event_cooldown") if trig.get("min_event_cooldown") is not None else 5)
+                    cd_match = re.search(
+                        r"(?:事件后)?冷却(?:期)?[^\n。；;]{0,18}?([1-9]\d?)\s*轮",
+                        back_agents_rec.draft_content,
+                    )
+                    if cd_match:
+                        doc_cd = int(cd_match.group(1))
+                        if doc_cd != yaml_cooldown:
+                            warnings.append(
+                                f"BackAgentWorkSpace/AGENTS.md 描述的事件冷却期为 {doc_cd} 轮，"
+                                f"与 card.yaml 的 trigger_config.min_event_cooldown ({yaml_cooldown}) 不一致，建议对齐以免导演冷却节奏错位。"
+                            )
         except Exception:
             pass
 

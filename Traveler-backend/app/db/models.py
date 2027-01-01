@@ -418,6 +418,8 @@ class TurnRecord(BaseModel):
     usage: dict[str, Any] = Field(default_factory=dict)
     state_patches: list[dict[str, Any]] = Field(default_factory=list)
     role_snapshot: RoleSnapshot | None = None
+    variants: list[dict[str, Any]] = Field(default_factory=list)
+    active_variant_index: int = 0
     created_at: int = Field(default_factory=now_ts)
 
 

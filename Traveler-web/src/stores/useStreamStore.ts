@@ -3,10 +3,26 @@ import type {
   MediaStatus,
   StreamPhase,
   WsConnectionStatus,
+  WsPlayerPredictDeltaPayload,
   WsToolEndPayload,
   WsToolStartPayload,
   WsTransientFrame,
 } from '@/api/types';
+
+type PlayerPredictDeltaListener = (payload: WsPlayerPredictDeltaPayload) => void;
+const playerPredictDeltaListeners = new Set<PlayerPredictDeltaListener>();
+
+/**
+ * 订阅帮写师（PlayerPredictor）实时流式吐字增量帧。
+ */
+export function subscribePlayerPredictDelta(
+  listener: PlayerPredictDeltaListener,
+): () => void {
+  playerPredictDeltaListeners.add(listener);
+  return () => {
+    playerPredictDeltaListeners.delete(listener);
+  };
+}
 
 export interface StreamToolItem {
   id: string;
@@ -342,6 +358,7 @@ function applyBufferedDeltaToCard(
       if (
         nextPhase === null ||
         nextPhase === 'director_thinking' ||
+        nextPhase === 'narrative_polishing' ||
         nextPhase === 'tool_running'
       ) {
         nextPhase = 'main_streaming';
@@ -487,6 +504,8 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
       let nextTools = base.tools;
       let nextStepIndex = base.stepIndex;
       let nextHasToolInCurrentStep = base.hasToolInCurrentStep;
+      let nextTextSegments = base.textSegments;
+      let nextResponseText = base.responseText;
       let timing = {
         isActivelyThinking: base.isActivelyThinking,
         thinkingStartedAt: base.thinkingStartedAt,
@@ -494,8 +513,19 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
         thinkingDurationMs: base.thinkingDurationMs,
       };
 
-      // 兼容后端 phase='tool_running' 附带 tools 名称列表的场景
-      if (phase === 'tool_running') {
+      // 旁白校对重写阶段：清空第一遍未通过视角审校的草稿正文，衔接紧随其后的润色重写流
+      if (phase === 'narrative_polishing') {
+        timing = settleActiveThinkingTiming(
+          timing.isActivelyThinking,
+          timing.thinkingStartedAt,
+          timing.thinkingAccumulatedMs,
+          timing.thinkingDurationMs,
+          now,
+        );
+        nextTextSegments = [];
+        nextResponseText = '';
+        nextHasToolInCurrentStep = false;
+      } else if (phase === 'tool_running') {
         nextHasToolInCurrentStep = true;
         // 思考完直接发起工具调用时，及时结算本步思考耗时
         timing = settleActiveThinkingTiming(
@@ -569,6 +599,8 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
             turnId: turnId ?? base.turnId,
             stepIndex: nextStepIndex,
             hasToolInCurrentStep: nextHasToolInCurrentStep,
+            textSegments: nextTextSegments,
+            responseText: nextResponseText,
             isActivelyThinking: timing.isActivelyThinking,
             thinkingStartedAt: timing.thinkingStartedAt,
             thinkingAccumulatedMs: timing.thinkingAccumulatedMs,
@@ -830,6 +862,15 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
         break;
       case 'tool_end':
         actions.handleToolEnd(cardId, frame.payload);
+        break;
+      case 'player_predict_delta':
+        for (const listener of playerPredictDeltaListeners) {
+          try {
+            listener(frame.payload);
+          } catch {
+            // 隔离订阅者异常
+          }
+        }
         break;
       default:
         break;

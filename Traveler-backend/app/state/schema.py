@@ -369,6 +369,18 @@ def validate_owner_migration(old: StateSchema | None, new: StateSchema) -> None:
             raise ValueError(f'{field.key} 原属于 {original.owner_id}；请使用新 key 或在改造中显式重置状态')
 
 
+def find_blind_protagonist_fields(schema: StateSchema, roles: RoleContract) -> list[StateField]:
+    """检测单主角视角下归属视角主角本人却被误设为对 MainAgent 不可见（visible_to_main=False）的状态字段。"""
+    focus = roles.focus
+    if focus is None:
+        return []
+    return [
+        field
+        for field in schema.fields
+        if field.owner_id == focus.id and not field.visible_to_main
+    ]
+
+
 def build_initial_state_current(schema: StateSchema) -> StateCurrent:
     """按 `schema.fields[*].default` 构造干净的初始运行态基线快照。"""
     values: dict[str, Any] = {}
@@ -519,18 +531,76 @@ def _format_single_field_line(
     return f"- {field.label} ({field.key}){owner}: {val_str}{marker_suffix}"
 
 
+def _format_recent_patch_line(
+    field: StateField,
+    patch: dict[str, Any],
+    *,
+    show_visibility_tags: bool,
+) -> str | None:
+    """将单条最近生效补丁格式化为紧凑的状态跃迁提示行（避免展开冗长的 tags 全量数组）。"""
+    op = str(patch.get("op") or "").strip().lower()
+    before = patch.get("before")
+    after = patch.get("after")
+    raw_val = patch.get("value")
+    eff_delta = patch.get("effective_delta")
+    reason = str(patch.get("reason") or "").strip()
+
+    if field.type in ("gauge", "number"):
+        if is_finite_number(eff_delta):
+            delta_num = float(eff_delta)
+            sign = "+" if delta_num > 0 else ""
+            delta_str = f"{sign}{int(delta_num)}" if delta_num.is_integer() else f"{sign}{delta_num:g}"
+            transition = f"{before} -> {after} ({delta_str})"
+        else:
+            transition = f"{before} -> {after}"
+    elif field.type == "tags":
+        if op in ("add", "remove"):
+            items = raw_val if isinstance(raw_val, list) else ([raw_val] if raw_val is not None else [])
+            joined = "、".join(str(x).strip() for x in items if str(x).strip())
+            if not joined:
+                return None
+            verb = "新增" if op == "add" else "移除"
+            transition = f"{verb}「{joined}」"
+        else:
+            after_list = after if isinstance(after, list) else []
+            joined = "、".join(str(x).strip() for x in after_list[:6] if str(x).strip())
+            suffix = f" 等 {len(after_list)} 项" if len(after_list) > 6 else ""
+            transition = f"更新为：{joined or '无'}{suffix}"
+    else:
+        before_str = str(before or "").strip()
+        after_str = str(after if after is not None else (raw_val or "")).strip()
+        if not after_str and not before_str:
+            return None
+        if before_str and len(before_str) <= 36 and len(after_str) <= 36:
+            transition = f"{before_str} -> {after_str or '（空）'}"
+        else:
+            transition = f"更新为：{after_str or '（空）'}"
+
+    markers: list[str] = []
+    if show_visibility_tags:
+        if field.hidden:
+            markers.append("对玩家隐藏")
+        if not field.visible_to_main:
+            markers.append("仅导演可见")
+    marker_suffix = f" [{' / '.join(markers)}]" if markers else ""
+    owner = f" [归属:{field.owner_id}]" if field.owner_id else ""
+    reason_suffix = f"（原因：{reason}）" if reason else ""
+    return f"- {field.label} ({field.key}){owner}: {transition}{reason_suffix}{marker_suffix}"
+
+
 def format_state_for_prompt(
     schema: StateSchema,
     current: StateCurrent,
     *,
     include_hidden: bool = True,
     main_only: bool = False,
+    include_recent_patches: bool = True,
 ) -> str:
-    """按三视角权限将当前状态格式化为紧凑文本，供 `<current_state>` 标签注入。
+    """按三视角权限将当前状态及上轮刚发生的变化格式化为紧凑文本，供 `<current_state>` 标签注入。
 
     - MainAgent 视角：传 `include_hidden=True, main_only=True`，提取所有 `visible_to_main == True`
-      的字段（包含角色内心暗线 `hidden=True, visible_to_main=True`，排除纯幕后指标）；
-    - BackAgent 视角：传 `include_hidden=True, main_only=False`，注入全部字段并标注可见性边界；
+      的字段及对应上轮变动轨迹（包含主角心声/内心暗线 `hidden=True, visible_to_main=True`，排除纯幕后指标）；
+    - BackAgent 视角：传 `include_hidden=True, main_only=False`，注入全部字段与变动并标注可见性边界；
     - 公开视角：传 `include_hidden=False, main_only=False`，仅保留对玩家可见的字段。
     """
     selected_fields: list[StateField] = []
@@ -544,6 +614,7 @@ def format_state_for_prompt(
     if not selected_fields:
         return ""
 
+    selected_field_map = {f.key: f for f in selected_fields}
     show_vis_tags = include_hidden and not main_only
     group_label_map = {g.id: g.label for g in schema.groups}
     grouped_fields: dict[str | None, list[StateField]] = {}
@@ -578,5 +649,26 @@ def format_state_for_prompt(
                     show_visibility_tags=show_vis_tags,
                 )
             )
+
+    if include_recent_patches and current.last_patches:
+        patch_lines: list[str] = []
+        for raw_patch in current.last_patches:
+            if not isinstance(raw_patch, dict):
+                continue
+            pkey = str(raw_patch.get("key") or "").strip()
+            pfield = selected_field_map.get(pkey)
+            if pfield is None:
+                continue
+            formatted_patch = _format_recent_patch_line(
+                pfield,
+                raw_patch,
+                show_visibility_tags=show_vis_tags,
+            )
+            if formatted_patch:
+                patch_lines.append(formatted_patch)
+        if patch_lines:
+            turn_hint = f"（第 {current.last_turn_index} 轮）" if current.last_turn_index > 0 else ""
+            lines.append(f"\n[上轮刚发生的状态变化{turn_hint}]")
+            lines.extend(patch_lines)
 
     return "\n".join(lines)

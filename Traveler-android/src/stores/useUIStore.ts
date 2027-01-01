@@ -41,6 +41,7 @@ export type SidebarSortMode = 'smart' | 'default' | 'name';
 export interface CardDraft {
   text: string;
   forceDirector: boolean;
+  directorHint?: string;
 }
 
 export interface ArchitectEntryPreset {
@@ -110,8 +111,14 @@ function readStoredDrafts(): Record<string, CardDraft> {
         const rec = value as Record<string, unknown>;
         const text = typeof rec.text === 'string' ? rec.text : '';
         const forceDirector = Boolean(rec.forceDirector);
-        if (text.trim() || forceDirector) {
-          result[cardId] = { text, forceDirector };
+        const directorHint =
+          typeof rec.directorHint === 'string' ? rec.directorHint : '';
+        if (text.trim() || forceDirector || directorHint.trim()) {
+          result[cardId] = {
+            text,
+            forceDirector,
+            ...(directorHint ? { directorHint } : {}),
+          };
         }
       }
     }
@@ -363,15 +370,27 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
       return;
     }
     set((state) => {
-      const prev = state.draftsByCard[cardId] ?? { text: '', forceDirector: false };
+      const prev = state.draftsByCard[cardId] ?? {
+        text: '',
+        forceDirector: false,
+        directorHint: '',
+      };
+      const nextHint =
+        patch.directorHint !== undefined
+          ? patch.directorHint
+          : (prev.directorHint ?? '');
       const nextDraft: CardDraft = {
         text: patch.text !== undefined ? patch.text : prev.text,
         forceDirector:
           patch.forceDirector !== undefined
             ? patch.forceDirector
             : prev.forceDirector,
+        ...(nextHint ? { directorHint: nextHint } : {}),
       };
-      const isEmpty = !nextDraft.text.trim() && !nextDraft.forceDirector;
+      const isEmpty =
+        !nextDraft.text.trim() &&
+        !nextDraft.forceDirector &&
+        !nextHint.trim();
       const nextMap = { ...state.draftsByCard };
       if (isEmpty) {
         if (!(cardId in nextMap)) {
@@ -382,6 +401,7 @@ export const useUIStore = create<UIStoreState>((set, get) => ({
         if (
           prev.text === nextDraft.text &&
           prev.forceDirector === nextDraft.forceDirector &&
+          (prev.directorHint ?? '') === (nextDraft.directorHint ?? '') &&
           cardId in nextMap
         ) {
           return state;

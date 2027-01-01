@@ -1604,3 +1604,165 @@ def test_runtime_timeout_settings_api_persistence_and_hot_reload(tmp_path: Path)
         rt = app.state.runtime
         assert rt.llm_registry.default_timeout_seconds == 600.0
         assert rt.orchestrator.state_agent.timeout_seconds == 240.0
+
+
+def test_format_state_for_prompt_includes_filtered_recent_patches() -> None:
+    """验证 format_state_for_prompt 对 MainAgent 展示可见状态的上轮变动轨迹与原因，严格剔除仅导演可见补丁。"""
+    schema = StateSchema.model_validate(_sample_schema_dict())
+    current = build_initial_state_current(schema)
+    patched_current, applied = apply_state_patches(
+        schema,
+        current,
+        [
+            {"key": "affection", "op": "delta", "value": 3, "reason": "撑伞护住肩膀"},
+            {"key": "inventory", "op": "add", "value": ["热豆浆"], "reason": "便利店购买早餐"},
+            {"key": "suspicion", "op": "delta", "value": -2, "reason": "语气比往常温和"},
+            {"key": "ending_countdown", "op": "delta", "value": -1, "reason": "幕后暗线推进"},
+        ],
+        turn_index=8,
+    )
+    assert len(applied) == 4
+
+    main_prompt_state = format_state_for_prompt(
+        schema,
+        patched_current,
+        include_hidden=True,
+        main_only=True,
+    )
+    assert "[上轮刚发生的状态变化（第 8 轮）]" in main_prompt_state
+    assert "好感度 (affection): 40 -> 43 (+3)（原因：撑伞护住肩膀）" in main_prompt_state
+    assert "随身物品 (inventory): 新增「热豆浆」（原因：便利店购买早餐）" in main_prompt_state
+    assert "内心警惕度 (suspicion): 15 -> 13 (-2)（原因：语气比往常温和）" in main_prompt_state
+    assert "ending_countdown" not in main_prompt_state
+    assert "幕后暗线推进" not in main_prompt_state
+
+    no_patch_text = format_state_for_prompt(
+        schema,
+        patched_current,
+        include_hidden=True,
+        main_only=True,
+        include_recent_patches=False,
+    )
+    assert "[上轮刚发生的状态变化" not in no_patch_text
+
+
+@pytest.mark.asyncio
+async def test_json_bleed_rejected_by_validator_and_auto_retried_by_state_agent() -> None:
+    """验证 repair_json 引号错位吞并相邻 JSON 键值的脏字符串被硬校验拦截，并触发 StateAgent 二次纠错重试。"""
+    from app.state.validator import detect_raw_patches_json_bleed, has_json_bleed_artifact
+
+    real_dirty_text = (
+        '腰背仍因木材苦力酸沉；指根那处未收口的伤刚被盆里的热水浸过一下，她催着用旧毛巾擦干了；底子仍虚。'
+        '"在这个 "reason":"他探手试水，伤处浸湿旋即擦干'
+    )
+    assert has_json_bleed_artifact(real_dirty_text) is True
+    assert (
+        detect_raw_patches_json_bleed(
+            [{"key": "location", "op": "set", "value": real_dirty_text, "reason": ""}]
+        )
+        is not None
+    )
+
+    schema = StateSchema.model_validate(_sample_schema_dict())
+    current = build_initial_state_current(schema)
+    after_dirty, applied_dirty = apply_state_patches(
+        schema,
+        current,
+        [
+            {"key": "location", "op": "set", "value": real_dirty_text, "reason": "串味污染"},
+            {"key": "inventory", "op": "add", "value": ['热豆浆", "reason": "买早餐'], "reason": "串味标签"},
+        ],
+        turn_index=9,
+    )
+    assert applied_dirty == []
+    assert after_dirty.values["location"] == "校门口便利店屋檐下"
+
+    call_count = 0
+
+    async def _bleed_then_clean_handler(
+        provider: ProviderConfig,
+        model: ModelConfig,
+        context: LLMContext,
+        options: StreamOptions,
+    ) -> AsyncIterator[StreamEvent]:
+        nonlocal call_count
+        _ = (context, options)
+        call_count += 1
+        if call_count == 1:
+            payload = json.dumps(
+                {
+                    "patches": [
+                        {
+                            "key": "location",
+                            "op": "set",
+                            "value": real_dirty_text,
+                            "reason": "",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        else:
+            payload = json.dumps(
+                {
+                    "patches": [
+                        {
+                            "key": "location",
+                            "op": "set",
+                            "value": "出租屋小厨房洗手池旁",
+                            "reason": "试过热水温度后留在灶台旁",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        async for ev in _emit_text_stream(provider, model, payload):
+            yield ev
+
+    driver = _ScriptedDriver("openai-completions", _bleed_then_clean_handler)
+    registry = LLMRegistry(drivers={"openai-completions": driver})
+    registry.reload_from_records(
+        providers=[
+            ProviderConfig(
+                id="mock_p",
+                display_name="Mock",
+                api_type="openai-completions",
+                base_url="https://mock.local/v1",
+                api_key_enc="plain:test",
+            )
+        ],
+        models=[
+            ModelConfig(
+                id="mock_p/fast",
+                provider_id="mock_p",
+                model_name="fast",
+                context_window=128000,
+                max_output_tokens=4096,
+                supports_reasoning=False,
+                json_output_mode="json_object",
+            )
+        ],
+        slots=[
+            ModelSlotRecord(
+                scope_id="__global__",
+                slot_name="state",
+                model_id="mock_p/fast",
+                temperature=0.2,
+                thinking_level="off",
+            )
+        ],
+    )
+    executor = StateAgentExecutor(llm_registry=registry, timeout_seconds=15.0)
+    settled = await executor.settle_turn(
+        card_id="Card_BleedRetry",
+        schema=schema,
+        current=current,
+        turn_index=10,
+        user_text="我试了试盆里的热水。",
+        assistant_text="她赶紧递来旧毛巾让你擦干手指。",
+    )
+    assert call_count == 2
+    assert settled.degraded is False
+    assert len(settled.patches) == 1
+    assert settled.current.values["location"] == "出租屋小厨房洗手池旁"
+

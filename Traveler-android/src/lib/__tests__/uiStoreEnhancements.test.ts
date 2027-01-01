@@ -4,7 +4,11 @@ import { queryKeys } from '@/api/endpoints';
 import type { CardRecord } from '@/api/types';
 import { cleanupDeletedCardState } from '@/lib/cardCleanup';
 import { kvStorage } from '@/lib/storage';
-import { useStreamStore } from '@/stores/useStreamStore';
+import {
+  flushAllStreamDeltaBuffers,
+  subscribePlayerPredictDelta,
+  useStreamStore,
+} from '@/stores/useStreamStore';
 import { useUIStore } from '@/stores/useUIStore';
 
 describe('useUIStore 交互体验增强', () => {
@@ -190,6 +194,82 @@ describe('useUIStore 交互体验增强', () => {
       expect(useUIStore.getState().unreadCounts).toEqual({ 'card-1': 3, 'card-2': 0 });
     } finally {
       unsub();
+    }
+  });
+
+  it('持久化保留单卡剧情小纸条 directorHint，且支持 narrative_polishing 重置与帮写流式订阅', () => {
+    const ui = useUIStore.getState();
+    ui.setCardDraft('card-hint', {
+      forceDirector: true,
+      directorHint: '门外传来房东敲门声',
+    });
+    expect(useUIStore.getState().draftsByCard['card-hint']).toEqual({
+      text: '',
+      forceDirector: true,
+      directorHint: '门外传来房东敲门声',
+    });
+
+    useUIStore.setState({ draftsByCard: {} });
+    useUIStore.getState().hydrate();
+    expect(useUIStore.getState().draftsByCard['card-hint']?.directorHint).toBe(
+      '门外传来房东敲门声',
+    );
+
+    // 验证 narrative_polishing 阶段自动清空第一遍未通过审校的草稿正文，衔接润色流
+    const streamStore = useStreamStore.getState();
+    streamStore.resetAllStreams();
+    streamStore.setPhase('card-polish', 'main_streaming', 'turn-p1');
+    streamStore.appendTextDelta('card-polish', '第一遍含视角违规的草稿', 'turn-p1', 0);
+    flushAllStreamDeltaBuffers();
+    expect(useStreamStore.getState().streamsByCard['card-polish']?.responseText).toBe(
+      '第一遍含视角违规的草稿',
+    );
+
+    streamStore.setPhase('card-polish', 'narrative_polishing', 'turn-p1');
+    expect(useStreamStore.getState().streamsByCard['card-polish']?.phase).toBe(
+      'narrative_polishing',
+    );
+    expect(useStreamStore.getState().streamsByCard['card-polish']?.responseText).toBe('');
+
+    streamStore.appendTextDelta('card-polish', '润色后的合规第三人称正文', 'turn-p1', 0);
+    flushAllStreamDeltaBuffers();
+    expect(useStreamStore.getState().streamsByCard['card-polish']?.responseText).toBe(
+      '润色后的合规第三人称正文',
+    );
+
+    // 验证 subscribePlayerPredictDelta 实时分发帮写增量
+    const deltas: string[] = [];
+    const unsubDelta = subscribePlayerPredictDelta((payload) => {
+      if (payload.request_id === 'req-test-1') {
+        deltas.push(payload.delta);
+      }
+    });
+    try {
+      streamStore.handleTransientFrame({
+        kind: 'transient',
+        card_id: 'card-polish',
+        event_type: 'player_predict_delta',
+        payload: {
+          card_id: 'card-polish',
+          request_id: 'req-test-1',
+          delta: '我轻轻推开木门，',
+        },
+        ts: Date.now(),
+      });
+      streamStore.handleTransientFrame({
+        kind: 'transient',
+        card_id: 'card-polish',
+        event_type: 'player_predict_delta',
+        payload: {
+          card_id: 'card-polish',
+          request_id: 'req-test-1',
+          delta: '把热茶放到桌角。',
+        },
+        ts: Date.now(),
+      });
+      expect(deltas.join('')).toBe('我轻轻推开木门，把热茶放到桌角。');
+    } finally {
+      unsubDelta();
     }
   });
 });

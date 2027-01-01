@@ -37,6 +37,7 @@ from app.llm.types import (
     StreamOptions,
     StreamStartEvent,
     TextBlock,
+    TextDeltaEvent,
     Usage,
 )
 from app.main import create_app
@@ -78,6 +79,11 @@ class _PredictCaptureDriver(BaseDriver):
         )
         reply_text = self.responses.pop(0) if self.responses else "我微微点头：“那就按你说的办。”"
         yield StreamStartEvent()
+        mid = max(1, len(reply_text) // 2)
+        if reply_text[:mid]:
+            yield TextDeltaEvent(content_index=0, delta=reply_text[:mid])
+        if reply_text[mid:]:
+            yield TextDeltaEvent(content_index=0, delta=reply_text[mid:])
         msg = AssistantMessage(
             content=[TextBlock(text=reply_text)],
             provider_id=provider.id,
@@ -621,4 +627,70 @@ def test_player_predictor_length_presets_expand_antishrink_and_token_budget(tmp_
         assert d2["target_min_chars"] == 50
         assert d2["target_max_chars"] == 120
         assert "50~120 字" in driver.calls[1]["system_prompt"]
+
+
+def test_predict_directions_and_streaming_delta_broadcast(tmp_path: Path) -> None:
+    """验证 /predict-directions 返回 3 条无剧透行动方向胶囊，以及 /predict-input 传入 request_id 时广播 player_predict_delta。"""
+    workspace_dir = tmp_path / "workspace_dir_stream"
+    _create_sample_card_on_disk(workspace_dir)
+    driver = _PredictCaptureDriver(
+        responses=[
+            json.dumps(
+                {
+                    "directions": [
+                        {"label": "温和安抚", "intent": "放轻语气递过纸巾，询问苏晚刚才看到了什么"},
+                        {"label": "追问线索", "intent": "顺着她手里的旧照片，直接问起照片背面的日期"},
+                        {"label": "转移注意", "intent": "先帮她续上一杯热茶，缓解紧绷的气氛"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            "我伸手替她把微凉的茶水换掉，放轻声音道：“别急，慢慢说。”",
+        ]
+    )
+    settings = Settings(workspace_dir=workspace_dir, enable_scheduler=False)
+    registry = LLMRegistry(fernet=settings.get_fernet(), drivers={"openai-completions": driver})
+    app = create_app(settings=settings, llm_registry=registry)
+
+    with TestClient(app) as client:
+        _setup_models(client)
+        assert client.post("/api/v1/cards/rescan").status_code == 200
+        assert (
+            client.patch(
+                "/api/v1/cards/card-predict/config",
+                json={"player_assist_config": {"enabled": True}},
+            ).status_code
+            == 200
+        )
+
+        # 1) 请求 3 方向灵感胶囊
+        dir_res = client.post("/api/v1/cards/card-predict/predict-directions")
+        assert dir_res.status_code == 200, dir_res.text
+        dir_body = dir_res.json()
+        assert len(dir_body["directions"]) == 3
+        assert dir_body["directions"][0]["label"] == "温和安抚"
+
+        # 2) 连接 WebSocket 并传入 request_id 验证实时 player_predict_delta 广播
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"type": "presence", "card_id": "card-predict"})
+            pred_res = client.post(
+                "/api/v1/cards/card-predict/predict-input",
+                json={
+                    "draft_hint": dir_body["directions"][0]["intent"],
+                    "request_id": "req-stream-001",
+                },
+            )
+            assert pred_res.status_code == 200, pred_res.text
+            assert "慢慢说" in pred_res.json()["suggestion"]
+
+            received_deltas: list[str] = []
+            for _ in range(10):
+                frame = ws.receive_json()
+                if frame.get("kind") == "transient" and frame.get("event_type") == "player_predict_delta":
+                    payload = frame.get("payload") or {}
+                    if payload.get("request_id") == "req-stream-001":
+                        received_deltas.append(str(payload.get("delta") or ""))
+                        break
+            assert len(received_deltas) >= 1
+
 

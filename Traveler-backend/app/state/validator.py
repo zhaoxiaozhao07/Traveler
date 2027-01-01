@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -35,6 +36,46 @@ from app.state.schema import (
 _VALID_OPS: frozenset[str] = frozenset({"delta", "set", "add", "remove"})
 _EMPTY_OWNER_TOKENS: frozenset[str] = frozenset({"", "null", "none"})
 _PUBLIC_OWNER_TOKENS: frozenset[str] = frozenset({"public", "global", "common", "shared"})
+
+# 检测模型漏写逗号或引号闭合错位导致相邻 JSON 结构键值被 repair_json 吞入字符串值的污染特征
+_JSON_BLEED_RE = re.compile(
+    r'(?:\\?["\'])'
+    r"(?:reason|owner_id|patches|state_patches|effective_delta)"
+    r'\\?["\']\s*:'
+    r'|\\?["\'](?:op|key|value)\\?["\']\s*:\s*(?:\\?["\']|\[|-?\d)',
+    re.IGNORECASE,
+)
+
+
+def has_json_bleed_artifact(value: Any) -> bool:
+    """判断字符串或标签数组中是否混入了未闭合引号吞并的相邻 JSON 键值残片。"""
+    if isinstance(value, str):
+        return bool(_JSON_BLEED_RE.search(value))
+    if isinstance(value, list):
+        return any(isinstance(item, str) and bool(_JSON_BLEED_RE.search(item)) for item in value)
+    return False
+
+
+def detect_raw_patches_json_bleed(raw_patches: Sequence[Any] | None) -> str | None:
+    """扫描原始补丁列表，若发现任何 value 或 reason 存在 JSON 结构串味特征则返回简明告警描述。"""
+    if not raw_patches:
+        return None
+    for idx, item in enumerate(raw_patches):
+        if isinstance(item, StatePatchInput):
+            key = item.key
+            val = item.value
+            reason = item.reason
+        elif isinstance(item, Mapping):
+            key = str(item.get("key") or f"#{idx}")
+            val = item.get("value")
+            reason = item.get("reason")
+        else:
+            continue
+        if has_json_bleed_artifact(val):
+            return f"字段 {key} 的 value 疑似因漏写逗号或未转义引号吞并了后续 JSON 键值"
+        if isinstance(reason, str) and has_json_bleed_artifact(reason):
+            return f"字段 {key} 的 reason 疑似因漏写逗号或未转义引号吞并了后续 JSON 键值"
+    return None
 
 
 def _coerce_numeric_operand(raw_value: Any) -> int | float | None:
@@ -86,10 +127,13 @@ def _is_owner_compatible(
 
 
 def _sanitize_reason(raw_reason: Any) -> str:
-    """清理补丁变动原因文本：折叠换行与多余空白，并严格裁剪至 40 字符以内。"""
+    """清理补丁变动原因文本：剥离可能的 JSON 串味残片、折叠换行与多余空白，并裁剪至上限以内。"""
     if raw_reason is None:
         return ""
     text = " ".join(str(raw_reason).split()).strip()
+    bleed_match = _JSON_BLEED_RE.search(text)
+    if bleed_match is not None:
+        text = text[: bleed_match.start()].rstrip(' ,;"\'\\')
     return text[:MAX_PATCH_REASON_LENGTH]
 
 
@@ -188,8 +232,10 @@ def _apply_text_patch(
     raw_value: Any,
     before: str,
 ) -> str | None:
-    """对 text 字段执行类型校验、首尾空白清理与长度截断。"""
+    """对 text 字段执行类型校验、防 JSON 结构串味拦截、首尾空白清理与长度截断。"""
     if op != "set" or not isinstance(raw_value, str):
+        return None
+    if has_json_bleed_artifact(raw_value):
         return None
     after = raw_value.strip()[:MAX_TEXT_VALUE_LENGTH]
     if after == before:
@@ -203,7 +249,9 @@ def _apply_tags_patch(
     raw_value: Any,
     before: list[str],
 ) -> list[str] | None:
-    """对 tags 字段执行 add/remove/set 操作并强制去重与数量上限保护。"""
+    """对 tags 字段执行 add/remove/set 操作、防 JSON 结构串味拦截并强制去重与数量上限保护。"""
+    if has_json_bleed_artifact(raw_value):
+        return None
     if op == "add":
         operands = _extract_tag_operands(raw_value)
         if operands is None:

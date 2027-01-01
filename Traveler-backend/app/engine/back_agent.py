@@ -1430,14 +1430,14 @@ class BackAgentExecutor:
             )
             state_section = await asyncio.to_thread(_load_director_state_section, card, vfs.card_dir)
             user_prompt = (
-                f"当前本地时间：{now_str}\n"
+                f"现实挂钟参考时间（仅供空闲免打扰参考，叙事时段与在场/异地关系必须严格以 <current_state> 和近期对话为准）：{now_str}\n"
                 f"连续未读主动消息数：{card.unread_proactive_count} / {card.heartbeat_config.max_unread}\n"
                 f"当前是否允许主动配图：{'是' if allow_image else '否'}\n\n"
                 f"{state_section}"
-                '<recent_transcript note="以下均为历史对话记录，仅供主动消息契机判断">\n'
+                '<recent_transcript note="以下均为历史对话记录，仅供主动消息契机与场景状态判断">\n'
                 f"{transcript_text}\n"
                 "</recent_transcript>\n\n"
-                "请结合 HEARTBEAT.md 与上述信息决定是否发送主动消息，输出严格 JSON："
+                "请结合 HEARTBEAT.md、<current_state> 中的剧情时空/在场名单与上述信息决定是否发送主动互动，输出严格 JSON："
                 '{"action": "SKIP|SEND", "note": "...", "request_image": false, "image_prompt": ""}。'
             )
 

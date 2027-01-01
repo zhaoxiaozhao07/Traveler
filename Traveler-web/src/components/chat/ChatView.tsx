@@ -5,6 +5,7 @@ import {
   queryKeys,
   regenerateTurn,
   rewindCard,
+  selectTurnVariant,
   submitTurn,
 } from '@/api/endpoints';
 import type {
@@ -38,6 +39,13 @@ function upsertTurnInCache(
     list.push(incoming);
   }
   return list.sort((a, b) => a.turn_index - b.turn_index);
+}
+
+export interface QueuedTurnSubmission {
+  content: UserContentBlock[];
+  forceDirector: boolean;
+  hint?: string | null;
+  continueScene?: boolean;
 }
 
 export interface ChatViewProps {
@@ -74,6 +82,12 @@ export function ChatView({ card }: ChatViewProps) {
   const [rewindingCardIds, setRewindingCardIds] = useState<Set<string>>(
     () => new Set(),
   );
+  const [selectingVariantByCard, setSelectingVariantByCard] = useState<
+    Record<string, string | null>
+  >({});
+  const [queuedSubmissionByCard, setQueuedSubmissionByCard] = useState<
+    Record<string, QueuedTurnSubmission>
+  >({});
   const [rewindVersionByCard, setRewindVersionByCard] = useState<
     Record<string, number>
   >({});
@@ -91,6 +105,10 @@ export function ChatView({ card }: ChatViewProps) {
   stateSettlingRef.current = stateSettlingByCard;
   const rewindingRef = useRef(rewindingCardIds);
   rewindingRef.current = rewindingCardIds;
+  const selectingVariantRef = useRef(selectingVariantByCard);
+  selectingVariantRef.current = selectingVariantByCard;
+  const queuedSubmissionRef = useRef(queuedSubmissionByCard);
+  queuedSubmissionRef.current = queuedSubmissionByCard;
 
   // 切换角色卡时复位滚动触发计数
   useEffect(() => {
@@ -101,31 +119,35 @@ export function ChatView({ card }: ChatViewProps) {
   const isSubmitting = Boolean(cardId && submittingCardIds.has(cardId));
   const isRegenerating = Boolean(cardId && cardId in regeneratingByCard);
   const isRegeneratingState = Boolean(cardId && cardId in stateSettlingByCard);
+  const isSelectingVariant = Boolean(cardId && cardId in selectingVariantByCard);
   const regeneratingTurnId =
     cardId && cardId in regeneratingByCard ? regeneratingByCard[cardId] : null;
   const isRewinding = Boolean(cardId && rewindingCardIds.has(cardId));
   const rewindVersion = cardId ? rewindVersionByCard[cardId] ?? 0 : 0;
   const isStreaming = Boolean(stream?.isStreaming);
-  const isBusy = isSubmitting || isRegenerating || isRegeneratingState || isRewinding;
+  const isSettlingOnly = Boolean(
+    isStreaming && stream?.phase === 'state_settling',
+  );
+  const queuedSubmission = cardId ? queuedSubmissionByCard[cardId] ?? null : null;
+  const isBusy =
+    isSubmitting ||
+    isRegenerating ||
+    isRegeneratingState ||
+    isRewinding ||
+    isSelectingVariant;
 
-  // 1. 提交用户消息（支持多卡各自独立并行发送）
-  const handleSubmit = useCallback(
-    async ({
-      content,
-      forceDirector,
-    }: {
-      content: UserContentBlock[];
-      forceDirector: boolean;
-    }): Promise<boolean> => {
-      if (!card) {
-        return false;
-      }
-      const targetCardId = card.id;
+  // 按指定 cardId 独立执行用户回合提交（亦供状态结算完毕后自动派发排队消息复用）
+  const executeSubmitForCard = useCallback(
+    async (
+      targetCardId: string,
+      payload: QueuedTurnSubmission,
+    ): Promise<boolean> => {
       if (
         submittingRef.current.has(targetCardId) ||
         targetCardId in regeneratingRef.current ||
         targetCardId in stateSettlingRef.current ||
-        rewindingRef.current.has(targetCardId)
+        rewindingRef.current.has(targetCardId) ||
+        targetCardId in selectingVariantRef.current
       ) {
         return false;
       }
@@ -141,7 +163,7 @@ export function ChatView({ card }: ChatViewProps) {
 
       const optMsg: OptimisticUserMessage = {
         id: `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        content,
+        content: payload.content,
         createdAt: Math.floor(Date.now() / 1000),
         prevMaxTurnIndex,
       };
@@ -161,8 +183,10 @@ export function ChatView({ card }: ChatViewProps) {
 
       try {
         const finalTurn = await submitTurn(targetCardId, {
-          content,
-          force_director: forceDirector,
+          content: payload.content,
+          force_director: payload.forceDirector,
+          hint: payload.hint ?? null,
+          continue_scene: Boolean(payload.continueScene),
         });
 
         const activeDebugMode = useUIStore.getState().directorDebugMode;
@@ -227,8 +251,117 @@ export function ChatView({ card }: ChatViewProps) {
         });
       }
     },
-    [card, queryClient],
+    [queryClient],
   );
+
+  // 1. 提交用户消息（支持状态结算期单槽预发排队与多卡独立并行发送）
+  const handleSubmit = useCallback(
+    async (payload: QueuedTurnSubmission): Promise<boolean> => {
+      if (!card) {
+        return false;
+      }
+      const targetCardId = card.id;
+      const cardStream = useStreamStore.getState().streamsByCard[targetCardId];
+      const canQueueDuringSettling =
+        cardStream?.isStreaming &&
+        cardStream.phase === 'state_settling' &&
+        !(targetCardId in regeneratingRef.current) &&
+        !(targetCardId in stateSettlingRef.current) &&
+        !rewindingRef.current.has(targetCardId) &&
+        !(targetCardId in selectingVariantRef.current);
+
+      if (
+        (submittingRef.current.has(targetCardId) || cardStream?.isStreaming) &&
+        canQueueDuringSettling
+      ) {
+        if (targetCardId in queuedSubmissionRef.current) {
+          toast.info('已有 1 条待发消息正在排队，请等待本轮状态结算完成');
+          return false;
+        }
+        setQueuedSubmissionByCard((prev) => ({
+          ...prev,
+          [targetCardId]: payload,
+        }));
+        return true;
+      }
+
+      return executeSubmitForCard(targetCardId, payload);
+    },
+    [card, executeSubmitForCard],
+  );
+
+  // 撤回状态结算期排队的待发消息，并将文本与剧情小纸条无损回填至草稿框
+  const handleCancelQueuedSubmission = useCallback(() => {
+    if (!card) {
+      return;
+    }
+    const targetCardId = card.id;
+    const queued = queuedSubmissionRef.current[targetCardId];
+    if (!queued) {
+      return;
+    }
+    setQueuedSubmissionByCard((prev) => {
+      const next = { ...prev };
+      delete next[targetCardId];
+      return next;
+    });
+    const textParts = queued.content
+      .filter((b): b is Extract<UserContentBlock, { type: 'text' }> => b.type === 'text')
+      .map((b) => b.text);
+    const restoredText = textParts.join('\n').trim();
+    const currentDraft = useUIStore.getState().draftsByCard[targetCardId];
+    if (
+      (restoredText || queued.forceDirector || queued.hint) &&
+      !currentDraft?.text?.trim()
+    ) {
+      useUIStore.getState().setCardDraft(targetCardId, {
+        text: restoredText,
+        forceDirector: queued.forceDirector,
+        directorHint: queued.hint ?? '',
+      });
+      if (activeCardIdRef.current === targetCardId) {
+        setComposerFocusTrigger((n) => n + 1);
+      }
+    }
+  }, [card]);
+
+  // 当上一轮状态结算收尾释放卡片锁后，自动派发单槽排队中的下一轮消息
+  useEffect(() => {
+    const queuedEntries = Object.entries(queuedSubmissionByCard);
+    if (queuedEntries.length === 0) {
+      return;
+    }
+    const streamsMap = useStreamStore.getState().streamsByCard;
+    for (const [qCardId, payload] of queuedEntries) {
+      const stillBusy =
+        submittingCardIds.has(qCardId) ||
+        qCardId in regeneratingByCard ||
+        qCardId in stateSettlingByCard ||
+        rewindingCardIds.has(qCardId) ||
+        qCardId in selectingVariantByCard ||
+        Boolean(streamsMap[qCardId]?.isStreaming);
+      if (!stillBusy) {
+        setQueuedSubmissionByCard((prev) => {
+          if (!(qCardId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[qCardId];
+          return next;
+        });
+        void executeSubmitForCard(qCardId, payload);
+      }
+    }
+  }, [
+    executeSubmitForCard,
+    queuedSubmissionByCard,
+    regeneratingByCard,
+    rewindingCardIds,
+    selectingVariantByCard,
+    stateSettlingByCard,
+    submittingCardIds,
+    stream?.isStreaming,
+  ]);
 
   // 2. 中断当前流式生成
   const handleAbort = useCallback(async () => {
@@ -418,6 +551,14 @@ export function ChatView({ card }: ChatViewProps) {
           delete next[targetCardId];
           return next;
         });
+        setQueuedSubmissionByCard((prev) => {
+          if (!(targetCardId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[targetCardId];
+          return next;
+        });
         setRewindVersionByCard((prev) => ({
           ...prev,
           [targetCardId]: (prev[targetCardId] ?? 0) + 1,
@@ -479,7 +620,76 @@ export function ChatView({ card }: ChatViewProps) {
     [card, queryClient],
   );
 
-  // 5. 回退到指定轮次并把原用户输入回填到输入框继续编辑
+  // 5.5 切换最新轮重生成候选版本（同步还原对应 Git 状态与世界书快照）
+  const handleSelectVariant = useCallback(
+    async (turnId: string, variantIndex: number) => {
+      if (!card) {
+        return;
+      }
+      const targetCardId = card.id;
+      if (
+        submittingRef.current.has(targetCardId) ||
+        targetCardId in regeneratingRef.current ||
+        targetCardId in stateSettlingRef.current ||
+        rewindingRef.current.has(targetCardId) ||
+        targetCardId in selectingVariantRef.current
+      ) {
+        return;
+      }
+
+      const debugMode = useUIStore.getState().directorDebugMode;
+      setSelectingVariantByCard((prev) => ({
+        ...prev,
+        [targetCardId]: turnId,
+      }));
+      try {
+        const switched = await selectTurnVariant(
+          targetCardId,
+          turnId,
+          variantIndex,
+          debugMode,
+        );
+        const activeDebugMode = useUIStore.getState().directorDebugMode;
+        queryClient.setQueryData<TurnRecord[]>(
+          queryKeys.turns(targetCardId, activeDebugMode),
+          (prev) => upsertTurnInCache(prev, switched),
+        );
+        useStateHighlightStore.getState().clearCardHighlights(targetCardId);
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.turns(targetCardId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.card(targetCardId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.cardStatePrefix(targetCardId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: ['cards', targetCardId, 'files'],
+          }),
+          queryClient.invalidateQueries({
+            queryKey: ['cards', targetCardId, 'fileContent'],
+          }),
+        ]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '切换回复版本失败';
+        toast.error(msg, '切换版本失败');
+      } finally {
+        setSelectingVariantByCard((prev) => {
+          if (!(targetCardId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[targetCardId];
+          return next;
+        });
+      }
+    },
+    [card, queryClient],
+  );
+
+  // 6. 回退到指定轮次并把原用户输入回填到输入框继续编辑
   const handleRewindAndEdit = useCallback(
     async (targetTurnIndex: number, originalText: string) => {
       if (!card) {
@@ -526,11 +736,13 @@ export function ChatView({ card }: ChatViewProps) {
         isSubmitting={isSubmitting}
         isRegenerating={isRegenerating}
         isRegeneratingState={isRegeneratingState}
+        isSelectingVariant={isSelectingVariant}
         regeneratingTurnId={regeneratingTurnId}
         isBusy={isBusy}
         rewindVersion={rewindVersion}
         scrollTrigger={scrollTrigger}
         onRegenerate={handleRegenerate}
+        onSelectVariant={handleSelectVariant}
         onRewind={handleRewind}
         onRewindAndEdit={handleRewindAndEdit}
       />
@@ -538,8 +750,15 @@ export function ChatView({ card }: ChatViewProps) {
       <Composer
         cardId={card.id}
         cardName={card.role_contract.cast.find((m) => m.id === card.role_contract.narrative.viewpoint_character_id)?.name ?? card.name}
-        isStreaming={isStreaming || isSubmitting || isRegenerating}
-        isBusy={isRewinding || isRegeneratingState}
+        isStreaming={
+          isSettlingOnly && !isRegenerating && !queuedSubmission
+            ? false
+            : isStreaming || isSubmitting || isRegenerating
+        }
+        isBusy={isRewinding || isRegeneratingState || isSelectingVariant || Boolean(queuedSubmission)}
+        isStateSettling={isSettlingOnly}
+        queuedSubmission={queuedSubmission}
+        onCancelQueued={handleCancelQueuedSubmission}
         playerAssistEnabled={Boolean(card.player_assist_config?.enabled)}
         playerAssistConfig={card.player_assist_config}
         imageGenConfig={card.image_gen_config}

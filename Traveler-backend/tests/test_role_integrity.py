@@ -655,3 +655,101 @@ def test_regeneration_removes_consolidated_future(sandbox, mode):
     assert regenerated["status"] == "completed"
     assert previous not in driver.recorded_contexts[-1].system_prompt
     assert previous not in c.get(route).json()["frozen_system_prompt"]
+
+
+def test_narrative_review_soft_accepts_minor_heuristic_and_blocks_hard_macro_leak(sandbox):
+    """验证二次旁白重写仍命中轻微启发式正则时软放行保留可读正文，而存在未替换 {{user}} 占位符硬泄漏时仍拦截。"""
+    c, driver, _ = sandbox
+    draft(c, greeting=None)
+    commit(c)
+    route = f"{CARDS}/river"
+
+    # 1) 初次与重写均命中轻微启发式（第三人称旁白出现“我”），不应清空正文报错，而应软放行保留可读正文
+    reply(driver, "陆河叹了口气，我把药箱放在桌角。")
+    reply(driver, "陆河垂下眼帘，我把温水推到桌边。")
+    res_soft = c.post(f"{route}/turns", json={"content": "情况怎么样？"}).json()
+    assert res_soft["status"] == "completed"
+    assert "陆河垂下眼帘" in res_soft["assistant_content"][0]["text"]
+
+    # 2) 初次与重写均存在未替换 {{user}} 硬性宏泄漏，必须拒绝软放行并标记 error
+    reply(driver, "陆河看向{{user}}。")
+    reply(driver, "陆河仍然看着{{user}}。")
+    res_hard = c.post(f"{route}/turns", json={"content": "看着我"}).json()
+    assert res_hard["status"] == "error"
+
+
+def test_turn_variants_swipe_restores_git_state_and_continue_scene(sandbox):
+    """验证最新轮重生成多版本保留、< 1 / N > 切换联动还原 Git 状态快照，以及免输入 continue_scene 续写。"""
+    c, driver, _ = sandbox
+    meta = draft(c, greeting=None)
+    meta["state_config"]["enabled"] = True
+    put(c, "card.yaml", yaml.safe_dump(meta, allow_unicode=True))
+    put(
+        c,
+        "State/schema.json",
+        json.dumps(
+            {
+                "fields": [
+                    {"key": "mood", "label": "情绪", "type": "text", "default": "平静", "hidden": False},
+                    {"key": "secret_score", "label": "暗线分", "type": "number", "default": 0, "hidden": True},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+    )
+    commit(c)
+    route = f"{CARDS}/river"
+
+    # 1) 第 1 轮：生成第 1 版回复，状态 mood='温和', secret_score=2
+    reply(driver, "陆河递来一杯温水。")
+    reply(
+        driver,
+        {
+            "patches": [
+                {"key": "mood", "op": "set", "value": "温和"},
+                {"key": "secret_score", "op": "delta", "value": 2},
+            ]
+        },
+    )
+    t1 = c.post(f"{route}/turns", json={"content": "你好"}).json()
+    assert t1["status"] == "completed"
+    assert c.get(f"{route}/state").json()["current"]["values"]["mood"] == "温和"
+
+    # 2) main_only 重生成：产出第 2 版回复，状态 mood='警觉', secret_score=5
+    reply(driver, "陆河微微蹙眉，合上了桌上的病历夹。")
+    reply(
+        driver,
+        {
+            "patches": [
+                {"key": "mood", "op": "set", "value": "警觉"},
+                {"key": "secret_score", "op": "delta", "value": 5},
+            ]
+        },
+    )
+    regen = c.post(f"{route}/turns/regenerate", json={"mode": "main_only"}).json()
+    assert len(regen["variants"]) == 2
+    assert regen["active_variant_index"] == 1
+    # 普通视角下候选版本中的 hidden 补丁必须被脱敏过滤
+    for v in regen["variants"]:
+        assert all(not p.get("hidden") for p in v.get("state_patches", []))
+    assert c.get(f"{route}/state").json()["current"]["values"]["mood"] == "警觉"
+    assert c.get(f"{route}/state", params={"debug": True}).json()["current"]["values"]["secret_score"] == 5
+
+    # 3) 切回第 1 版（index=0）：回复正文与磁盘 State/current.json 必须同步回档至第 1 版快照
+    switched = c.post(f"{route}/turns/{regen['id']}/variant", json={"index": 0}).json()
+    assert switched["active_variant_index"] == 0
+    assert "温水" in switched["assistant_content"][0]["text"]
+    assert c.get(f"{route}/state").json()["current"]["values"]["mood"] == "温和"
+    assert c.get(f"{route}/state", params={"debug": True}).json()["current"]["values"]["secret_score"] == 2
+
+    # 4) 免输入 continue_scene=True 静观其变推进下一轮后，旧轮次（第 1 轮）即锁定时间线不可再切版本
+    reply(driver, "窗外的雨声渐密，陆河低头整理着听诊器。")
+    reply(driver, {"patches": []})
+    cont_turn = c.post(f"{route}/turns", json={"content": "", "continue_scene": True}).json()
+    assert cont_turn["status"] == "completed"
+    assert cont_turn["user_content"] == []
+    assert "听诊器" in cont_turn["assistant_content"][0]["text"]
+    locked_resp = c.post(f"{route}/turns/{regen['id']}/variant", json={"index": 1})
+    assert locked_resp.status_code == 400
+
+

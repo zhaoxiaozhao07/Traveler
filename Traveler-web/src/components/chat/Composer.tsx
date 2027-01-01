@@ -16,11 +16,14 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  Clock,
+  Compass,
   Cpu,
   Dices,
   Eye,
   Image as ImageIcon,
   Loader2,
+  Play,
   Plus,
   RotateCcw,
   Settings,
@@ -34,6 +37,7 @@ import {
   getModelSlots,
   listModels,
   listProviders,
+  predictPlayerDirections,
   predictPlayerInput,
   probeImageMcpStatus,
   putModelSlots,
@@ -46,10 +50,12 @@ import {
   type ModelRecord,
   type PlayerAssistConfig,
   type PlayerAssistLengthPreset,
+  type PlayerDirectionItem,
   type UserContentBlock,
 } from '@/api/types';
 import { toast } from '@/components/common/Toast';
 import { cn, formatTokenCount } from '@/lib/utils';
+import { subscribePlayerPredictDelta } from '@/stores/useStreamStore';
 import { useUIStore } from '@/stores/useUIStore';
 
 // =============================================================================
@@ -147,6 +153,17 @@ export interface ComposerProps {
   isStreaming: boolean;
   /** 是否处于任意忙碌态（发送/重生成/回退中） */
   isBusy: boolean;
+  /** 上一轮是否正处于状态师结算期（输入已提前解锁，发送将进入单槽预发队列） */
+  isStateSettling?: boolean;
+  /** 当前已在状态结算期排队的待发消息 */
+  queuedSubmission?: {
+    content: UserContentBlock[];
+    forceDirector: boolean;
+    hint?: string | null;
+    continueScene?: boolean;
+  } | null;
+  /** 撤回排队待发消息回调 */
+  onCancelQueued?: () => void;
   /** 当前角色卡是否启用玩家输入预测（输入框骰子代笔按钮） */
   playerAssistEnabled?: boolean;
   /** 当前角色卡玩家代笔完整配置（用于显示默认篇幅档位） */
@@ -159,6 +176,8 @@ export interface ComposerProps {
   onSubmit: (payload: {
     content: UserContentBlock[];
     forceDirector: boolean;
+    hint?: string | null;
+    continueScene?: boolean;
   }) => Promise<boolean> | boolean;
   /** 中断当前生成回调 */
   onAbort: () => Promise<void> | void;
@@ -177,6 +196,9 @@ export function Composer({
   cardName,
   isStreaming,
   isBusy,
+  isStateSettling = false,
+  queuedSubmission = null,
+  onCancelQueued,
   playerAssistEnabled = false,
   playerAssistConfig,
   imageGenConfig,
@@ -195,10 +217,15 @@ export function Composer({
   const [forceDirector, setForceDirector] = useState(
     () => storedDraft?.forceDirector ?? false,
   );
+  const [directorHint, setDirectorHint] = useState(
+    () => storedDraft?.directorHint ?? '',
+  );
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [isAborting, setIsAborting] = useState(false);
   const [isPredicting, setIsPredicting] = useState(false);
+  const [directions, setDirections] = useState<PlayerDirectionItem[]>([]);
+  const [isLoadingDirections, setIsLoadingDirections] = useState(false);
   const [lastPredictedText, setLastPredictedText] = useState<string | null>(
     null,
   );
@@ -250,6 +277,7 @@ export function Composer({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const predictAbortRef = useRef<AbortController | null>(null);
+  const directionsAbortRef = useRef<AbortController | null>(null);
   const isComposingRef = useRef(false);
   const dragCounterRef = useRef(0);
   const activeCardIdRef = useRef(cardId);
@@ -374,12 +402,24 @@ export function Composer({
     setIsPredicting(false);
   }, []);
 
+  const cancelDirections = useCallback(() => {
+    if (directionsAbortRef.current) {
+      directionsAbortRef.current.abort();
+      directionsAbortRef.current = null;
+    }
+    setIsLoadingDirections(false);
+  }, []);
+
   // 切换角色卡时清理局部附件并恢复目标卡草稿与单轮开关（不再清空未发送的草稿）
   useEffect(() => {
     return () => {
       if (predictAbortRef.current) {
         predictAbortRef.current.abort();
         predictAbortRef.current = null;
+      }
+      if (directionsAbortRef.current) {
+        directionsAbortRef.current.abort();
+        directionsAbortRef.current = null;
       }
       for (const att of attachmentsRef.current) {
         URL.revokeObjectURL(att.previewUrl);
@@ -389,6 +429,7 @@ export function Composer({
 
   useEffect(() => {
     cancelPredict();
+    cancelDirections();
     setAttachments((prev) => {
       for (const att of prev) {
         URL.revokeObjectURL(att.previewUrl);
@@ -398,12 +439,14 @@ export function Composer({
     const nextDraft = useUIStore.getState().draftsByCard[cardId];
     setText(nextDraft?.text ?? '');
     setForceDirector(nextDraft?.forceDirector ?? false);
+    setDirectorHint(nextDraft?.directorHint ?? '');
+    setDirections([]);
     setLastPredictedText(null);
     setBackupUserDraft(null);
     setAssistLengthOverride(null);
     setIsDragOver(false);
     dragCounterRef.current = 0;
-  }, [cancelPredict, cardId]);
+  }, [cancelDirections, cancelPredict, cardId]);
 
   // 外部写入草稿并触发聚焦（如用户气泡「回退并编辑」）时同步回填并把光标移至末尾
   useEffect(() => {
@@ -414,6 +457,7 @@ export function Composer({
     if (latestDraft) {
       setText(latestDraft.text);
       setForceDirector(latestDraft.forceDirector);
+      setDirectorHint(latestDraft.directorHint ?? '');
     }
     window.requestAnimationFrame(() => {
       const el = textareaRef.current;
@@ -450,6 +494,14 @@ export function Composer({
       return next;
     });
   }, [cardId, setCardDraft]);
+
+  const handleDirectorHintChange = useCallback(
+    (nextHint: string) => {
+      setDirectorHint(nextHint);
+      setCardDraft(cardId, { directorHint: nextHint });
+    },
+    [cardId, setCardDraft],
+  );
 
   // 自动调整 textarea 高度
   const adjustTextareaHeight = useCallback(() => {
@@ -685,13 +737,18 @@ export function Composer({
 
     const submitCardId = cardId;
     const currentForceDirector = forceDirector;
+    const currentHint = currentForceDirector ? directorHint.trim() || null : null;
     const prevText = text;
+    const prevHint = directorHint;
     const prevAttachments = attachments;
 
-    // 乐观清空输入区与已保存草稿，中止挂起预测并单轮复位「推进剧情」开关
+    // 乐观清空输入区与已保存草稿，中止挂起预测并单轮复位「推进剧情」与小纸条
     cancelPredict();
+    cancelDirections();
     setText('');
     setForceDirector(false);
+    setDirectorHint('');
+    setDirections([]);
     setAttachments([]);
     setLastPredictedText(null);
     setBackupUserDraft(null);
@@ -700,6 +757,7 @@ export function Composer({
     const accepted = await onSubmit({
       content: blocks,
       forceDirector: currentForceDirector,
+      hint: currentHint,
     });
 
     if (accepted) {
@@ -710,16 +768,19 @@ export function Composer({
       // 仅在仍停留在同一张角色卡时恢复草稿与附件，避免跨卡串台与失效 Blob URL 泄漏
       setText(prevText);
       setForceDirector(currentForceDirector);
+      setDirectorHint(prevHint);
       setAttachments(prevAttachments);
       setCardDraft(submitCardId, {
         text: prevText,
         forceDirector: currentForceDirector,
+        directorHint: prevHint,
       });
     } else {
       // 即使已切到其他卡，也将失败文本写回原卡草稿，防止心血丢失
       setCardDraft(submitCardId, {
         text: prevText,
         forceDirector: currentForceDirector,
+        directorHint: prevHint,
       });
       for (const att of prevAttachments) {
         URL.revokeObjectURL(att.previewUrl);
@@ -727,9 +788,11 @@ export function Composer({
     }
   }, [
     attachments,
+    cancelDirections,
     cancelPredict,
     cardId,
     clearCardDraft,
+    directorHint,
     forceDirector,
     hasUploadingAttachment,
     isBusy,
@@ -738,6 +801,60 @@ export function Composer({
     readyAttachments,
     setCardDraft,
     text,
+  ]);
+
+  const canContinueScene =
+    !isStreaming &&
+    !isBusy &&
+    !queuedSubmission &&
+    !hasUploadingAttachment &&
+    text.trim().length === 0 &&
+    attachments.length === 0;
+
+  // 免输入「继续剧情 / 静观其变」推进下一轮
+  const handleContinueScene = useCallback(async () => {
+    if (!canContinueScene) {
+      return;
+    }
+    const submitCardId = cardId;
+    const currentForceDirector = forceDirector;
+    const currentHint = currentForceDirector ? directorHint.trim() || null : null;
+    const prevHint = directorHint;
+
+    cancelPredict();
+    cancelDirections();
+    setForceDirector(false);
+    setDirectorHint('');
+    setDirections([]);
+    clearCardDraft(submitCardId);
+
+    const accepted = await onSubmit({
+      content: [],
+      forceDirector: currentForceDirector,
+      hint: currentHint,
+      continueScene: true,
+    });
+
+    if (!accepted) {
+      setCardDraft(submitCardId, {
+        forceDirector: currentForceDirector,
+        directorHint: prevHint,
+      });
+      if (activeCardIdRef.current === submitCardId) {
+        setForceDirector(currentForceDirector);
+        setDirectorHint(prevHint);
+      }
+    }
+  }, [
+    canContinueScene,
+    cancelDirections,
+    cancelPredict,
+    cardId,
+    clearCardDraft,
+    directorHint,
+    forceDirector,
+    onSubmit,
+    setCardDraft,
   ]);
 
   const assistAction = useMemo(
@@ -757,8 +874,63 @@ export function Composer({
           ? '自'
           : '中';
 
+  const handleFetchDirections = useCallback(async () => {
+    if (isLoadingDirections) {
+      cancelDirections();
+      return;
+    }
+    if (!playerAssistEnabled || isStreaming || isBusy || isPredicting) {
+      return;
+    }
+    if (directions.length > 0) {
+      setDirections([]);
+      return;
+    }
+    const targetCardId = cardId;
+    const controller = new AbortController();
+    directionsAbortRef.current = controller;
+    setIsLoadingDirections(true);
+    try {
+      const res = await predictPlayerDirections(targetCardId, {
+        signal: controller.signal,
+      });
+      if (
+        controller.signal.aborted ||
+        activeCardIdRef.current !== targetCardId
+      ) {
+        return;
+      }
+      setDirections(res.directions ?? []);
+    } catch (err) {
+      const isAbortedErr =
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError');
+      if (!isAbortedErr && activeCardIdRef.current === targetCardId) {
+        toast.error(err instanceof Error ? err.message : '获取灵感方向失败');
+      }
+    } finally {
+      if (directionsAbortRef.current === controller) {
+        directionsAbortRef.current = null;
+        setIsLoadingDirections(false);
+      }
+    }
+  }, [
+    cancelDirections,
+    cardId,
+    directions.length,
+    isBusy,
+    isLoadingDirections,
+    isPredicting,
+    isStreaming,
+    playerAssistEnabled,
+  ]);
+
   const handlePredictInput = useCallback(
-    async (explicitPreset?: PlayerAssistLengthPreset | null) => {
+    async (options?: {
+      explicitPreset?: PlayerAssistLengthPreset | null;
+      explicitIntent?: string | null;
+    }) => {
       if (isPredicting) {
         cancelPredict();
         return;
@@ -767,10 +939,47 @@ export function Composer({
         return;
       }
       const targetCardId = cardId;
+      const explicitIntent = options?.explicitIntent?.trim() || null;
       const action = resolveWebPlayerAssistAction(text, lastPredictedText);
-      const prevManualDraft = action.shouldBackupDraft ? text : null;
+      const effectiveDraftHint = explicitIntent ?? action.draftHint;
+      const effectiveExcludePrev = explicitIntent ? null : action.excludePrevious;
+      const prevManualDraft =
+        explicitIntent !== null
+          ? text.trim() && text.trim() !== (lastPredictedText?.trim() ?? '')
+            ? text
+            : null
+          : action.shouldBackupDraft
+            ? text
+            : null;
       const chosenPreset =
-        explicitPreset !== undefined ? explicitPreset : assistLengthOverride;
+        options?.explicitPreset !== undefined
+          ? options.explicitPreset
+          : assistLengthOverride;
+
+      if (explicitIntent) {
+        setDirections([]);
+      }
+
+      const requestId = `pred-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      let streamedRaw = '';
+      let backedUpDuringStream = false;
+
+      const unsubscribeDelta = subscribePlayerPredictDelta((payload) => {
+        if (
+          payload.card_id !== targetCardId ||
+          payload.request_id !== requestId ||
+          !payload.delta ||
+          activeCardIdRef.current !== targetCardId
+        ) {
+          return;
+        }
+        if (!backedUpDuringStream && prevManualDraft !== null) {
+          backedUpDuringStream = true;
+          setBackupUserDraft(prevManualDraft);
+        }
+        streamedRaw += payload.delta;
+        setText(streamedRaw);
+      });
 
       const controller = new AbortController();
       predictAbortRef.current = controller;
@@ -779,67 +988,71 @@ export function Composer({
         const res = await predictPlayerInput(
           targetCardId,
           {
-            draft_hint: action.draftHint,
-            exclude_previous: action.excludePrevious,
+            draft_hint: effectiveDraftHint,
+            exclude_previous: effectiveExcludePrev,
+            request_id: requestId,
             ...(chosenPreset ? { length_preset: chosenPreset } : {}),
           },
           { signal: controller.signal },
         );
-      if (
-        controller.signal.aborted ||
-        activeCardIdRef.current !== targetCardId
-      ) {
-        return;
-      }
-      const nextSuggestion = res.suggestion.trim();
-      if (!nextSuggestion) {
-        toast.info('未生成有效回复建议，请重试');
-        return;
-      }
-      if (prevManualDraft !== null) {
-        setBackupUserDraft(prevManualDraft);
-      }
-      setLastPredictedText(nextSuggestion);
-      setText(nextSuggestion);
-      setCardDraft(targetCardId, { text: nextSuggestion });
-      window.requestAnimationFrame(() => {
-        adjustTextareaHeight();
-        const el = textareaRef.current;
-        if (el) {
-          el.focus();
-          const len = nextSuggestion.length;
-          el.setSelectionRange(len, len);
+        if (
+          controller.signal.aborted ||
+          activeCardIdRef.current !== targetCardId
+        ) {
+          return;
         }
-      });
-    } catch (err) {
-      const isAbortedErr =
-        controller.signal.aborted ||
-        (err instanceof DOMException && err.name === 'AbortError') ||
-        (err instanceof Error && err.name === 'AbortError');
-      if (!isAbortedErr && activeCardIdRef.current === targetCardId) {
-        toast.error(
-          err instanceof Error ? err.message : '生成玩家回复建议失败',
-        );
+        const nextSuggestion = res.suggestion.trim();
+        if (!nextSuggestion) {
+          toast.info('未生成有效回复建议，请重试');
+          return;
+        }
+        if (prevManualDraft !== null && !backedUpDuringStream) {
+          setBackupUserDraft(prevManualDraft);
+        }
+        setLastPredictedText(nextSuggestion);
+        setText(nextSuggestion);
+        setCardDraft(targetCardId, { text: nextSuggestion });
+        window.requestAnimationFrame(() => {
+          adjustTextareaHeight();
+          const el = textareaRef.current;
+          if (el) {
+            el.focus();
+            const len = nextSuggestion.length;
+            el.setSelectionRange(len, len);
+          }
+        });
+      } catch (err) {
+        const isAbortedErr =
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.name === 'AbortError');
+        if (!isAbortedErr && activeCardIdRef.current === targetCardId) {
+          toast.error(
+            err instanceof Error ? err.message : '生成玩家回复建议失败',
+          );
+        }
+      } finally {
+        unsubscribeDelta();
+        if (predictAbortRef.current === controller) {
+          predictAbortRef.current = null;
+          setIsPredicting(false);
+        }
       }
-    } finally {
-      if (predictAbortRef.current === controller) {
-        predictAbortRef.current = null;
-        setIsPredicting(false);
-      }
-    }
-  }, [
-    adjustTextareaHeight,
-    assistLengthOverride,
-    cancelPredict,
-    cardId,
-    isBusy,
-    isPredicting,
-    isStreaming,
-    lastPredictedText,
-    playerAssistEnabled,
-    setCardDraft,
-    text,
-  ]);
+    },
+    [
+      adjustTextareaHeight,
+      assistLengthOverride,
+      cancelPredict,
+      cardId,
+      isBusy,
+      isPredicting,
+      isStreaming,
+      lastPredictedText,
+      playerAssistEnabled,
+      setCardDraft,
+      text,
+    ],
+  );
 
   const handleUndoPredictedDraft = useCallback(() => {
     if (backupUserDraft === null) {
@@ -918,6 +1131,58 @@ export function Composer({
       )}
     >
       <div className="mx-auto w-full max-w-[820px]">
+        {queuedSubmission && (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/55 px-3.5 py-2 text-xs text-[var(--text-primary)]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--accent)]">
+              <Clock className="h-3.5 w-3.5 shrink-0" />
+              {queuedSubmission.continueScene
+                ? '「继续剧情」已加入队列，待本轮状态结算完自动推进'
+                : '下一轮消息已加入队列，待本轮状态结算完自动发送'}
+            </span>
+            {onCancelQueued && (
+              <button
+                type="button"
+                onClick={onCancelQueued}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] shadow-2xs ring-1 ring-[var(--border-subtle)] transition-colors hover:bg-[var(--bg-hover)]"
+              >
+                <RotateCcw className="h-3 w-3 text-[var(--accent)]" />
+                撤回排队
+              </button>
+            )}
+          </div>
+        )}
+
+        {directions.length > 0 && (
+          <div className="mb-2 flex flex-wrap items-center gap-1.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 shadow-2xs">
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--accent)]">
+              <Compass className="h-3.5 w-3.5 shrink-0" />
+              <span>灵感方向：</span>
+            </span>
+            {directions.map((dir, idx) => (
+              <button
+                key={`${idx}-${dir.label}`}
+                type="button"
+                disabled={isPredicting || isStreaming || isBusy}
+                onClick={() =>
+                  void handlePredictInput({ explicitIntent: dir.intent })
+                }
+                title={dir.intent}
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--accent)]/30 bg-[var(--accent-soft)]/55 px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)] disabled:opacity-50"
+              >
+                <span>{dir.label}</span>
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => setDirections([])}
+              aria-label="关闭灵感方向"
+              className="ml-auto rounded-full p-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
         {showMissingModelHint && (
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[color-mix(in_srgb,var(--warning)_38%,var(--border-subtle))] bg-[var(--warning-bg)]/65 px-3.5 py-2 text-xs text-[var(--warning)]">
             <span className="inline-flex items-center gap-1.5 font-medium">
@@ -1023,6 +1288,31 @@ export function Composer({
             </div>
           )}
 
+          {/* 单轮剧情小纸条（开启「推进剧情」时平滑展开） */}
+          {forceDirector && (
+            <div className="flex items-center gap-2 border-b border-[var(--border-subtle)]/70 px-4 py-2">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+              <input
+                type="text"
+                value={directorHint}
+                onChange={(e) => handleDirectorHintChange(e.target.value)}
+                placeholder="本轮剧情小纸条（可选）：如安排某人敲门、自然转换场景或细腻描写心理…"
+                aria-label="本轮剧情小纸条"
+                className="min-w-0 flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/70 focus:outline-none"
+              />
+              {directorHint && (
+                <button
+                  type="button"
+                  onClick={() => handleDirectorHintChange('')}
+                  aria-label="清空剧情小纸条"
+                  className="rounded-full p-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          )}
+
           {/* 多行自适应输入区 */}
           <div className="px-4 pt-3.5 pb-1.5">
             <textarea
@@ -1040,7 +1330,11 @@ export function Composer({
                 isComposingRef.current = false;
               }}
               placeholder={
-                cardName ? `向 ${cardName} 发送消息…` : '输入消息内容…'
+                isStateSettling && !queuedSubmission
+                  ? '状态师正在后台结算，可提前输入下一轮消息预发…'
+                  : cardName
+                    ? `向 ${cardName} 发送消息…`
+                    : '输入消息内容…'
               }
               aria-label="消息输入框"
               className="max-h-[180px] min-h-[24px] w-full resize-none bg-transparent text-[0.95rem] leading-6 text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/75 focus:outline-none"
@@ -1101,13 +1395,26 @@ export function Composer({
 
             {/* 右侧：推进剧情单轮开关 + 可选骰子帮写钮 + 快捷模型下拉胶囊 + 发送/中断按钮 */}
             <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+              {/* 免输入「继续剧情」快捷胶囊（仅输入框为空时展示） */}
+              {canContinueScene && (
+                <button
+                  type="button"
+                  onClick={() => void handleContinueScene()}
+                  title="不输入台词，静观其变让角色或场景自然推进下一幕"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Play className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                  <span className="whitespace-nowrap">继续</span>
+                </button>
+              )}
+
               {/* 「推进剧情」单轮切换开关 */}
               <button
                 type="button"
                 onClick={handleToggleForceDirector}
                 disabled={isStreaming}
                 aria-pressed={forceDirector}
-                title="开启后本轮将强制唤醒幕后导演推进剧情（发送后自动复位）"
+                title="开启后本轮将强制唤醒幕后导演推进剧情，并可填写单轮剧情小纸条（发送后自动复位）"
                 className={cn(
                   'inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-45',
                   forceDirector
@@ -1121,6 +1428,26 @@ export function Composer({
 
               {playerAssistEnabled && (
                 <div className="inline-flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleFetchDirections()}
+                    disabled={!isLoadingDirections && (isStreaming || isBusy || isPredicting)}
+                    title="提供 3 个不同切入点的下一步行动方向胶囊，点击即可定向流式扩写"
+                    className={cn(
+                      'hidden shrink-0 items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-45 sm:inline-flex',
+                      directions.length > 0 || isLoadingDirections
+                        ? 'border-[var(--accent)]/45 bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {isLoadingDirections ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    ) : (
+                      <Compass className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                    )}
+                    <span className="whitespace-nowrap">灵感</span>
+                  </button>
+
                   <div className="inline-flex items-center">
                     <button
                       type="button"

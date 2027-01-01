@@ -9,10 +9,26 @@ import type {
   MediaStatus,
   StreamPhase,
   WsConnectionStatus,
+  WsPlayerPredictDeltaPayload,
   WsToolEndPayload,
   WsToolStartPayload,
   WsTransientFrame,
 } from '@/api/types';
+
+type PlayerPredictDeltaListener = (payload: WsPlayerPredictDeltaPayload) => void;
+const playerPredictDeltaListeners = new Set<PlayerPredictDeltaListener>();
+
+/**
+ * 订阅帮写师（PlayerPredictor）实时流式吐字增量帧。
+ */
+export function subscribePlayerPredictDelta(
+  listener: PlayerPredictDeltaListener,
+): () => void {
+  playerPredictDeltaListeners.add(listener);
+  return () => {
+    playerPredictDeltaListeners.delete(listener);
+  };
+}
 
 /** 高频增量文本合并刷盘节流窗口（毫秒） */
 export const STREAM_DELTA_THROTTLE_MS = 32;
@@ -359,6 +375,7 @@ function applyBufferedDeltaToCard(
       if (
         nextPhase === null ||
         nextPhase === 'director_thinking' ||
+        nextPhase === 'narrative_polishing' ||
         nextPhase === 'tool_running'
       ) {
         nextPhase = 'main_streaming';
@@ -511,6 +528,8 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
       let nextTools = base.tools;
       let nextStepIndex = base.stepIndex;
       let nextHasToolInCurrentStep = base.hasToolInCurrentStep;
+      let nextTextSegments = base.textSegments;
+      let nextResponseText = base.responseText;
       let timing = {
         isActivelyThinking: base.isActivelyThinking,
         thinkingStartedAt: base.thinkingStartedAt,
@@ -518,7 +537,18 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
         thinkingDurationMs: base.thinkingDurationMs,
       };
 
-      if (phase === 'tool_running') {
+      if (phase === 'narrative_polishing') {
+        timing = settleActiveThinkingTiming(
+          timing.isActivelyThinking,
+          timing.thinkingStartedAt,
+          timing.thinkingAccumulatedMs,
+          timing.thinkingDurationMs,
+          now,
+        );
+        nextTextSegments = [];
+        nextResponseText = '';
+        nextHasToolInCurrentStep = false;
+      } else if (phase === 'tool_running') {
         nextHasToolInCurrentStep = true;
         timing = settleActiveThinkingTiming(
           timing.isActivelyThinking,
@@ -590,6 +620,9 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
             turnId: turnId ?? base.turnId,
             stepIndex: nextStepIndex,
             hasToolInCurrentStep: nextHasToolInCurrentStep,
+            textSegments: nextTextSegments,
+            responseText: nextResponseText,
+            streamText: nextResponseText,
             isActivelyThinking: timing.isActivelyThinking,
             thinkingStartedAt: timing.thinkingStartedAt,
             thinkingAccumulatedMs: timing.thinkingAccumulatedMs,
@@ -866,6 +899,15 @@ export const useStreamStore = create<StreamStoreState>((set, get) => ({
         break;
       case 'tool_end':
         actions.handleToolEnd(cardId, frame.payload);
+        break;
+      case 'player_predict_delta':
+        for (const listener of playerPredictDeltaListeners) {
+          try {
+            listener(frame.payload);
+          } catch {
+            // 隔离订阅者异常
+          }
+        }
         break;
       default:
         break;

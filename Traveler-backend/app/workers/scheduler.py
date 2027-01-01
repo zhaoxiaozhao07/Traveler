@@ -45,7 +45,7 @@ from app.sandbox.image_schema import (
 from app.sandbox.vfs import CardVFS
 from app.transport.ws_manager import WSManager
 from app.workers.compactor import ContextCompactor
-from app.workers.dreamer import MemoryDreamer
+from app.workers.dreamer import MemoryDreamer, oldest_unarchived_past_daily_date
 from app.workers.media_worker import MediaWorker
 from app.workers.memory_extractor import CardRuntimeProtocol, MemoryExtractor
 
@@ -325,23 +325,106 @@ class IdleScheduler:
         self._running = True
         self._loop_task = asyncio.create_task(self._poll_loop(), name="idle-scheduler-loop")
 
+    async def _find_missed_dream_window_oldest_date(self, card: CardRecord, now: int) -> Any:
+        """检查角色卡是否存在已错过其预定首次 Cron 做梦窗口（超出 5 分钟以上）的跨天未归档旧日志。"""
+        if not card.dream_config.enabled:
+            return None
+        try:
+            card_dir = self.runtime.get_card_vfs(card.id).card_dir
+            now_dt = self._epoch_to_datetime(now)
+            today_date = now_dt.date()
+            oldest_date = await asyncio.to_thread(oldest_unarchived_past_daily_date, card_dir, today_date)
+        except Exception:
+            return None
+        if oldest_date is None:
+            return None
+
+        effective_cron = (
+            (card.dream_config.cron_expr or "").strip()
+            or (self.settings.default_dream_cron or "").strip()
+            or "0 2 * * *"
+        )
+        oldest_end_dt = datetime(
+            oldest_date.year,
+            oldest_date.month,
+            oldest_date.day,
+            23,
+            59,
+            59,
+            tzinfo=self._tz,
+        )
+        expected_dream_ts = _next_cron_timestamp(
+            effective_cron,
+            int(oldest_end_dt.timestamp()),
+            tz=self._tz,
+        )
+        if now < expected_dream_ts + 300:
+            return None
+        return oldest_date
+
+    async def _maybe_promote_dream_catchup(
+        self,
+        card: CardRecord,
+        *,
+        now: int,
+        delay_seconds: int = 45,
+    ) -> ScheduledJobRecord | None:
+        """若桌面非常驻场景错过了凌晨 Cron 窗口且磁盘遗留了跨天未归档旧 daily 日志，自动安排静默补做梦。"""
+        oldest_date = await self._find_missed_dream_window_oldest_date(card, now)
+        if oldest_date is None:
+            return None
+
+        await self.ensure_dream_job(card.id, now_epoch=now)
+        dream_jobs = await self.repo.list_jobs(card_id=card.id, job_type="dream")
+        if any(j.status == "running" for j in dream_jobs):
+            return None
+
+        pending_jobs = [j for j in dream_jobs if j.status == "pending"]
+        if not pending_jobs:
+            return None
+        dj = pending_jobs[0]
+        target_run_at = now + max(5, int(delay_seconds))
+        already_desktop_catchup = bool(dj.payload.get("desktop_catchup", False))
+        if already_desktop_catchup and dj.run_at <= target_run_at + 15:
+            return dj
+
+        new_payload = {**dj.payload, "needs_catchup": True, "desktop_catchup": True}
+        next_run_at = min(dj.run_at, target_run_at)
+        await self._reschedule_with_payload(
+            dj.id,
+            next_run_at,
+            payload=new_payload,
+            last_error=dj.last_error,
+            cron_expr=dj.cron_expr,
+        )
+        logger.info(
+            "检测到角色卡 %s 存在错过定时窗口的跨天未归档日志（最早 %s），已安排 %ds 后静默补做梦（job_id=%s）",
+            card.id,
+            oldest_date.isoformat(),
+            max(0, next_run_at - now),
+            dj.id,
+        )
+        return await self.repo.get_job(dj.id)
+
     async def _recover_critical_gaps(self, cards: list[CardRecord]) -> None:
-        """启动时巡检关键任务（做梦 / 上下文压缩）是否存在遗漏或失败断档，自动安排续跑。"""
+        """启动时巡检关键任务（做梦 / 跨天未归档旧日志 / 上下文压缩）是否存在遗漏或断档，自动安排续跑。"""
         now = now_ts()
         for card in cards:
-            # 1. 若卡片存在待补跑（needs_catchup）的定时做梦任务，提前 60 秒主动补跑避免当天漏梦
+            # 1. 若卡片存在待补跑（needs_catchup）的定时做梦任务，或磁盘遗留跨天未归档旧日志，自动提前补跑
             if card.dream_config.enabled:
-                dream_jobs = await self.repo.list_jobs(card_id=card.id, job_type="dream", status="pending")
-                for dj in dream_jobs:
-                    if dj.payload.get("needs_catchup") and dj.run_at > now + 60:
-                        await self._reschedule_with_payload(
-                            dj.id,
-                            now + 60,
-                            payload=dict(dj.payload),
-                            last_error=dj.last_error,
-                            cron_expr=dj.cron_expr,
-                        )
-                        logger.info("调度器启动巡检：检测到卡片 %s 有待补跑的做梦任务 %s，已提前至 60s 后补跑", card.id, dj.id)
+                promoted = await self._maybe_promote_dream_catchup(card, now=now, delay_seconds=45)
+                if promoted is None:
+                    dream_jobs = await self.repo.list_jobs(card_id=card.id, job_type="dream", status="pending")
+                    for dj in dream_jobs:
+                        if dj.payload.get("needs_catchup") and dj.run_at > now + 60:
+                            await self._reschedule_with_payload(
+                                dj.id,
+                                now + 60,
+                                payload=dict(dj.payload),
+                                last_error=dj.last_error,
+                                cron_expr=dj.cron_expr,
+                            )
+                            logger.info("调度器启动巡检：检测到卡片 %s 有待补跑的做梦任务 %s，已提前至 60s 后补跑", card.id, dj.id)
 
             # 2. 若卡片存在失败的上下文压缩任务且当前仍超阈值、且无在途/待执行压缩任务，自动补排新任务不断档
             compact_jobs = await self.repo.list_jobs(card_id=card.id, job_type="compact")
@@ -483,6 +566,8 @@ class IdleScheduler:
         if card is not None and (not turn or turn.origin != "proactive"):
             hb_job = await self.ensure_heartbeat_job(card, reset_existing=True, now_epoch=now)
             heartbeat_job_id = hb_job.id if hb_job is not None else None
+        if card is not None and card.dream_config.enabled:
+            await self._maybe_promote_dream_catchup(card, now=now, delay_seconds=45)
 
         self._wakeup_event.set()
         return {
@@ -1079,7 +1164,19 @@ class IdleScheduler:
             await self.repo.finish_job(job.id, status="cancelled")
             return
 
-        result = await self.dreamer.run_dream(job.card_id, manual=is_manual_recovery, now_epoch=now)
+        is_desktop_catchup = bool(job.payload.get("desktop_catchup", False)) and (
+            await self._find_missed_dream_window_oldest_date(card, now) is not None
+        )
+
+        if _supports_kwarg(self.dreamer.run_dream, "catchup"):
+            result = await self.dreamer.run_dream(
+                job.card_id,
+                manual=is_manual_recovery,
+                catchup=is_desktop_catchup,
+                now_epoch=now,
+            )
+        else:
+            result = await self.dreamer.run_dream(job.card_id, manual=is_manual_recovery, now_epoch=now)
         if result.get('rejected') or result.get('status') == 'aborted':
             raise RuntimeError('梦境整理未通过来源或版本校验，已保留日志')
         reset_payload = {**job.payload, "retry_count": 0}
@@ -1101,6 +1198,7 @@ class IdleScheduler:
             done_payload = {
                 **reset_payload,
                 "needs_catchup": False,
+                "desktop_catchup": False,
                 "missed_runs": 0,
                 "last_success_at": now,
             }
@@ -1122,6 +1220,7 @@ class IdleScheduler:
         success_payload = {
             **reset_payload,
             "needs_catchup": False,
+            "desktop_catchup": False,
             "missed_runs": 0,
             "last_success_at": now,
         }

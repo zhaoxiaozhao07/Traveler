@@ -30,6 +30,7 @@ from app.db.models import (
 from app.db.repositories import Repository
 from app.engine.back_agent import BackAgentExecutor, save_director_ledger
 from app.engine.context_assembler import (
+    CONTINUE_SCENE_INTERNAL_PROMPT,
     assemble_main_context,
     build_image_gen_directive_text,
     detect_narrative_image_promise,
@@ -82,6 +83,8 @@ _REWIND_CANCEL_JOB_TYPES: list[JobType] = ["memory_extract", "compact", "heartbe
 _MAIN_ONLY_CANCEL_JOB_TYPES: list[JobType] = ["memory_extract", "compact"]
 # 单卡互斥租约锁默认获取超时时间（秒）
 DEFAULT_CARD_LOCK_TIMEOUT_SECONDS = 90.0
+# 单轮最多保留的重生成候选版本数量（Swipe < 1 / N >）
+MAX_TURN_VARIANTS = 10
 
 
 class OrchestratorError(RuntimeError):
@@ -144,9 +147,15 @@ def _validate_card_id(card_id: str) -> str:
     return cleaned
 
 
-def _normalize_user_content(user_content: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """将纯文本或 ContentBlocks 列表统一规范化为可落库的 JSON 块列表。"""
+def _normalize_user_content(
+    user_content: str | list[dict[str, Any]],
+    *,
+    continue_scene: bool = False,
+) -> list[dict[str, Any]]:
+    """将纯文本或 ContentBlocks 列表统一规范化为可落库的 JSON 块列表；免输入续写时归一化为空列表。"""
     if isinstance(user_content, str):
+        if continue_scene and not user_content.strip():
+            return []
         return [{"type": "text", "text": user_content}]
     normalized: list[dict[str, Any]] = []
     for item in user_content:
@@ -154,7 +163,53 @@ def _normalize_user_content(user_content: str | list[dict[str, Any]]) -> list[di
             normalized.append(dict(item))
         elif hasattr(item, "model_dump") and callable(item.model_dump):
             normalized.append(dict(item.model_dump()))
+    if continue_scene:
+        has_non_empty = any(
+            (b.get("type") == "text" and str(b.get("text", "")).strip())
+            or b.get("type") in ("image", "media_ref")
+            for b in normalized
+        )
+        if not has_non_empty:
+            return []
     return normalized
+
+
+def _extract_turn_variant_snapshot(turn: TurnRecord) -> dict[str, Any]:
+    """提取已完成对话轮次的完整可回溯版本快照（含回复块、导演决策、Git 快照 SHA 与状态补丁）。"""
+    return {
+        "assistant_content": [dict(b) for b in (turn.assistant_content or []) if isinstance(b, dict)],
+        "director_tier": turn.director_tier,
+        "director_note": turn.director_note,
+        "tool_trace": [dict(t) for t in (turn.tool_trace or []) if isinstance(t, dict)],
+        "pre_turn_commit": turn.pre_turn_commit,
+        "post_back_commit": turn.post_back_commit,
+        "post_turn_commit": turn.post_turn_commit,
+        "status": turn.status,
+        "model_used_main": turn.model_used_main,
+        "api_type_used_main": turn.api_type_used_main,
+        "model_used_back": turn.model_used_back,
+        "usage": dict(turn.usage or {}),
+        "state_patches": [dict(p) for p in (turn.state_patches or []) if isinstance(p, dict)],
+        "role_snapshot": turn.role_snapshot.model_dump() if turn.role_snapshot is not None else None,
+        "created_at": turn.created_at,
+    }
+
+
+def _prepare_inherited_variants(turn: TurnRecord) -> list[dict[str, Any]]:
+    """重生成前收集历史候选版本列表：首次对已完成轮次重生成时将原回复固化为第 1 版。"""
+    has_text = bool(extract_plain_text_from_blocks(turn.assistant_content or []).strip())
+    if turn.variants:
+        copied = [dict(v) for v in turn.variants if isinstance(v, dict)]
+        if (
+            turn.status == "completed"
+            and has_text
+            and 0 <= turn.active_variant_index < len(copied)
+        ):
+            copied[turn.active_variant_index] = _extract_turn_variant_snapshot(turn)
+        return copied[-MAX_TURN_VARIANTS:]
+    if turn.status == "completed" and has_text:
+        return [_extract_turn_variant_snapshot(turn)]
+    return []
 
 
 def _combine_usage(
@@ -749,6 +804,7 @@ class TurnOrchestrator:
                     eff_current,
                     include_hidden=False,
                     main_only=True,
+                    include_recent_patches=False,
                 ).strip()[:1200]
             except Exception as exc:
                 logger.warning(
@@ -1772,8 +1828,9 @@ class TurnOrchestrator:
         *,
         force_director: bool = False,
         hint: str | None = None,
+        continue_scene: bool = False,
     ) -> TurnRecord:
-        """提交一轮用户消息并执行完整的 Trigger -> BackAgent -> Context -> MainAgent -> Git 闭环。"""
+        """提交一轮用户消息（或免输入继续剧情）并执行完整的 Trigger -> BackAgent -> Context -> MainAgent -> Git 闭环。"""
         cid = _validate_card_id(card_id)
         existing_card = await self.repo.get_card(cid)
         if existing_card is None:
@@ -1788,6 +1845,7 @@ class TurnOrchestrator:
                 user_content,
                 force_director=force_director,
                 hint=hint,
+                continue_scene=continue_scene,
             )
 
         if final_turn.status == "completed":
@@ -1801,14 +1859,18 @@ class TurnOrchestrator:
         *,
         force_director: bool = False,
         hint: str | None = None,
+        continue_scene: bool = False,
+        inherited_variants: list[dict[str, Any]] | None = None,
     ) -> TurnRecord:
         """在已持有单卡互斥锁的前提下执行完整用户回合状态机（供 submit 与 full_turn 重生成复用）。"""
         card = await self.repo.get_card(card_id)
         if card is None:
             raise CardNotFoundError(f"角色卡不存在: {card_id}")
 
-        user_blocks = _normalize_user_content(user_content)
+        user_blocks = _normalize_user_content(user_content, continue_scene=continue_scene)
         user_text = extract_plain_text_from_blocks(user_blocks)
+        is_continue_mode = bool(continue_scene and not user_blocks)
+        director_eval_user_text = CONTINUE_SCENE_INTERNAL_PROMPT if is_continue_mode else user_text
 
         vfs = self.get_card_vfs(card_id)
         git_tracker = await self._ensure_card_git_ready(card_id)
@@ -1883,7 +1945,7 @@ class TurnOrchestrator:
                 await self._compute_trigger_state_context(card, vfs, active_turns_before)
             )
             trigger_decision = evaluate_back_trigger(
-                user_text=user_text,
+                user_text=director_eval_user_text,
                 config=card.trigger_config,
                 turns_since_back=card.turns_since_back,
                 next_back_threshold=card.next_back_threshold,
@@ -1915,7 +1977,7 @@ class TurnOrchestrator:
                     self.back_agent.run_director_turn(
                         card,
                         vfs,
-                        user_text,
+                        director_eval_user_text,
                         active_turns_before,
                         trigger_reason=trigger_decision.reason,
                         hint=effective_hint,
@@ -2032,6 +2094,7 @@ class TurnOrchestrator:
                 image_gen_directive=image_gen_directive or None,
                 model_thinking_active=self._is_main_thinking_active(card_id),
                 style_preset=effective_preset,
+                continue_scene=is_continue_mode,
             )
 
             base_trace: list[dict[str, Any]] = []
@@ -2128,6 +2191,9 @@ class TurnOrchestrator:
             post_turn_commit = await git_tracker.commit_snapshot(
                 f"feat(turn): turn {turn_index} {main_result.status}"
             )
+            final_role_snapshot = self._finish_snapshot(
+                assembled.role_snapshot, state_schema, state_current
+            )
             final_turn = await self.repo.update_turn(
                 turn.id,
                 director_tier=director_tier,
@@ -2142,9 +2208,33 @@ class TurnOrchestrator:
                 model_used_back=model_used_back,
                 usage=combined_usage,
                 state_patches=applied_state_patches,
-                role_snapshot=self._finish_snapshot(assembled.role_snapshot, state_schema, state_current),
+                role_snapshot=final_role_snapshot,
             )
             assert final_turn is not None
+            if inherited_variants:
+                if final_turn.status == "completed" and extract_plain_text_from_blocks(
+                    final_turn.assistant_content or []
+                ).strip():
+                    merged_vars = [*inherited_variants, _extract_turn_variant_snapshot(final_turn)][
+                        -MAX_TURN_VARIANTS:
+                    ]
+                    final_turn = (
+                        await self.repo.update_turn(
+                            final_turn.id,
+                            variants=merged_vars,
+                            active_variant_index=len(merged_vars) - 1,
+                        )
+                        or final_turn
+                    )
+                else:
+                    final_turn = (
+                        await self.repo.update_turn(
+                            final_turn.id,
+                            variants=list(inherited_variants),
+                            active_variant_index=max(0, len(inherited_variants) - 1),
+                        )
+                        or final_turn
+                    )
 
             # 11. 广播 state_updated（仅公开字段）与 turn_completed 持久化同步事件
             if state_schema is not None and state_current is not None and applied_state_patches:
@@ -2289,6 +2379,7 @@ class TurnOrchestrator:
         media_id: str | None = None,
         on_turn_created: Callable[[str], Awaitable[str | None]] | None = None,
         increment_unread: bool = True,
+        inherited_variants: list[dict[str, Any]] | None = None,
     ) -> TurnRecord:
         """在单卡锁保护下执行主动消息生成与三点 Git 锚定。"""
         card = await self.repo.get_card(card_id)
@@ -2366,7 +2457,10 @@ class TurnOrchestrator:
                 card_dir=vfs.card_dir,
                 global_skills_dir=self.settings.global_skills_dir,
                 current_user_blocks=proactive_user_blocks,
-                director_note=effective_note or "请以角色自然口吻主动向用户发起一段轻松问候。",
+                director_note=(
+                    effective_note
+                    or "请严格贴合 <current_state> 中的剧情内时段、地点与在场状态（同场面对面用当面动作与轻声搭话，异地分离用消息联系），自然延续一拍温和互动。"
+                ),
                 tools=self.main_agent.build_tool_defs(
                     vfs=vfs,
                     allow_image_tools=card.image_gen_config.mode != "off",
@@ -2495,6 +2589,30 @@ class TurnOrchestrator:
                 role_snapshot=self._finish_snapshot(assembled.role_snapshot, state_schema, state_current),
             )
             assert final_turn is not None
+            if inherited_variants:
+                if final_turn.status == "completed" and extract_plain_text_from_blocks(
+                    final_turn.assistant_content or []
+                ).strip():
+                    merged_vars = [*inherited_variants, _extract_turn_variant_snapshot(final_turn)][
+                        -MAX_TURN_VARIANTS:
+                    ]
+                    final_turn = (
+                        await self.repo.update_turn(
+                            final_turn.id,
+                            variants=merged_vars,
+                            active_variant_index=len(merged_vars) - 1,
+                        )
+                        or final_turn
+                    )
+                else:
+                    final_turn = (
+                        await self.repo.update_turn(
+                            final_turn.id,
+                            variants=list(inherited_variants),
+                            active_variant_index=max(0, len(inherited_variants) - 1),
+                        )
+                        or final_turn
+                    )
 
             if final_turn.status == "completed" and increment_unread:
                 await self.repo.increment_unread_proactive(card_id)
@@ -2609,11 +2727,14 @@ class TurnOrchestrator:
                     hint=hint,
                 )
 
+            inherited_variants = _prepare_inherited_variants(last_turn)
+
             if mode == "full_turn":
                 orig_user_content = list(last_turn.user_content)
                 orig_origin = last_turn.origin
                 orig_director_note = last_turn.director_note or ""
                 orig_model_back = last_turn.model_used_back
+                was_continue_scene = orig_origin == "user" and not orig_user_content
 
                 generation = self.bump_card_generation(cid)
                 await self.repo.cancel_pending_jobs(
@@ -2636,6 +2757,7 @@ class TurnOrchestrator:
                         director_note=merged_note,
                         model_used_back=orig_model_back,
                         increment_unread=False,
+                        inherited_variants=inherited_variants,
                     )
                 else:
                     final_turn = await self._execute_user_turn_locked(
@@ -2643,6 +2765,8 @@ class TurnOrchestrator:
                         orig_user_content,
                         force_director=True,
                         hint=hint,
+                        continue_scene=was_continue_scene,
+                        inherited_variants=inherited_variants,
                     )
             else:
                 generation = self.bump_card_generation(cid)
@@ -2655,6 +2779,7 @@ class TurnOrchestrator:
                     last_turn=last_turn,
                     vfs=vfs,
                     git_tracker=git_tracker,
+                    inherited_variants=inherited_variants,
                 )
 
         if final_turn.status == "completed":
@@ -2668,6 +2793,7 @@ class TurnOrchestrator:
         last_turn: TurnRecord,
         vfs: CardVFS,
         git_tracker: GitTracker,
+        inherited_variants: list[dict[str, Any]] | None = None,
     ) -> TurnRecord:
         """在单卡锁保护下执行 main_only 重生成：仅回滚到 post_back_commit 并重跑 MainAgent。"""
         await git_tracker.reset_hard(last_turn.post_back_commit)
@@ -2733,6 +2859,7 @@ class TurnOrchestrator:
                     card = refreshed
 
             regen_user_text = extract_plain_text_from_blocks(last_turn.user_content)
+            was_continue_r = last_turn.origin == "user" and not last_turn.user_content
             online_image_tools_r, image_cooldown_allowed_r, image_gen_directive_r = (
                 await self._prepare_turn_image_gen(card, user_text=regen_user_text)
             )
@@ -2771,6 +2898,7 @@ class TurnOrchestrator:
                 image_gen_directive=image_gen_directive_r or None,
                 model_thinking_active=self._is_main_thinking_active(card_id),
                 style_preset=effective_preset_r,
+                continue_scene=was_continue_r,
             )
 
             main_result = await self._run_tracked_stage(
@@ -2868,6 +2996,30 @@ class TurnOrchestrator:
                 role_snapshot=self._finish_snapshot(assembled.role_snapshot, state_schema, state_current),
             )
             assert updated_turn is not None
+            if inherited_variants:
+                if updated_turn.status == "completed" and extract_plain_text_from_blocks(
+                    updated_turn.assistant_content or []
+                ).strip():
+                    merged_vars = [*inherited_variants, _extract_turn_variant_snapshot(updated_turn)][
+                        -MAX_TURN_VARIANTS:
+                    ]
+                    updated_turn = (
+                        await self.repo.update_turn(
+                            updated_turn.id,
+                            variants=merged_vars,
+                            active_variant_index=len(merged_vars) - 1,
+                        )
+                        or updated_turn
+                    )
+                else:
+                    updated_turn = (
+                        await self.repo.update_turn(
+                            updated_turn.id,
+                            variants=list(inherited_variants),
+                            active_variant_index=max(0, len(inherited_variants) - 1),
+                        )
+                        or updated_turn
+                    )
 
             if state_schema is not None and state_current is not None and (
                 applied_state_patches or had_old_state_patches
@@ -3070,6 +3222,13 @@ class TurnOrchestrator:
                 role_snapshot=self._finish_snapshot(base_snapshot, state_schema, state_current),
             )
             assert updated_turn is not None
+            if updated_turn.variants and 0 <= updated_turn.active_variant_index < len(updated_turn.variants):
+                synced_vars = [dict(v) for v in updated_turn.variants]
+                synced_vars[updated_turn.active_variant_index] = _extract_turn_variant_snapshot(updated_turn)
+                updated_turn = (
+                    await self.repo.update_turn(updated_turn.id, variants=synced_vars)
+                    or updated_turn
+                )
 
             # 7. 广播最新公开状态与轮次更新同步事件
             if state_schema is not None and state_current is not None:
@@ -3112,6 +3271,131 @@ class TurnOrchestrator:
                 self._abort_events.pop(card_id, None)
             if current_task is not None and self._active_turn_tasks.get(card_id) is current_task:
                 self._active_turn_tasks.pop(card_id, None)
+
+    async def select_turn_variant(
+        self,
+        card_id: str,
+        turn_id: str,
+        variant_index: int,
+    ) -> TurnRecord:
+        """在最新一轮的多个重生成候选版本之间无损切换（Swipe < 1 / N >），并经 Git 还原对应状态与世界书快照。"""
+        cid = _validate_card_id(card_id)
+        card = await self.repo.get_card(cid)
+        if card is None:
+            raise CardNotFoundError(f"角色卡不存在: {cid}")
+
+        async with self.get_card_lock(cid):
+            last_turn = await self.repo.get_latest_turn(cid)
+            if last_turn is None or last_turn.id != turn_id:
+                raise ValueError("仅支持在当前最新一轮对话上切换重生成版本")
+            if last_turn.status == "running":
+                raise RuntimeError("当前轮次正在生成中，请待生成完成后再切换版本")
+            if not last_turn.variants or len(last_turn.variants) <= 1:
+                raise ValueError("当前轮次暂无可切换的候选版本")
+            if variant_index < 0 or variant_index >= len(last_turn.variants):
+                raise ValueError(f"候选版本序号超出范围: {variant_index}")
+            if variant_index == last_turn.active_variant_index:
+                return last_turn
+
+            variants_copy = [dict(v) for v in last_turn.variants]
+            if (
+                last_turn.status == "completed"
+                and 0 <= last_turn.active_variant_index < len(variants_copy)
+            ):
+                variants_copy[last_turn.active_variant_index] = _extract_turn_variant_snapshot(last_turn)
+
+            target = variants_copy[variant_index]
+            target_commit = str(target.get("post_turn_commit") or "").strip()
+            if not target_commit:
+                raise ValueError("目标候选版本缺少有效的 Git 快照标识")
+
+            vfs = self.get_card_vfs(cid)
+            git_tracker = await self._ensure_card_git_ready(cid)
+            generation = self.bump_card_generation(cid)
+            await self.repo.cancel_pending_jobs(
+                cid,
+                job_types=_MAIN_ONLY_CANCEL_JOB_TYPES,
+                retain_turns_through=last_turn.turn_index - 1,
+                generation=generation,
+            )
+
+            await git_tracker.reset_hard(target_commit)
+            await self.restore_card_metadata(cid)
+            await self.repo.clear_turn_facts(last_turn.id)
+            await MemoryExtractor.restore_retained_facts(
+                self.repo, vfs, git_tracker, cid, last_turn.turn_index - 1
+            )
+            await vfs.rebuild_fts_index()
+
+            raw_snapshot = target.get("role_snapshot")
+            restored_snapshot = (
+                RoleSnapshot.model_validate(raw_snapshot)
+                if isinstance(raw_snapshot, dict)
+                else None
+            )
+            restored_patches = (
+                [dict(p) for p in target["state_patches"] if isinstance(p, dict)]
+                if isinstance(target.get("state_patches"), list)
+                else []
+            )
+            updated_turn = await self.repo.update_turn(
+                last_turn.id,
+                director_tier=target.get("director_tier"),
+                director_note=target.get("director_note"),
+                assistant_content=target.get("assistant_content"),
+                tool_trace=target.get("tool_trace") or [],
+                pre_turn_commit=str(target.get("pre_turn_commit") or last_turn.pre_turn_commit),
+                post_back_commit=str(target.get("post_back_commit") or last_turn.post_back_commit),
+                post_turn_commit=target_commit,
+                status=str(target.get("status") or "completed"),
+                model_used_main=target.get("model_used_main"),
+                api_type_used_main=target.get("api_type_used_main"),
+                model_used_back=target.get("model_used_back"),
+                usage=dict(target.get("usage") or {}),
+                state_patches=restored_patches,
+                role_snapshot=restored_snapshot,
+                variants=variants_copy,
+                active_variant_index=variant_index,
+            )
+            assert updated_turn is not None
+
+            refreshed_card = await self.repo.get_card(cid) or card
+            if refreshed_card.state_config.enabled:
+                state_schema = await asyncio.to_thread(load_card_state_schema, vfs.card_dir)
+                if state_schema is not None:
+                    state_current = await asyncio.to_thread(
+                        load_card_state_current, vfs.card_dir, state_schema
+                    )
+                    await self._emit_state_updated(
+                        card_id=cid,
+                        turn_id=updated_turn.id,
+                        turn_index=updated_turn.turn_index,
+                        schema=state_schema,
+                        current=state_current,
+                        applied_patches=restored_patches,
+                        extra_payload={
+                            "variant_switched": True,
+                            "active_variant_index": variant_index,
+                        },
+                    )
+
+            await self.ws_manager.emit_sync_event(
+                self.repo,
+                "turn_updated",
+                {
+                    "card_id": cid,
+                    "turn_id": updated_turn.id,
+                    "turn_index": updated_turn.turn_index,
+                    "reason": "variant_switched",
+                    "active_variant_index": variant_index,
+                    "variants_count": len(variants_copy),
+                },
+                card_id=cid,
+            )
+
+        if updated_turn.status == "completed":
+            await self._invoke_turn_completed_hook(cid, updated_turn.id)
+        return updated_turn
 
     # =========================================================================
     # 时空回退（Rewind 到第 K 轮，支持 K = 0 回到初始空对话状态）

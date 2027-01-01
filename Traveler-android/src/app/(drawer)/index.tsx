@@ -10,6 +10,7 @@ import {
   queryKeys,
   regenerateTurn,
   rewindCard,
+  selectTurnVariant,
   submitTurn,
 } from '@/api/endpoints';
 import type {
@@ -39,6 +40,13 @@ import { useTheme } from '@/theme';
 
 const APP_ICON = require('../../../assets/icon.png');
 const EMPTY_CARDS: CardRecord[] = [];
+
+export interface QueuedTurnSubmission {
+  content: UserContentBlock[];
+  forceDirector: boolean;
+  hint?: string | null;
+  continueScene?: boolean;
+}
 
 function upsertTurnInCache(
   existing: TurnRecord[] | undefined,
@@ -151,6 +159,12 @@ export default function ChatScreen() {
   const [rewindingCardIds, setRewindingCardIds] = useState<Set<string>>(
     () => new Set(),
   );
+  const [selectingVariantByCard, setSelectingVariantByCard] = useState<
+    Record<string, string | null>
+  >({});
+  const [queuedSubmissionByCard, setQueuedSubmissionByCard] = useState<
+    Record<string, QueuedTurnSubmission>
+  >({});
   const [rewindVersionByCard, setRewindVersionByCard] = useState<
     Record<string, number>
   >({});
@@ -169,6 +183,10 @@ export default function ChatScreen() {
   stateSettlingRef.current = stateSettlingByCard;
   const rewindingRef = useRef(rewindingCardIds);
   rewindingRef.current = rewindingCardIds;
+  const selectingVariantRef = useRef(selectingVariantByCard);
+  selectingVariantRef.current = selectingVariantByCard;
+  const queuedSubmissionRef = useRef(queuedSubmissionByCard);
+  queuedSubmissionRef.current = queuedSubmissionByCard;
 
   useEffect(() => {
     setScrollTrigger(0);
@@ -178,12 +196,22 @@ export default function ChatScreen() {
   const isSubmitting = Boolean(cardId && submittingCardIds.has(cardId));
   const isRegenerating = Boolean(cardId && cardId in regeneratingByCard);
   const isRegeneratingState = Boolean(cardId && cardId in stateSettlingByCard);
+  const isSelectingVariant = Boolean(cardId && cardId in selectingVariantByCard);
   const regeneratingTurnId =
     cardId && cardId in regeneratingByCard ? regeneratingByCard[cardId] : null;
   const isRewinding = Boolean(cardId && rewindingCardIds.has(cardId));
   const rewindVersion = cardId ? rewindVersionByCard[cardId] ?? 0 : 0;
   const isStreaming = Boolean(stream?.isStreaming);
-  const isBusy = isSubmitting || isRegenerating || isRegeneratingState || isRewinding;
+  const isSettlingOnly = Boolean(
+    isStreaming && stream?.phase === 'state_settling',
+  );
+  const queuedSubmission = cardId ? queuedSubmissionByCard[cardId] ?? null : null;
+  const isBusy =
+    isSubmitting ||
+    isRegenerating ||
+    isRegeneratingState ||
+    isRewinding ||
+    isSelectingVariant;
 
   const handleOpenDrawer = useCallback(() => {
     navigation.dispatch(DrawerActions.openDrawer());
@@ -212,24 +240,18 @@ export default function ChatScreen() {
     });
   }, [activeCard, router]);
 
-  // 1. 提交用户消息
-  const handleSubmit = useCallback(
-    async ({
-      content,
-      forceDirector,
-    }: {
-      content: UserContentBlock[];
-      forceDirector: boolean;
-    }): Promise<boolean> => {
-      if (!activeCard) {
-        return false;
-      }
-      const targetCardId = activeCard.id;
+  // 按指定 cardId 独立执行用户回合提交（亦供状态结算完毕后自动派发排队消息复用）
+  const executeSubmitForCard = useCallback(
+    async (
+      targetCardId: string,
+      payload: QueuedTurnSubmission,
+    ): Promise<boolean> => {
       if (
         submittingRef.current.has(targetCardId) ||
         targetCardId in regeneratingRef.current ||
         targetCardId in stateSettlingRef.current ||
-        rewindingRef.current.has(targetCardId)
+        rewindingRef.current.has(targetCardId) ||
+        targetCardId in selectingVariantRef.current
       ) {
         return false;
       }
@@ -245,7 +267,7 @@ export default function ChatScreen() {
 
       const optMsg: OptimisticUserMessage = {
         id: `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        content,
+        content: payload.content,
         createdAt: Math.floor(Date.now() / 1000),
         prevMaxTurnIndex,
       };
@@ -264,8 +286,10 @@ export default function ChatScreen() {
         const finalTurn = await submitTurn(
           targetCardId,
           {
-            content,
-            force_director: forceDirector,
+            content: payload.content,
+            force_director: payload.forceDirector,
+            hint: payload.hint ?? null,
+            continue_scene: Boolean(payload.continueScene),
           },
           undefined,
           { debug: debugMode },
@@ -292,9 +316,6 @@ export default function ChatScreen() {
           return next;
         });
 
-        // 本机已通过权威响应更新当前视角的 turns 缓存：
-        // - 视角未切换时仅标记另一视角失效，避免在 Relay 模式下每次发言后冗余重拉 50 轮大包 JSON；
-        // - 若生成中途切换了导演视角，则刷新当前新视角。
         if (activeDebugMode !== debugMode) {
           void queryClient.invalidateQueries({
             queryKey: queryKeys.turns(targetCardId, activeDebugMode),
@@ -342,8 +363,117 @@ export default function ChatScreen() {
         });
       }
     },
-    [activeCard, queryClient],
+    [queryClient],
   );
+
+  // 1. 提交用户消息（支持状态结算期单槽预发排队）
+  const handleSubmit = useCallback(
+    async (payload: QueuedTurnSubmission): Promise<boolean> => {
+      if (!activeCard) {
+        return false;
+      }
+      const targetCardId = activeCard.id;
+      const cardStream = useStreamStore.getState().streamsByCard[targetCardId];
+      const canQueueDuringSettling =
+        cardStream?.isStreaming &&
+        cardStream.phase === 'state_settling' &&
+        !(targetCardId in regeneratingRef.current) &&
+        !(targetCardId in stateSettlingRef.current) &&
+        !rewindingRef.current.has(targetCardId) &&
+        !(targetCardId in selectingVariantRef.current);
+
+      if (
+        (submittingRef.current.has(targetCardId) || cardStream?.isStreaming) &&
+        canQueueDuringSettling
+      ) {
+        if (targetCardId in queuedSubmissionRef.current) {
+          toast.info('已有 1 条待发消息正在排队，请等待本轮状态结算完成');
+          return false;
+        }
+        setQueuedSubmissionByCard((prev) => ({
+          ...prev,
+          [targetCardId]: payload,
+        }));
+        return true;
+      }
+
+      return executeSubmitForCard(targetCardId, payload);
+    },
+    [activeCard, executeSubmitForCard],
+  );
+
+  // 撤回排队待发消息并无损回填至草稿框
+  const handleCancelQueuedSubmission = useCallback(() => {
+    if (!activeCard) {
+      return;
+    }
+    const targetCardId = activeCard.id;
+    const queued = queuedSubmissionRef.current[targetCardId];
+    if (!queued) {
+      return;
+    }
+    setQueuedSubmissionByCard((prev) => {
+      const next = { ...prev };
+      delete next[targetCardId];
+      return next;
+    });
+    const textParts = queued.content
+      .filter((b): b is Extract<UserContentBlock, { type: 'text' }> => b.type === 'text')
+      .map((b) => b.text);
+    const restoredText = textParts.join('\n').trim();
+    const currentDraft = useUIStore.getState().draftsByCard[targetCardId];
+    if (
+      (restoredText || queued.forceDirector || queued.hint) &&
+      !currentDraft?.text?.trim()
+    ) {
+      useUIStore.getState().setCardDraft(targetCardId, {
+        text: restoredText,
+        forceDirector: queued.forceDirector,
+        directorHint: queued.hint ?? '',
+      });
+      if (activeCardIdRef.current === targetCardId) {
+        setComposerFocusTrigger((n) => n + 1);
+      }
+    }
+  }, [activeCard]);
+
+  // 上一轮状态结算收尾后自动派发单槽排队中的下一轮消息
+  useEffect(() => {
+    const queuedEntries = Object.entries(queuedSubmissionByCard);
+    if (queuedEntries.length === 0) {
+      return;
+    }
+    const streamsMap = useStreamStore.getState().streamsByCard;
+    for (const [qCardId, payload] of queuedEntries) {
+      const stillBusy =
+        submittingCardIds.has(qCardId) ||
+        qCardId in regeneratingByCard ||
+        qCardId in stateSettlingByCard ||
+        rewindingCardIds.has(qCardId) ||
+        qCardId in selectingVariantByCard ||
+        Boolean(streamsMap[qCardId]?.isStreaming);
+      if (!stillBusy) {
+        setQueuedSubmissionByCard((prev) => {
+          if (!(qCardId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[qCardId];
+          return next;
+        });
+        void executeSubmitForCard(qCardId, payload);
+      }
+    }
+  }, [
+    executeSubmitForCard,
+    queuedSubmissionByCard,
+    regeneratingByCard,
+    rewindingCardIds,
+    selectingVariantByCard,
+    stateSettlingByCard,
+    submittingCardIds,
+    stream?.isStreaming,
+  ]);
 
   // 2. 中断流式生成
   const handleAbort = useCallback(async () => {
@@ -561,6 +691,14 @@ export default function ChatScreen() {
           delete next[targetCardId];
           return next;
         });
+        setQueuedSubmissionByCard((prev) => {
+          if (!(targetCardId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[targetCardId];
+          return next;
+        });
         setRewindVersionByCard((prev) => ({
           ...prev,
           [targetCardId]: (prev[targetCardId] ?? 0) + 1,
@@ -616,6 +754,82 @@ export default function ChatScreen() {
           }
           const next = new Set(prev);
           next.delete(targetCardId);
+          return next;
+        });
+      }
+    },
+    [activeCard, queryClient],
+  );
+
+  // 切换最新轮重生成候选版本（同步还原对应 Git 状态与世界书快照）
+  const handleSelectVariant = useCallback(
+    async (turnId: string, variantIndex: number) => {
+      if (!activeCard) {
+        return;
+      }
+      const targetCardId = activeCard.id;
+      if (
+        submittingRef.current.has(targetCardId) ||
+        targetCardId in regeneratingRef.current ||
+        targetCardId in stateSettlingRef.current ||
+        rewindingRef.current.has(targetCardId) ||
+        targetCardId in selectingVariantRef.current
+      ) {
+        return;
+      }
+
+      const debugMode = useUIStore.getState().directorDebugMode;
+      setSelectingVariantByCard((prev) => ({
+        ...prev,
+        [targetCardId]: turnId,
+      }));
+      try {
+        const switched = await selectTurnVariant(
+          targetCardId,
+          turnId,
+          variantIndex,
+          debugMode,
+        );
+        const activeDebugMode = useUIStore.getState().directorDebugMode;
+        queryClient.setQueryData<TurnRecord[]>(
+          queryKeys.turns(targetCardId, debugMode),
+          (prev) => upsertTurnInCache(prev, switched),
+        );
+        if (activeDebugMode === debugMode) {
+          markTurnSettledLocally(targetCardId, switched.id);
+        }
+        useStateHighlightStore.getState().clearCardHighlights(targetCardId);
+        if (activeDebugMode !== debugMode) {
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.turns(targetCardId, activeDebugMode),
+          });
+        } else {
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.turns(targetCardId, !debugMode),
+            refetchType: 'none',
+          });
+        }
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.card(targetCardId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.cardStatePrefix(targetCardId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ['cards', targetCardId, 'files'],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ['cards', targetCardId, 'fileContent'],
+        });
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '切换回复版本失败');
+      } finally {
+        setSelectingVariantByCard((prev) => {
+          if (!(targetCardId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[targetCardId];
           return next;
         });
       }
@@ -689,11 +903,13 @@ export default function ChatScreen() {
               isSubmitting={isSubmitting}
               isRegenerating={isRegenerating}
               isRegeneratingState={isRegeneratingState}
+              isSelectingVariant={isSelectingVariant}
               regeneratingTurnId={regeneratingTurnId}
               isBusy={isBusy}
               rewindVersion={rewindVersion}
               scrollTrigger={scrollTrigger}
               onRegenerate={handleRegenerate}
+              onSelectVariant={handleSelectVariant}
               onRewind={handleRewind}
               onRewindAndEdit={handleRewindAndEdit}
             />
@@ -705,8 +921,20 @@ export default function ChatScreen() {
                   (m) => m.id === activeCard.role_contract?.narrative?.viewpoint_character_id,
                 )?.name ?? activeCard.name
               }
-              isStreaming={isStreaming || isSubmitting || isRegenerating}
-              isBusy={isRewinding || isRegeneratingState}
+              isStreaming={
+                isSettlingOnly && !isRegenerating && !queuedSubmission
+                  ? false
+                  : isStreaming || isSubmitting || isRegenerating
+              }
+              isBusy={
+                isRewinding ||
+                isRegeneratingState ||
+                isSelectingVariant ||
+                Boolean(queuedSubmission)
+              }
+              isStateSettling={isSettlingOnly}
+              queuedSubmission={queuedSubmission}
+              onCancelQueued={handleCancelQueuedSubmission}
               playerAssistEnabled={Boolean(
                 activeCard.player_assist_config?.enabled,
               )}

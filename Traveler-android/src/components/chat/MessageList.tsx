@@ -120,6 +120,7 @@ export interface MessageListProps {
   isSubmitting: boolean;
   isRegenerating: boolean;
   isRegeneratingState?: boolean;
+  isSelectingVariant?: boolean;
   regeneratingTurnId?: string | null;
   isBusy: boolean;
   rewindVersion: number;
@@ -128,6 +129,10 @@ export interface MessageListProps {
     mode: RegenerateMode,
     hint?: string | null,
   ) => Promise<void>;
+  onSelectVariant?: (
+    turnId: string,
+    variantIndex: number,
+  ) => Promise<void> | void;
   onRewind: (turnIndex: number) => Promise<void>;
   /** 回退到本轮之前并将用户原文回填至输入框重新编辑 */
   onRewindAndEdit?: (
@@ -189,9 +194,11 @@ const BoundAssistantTurn = memo(function BoundAssistantTurn({
   isBusy,
   stateEnabled,
   isRegeneratingState,
+  isSelectingVariant,
   fallbackContextWindow,
   onQuickRegenerate,
   onRegenerateState,
+  onSelectVariant,
   onOpenActionSheet,
   stateChangesExpanded,
   onStateChangesExpandedChange,
@@ -205,9 +212,11 @@ const BoundAssistantTurn = memo(function BoundAssistantTurn({
   isBusy: boolean;
   stateEnabled: boolean;
   isRegeneratingState: boolean;
+  isSelectingVariant: boolean;
   fallbackContextWindow?: number | null;
   onQuickRegenerate: () => void;
   onRegenerateState: () => void;
+  onSelectVariant?: (turnId: string, variantIndex: number) => void;
   onOpenActionSheet: (
     turn: TurnRecord,
     isLatest: boolean,
@@ -230,9 +239,11 @@ const BoundAssistantTurn = memo(function BoundAssistantTurn({
       isBusy={isBusy}
       stateEnabled={stateEnabled}
       isRegeneratingState={isRegeneratingState}
+      isSelectingVariant={isSelectingVariant}
       fallbackContextWindow={fallbackContextWindow}
       onQuickRegenerate={onQuickRegenerate}
       onRegenerateState={onRegenerateState}
+      onSelectVariant={onSelectVariant}
       onOpenActionSheet={onOpenActionSheet}
       stateChangesExpanded={stateChangesExpanded}
       onStateChangesExpandedChange={onStateChangesExpandedChange}
@@ -280,14 +291,34 @@ const LiveTailRow = memo(function LiveTailRow({
     [onAssistantRef, slotKey],
   );
 
+  const { colors, radii } = useTheme();
   return (
     <View style={styles.turnRow}>
       {optimistic ? (
-        <UserBubble
-          content={optimistic.content}
-          createdAt={optimistic.createdAt}
-          isOptimistic
-        />
+        optimistic.content.length > 0 ? (
+          <UserBubble
+            content={optimistic.content}
+            createdAt={optimistic.createdAt}
+            isOptimistic
+          />
+        ) : (
+          <View style={{ alignItems: 'flex-end', paddingRight: 4 }}>
+            <View
+              style={{
+                paddingHorizontal: 11,
+                paddingVertical: 5,
+                borderRadius: radii.pill,
+                borderWidth: StyleSheet.hairlineWidth * 2,
+                borderColor: colors.border,
+                backgroundColor: colors.sidebar,
+              }}
+            >
+              <Text style={{ fontSize: 11.5, fontWeight: '500', color: colors.foregroundMuted }}>
+                静观其变 · 继续推进
+              </Text>
+            </View>
+          </View>
+        )
       ) : null}
 
       {showLiveAssistant ? (
@@ -320,9 +351,11 @@ interface TurnRowProps {
   isBusy: boolean;
   stateEnabled: boolean;
   isRegeneratingState: boolean;
+  isSelectingVariant: boolean;
   fallbackContextWindow?: number | null;
   onQuickRegenerate: () => void;
   onRegenerateState: () => void;
+  onSelectVariant?: (turnId: string, variantIndex: number) => void;
   onOpenActionSheet: (
     turn: TurnRecord,
     isLatest: boolean,
@@ -350,9 +383,11 @@ const TurnRow = memo(function TurnRow({
   isBusy,
   stateEnabled,
   isRegeneratingState,
+  isSelectingVariant,
   fallbackContextWindow = null,
   onQuickRegenerate,
   onRegenerateState,
+  onSelectVariant,
   onOpenActionSheet,
   onRequestRewindAndEdit,
   stateChangesExpanded,
@@ -382,6 +417,7 @@ const TurnRow = memo(function TurnRow({
     [onAssistantRef, slotKey],
   );
 
+  const { colors, radii } = useTheme();
   return (
     <View style={styles.turnRow}>
       {turn.origin !== 'proactive' && turn.user_content.length > 0 ? (
@@ -393,6 +429,23 @@ const TurnRow = memo(function TurnRow({
             onRequestRewindAndEdit ? handleUserRewindAndEdit : undefined
           }
         />
+      ) : turn.origin === 'user' && turn.user_content.length === 0 ? (
+        <View style={{ alignItems: 'flex-end', paddingRight: 4 }}>
+          <View
+            style={{
+              paddingHorizontal: 11,
+              paddingVertical: 5,
+              borderRadius: radii.pill,
+              borderWidth: StyleSheet.hairlineWidth * 2,
+              borderColor: colors.border,
+              backgroundColor: colors.sidebar,
+            }}
+          >
+            <Text style={{ fontSize: 11.5, fontWeight: '500', color: colors.foregroundMuted }}>
+              静观其变 · 继续推进
+            </Text>
+          </View>
+        </View>
       ) : null}
 
       <View
@@ -411,9 +464,11 @@ const TurnRow = memo(function TurnRow({
             isBusy={isBusy}
             stateEnabled={stateEnabled}
             isRegeneratingState={isRegeneratingState}
+            isSelectingVariant={isSelectingVariant}
             fallbackContextWindow={fallbackContextWindow}
             onQuickRegenerate={onQuickRegenerate}
             onRegenerateState={onRegenerateState}
+            onSelectVariant={onSelectVariant}
             onOpenActionSheet={onOpenActionSheet}
             stateChangesExpanded={stateChangesExpanded}
             onStateChangesExpandedChange={onStateChangesExpandedChange}
@@ -428,9 +483,11 @@ const TurnRow = memo(function TurnRow({
             isBusy={isBusy}
             stateEnabled={stateEnabled}
             isRegeneratingState={isRegeneratingState}
+            isSelectingVariant={isSelectingVariant}
             fallbackContextWindow={fallbackContextWindow}
             onQuickRegenerate={onQuickRegenerate}
             onRegenerateState={onRegenerateState}
+            onSelectVariant={onSelectVariant}
             onOpenActionSheet={onOpenActionSheet}
             stateChangesExpanded={stateChangesExpanded}
             onStateChangesExpandedChange={onStateChangesExpandedChange}
@@ -453,11 +510,13 @@ export function MessageList({
   isSubmitting,
   isRegenerating,
   isRegeneratingState = false,
+  isSelectingVariant = false,
   regeneratingTurnId = null,
   isBusy,
   rewindVersion,
   scrollTrigger,
   onRegenerate,
+  onSelectVariant,
   onRewind,
   onRewindAndEdit,
 }: MessageListProps) {
@@ -1947,6 +2006,13 @@ export function MessageList({
     void onRegenerate('state_only', null);
   }, [onRegenerate]);
 
+  const handleSelectTurnVariant = useCallback(
+    (turnId: string, variantIndex: number) => {
+      void onSelectVariant?.(turnId, variantIndex);
+    },
+    [onSelectVariant],
+  );
+
   const handleBriefExpandedChange = useCallback(
     (expanded: boolean) => {
       if (expanded) {
@@ -2053,9 +2119,11 @@ export function MessageList({
           isBusy={effectiveBusy}
           stateEnabled={currentCard.state_config?.enabled !== false}
           isRegeneratingState={isLatest && isRegeneratingState}
+          isSelectingVariant={isLatest && isSelectingVariant}
           fallbackContextWindow={fallbackContextWindow}
           onQuickRegenerate={handleQuickRegenerate}
           onRegenerateState={handleRegenerateState}
+          onSelectVariant={onSelectVariant ? handleSelectTurnVariant : undefined}
           onOpenActionSheet={handleOpenActionSheet}
           onRequestRewindAndEdit={
             onRewindAndEdit ? handleRequestRewindAndEdit : undefined
@@ -2078,13 +2146,16 @@ export function MessageList({
       handleOpenActionSheet,
       handleQuickRegenerate,
       handleRegenerateState,
+      handleSelectTurnVariant,
       handleRequestRewindAndEdit,
       handleStateChangesExpandedChange,
       isRegeneratingState,
+      isSelectingVariant,
       latestPersistedTurnId,
       matchedTurnIdInList,
       modelContextWindowMap,
       onRewindAndEdit,
+      onSelectVariant,
       pendingPlaceholder,
       shouldRenderTailLiveAssistant,
       shouldRenderTailOptimistic,

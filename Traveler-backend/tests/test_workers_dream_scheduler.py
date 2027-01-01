@@ -1200,3 +1200,138 @@ async def test_scheduler_heartbeat_inactive_for_unused_or_greeting_only_card(
         await db.close()
 
 
+@pytest.mark.asyncio
+async def test_recall_main_recent_memories_recalls_daily_facts_without_back_leak(tmp_path: Path) -> None:
+    """验证 recall_main_recent_memories 从前台未归档 daily 记忆补召回相关事实行，且严格隔离 back_memory 并去重常驻记忆。"""
+    from app.engine.context_assembler import recall_main_recent_memories
+
+    driver = _FakeDriver(lambda *_: '{"keep_ids": [1], "summary": "ok"}')
+    settings, db, repo, _, runtime, _, _ = await _setup_env(tmp_path, driver)
+    try:
+        card = await repo.upsert_card(
+            CardRecord(
+                id="Card_MemRecall",
+                name="阮宁",
+                role_contract=make_role_contract("阮宁"),
+            )
+        )
+        vfs = runtime.get_card_vfs(card.id)
+        await vfs.ensure_card_workspace_scaffold(card.name)
+
+        # 写入前台未归档 daily 记忆与导演侧机密 daily 记忆并重建 FTS5
+        await vfs.write_file(
+            AgentRole.SHADOW_MEMORY_EXTRACTOR,
+            "MainAgentWorkSpace/Memories/daily/2026-12-29.md",
+            (
+                "- [T12|event] 林泽把装有八百元押金收据的牛皮纸信封放进床头木抽屉第二格\n"
+                "- [T15|event] 阮宁在厨房煮了两碗青菜挂面\n"
+                "- [T79|event] 两人刚把湿衣服晾到阳台\n"
+            ),
+        )
+        await vfs.write_file(
+            AgentRole.SHADOW_MEMORY_EXTRACTOR,
+            "BackAgentWorkSpace/Memories/daily/2026-12-29.md",
+            "- [T12|event] 幕后凶手已在牛皮纸信封背面留下暗记\n",
+        )
+        await vfs.rebuild_fts_index()
+
+        recalled = await recall_main_recent_memories(
+            repo=repo,
+            card_id=card.id,
+            query_text="我打开床头木抽屉找那张押金收据信封",
+            exclude_prompt_text="- [T15|event] 阮宁在厨房煮了两碗青菜挂面",
+            recent_verbatim_turn_indices={78, 79, 80},
+        )
+        assert "### 近期事件记忆片段 (Memories/daily)" in recalled
+        assert "八百元押金收据" in recalled
+        assert "幕后凶手" not in recalled
+        assert "青菜挂面" not in recalled
+        assert "湿衣服晾到阳台" not in recalled
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_desktop_past_daily_logs_auto_catchup_and_preserve_hot_prefix_cache(tmp_path: Path) -> None:
+    """验证桌面跨天遗留未归档旧 daily 日志时自动触发静默补做梦，并在热聊期仅标 prefix_dirty 保活缓存。"""
+    driver = _FakeDriver(
+        lambda *_: json.dumps(
+            {
+                "keep_ids": [1],
+                "summary": "沉淀昨日关键承诺",
+                "conflicts_resolved": [],
+                "expired_items": [],
+            },
+            ensure_ascii=False,
+        )
+    )
+    settings, db, repo, registry, runtime, ws_manager, _ = await _setup_env(tmp_path, driver)
+    utc = UTC
+    try:
+        now_ts_val = int(datetime(2026, 5, 2, 10, 0, 0, tzinfo=utc).timestamp())
+        card = await repo.upsert_card(
+            CardRecord(
+                id="Card_DesktopCatchup",
+                name="测试主角",
+                role_contract=make_role_contract("测试主角"),
+                last_user_activity_at=now_ts_val - 60,  # 1 分钟前刚活跃（处于 15 分钟热聊保护期内）
+                frozen_system_prompt="FROZEN_V1",
+                frozen_prompt_version=1,
+                prefix_dirty=False,
+            )
+        )
+        vfs = runtime.get_card_vfs(card.id)
+        await vfs.ensure_card_workspace_scaffold(card.name)
+        await runtime.get_git_tracker(card.id).ensure_repo()
+
+        # 写入昨日（2026-05-01）未归档记忆日志（当前时刻为 2026-05-02 10:00，已错过凌晨 02:00 定时窗口）
+        await _seed_fact(
+            repo,
+            vfs,
+            card,
+            1,
+            "public",
+            "测试主角收下了玩家递来的旧怀表并答应妥善保管",
+            day="2026-05-01",
+        )
+
+        dreamer = MemoryDreamer(settings, repo, registry, runtime, ws_manager)
+        scheduler = IdleScheduler(
+            settings=settings,
+            repo=repo,
+            runtime=runtime,
+            memory_extractor=MemoryExtractor(settings, repo, registry, runtime),
+            compactor=ContextCompactor(settings, repo, registry, runtime, ws_manager),
+            dreamer=dreamer,
+            media_worker=None,
+            ws_manager=ws_manager,
+            tz=utc,
+        )
+
+        # 对话完成后排期：应自动识别错过凌晨 02:00 窗口的 2026-05-01 日志，标记 desktop_catchup 并提前至 45s 后
+        await scheduler.ensure_dream_job(card.id, now_epoch=now_ts_val)
+        await scheduler.schedule_post_turn_jobs(card.id, "nonexistent-turn", now_epoch=now_ts_val)
+        dream_jobs = await repo.list_jobs(card_id=card.id, job_type="dream", status="pending")
+        assert len(dream_jobs) == 1
+        assert dream_jobs[0].payload.get("desktop_catchup") is True
+        assert dream_jobs[0].run_at <= now_ts_val + 45
+
+        # 推进 50 秒触发调度：即使 1 分钟前刚活跃，catchup 也应完成写盘与归档，但保留 frozen_prompt_version=1 并置 prefix_dirty=True
+        await repo.cancel_pending_jobs(card.id, job_types=["memory_extract"])
+        claimed = await scheduler.tick_once(now_epoch=now_ts_val + 50)
+        assert claimed == 1
+
+        updated_card = await repo.get_card(card.id)
+        assert updated_card is not None
+        assert updated_card.frozen_prompt_version == 1
+        assert updated_card.frozen_system_prompt == "FROZEN_V1"
+        assert updated_card.prefix_dirty is True
+        assert (vfs.card_dir / "MainAgentWorkSpace/Memories/daily/archive/2026-05-01.md").is_file()
+        assert not (vfs.card_dir / "MainAgentWorkSpace/Memories/daily/2026-05-01.md").exists()
+        mem_content = (vfs.card_dir / "MainAgentWorkSpace/Memories/MEMORY.md").read_text(encoding="utf-8")
+        assert "旧怀表" in mem_content
+    finally:
+        await db.close()
+
+
+

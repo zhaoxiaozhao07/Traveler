@@ -33,7 +33,7 @@ from app.llm.utils import AbortError, parse_json_with_repair
 from app.narrative import RoleContract
 from app.state.ownership import invalid_inventory_update, pending_note
 from app.state.schema import StateCurrent, StateSchema
-from app.state.validator import apply_state_patches
+from app.state.validator import apply_state_patches, detect_raw_patches_json_bleed
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +68,10 @@ STATE_AGENT_SYSTEM_PROMPT = (
     "1. 仅输出实际发生变化的字段；若无明确依据表明任何字段需要变动，必须返回 {\"patches\": []}。\n"
     "2. 严禁输出 <state_schema> 未定义的 key；所有 key 必须是一级扁平键名。\n"
     "3. 数值型字段（gauge / number）优先使用 op=\"delta\" 表达增量变动，单轮变动幅度须克制并遵守 update_rule 与 max_delta_per_turn。\n"
-    "4. 文本型字段（text）使用 op=\"set\"，简明准确不超过 500 字。\n"
-    "5. 标签列表字段（tags）使用 op=\"add\" / \"remove\" / \"set\"。\n"
+    "4. 文本型字段（text）使用 op=\"set\"，简明准确不超过 500 字；字符串内部禁止混入未转义的英文双引号（引用词请统一使用中文引号「」或“”）。\n"
+    "5. 标签列表字段（tags）使用 op=\"add\" / \"remove\" / \"set\"。对于物品栏与状态标签必须执行“有进有出”的动态代谢核销："
+    "当食物/药品等一次性消耗品已被吃掉或用完、零钱/过渡单据已并入总账、旧草稿已被替换或临时状态已结束时，"
+    "必须主动用 op=\"remove\" 移除已消耗或过期的旧条目（说明或位置更新时先 remove 旧条目再 add 新条目），严禁只增不减堆砌历史流水账。\n"
     "6. 每条补丁的 reason 简明扼要（不超过 40 字），说明本轮触发变动的具体剧情依据。\n"
     "7. 每条补丁原样返回字段的 owner_id（无归属用空字符串）。分清角色回复中的叙述、引语、玩家原话，严禁串用不同人物的量表。"
     "present_characters 仅用契约（含已登场的幕后人物）中的标准人物姓名；被提及不表示在场。归属不明时不更新。\n"
@@ -504,18 +506,27 @@ class StateAgentExecutor:
 
         raw_text = _extract_text_from_blocks(reply.content)
         raw_patches = _extract_patches_list(raw_text)
+        bleed_issue = detect_raw_patches_json_bleed(raw_patches) if raw_patches is not None else None
 
-        # 若首次返回畸形 JSON 且剩余超时预算充裕、未被中断，自动附加纠错提示重试 1 次
-        if raw_patches is None and (abort_event is None or not abort_event.is_set()):
+        # 若首次返回畸形 JSON 或检测到未闭合引号吞并相邻字段（JSON 串味），且剩余超时预算充裕、未被中断，自动附加纠错提示重试 1 次
+        if (raw_patches is None or bleed_issue is not None) and (
+            abort_event is None or not abort_event.is_set()
+        ):
             elapsed = time.monotonic() - started_monotonic
             remaining = eff_timeout - elapsed
             if remaining >= STATE_FORMAT_RETRY_MIN_REMAINING_SECONDS:
                 logger.warning(
-                    "角色卡 %s 第 %d 轮 StateAgent 首次输出 JSON 解析失败（slot=%s），尝试自动纠错重试一次（剩余 %.1fs）",
+                    "角色卡 %s 第 %d 轮 StateAgent 首次输出格式异常（slot=%s, reason=%s），尝试自动纠错重试一次（剩余 %.1fs）",
                     card_id,
                     turn_index,
                     slot_name,
+                    bleed_issue or "json_parse_failed",
                     remaining,
+                )
+                retry_reason_prefix = (
+                    f"检测到你刚才输出的 JSON 字符串存在结构串味（{bleed_issue}）。"
+                    if bleed_issue
+                    else '你刚才的输出未能解析为合法的 {"patches": [...]} JSON。'
                 )
                 retry_ctx = LLMContext(
                     system_prompt=STATE_AGENT_SYSTEM_PROMPT,
@@ -529,8 +540,9 @@ class StateAgentExecutor:
                         ),
                         UserMessage(
                             content=(
-                                '你刚才的输出未能解析为合法的 {"patches": [...]} JSON。'
-                                "请立即重新仅输出一个严格的 JSON 对象，所有字符串内部的引号必须使用中文引号或转义为 \\\"，"
+                                f"{retry_reason_prefix}"
+                                "请立即重新仅输出一个严格的 JSON 对象：确保每个字段之间用英文逗号正确分隔，"
+                                "所有字符串内部的引用统一使用中文引号「」或“”（或严格转义为 \\\"），"
                                 "不要包含任何额外解释文字。"
                             )
                         ),
@@ -552,7 +564,11 @@ class StateAgentExecutor:
                             8,
                         )
                     if retry_reply.stop_reason not in ("error", "aborted"):
-                        raw_patches = _extract_patches_list(_extract_text_from_blocks(retry_reply.content))
+                        retry_candidate = _extract_patches_list(
+                            _extract_text_from_blocks(retry_reply.content)
+                        )
+                        if retry_candidate is not None:
+                            raw_patches = retry_candidate
                 except Exception as retry_exc:
                     logger.warning(
                         "角色卡 %s 第 %d 轮 StateAgent JSON 纠错重试异常（slot=%s）: %s",

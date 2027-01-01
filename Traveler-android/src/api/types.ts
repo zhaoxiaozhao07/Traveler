@@ -96,6 +96,7 @@ export type SyncEventType =
 export type StreamPhase =
   | 'director_thinking'
   | 'main_streaming'
+  | 'narrative_polishing'
   | 'tool_running'
   | 'state_settling'
   | 'main_completed'
@@ -414,6 +415,7 @@ export interface PredictPlayerInputRequest {
   length_preset?: PlayerAssistLengthPreset | null;
   min_chars?: number | null;
   max_chars?: number | null;
+  request_id?: string | null;
 }
 
 export interface PredictPlayerInputResponse {
@@ -425,6 +427,18 @@ export interface PredictPlayerInputResponse {
   length_preset?: PlayerAssistLengthPreset;
   target_min_chars?: number;
   target_max_chars?: number;
+}
+
+export interface PlayerDirectionItem {
+  label: string;
+  intent: string;
+}
+
+export interface PredictPlayerDirectionsResponse {
+  card_id: string;
+  directions: PlayerDirectionItem[];
+  slot_used: SlotName;
+  model_used: string | null;
 }
 
 export interface MarkCardReadResponse {
@@ -610,6 +624,30 @@ export type ToolTraceEntry =
   | ErrorTraceEntry
   | Record<string, unknown>;
 
+export interface TurnVariantRecord {
+  assistant_content: AssistantContentBlock[] | null;
+  tool_trace?: ToolTraceEntry[];
+  director_tier?: DirectorTier | null;
+  director_note?: string | null;
+  pre_turn_commit?: string;
+  post_back_commit?: string;
+  post_turn_commit: string;
+  status?: TurnStatus;
+  model_used_main?: string | null;
+  api_type_used_main?: ApiType | null;
+  model_used_back?: string | null;
+  usage?: TurnUsage;
+  state_patches?: StatePatchRecord[];
+  role_snapshot?: {
+    contract: RoleContract;
+    present_before: string[];
+    present_after: string[];
+    pending_offers: Record<string, string>;
+    structured: boolean;
+  } | null;
+  created_at?: number;
+}
+
 export interface TurnRecord {
   role_snapshot?: {
     contract: RoleContract;
@@ -638,6 +676,10 @@ export interface TurnRecord {
   usage: TurnUsage;
   /** 本轮经 StateAgent 硬校验落盘的状态变动记录 */
   state_patches?: StatePatchRecord[];
+  /** 重生成保留的多候选版本快照列表 */
+  variants?: TurnVariantRecord[];
+  /** 当前激活的候选版本下标 */
+  active_variant_index?: number;
   created_at: number;
 }
 
@@ -645,6 +687,7 @@ export interface SubmitTurnRequest {
   content: string | UserContentBlock[];
   force_director?: boolean;
   hint?: string | null;
+  continue_scene?: boolean;
 }
 
 export interface AbortTurnResponse {
@@ -1400,6 +1443,12 @@ export interface WsToolEndPayload {
   agent?: 'main' | 'back';
 }
 
+export interface WsPlayerPredictDeltaPayload {
+  card_id: string;
+  request_id: string;
+  delta: string;
+}
+
 // =============================================================================
 // 角色卡构建师工作台（Architect）领域模型与接口契约
 // =============================================================================
@@ -1673,6 +1722,13 @@ export type WsTransientFrame =
       card_id: string | null;
       event_type: 'tool_end';
       payload: WsToolEndPayload;
+      ts: number;
+    }
+  | {
+      kind: 'transient';
+      card_id: string | null;
+      event_type: 'player_predict_delta';
+      payload: WsPlayerPredictDeltaPayload;
       ts: number;
     }
   | {

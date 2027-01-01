@@ -61,6 +61,7 @@ import type {
   ModelSlotItemRequest,
   ModelSlotRecord,
   MultipartFilePart,
+  PredictPlayerDirectionsResponse,
   PredictPlayerInputRequest,
   PredictPlayerInputResponse,
   ProbeJsonResponse,
@@ -293,6 +294,20 @@ export function predictPlayerInput(
   );
 }
 
+export function predictPlayerDirections(
+  cardId: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<PredictPlayerDirectionsResponse> {
+  return transportManager.requestJson<PredictPlayerDirectionsResponse>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/predict-directions`,
+    {
+      method: 'POST',
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs ?? 45_000,
+    },
+  );
+}
+
 export function listTurns(
   cardId: string,
   params?: { before?: number; limit?: number; debug?: boolean },
@@ -347,6 +362,22 @@ export function regenerateTurn(
       body,
       signal,
       query: { debug: options?.debug ? 1 : undefined },
+    },
+  );
+}
+
+export function selectTurnVariant(
+  cardId: string,
+  turnId: string,
+  index: number,
+  debug = false,
+): Promise<TurnRecord> {
+  return transportManager.requestJson<TurnRecord>(
+    `/api/v1/cards/${encodeURIComponent(cardId)}/turns/${encodeURIComponent(turnId)}/variant`,
+    {
+      method: 'POST',
+      query: { debug: debug ? 1 : undefined },
+      body: { index },
     },
   );
 }

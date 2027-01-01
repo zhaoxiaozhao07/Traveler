@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
@@ -666,10 +665,11 @@ async def test_player_brief_visible_to_back_agent_but_strictly_hidden_from_main_
     tmp_path: Path,
 ) -> None:
     """验证三视角安全铁律：player_brief 仅注入 BackAgent 供掌握玩家边界，绝对不进入 MainAgent System Prompt。"""
+    import yaml
+
     from app.engine.context_assembler import build_back_system_prompt, build_main_system_prompt
     from app.narrative import role_fields
     from app.sandbox.vfs import CardVFS
-    import yaml
 
     card_dir = tmp_path / "CardBriefTest"
     (card_dir / "MainAgentWorkSpace").mkdir(parents=True)
@@ -716,5 +716,58 @@ async def test_player_brief_visible_to_back_agent_but_strictly_hidden_from_main_
     assert secret_brief_marker not in main_prompt
     assert secret_brief_marker in back_prompt
     assert "玩家开局背景简报" in back_prompt
+
+
+def test_audit_warns_when_protagonist_own_state_hidden_from_main_agent() -> None:
+    """验证单主角视角下将主角自身心声/信任度误设为 visible_to_main=false 时触发明确审计告警。"""
+    session, drafts = _make_base_session_and_clean_drafts()
+    for d in drafts:
+        if d.rel_path == "State/schema.json":
+            data = json.loads(d.draft_content)
+            data["fields"].append(
+                {
+                    "key": "ruanning_thoughts",
+                    "label": "阮宁当前心声",
+                    "type": "text",
+                    "group": "scene",
+                    "owner_id": "ruanning",
+                    "default": "害怕他又发脾气",
+                    "pinned": False,
+                    "hidden": True,
+                    "visible_to_main": False,
+                    "update_rule": "每轮更新阮宁内心想法。",
+                }
+            )
+            d.draft_content = json.dumps(data, ensure_ascii=False, indent=2)
+        elif d.rel_path == "State/current.json":
+            cur = json.loads(d.draft_content)
+            cur["values"]["ruanning_thoughts"] = "害怕他又发脾气"
+            d.draft_content = json.dumps(cur, ensure_ascii=False, indent=2)
+    res = audit_draft_workspace(session, drafts)
+    assert res["errors"] == []
+    assert any("ruanning_thoughts" in w and "visible_to_main=false" in w for w in res["warnings"])
+
+
+def test_audit_warns_on_pacing_style_and_cooldown_mismatch() -> None:
+    """验证包含 hidden_cast 的慢热卡误配 slice_of_life 或冷却轮数与 AGENTS.md 不一致时触发告警。"""
+    session, drafts = _make_base_session_and_clean_drafts()
+    for d in drafts:
+        if d.rel_path == "card.yaml":
+            d.draft_content += (
+                "\ntrigger_config:\n"
+                "  mode: fixed\n"
+                "  min_turns: 3\n"
+                "  max_turns: 5\n"
+                "  pacing_style: slice_of_life\n"
+                "  min_event_cooldown: 5\n"
+            )
+        elif d.rel_path == "BackAgentWorkSpace/AGENTS.md":
+            d.draft_content += "\n- 每次抛出压力源后进入事件后冷却期 3 轮，严禁连发冲突。\n"
+    res = audit_draft_workspace(session, drafts)
+    assert res["errors"] == []
+    assert any("slice_of_life" in w and "slow_burn" in w for w in res["warnings"])
+    assert any("冷却期为 3 轮" in w and "min_event_cooldown (5)" in w for w in res["warnings"])
+
+
 
 

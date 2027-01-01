@@ -106,6 +106,8 @@ CREATE TABLE IF NOT EXISTS turns (
     usage_json          TEXT DEFAULT '{}',
     state_patches_json  TEXT NOT NULL DEFAULT '[]',
     role_snapshot_json  TEXT,
+    variants_json       TEXT NOT NULL DEFAULT '[]',
+    active_variant_index INTEGER NOT NULL DEFAULT 0,
     created_at          INTEGER NOT NULL,
     UNIQUE(card_id, turn_index)
 );
@@ -418,6 +420,14 @@ class Database:
         if "state_patches_json" not in turn_cols:
             await conn.execute(
                 "ALTER TABLE turns ADD COLUMN state_patches_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "variants_json" not in turn_cols:
+            await conn.execute(
+                "ALTER TABLE turns ADD COLUMN variants_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "active_variant_index" not in turn_cols:
+            await conn.execute(
+                "ALTER TABLE turns ADD COLUMN active_variant_index INTEGER NOT NULL DEFAULT 0"
             )
 
         async with conn.execute("PRAGMA table_info(compactions)") as cursor:

@@ -327,6 +327,38 @@ def _parse_daily_filename_date(filename: str) -> date | None:
         return None
 
 
+def oldest_unarchived_past_daily_date(card_dir: Path, today_date: date) -> date | None:
+    """查找双工作区 Memories/daily/ 下早于 today_date 且尚未归档的最早一篇非空每日记忆日志日期。"""
+    root = Path(card_dir)
+    oldest: date | None = None
+    for workspace in ("BackAgentWorkSpace", "MainAgentWorkSpace"):
+        daily_dir = root / workspace / "Memories" / "daily"
+        if not daily_dir.is_dir():
+            continue
+        try:
+            entries = list(daily_dir.iterdir())
+        except OSError:
+            continue
+        for item in entries:
+            if not item.is_file() or item.is_symlink():
+                continue
+            file_date = _parse_daily_filename_date(item.name)
+            if file_date is None or file_date >= today_date:
+                continue
+            try:
+                if item.stat().st_size > 0 and item.read_bytes().decode("utf-8-sig").strip():
+                    if oldest is None or file_date < oldest:
+                        oldest = file_date
+            except (OSError, UnicodeDecodeError):
+                continue
+    return oldest
+
+
+def has_unarchived_past_daily_logs(card_dir: Path, today_date: date) -> bool:
+    """检查双工作区 Memories/daily/ 下是否存在早于 today_date 且尚未归档的非空每日记忆日志。"""
+    return oldest_unarchived_past_daily_date(card_dir, today_date) is not None
+
+
 def _archive_daily_file_sync(card_dir: Path, workspace: str, filename: str) -> str | None:
     """将已消费的早于今日的旧 daily/YYYY-MM-DD.md 原子归档移入 daily/archive/ 目录。"""
     if not _DAILY_FILENAME_DATE_RE.match(filename):
@@ -415,8 +447,9 @@ class MemoryDreamer:
         workspace: str,
         *,
         last_dream_at: int = 0,
+        today_date: date | None = None,
     ) -> list[DailyLogFile]:
-        """按日期升序读取单个工作区未归档且新于 last_dream_at 水位的 Memories/daily/*.md 文件。"""
+        """按日期升序读取单个工作区未归档且新于 last_dream_at 水位（或跨天遗留未归档）的 Memories/daily/*.md 文件。"""
         daily_dir = f"{workspace}/Memories/daily"
         try:
             entries = await vfs.list_dir(AgentRole.SHADOW_DREAMER, daily_dir)
@@ -447,7 +480,7 @@ class MemoryDreamer:
             except OSError:
                 continue
 
-            # 增量水位过滤：跳过 mtime 与日期均不晚于上次做梦水位的已消费日志
+            # 增量水位过滤：跳过 mtime 与日期均不晚于上次做梦水位的已消费当日日志；跨天仍未归档的旧日志一律纳入消费归档
             if last_dream_at > 0:
                 is_mtime_newer = file_mtime > float(last_dream_at)
                 is_date_newer = (
@@ -455,7 +488,12 @@ class MemoryDreamer:
                     and last_dream_date is not None
                     and file_date > last_dream_date
                 )
-                if not (is_mtime_newer or is_date_newer):
+                is_unarchived_past = (
+                    file_date is not None
+                    and today_date is not None
+                    and file_date < today_date
+                )
+                if not (is_mtime_newer or is_date_newer or is_unarchived_past):
                     continue
 
             try:
@@ -548,6 +586,7 @@ class MemoryDreamer:
         workspace: str,
         manual: bool,
         last_dream_at: int = 0,
+        today_date: date | None = None,
         roles: RoleContract,
         apply_pinned_prompt: bool | None = None,
     ) -> WorkspaceDreamPlan:
@@ -561,6 +600,7 @@ class MemoryDreamer:
             vfs,
             workspace,
             last_dream_at=0 if manual else last_dream_at,
+            today_date=today_date,
         )
 
         plan = WorkspaceDreamPlan(
@@ -699,9 +739,10 @@ class MemoryDreamer:
         card_id: str,
         *,
         manual: bool = False,
+        catchup: bool = False,
         now_epoch: int | None = None,
     ) -> dict[str, Any]:
-        """执行指定角色卡的离线记忆沉淀整理（含增量水位、活跃礼让、旧日志归档与前缀刷新）。"""
+        """执行指定角色卡的离线记忆沉淀整理（支持增量水位、活跃礼让、桌面跨天静默补做梦与缓存保活）。"""
         dream_started_at = now_epoch if now_epoch is not None else now_ts()
         card = await self.repo.get_card(card_id)
         if card is None:
@@ -712,8 +753,8 @@ class MemoryDreamer:
             logger.info("角色卡 %s 已关闭自动做梦开关（dream_config.enabled=False），跳过定时执行", card_id)
             return {"status": "skipped", "card_id": card_id, "reason": "dream_disabled"}
 
-        # 自动触发入口活跃礼让（15 分钟交互礼让 + 在线查看礼让）
-        if not manual:
+        # 自动触发入口活跃礼让（15 分钟交互礼让 + 在线查看礼让）；catchup 跨天补做梦允许后台静默执行并在落盘期保护缓存
+        if not manual and not catchup:
             if (
                 card.last_user_activity_at > 0
                 and (dream_started_at - card.last_user_activity_at) < DREAM_ACTIVE_YIELD_SECONDS
@@ -747,6 +788,7 @@ class MemoryDreamer:
         baseline_last_activity = card.last_user_activity_at
         vfs = self.runtime.get_card_vfs(card_id)
         git_tracker = self.runtime.get_git_tracker(card_id)
+        today_date = datetime.fromtimestamp(dream_started_at).date()
 
         # 双工作区彻底隔离分阶段整理：先导演侧，再演员侧
         back_plan = await self._consolidate_workspace(
@@ -755,6 +797,7 @@ class MemoryDreamer:
             workspace="BackAgentWorkSpace",
             manual=manual,
             last_dream_at=card.last_dream_at,
+            today_date=today_date,
             roles=card.role_contract,
             apply_pinned_prompt=card.use_pinned_system_prompts,
         )
@@ -764,6 +807,7 @@ class MemoryDreamer:
             workspace="MainAgentWorkSpace",
             manual=manual,
             last_dream_at=card.last_dream_at,
+            today_date=today_date,
             roles=card.role_contract,
             apply_pinned_prompt=card.use_pinned_system_prompts,
         )
@@ -774,7 +818,7 @@ class MemoryDreamer:
         archived_files: list[str] = []
         commit_sha: str | None = None
         fts_indexed_docs = 0
-        today_date = datetime.fromtimestamp(dream_started_at).date()
+        cache_preserved = False
 
         card_lock = self.runtime.get_card_lock(card_id)
         async with card_lock:
@@ -790,7 +834,8 @@ class MemoryDreamer:
             if latest_card is None:
                 return {"status": "skipped", "card_id": card_id, "reason": "card_deleted"}
 
-            # 持锁落盘前二次校验用户活跃度与在线查看状态，活跃时礼让绝不击穿热对话缓存
+            # 持锁落盘前二次校验用户活跃度与在线查看状态，活跃时保护热对话 Prefix Cache
+            is_hot_session = False
             if not manual:
                 check_now = dream_started_at if now_epoch is not None else now_ts()
                 user_became_active = (
@@ -800,7 +845,8 @@ class MemoryDreamer:
                         and (check_now - latest_card.last_user_activity_at) < DREAM_ACTIVE_YIELD_SECONDS
                     )
                 )
-                if user_became_active or self.ws_manager.is_card_actively_viewed(card_id):
+                is_hot_session = user_became_active or self.ws_manager.is_card_actively_viewed(card_id)
+                if is_hot_session and not catchup:
                     defer_until = check_now + DREAM_ACTIVE_YIELD_SECONDS
                     logger.info(
                         "角色卡 %s 做梦持锁落盘前检测到用户活跃/在线查看，主动礼让顺延至 %d 以保护热缓存",
@@ -851,22 +897,32 @@ class MemoryDreamer:
             if written_files or archived_files:
                 commit_sha = await git_tracker.commit_snapshot("chore(dreamer): 离线记忆整理沉淀与旧日志归档")
 
-            # 有实际写盘、日志归档、前缀已脏或手动触发时，重建 FTS5、刷新 Frozen Prefix 并同步事件
+            # 有实际写盘、日志归档、前缀已脏或手动触发时，重建 FTS5；热聊期 catchup 仅标 prefix_dirty 保活缓存
             should_refresh = bool(written_files) or bool(archived_files) or latest_card.prefix_dirty or manual
             frozen_version = latest_card.frozen_prompt_version
             if should_refresh:
                 fts_indexed_docs = await vfs.rebuild_fts_index()
-                has_img_fn = getattr(self.runtime, "has_main_image_tools", None)
-                has_img_tools = bool(has_img_fn()) if callable(has_img_fn) else False
-                _, updated_card = await ensure_frozen_system_prompt(
-                    repo=self.repo,
-                    card=latest_card,
-                    vfs=vfs,
-                    card_dir=vfs.card_dir,
-                    global_skills_dir=self.settings.global_skills_dir,
-                    force_rebuild=True,
-                    has_image_tools=has_img_tools,
-                )
+                if catchup and is_hot_session and not manual:
+                    cache_preserved = True
+                    if written_files or archived_files:
+                        await self.repo.mark_prefix_dirty(card_id)
+                    updated_card = await self.repo.get_card(card_id) or latest_card
+                    logger.info(
+                        "角色卡 %s 跨天补做梦已完成磁盘归档与 FTS5 重建；当前处于活跃会话，已置 prefix_dirty=True 保活热缓存",
+                        card_id,
+                    )
+                else:
+                    has_img_fn = getattr(self.runtime, "has_main_image_tools", None)
+                    has_img_tools = bool(has_img_fn()) if callable(has_img_fn) else False
+                    _, updated_card = await ensure_frozen_system_prompt(
+                        repo=self.repo,
+                        card=latest_card,
+                        vfs=vfs,
+                        card_dir=vfs.card_dir,
+                        global_skills_dir=self.settings.global_skills_dir,
+                        force_rebuild=True,
+                        has_image_tools=has_img_tools,
+                    )
                 frozen_version = updated_card.frozen_prompt_version
                 await self.ws_manager.emit_sync_event(
                     self.repo,
@@ -875,6 +931,8 @@ class MemoryDreamer:
                         "card_id": card_id,
                         "reason": "dreamed",
                         "manual": manual,
+                        "catchup": catchup,
+                        "cache_preserved": cache_preserved,
                         "written_files": written_files,
                         "archived_files": archived_files,
                         "commit_sha": commit_sha,
@@ -891,6 +949,8 @@ class MemoryDreamer:
             "rejected": rejected,
             "card_id": card_id,
             "manual": manual,
+            "catchup": catchup,
+            "cache_preserved": cache_preserved,
             "written_files": written_files,
             "archived_files": archived_files,
             "last_dream_at": latest_card.last_dream_at,

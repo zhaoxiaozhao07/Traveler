@@ -64,6 +64,19 @@ MAX_MAIN_TOOL_STEPS = 6
 _DELTA_BROADCAST_COALESCE_SECONDS = 0.03
 _DELTA_BROADCAST_COALESCE_MAX_CHARS = 64
 _ALLOWED_TOOL_TOKEN_RE = re.compile(r"[\s,]+")
+_INTERNAL_XML_LEAK_RE = re.compile(
+    r"<\s*/?\s*(?:user_input|director_note|world_recall|conversation_summary|current_state|image_gen_directive|style_preset_post)\b",
+    re.IGNORECASE,
+)
+_BARE_MACRO_LEAK_RE = re.compile(r"\{\{\s*(?:char|user)\s*\}\}", re.IGNORECASE)
+
+
+def _has_hard_narrative_leak(text: str) -> bool:
+    """判定候选正文是否存在不可软放行的硬性协议泄漏（空文本、未替换宏占位符或内部 XML 标签裸露）。"""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    return bool(_BARE_MACRO_LEAK_RE.search(cleaned) or _INTERNAL_XML_LEAK_RE.search(cleaned))
 
 
 class MainAgentResult(BaseModel):
@@ -1003,16 +1016,18 @@ class MainAgentExecutor:
             last_delta_sent_at = 0.0
             emitted_first_keys: set[tuple[str, int]] = set()
 
-            async def _flush_pending_delta() -> None:
+            async def _flush_pending_delta(
+                _parts: list[str] = pending_delta_parts,
+            ) -> None:
                 nonlocal pending_delta_type, pending_delta_index, pending_delta_chars, last_delta_sent_at
-                if not pending_delta_parts or pending_delta_type is None or pending_delta_index is None:
-                    pending_delta_parts.clear()
+                if not _parts or pending_delta_type is None or pending_delta_index is None:
+                    _parts.clear()
                     pending_delta_chars = 0
                     return
-                merged = "".join(pending_delta_parts)
+                merged = "".join(_parts)
                 ev_type = pending_delta_type
                 c_idx = pending_delta_index
-                pending_delta_parts.clear()
+                _parts.clear()
                 pending_delta_chars = 0
                 pending_delta_type = None
                 pending_delta_index = None
@@ -1027,7 +1042,13 @@ class MainAgentExecutor:
                     card_id=card.id,
                 )
 
-            async def _emit_delta_throttled(ev_type: str, content_index: int, delta: str) -> None:
+            async def _emit_delta_throttled(
+                ev_type: str,
+                content_index: int,
+                delta: str,
+                _parts: list[str] = pending_delta_parts,
+                _first_keys: set[tuple[str, int]] = emitted_first_keys,
+            ) -> None:
                 nonlocal pending_delta_type, pending_delta_index, pending_delta_chars, last_delta_sent_at
                 if not delta:
                     return
@@ -1035,14 +1056,14 @@ class MainAgentExecutor:
                 now_mono = time.monotonic()
 
                 # 切换事件类型或 content_index 前必须先保序刷出旧缓冲
-                if pending_delta_parts and (
+                if _parts and (
                     pending_delta_type != ev_type or pending_delta_index != content_index
                 ):
                     await _flush_pending_delta()
 
                 # 每个分段的首帧立即直发保证 TTFT 零延迟
-                if key not in emitted_first_keys:
-                    emitted_first_keys.add(key)
+                if key not in _first_keys:
+                    _first_keys.add(key)
                     last_delta_sent_at = now_mono
                     await self.ws_manager.broadcast_transient(
                         ev_type,
@@ -1057,7 +1078,7 @@ class MainAgentExecutor:
 
                 pending_delta_type = ev_type
                 pending_delta_index = content_index
-                pending_delta_parts.append(delta)
+                _parts.append(delta)
                 pending_delta_chars += len(delta)
 
                 if (
@@ -1234,6 +1255,14 @@ class MainAgentExecutor:
 
                 issue = review(visible)
                 if issue:
+                    polishing_payload: dict[str, Any] = {"phase": "narrative_polishing"}
+                    if turn_id is not None:
+                        polishing_payload["turn_id"] = turn_id
+                    await self.ws_manager.broadcast_transient(
+                        "phase",
+                        polishing_payload,
+                        card_id=card.id,
+                    )
                     corr_started_at = time.monotonic()
                     correction = await self.llm_registry.complete_for_slot(
                         card.id, "main", LLMContext(
@@ -1265,23 +1294,47 @@ class MainAgentExecutor:
                     fixed_text = "\n".join(b.text for b in fixed).strip()
                     if correction.stop_reason == "aborted":
                         return _make_aborted_result()
-                    failed = correction.stop_reason != "stop" or not fixed_text or review(fixed_text)
-                    tool_trace.append({"type": "narrative_review", "reason": issue, "corrected": not failed})
-                    if failed:
-                        _attach_main_telemetry_metrics(
-                            total_usage,
-                            elapsed_seconds=llm_elapsed_seconds,
-                            last_context_tokens=last_step_context_tokens,
-                            context_window=resolved_context_window,
-                            has_visible_text=False,
+                    post_issue = review(fixed_text) if (correction.stop_reason == "stop" and fixed_text) else issue
+                    failed = correction.stop_reason != "stop" or not fixed_text or bool(post_issue)
+                    if not failed:
+                        tool_trace.append({"type": "narrative_review", "reason": issue, "corrected": True})
+                        accumulated_non_tool_blocks = list(fixed)
+                        step_msg = correction
+                    else:
+                        # 柔性防毁文降级：若二次重写仍命中轻微启发式正则，只要候选正文非空且无硬性宏/XML协议泄漏，保留可读正文软放行
+                        can_use_fixed = (
+                            correction.stop_reason == "stop"
+                            and bool(fixed_text)
+                            and not _has_hard_narrative_leak(fixed_text)
                         )
-                        return MainAgentResult(
-                            assistant_message=correction.model_copy(update={"content": [], "stop_reason": "error"}),
-                            assistant_content_dicts=[], status="error", error_message=f"叙事校验未通过：{issue}",
-                            tool_trace=tool_trace, usage=total_usage, model_used=model_used, api_type_used=api_type_used,
-                        )
-                    accumulated_non_tool_blocks = list(fixed)
-                    step_msg = correction
+                        can_use_original = bool(visible.strip()) and not _has_hard_narrative_leak(visible)
+                        if can_use_fixed or can_use_original:
+                            if can_use_fixed:
+                                accumulated_non_tool_blocks = list(fixed)
+                                step_msg = correction
+                            tool_trace.append(
+                                {
+                                    "type": "narrative_review",
+                                    "reason": issue,
+                                    "post_issue": str(post_issue or ""),
+                                    "corrected": False,
+                                    "soft_accepted": True,
+                                }
+                            )
+                        else:
+                            tool_trace.append({"type": "narrative_review", "reason": issue, "corrected": False})
+                            _attach_main_telemetry_metrics(
+                                total_usage,
+                                elapsed_seconds=llm_elapsed_seconds,
+                                last_context_tokens=last_step_context_tokens,
+                                context_window=resolved_context_window,
+                                has_visible_text=False,
+                            )
+                            return MainAgentResult(
+                                assistant_message=correction.model_copy(update={"content": [], "stop_reason": "error"}),
+                                assistant_content_dicts=[], status="error", error_message=f"叙事校验未通过：{issue}",
+                                tool_trace=tool_trace, usage=total_usage, model_used=model_used, api_type_used=api_type_used,
+                            )
                 final_msg = step_msg.model_copy(
                     update={"content": list(accumulated_non_tool_blocks)}
                 )

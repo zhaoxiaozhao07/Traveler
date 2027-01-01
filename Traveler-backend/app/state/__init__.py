@@ -18,6 +18,7 @@ from app.state.schema import (
     StateSchema,
     build_initial_state_current,
     filter_state_for_view,
+    find_blind_protagonist_fields,
     format_state_for_prompt,
     load_card_state_current,
     load_card_state_schema,
@@ -33,7 +34,11 @@ from app.state.state_agent import (
     StateAgentExecutor,
     StateSettlementResult,
 )
-from app.state.validator import apply_state_patches
+from app.state.validator import (
+    apply_state_patches,
+    detect_raw_patches_json_bleed,
+    has_json_bleed_artifact,
+)
 
 __all__ = [
     "DEFAULT_STATE_AGENT_TIMEOUT_SECONDS",
@@ -61,8 +66,11 @@ __all__ = [
     "StateSettlementResult",
     "apply_state_patches",
     "build_initial_state_current",
+    "detect_raw_patches_json_bleed",
     "filter_state_for_view",
+    "find_blind_protagonist_fields",
     "format_state_for_prompt",
+    "has_json_bleed_artifact",
     "load_card_state_current",
     "load_card_state_schema",
     "save_card_state_current",

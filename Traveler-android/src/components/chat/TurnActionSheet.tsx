@@ -11,6 +11,7 @@ import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import {
   ArrowLeft,
+  Check,
   Copy,
   FileText,
   History,
@@ -241,6 +242,7 @@ export function TurnActionSheet({
   const [panel, setPanel] = useState<TurnActionSheetInitialPanel>(initialPanel);
   const [directorHint, setDirectorHint] = useState('');
   const [editDraft, setEditDraft] = useState('');
+  const [recalcStateAfterEdit, setRecalcStateAfterEdit] = useState(true);
 
   const fullText = useMemo(() => extractAssistantFullText(turn), [turn]);
 
@@ -249,11 +251,17 @@ export function TurnActionSheet({
       setPanel(initialPanel);
       setDirectorHint('');
       setEditDraft(fullText);
+      setRecalcStateAfterEdit(true);
     }
   }, [visible, initialPanel, turn?.id, fullText]);
 
   const editMutation = useMutation({
-    mutationFn: (nextText: string) => {
+    mutationFn: ({
+      nextText,
+    }: {
+      nextText: string;
+      shouldRecalcState?: boolean;
+    }) => {
       if (!turn) {
         throw new Error('目标轮次不存在');
       }
@@ -264,7 +272,7 @@ export function TurnActionSheet({
         directorDebugMode,
       );
     },
-    onSuccess: (updated) => {
+    onSuccess: (updated, variables) => {
       queryClient.setQueryData<TurnRecord[]>(
         queryKeys.turns(updated.card_id, directorDebugMode),
         (prev) =>
@@ -276,6 +284,9 @@ export function TurnActionSheet({
       onTurnEdited?.(updated);
       toast.success('已保存修改后的回复正文');
       onClose();
+      if (variables.shouldRecalcState) {
+        void onRegenerate('state_only', null);
+      }
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : '保存修改失败');
@@ -479,6 +490,61 @@ export function TurnActionSheet({
             value={editDraft}
             onChangeText={setEditDraft}
           />
+          {canRegenerate && stateEnabled ? (
+            <Pressable
+              testID="turn-action-edit-recalc-state-toggle"
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: recalcStateAfterEdit }}
+              onPress={() => {
+                void Haptics.selectionAsync().catch(() => {});
+                setRecalcStateAfterEdit((v) => !v);
+              }}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 10,
+                paddingHorizontal: 12,
+                paddingVertical: 10,
+                borderRadius: radii.card,
+                borderWidth: StyleSheet.hairlineWidth * 2,
+                borderColor: recalcStateAfterEdit ? colors.accent : colors.border,
+                backgroundColor: recalcStateAfterEdit
+                  ? colors.accentSoft
+                  : colors.card,
+              }}
+            >
+              <View
+                style={{
+                  width: 18,
+                  height: 18,
+                  borderRadius: 5,
+                  borderWidth: StyleSheet.hairlineWidth * 2,
+                  borderColor: recalcStateAfterEdit
+                    ? colors.accent
+                    : colors.foregroundMuted,
+                  backgroundColor: recalcStateAfterEdit
+                    ? colors.accent
+                    : 'transparent',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                {recalcStateAfterEdit ? (
+                  <Check size={12} color="#FFFFFF" />
+                ) : null}
+              </View>
+              <Text
+                style={{
+                  flex: 1,
+                  fontSize: 12.5,
+                  fontWeight: '600',
+                  color: colors.foreground,
+                }}
+              >
+                保存后让状态师按修改后的新正文同步重算本轮状态
+              </Text>
+            </Pressable>
+          ) : null}
           <View style={styles.footerButtons}>
             <PrimaryButton
               label="取消"
@@ -494,7 +560,13 @@ export function TurnActionSheet({
               loading={editMutation.isPending}
               disabled={!editDraft.trim()}
               icon={<Save size={15} color="#FFFFFF" />}
-              onPress={() => editMutation.mutate(editDraft.trim())}
+              onPress={() =>
+                editMutation.mutate({
+                  nextText: editDraft.trim(),
+                  shouldRecalcState:
+                    canRegenerate && stateEnabled && recalcStateAfterEdit,
+                })
+              }
               style={styles.flexBtn}
             />
           </View>

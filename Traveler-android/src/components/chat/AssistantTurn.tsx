@@ -11,6 +11,8 @@ import * as Haptics from 'expo-haptics';
 import {
   AlertCircle,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Copy,
   MoreHorizontal,
@@ -140,9 +142,11 @@ export interface AssistantTurnProps {
   isBusy?: boolean;
   stateEnabled?: boolean;
   isRegeneratingState?: boolean;
+  isSelectingVariant?: boolean;
   fallbackContextWindow?: number | null;
   onQuickRegenerate?: () => void;
   onRegenerateState?: () => void;
+  onSelectVariant?: (turnId: string, variantIndex: number) => void;
   onOpenActionSheet?: (
     turn: TurnRecord,
     isLatest: boolean,
@@ -174,9 +178,11 @@ export const AssistantTurn = memo(function AssistantTurn({
   isBusy = false,
   stateEnabled = true,
   isRegeneratingState = false,
+  isSelectingVariant = false,
   fallbackContextWindow = null,
   onQuickRegenerate,
   onRegenerateState,
+  onSelectVariant,
   onOpenActionSheet,
   stateChangesExpanded,
   onStateChangesExpandedChange,
@@ -566,6 +572,9 @@ export const AssistantTurn = memo(function AssistantTurn({
     if (stream.phase === 'director_thinking') {
       return { icon: 'sparkles' as const, text: '剧情酝酿中...' };
     }
+    if (stream.phase === 'narrative_polishing') {
+      return { icon: 'sparkles' as const, text: '正在润色叙事视角...' };
+    }
     if (stream.phase === 'tool_running') {
       const runningNames = stream.tools
         .filter((t) => t.status === 'running')
@@ -638,6 +647,16 @@ export const AssistantTurn = memo(function AssistantTurn({
   );
   const canQuickRegenerate = Boolean(
     isLatestTurn && !isBusy && !isOpeningGreeting && onQuickRegenerate,
+  );
+  const variantCount = turn?.variants?.length ?? 0;
+  const activeVariantIndex =
+    turn?.active_variant_index ?? (variantCount > 0 ? variantCount - 1 : 0);
+  const showVariantSwitcher = Boolean(
+    isLatestTurn &&
+      !isOpeningGreeting &&
+      variantCount > 1 &&
+      turn &&
+      onSelectVariant,
   );
   const showActions = !isLiveStreaming && Boolean(turn) && turn?.status !== 'running';
   const footerMetricsText = useMemo(
@@ -1124,6 +1143,86 @@ export const AssistantTurn = memo(function AssistantTurn({
             ]}
           >
             <View style={styles.actionGroup}>
+              {showVariantSwitcher && turn ? (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    borderRadius: radii.pill,
+                    borderWidth: StyleSheet.hairlineWidth * 2,
+                    borderColor: colors.accent,
+                    backgroundColor: colors.accentSoft,
+                    minHeight: 34,
+                    paddingHorizontal: 2,
+                  }}
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="上一个回复版本"
+                    disabled={isBusy || activeVariantIndex <= 0}
+                    hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                    onPress={() => {
+                      void Haptics.selectionAsync().catch(() => {});
+                      onSelectVariant?.(turn.id, activeVariantIndex - 1);
+                    }}
+                    style={{
+                      width: 28,
+                      height: 30,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      opacity: isBusy || activeVariantIndex <= 0 ? 0.35 : 1,
+                    }}
+                  >
+                    <ChevronLeft size={14} color={colors.accent} />
+                  </Pressable>
+                  <View
+                    style={{
+                      minWidth: 34,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      paddingHorizontal: 2,
+                    }}
+                  >
+                    {isSelectingVariant ? (
+                      <ActivityIndicator size="small" color={colors.accent} />
+                    ) : (
+                      <Text
+                        style={{
+                          fontSize: 11.5,
+                          fontWeight: '700',
+                          color: colors.accent,
+                          fontVariant: ['tabular-nums'],
+                        }}
+                      >
+                        {activeVariantIndex + 1}/{variantCount}
+                      </Text>
+                    )}
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="下一个回复版本"
+                    disabled={isBusy || activeVariantIndex >= variantCount - 1}
+                    hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                    onPress={() => {
+                      void Haptics.selectionAsync().catch(() => {});
+                      onSelectVariant?.(turn.id, activeVariantIndex + 1);
+                    }}
+                    style={{
+                      width: 28,
+                      height: 30,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      opacity:
+                        isBusy || activeVariantIndex >= variantCount - 1
+                          ? 0.35
+                          : 1,
+                    }}
+                  >
+                    <ChevronRight size={14} color={colors.accent} />
+                  </Pressable>
+                </View>
+              ) : null}
+
               {isLatestTurn ? (
                 <>
                   <Pressable

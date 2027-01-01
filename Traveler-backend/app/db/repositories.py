@@ -849,6 +849,21 @@ class Repository:
             else []
         )
         state_patches = raw_state_patches if isinstance(raw_state_patches, list) else []
+        raw_variants = (
+            _json_loads(row["variants_json"], [])
+            if "variants_json" in keys
+            else []
+        )
+        variants = (
+            [dict(item) for item in raw_variants if isinstance(item, dict)]
+            if isinstance(raw_variants, list)
+            else []
+        )
+        active_variant_index = (
+            int(row["active_variant_index"])
+            if "active_variant_index" in keys and row["active_variant_index"] is not None
+            else 0
+        )
         return TurnRecord(
             id=row["id"],
             card_id=row["card_id"],
@@ -870,6 +885,8 @@ class Repository:
             usage=_json_loads(row["usage_json"], {}),
             state_patches=state_patches,
             role_snapshot=_json_loads(row["role_snapshot_json"], None),
+            variants=variants,
+            active_variant_index=active_variant_index,
             created_at=row["created_at"],
         )
 
@@ -1040,8 +1057,9 @@ class Repository:
                 director_tier, director_note, assistant_content, tool_trace_json,
                 pre_turn_commit, post_back_commit, post_turn_commit,
                 status, is_compacted, model_used_main, api_type_used_main, model_used_back,
-                usage_json, state_patches_json, role_snapshot_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                usage_json, state_patches_json, role_snapshot_json,
+                variants_json, active_variant_index, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 turn.id,
@@ -1064,6 +1082,8 @@ class Repository:
                 _json_dumps(turn.usage),
                 _json_dumps(turn.state_patches),
                 turn.role_snapshot.model_dump_json() if turn.role_snapshot else None,
+                _json_dumps(turn.variants),
+                int(turn.active_variant_index),
                 turn.created_at,
             ),
         )
@@ -1091,6 +1111,8 @@ class Repository:
             "usage": "usage_json",
             "state_patches": "state_patches_json",
             "role_snapshot": "role_snapshot_json",
+            "variants": "variants_json",
+            "active_variant_index": "active_variant_index",
         }
         assignments: list[str] = []
         values: list[Any] = []
@@ -1100,12 +1122,14 @@ class Repository:
             col = column_map[key]
             if key == "role_snapshot":
                 values.append(val.model_dump_json() if val is not None else None)
-            elif key in ("user_content", "tool_trace", "usage", "state_patches"):
+            elif key in ("user_content", "tool_trace", "usage", "state_patches", "variants"):
                 values.append(_json_dumps(val))
             elif key == "assistant_content":
                 values.append(_json_dumps(val) if val is not None else None)
             elif key == "is_compacted":
                 values.append(1 if val else 0)
+            elif key == "active_variant_index":
+                values.append(int(val))
             else:
                 values.append(val)
             assignments.append(f"{col} = ?")
@@ -1156,6 +1180,14 @@ class Repository:
             (card_id, through, through),
         )
         return [(self._row_to_turn(row), _json_loads(row['records'], [])) for row in rows]
+
+    async def clear_turn_facts(self, turn_id: str) -> int:
+        """清除指定轮次已提取的记忆事实记录（供多版本切换后重新提取当前激活版本事实使用）。"""
+        cursor = await self.db.execute_write(
+            "DELETE FROM turn_memory_facts WHERE turn_id = ?",
+            (turn_id,),
+        )
+        return int(cursor.rowcount or 0)
 
     async def restart_turn(self, turn_id: str) -> None:
         """main_only 复用同一个 turn_id，也必须移除旧版本的证据。"""

@@ -75,6 +75,17 @@ _RECENT_ASSISTANT_WINDOW_CHARS = 400
 DEFAULT_FTS_RECALL_MAX_TOKENS = 3600
 DEFAULT_FTS_RECALL_TOP_K = 8
 DEFAULT_FTS_RECALL_DEDUP_WINDOW_TURNS = 8
+# 每日增量记忆（main_memory）独立被动补召回预算与单轮最大精选条数
+DEFAULT_MEMORY_RECALL_MAX_TOKENS = 480
+DEFAULT_MEMORY_RECALL_MAX_LINES = 8
+# 免输入「继续剧情 / 静观其变」模式下的内部叙事引导文案（历史回放用极简占位保活前缀）
+CONTINUE_SCENE_INTERNAL_PROMPT = (
+    "（玩家此刻静观其变、未开口打断；请顺应当前场景氛围与在场角色状态，"
+    "自然延续下一拍动作、环境细节或话语推进剧情，严禁越权代写玩家的台词、动作或决定。）"
+)
+CONTINUE_SCENE_HISTORY_PLACEHOLDER = "（玩家静观其变）"
+_MEMORY_QUERY_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{2,}")
+_MEMORY_FACT_TURN_RE = re.compile(r"^- \[T(\d+)\|")
 # 多模态单图文件最大体积限制（20MB）
 MAX_IMAGE_FILE_BYTES = 20 * 1024 * 1024
 # 多模态图片块保守 Token 估算值（每张图按 1000 tokens 计入上下文估算）
@@ -207,31 +218,38 @@ BACK_DIRECTOR_PROTOCOL_RULES = (
 _PACING_STYLE_GUIDES: dict[str, str] = {
     "slice_of_life": (
         "【当前剧目节奏档位：纯日常陪伴（slice_of_life）】\n"
-        "本卡主打日常相处与生活流温度。严禁生硬空降外部危机或强冲突；"
-        "当互动趋于平淡时，优先选用 VIBE 补充季节光线、器物声音或轻松的生活契机，仅在玩家主动开拓新事件时使用 NUDGE/STATE_SHIFT。"
+        "本卡主打日常相处与生活流温度。严禁生硬空降与设定无关的外部危机或强冲突；"
+        "当互动趋于平淡时，优先选用 VIBE 补充季节光线、器物声音或生活契机。"
+        "注意优先级：若本卡 BackAgentWorkSpace/AGENTS.md 明确定义了待登场配角顺位、场外压力源或条件解封规则，一律以卡内规程为准，"
+        "在满足卡内冷却与前置条件后可温和递出单点生活化切口，避免剧情长期锁死在单一房间。"
     ),
     "slow_burn": (
         "【当前剧目节奏档位：慢热治愈 / 长线养成（slow_burn）】\n"
-        "本卡强调日常情绪沉淀与信任逐步积累。严格尊重事件后冷却与治愈期，绝不在一次冲突未消化前连发新压力源；"
-        "场外压力源必须错峰单点切入，仅当连续多轮平稳且缺乏实质状态进展时，才轻柔抛出 1 枚外部钩子（NUDGE）或执行明确转折（STATE_SHIFT）。"
+        "本卡强调日常情绪沉淀与信任逐步积累。严格遵循 BackAgentWorkSpace/AGENTS.md 的事件冷却、治愈期与配角出场顺位，"
+        "绝不在一次冲突未消化前连发新压力源；场外压力源必须错峰单点切入，"
+        "当连续多轮平稳日常且不在冷却期时，主动轻柔抛出 1 枚外部钩子（NUDGE）或执行明确条件解封转折（STATE_SHIFT），把选择权留给玩家。"
     ),
     "balanced": (
         "【当前剧目节奏档位：均衡推进（balanced）】\n"
-        "兼顾日常细节质感与主线张力推进：若玩家正自主推进场景或关系，优先配合护航（PASS/VIBE）；"
-        "若连续数轮原地踏步，则适时通过 NUDGE/STATE_SHIFT 递出外部事件入口。"
+        "兼顾日常细节质感与主线张力推进（卡内 BackAgentWorkSpace/AGENTS.md 有专门规程时优先遵循卡内规程）："
+        "若玩家正自主推进场景或关系，优先配合护航（PASS/VIBE）；"
+        "若连续数轮原地踏步且不在冷却期，则适时通过 NUDGE/STATE_SHIFT 递出外部事件入口。"
     ),
     "fast_paced": (
         "【当前剧目节奏档位：强剧情 / 快节奏（fast_paced）】\n"
-        "本卡强调紧凑事件链、高张力博弈与明确场景切换。在冷却期外应积极通过 NUDGE/STATE_SHIFT 推进冲突升级、配角入场与悬念揭示，避免过多无实质进展的空转轮次。"
+        "本卡强调紧凑事件链、高张力博弈与明确场景切换。在遵循卡内 BackAgentWorkSpace/AGENTS.md 解封前提与冷却约束的基础上，"
+        "积极通过 NUDGE/STATE_SHIFT 推进冲突升级、配角入场与悬念揭示，避免过多无实质进展的空转轮次。"
     ),
 }
 
 BACK_HEARTBEAT_PROTOCOL_RULES = (
-    "【主动消息（Heartbeat）决策协议】\n"
-    "当前处于空闲主动问候触发检查窗口。请结合 HEARTBEAT.md、近期对话、记忆与当前时间，决定是否向用户发送一条自然的主动消息。\n"
-    "若近期刚聊完、没有合适契机或不应打扰，必须选择 SKIP。\n"
+    "【主动消息（Heartbeat）决策协议 · 剧情时空与在场感知铁律】\n"
+    "当前处于空闲主动消息触发检查窗口。请先严格核查 <current_state> 与近期对话中的【剧情内时间/时段】、【当前地点】与【present_characters 在场名单】，再结合 HEARTBEAT.md 决定是否发送自然的主动互动：\n"
+    "1. 在场面对面 vs 异地分离区分：若玩家当前在在场名单内或与角色同处一室/同一现场，角色就在玩家身边，note 必须引导演员演出当面自然的动作、神态、递物或轻声搭话（严禁在同处一室时写成发微信/短信的异地手机消息口吻！）；仅当状态明确显示双方异地分离、各自行动时，才引导以手机消息或远程问候口吻切入。\n"
+    "2. 剧情内时空主权：现实挂钟时间仅用于系统判断玩家离开屏幕的时长，严禁用现实挂钟覆盖 <current_state> 中的剧情内时段（例如剧情停在清晨灶台旁或深夜屋内时，绝不可突兀写成现实午后或次日）。\n"
+    "3. 克制不打扰：若上一轮正停在需要玩家当场抉择的紧绷悬念点、近期刚聊完、没有契合当下场景的自然契机，必须选择 SKIP。\n"
     "最终必须输出严格 JSON：\n"
-    "{\"action\": \"SKIP|SEND\", \"note\": \"给演员的自然开场情境与话题引导（SKIP 时为空）\", "
+    "{\"action\": \"SKIP|SEND\", \"note\": \"贴合当前剧情时空与在场关系的具体演出引导（SKIP 时为空）\", "
     "\"request_image\": false, \"image_prompt\": \"仅当允许配图且极度应景时填写\"}"
 )
 
@@ -964,6 +982,131 @@ async def recall_main_worldbook(
     return "\n\n".join(selected_blocks)
 
 
+def _extract_memory_query_terms(text: str) -> list[str]:
+    """从查询文本提取用于每日记忆行级相关性打分的关键词与中文 2-gram。"""
+    terms: list[str] = []
+    seen: set[str] = set()
+    for tok in _MEMORY_QUERY_TOKEN_RE.findall(text or ""):
+        low = tok.casefold()
+        if low not in seen:
+            seen.add(low)
+            terms.append(low)
+        if len(tok) > 2 and all("\u4e00" <= ch <= "\u9fff" for ch in tok):
+            for idx in range(len(tok) - 1):
+                bg = tok[idx : idx + 2]
+                if bg not in seen:
+                    seen.add(bg)
+                    terms.append(bg)
+    return terms
+
+
+async def recall_main_recent_memories(
+    *,
+    repo: Repository,
+    card_id: str,
+    query_text: str,
+    recent_context_text: str = "",
+    state_anchor_terms: list[str] | None = None,
+    exclude_prompt_text: str = "",
+    recent_verbatim_turn_indices: set[int] | None = None,
+    max_tokens: int = DEFAULT_MEMORY_RECALL_MAX_TOKENS,
+    max_lines: int = DEFAULT_MEMORY_RECALL_MAX_LINES,
+) -> str:
+    """在独立预算内从前台 main_memory（尤其是尚未做梦归档的 Memories/daily/*.md）被动补召回高相关事件事实行。
+
+    安全与缓存约束：
+    - 仅检索前台 `main_memory` 作用域，100% 物理隔离导演侧 `back_memory` 防剧透；
+    - 自动跳过已在 `frozen_system_prompt`（常驻 `MEMORY.md`）中逐字存在的条目与紧邻最近几轮活跃原文中的条目；
+    - 仅在当轮动态尾部拼接，不写入历史 `world_recall_snapshot` 以保证历史回放稳定性。
+    """
+    if max_tokens <= 0 or max_lines <= 0:
+        return ""
+    search_fn = getattr(repo, "search_fts_docs", None)
+    if not callable(search_fn):
+        return ""
+
+    q_clean = (query_text or "").strip()
+    r_clean = (recent_context_text or "").strip()[:200]
+    anchor_clean = " ".join((state_anchor_terms or [])[:4]).strip()
+    combined_query = " ".join(part for part in (q_clean, r_clean, anchor_clean) if part).strip()
+    if len(combined_query) < 2:
+        return ""
+
+    hits = await search_fn(
+        card_id=card_id,
+        query=combined_query,
+        scopes=["main_memory"],
+        limit=6,
+        entity_only=False,
+    )
+    if not hits:
+        return ""
+
+    primary_terms = _extract_memory_query_terms(q_clean)
+    secondary_terms = _extract_memory_query_terms(f"{r_clean} {anchor_clean}")
+    recent_indices = recent_verbatim_turn_indices or set()
+    candidates: list[tuple[float, int, str, str]] = []
+    seen_lines: set[str] = set()
+
+    for doc_rank, hit in enumerate(hits):
+        rel = (hit.rel_path or "").strip()
+        if not rel or rel.endswith("MEMORY.md"):
+            continue
+        is_unarchived_daily = rel.startswith("Memories/daily/") and "/archive/" not in rel
+        base_boost = 2.0 if is_unarchived_daily else 0.5
+        doc_boost = max(0.0, 0.6 - doc_rank * 0.1)
+
+        for raw_line in (hit.content or "").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line in seen_lines:
+                continue
+            if exclude_prompt_text and line in exclude_prompt_text:
+                continue
+
+            turn_match = _MEMORY_FACT_TURN_RE.match(line)
+            line_turn_idx = int(turn_match.group(1)) if turn_match else -1
+            if line_turn_idx in recent_indices:
+                continue
+
+            low_line = line.casefold()
+            p_matches = sum(1 for t in primary_terms if t in low_line)
+            s_matches = sum(1 for t in secondary_terms if t in low_line)
+            if primary_terms and p_matches == 0 and s_matches < 2:
+                continue
+            if not primary_terms and s_matches == 0:
+                continue
+
+            score = base_boost + doc_boost + p_matches * 2.5 + s_matches * 0.8
+            seen_lines.add(line)
+            candidates.append((score, line_turn_idx, rel, line))
+
+    if not candidates:
+        return ""
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    header = "### 近期事件记忆片段 (Memories/daily)"
+    chosen_lines: list[tuple[int, str]] = []
+    used_tokens = estimate_tokens(header)
+    for _score, t_idx, _rel, line in candidates:
+        if len(chosen_lines) >= max_lines:
+            break
+        line_tokens = estimate_tokens(line) + 1
+        if used_tokens + line_tokens > max_tokens:
+            continue
+        chosen_lines.append((t_idx, line))
+        used_tokens += line_tokens
+
+    if not chosen_lines:
+        return ""
+
+    # 按时间轮次升序输出，便于演员顺畅还原事件先后脉络
+    chosen_lines.sort(key=lambda item: (item[0] if item[0] >= 0 else 10**9))
+    body = "\n".join(line for _, line in chosen_lines)
+    return f"{header}\n{body}"
+
+
 def extract_plain_text_from_blocks(blocks: list[dict[str, Any]] | None) -> str:
     """从持久化 ContentBlocks JSON 列表中提取纯文本，供触发器与 FTS5 召回使用。"""
     if not blocks:
@@ -1656,6 +1799,7 @@ async def assemble_main_context(
     image_gen_directive: str | None = None,
     model_thinking_active: bool = False,
     style_preset: StylePresetRecord | None = None,
+    continue_scene: bool = False,
 ) -> AssembledMainContext:
     """装配 MainAgent 完整 LLMContext：Frozen Prefix + 衰减压缩摘要 + 活跃历史 + 尾部 XML（含预设后区）。"""
     effective_preset = style_preset
@@ -1756,8 +1900,13 @@ async def assemble_main_context(
         )
         hist_note = turn.director_note if retain and not changed_pov else None
         is_empty_proactive = turn.origin == "proactive" and not turn.user_content
+        hist_user_blocks = (
+            [{"type": "text", "text": CONTINUE_SCENE_HISTORY_PLACEHOLDER}]
+            if (turn.origin == "user" and not turn.user_content)
+            else turn.user_content
+        )
         user_msg = await build_user_message_from_blocks(
-            turn.user_content,
+            hist_user_blocks,
             world_recall=hist_recall,
             director_note=hist_note,
             media_dir=media_dir,
@@ -1828,6 +1977,7 @@ async def assemble_main_context(
             break
     recent_context_text = "\n".join(recent_context_parts).strip()
 
+    memory_recall_text = ""
     if precomputed_world_recall is not None:
         world_recall_text = precomputed_world_recall
     else:
@@ -1843,19 +1993,37 @@ async def assemble_main_context(
             forced_worldbook_paths=forced_worldbook_paths,
             recent_context_text=recent_context_text,
         )
+        recent_verbatim_indices = {t.turn_index for t in active_turns[-4:]}
+        memory_recall_text = await recall_main_recent_memories(
+            repo=repo,
+            card_id=card.id,
+            query_text=current_user_text,
+            recent_context_text=recent_context_text,
+            state_anchor_terms=state_anchor_terms,
+            exclude_prompt_text=frozen_prompt,
+            recent_verbatim_turn_indices=recent_verbatim_indices,
+        )
 
+    effective_world_recall = "\n\n".join(
+        part.strip() for part in (world_recall_text, memory_recall_text) if part and part.strip()
+    )
     style_preset_post_text = compiled_preset.post_history_text if compiled_preset is not None else ""
-    has_current_user_blocks = bool(current_user_blocks)
+    effective_current_blocks = (
+        [{"type": "text", "text": CONTINUE_SCENE_INTERNAL_PROMPT}]
+        if (continue_scene and not current_user_blocks)
+        else current_user_blocks
+    )
+    has_current_user_blocks = bool(effective_current_blocks)
     has_internal_context = bool(
-        (world_recall_text or "").strip()
+        effective_world_recall.strip()
         or (current_state_text or "").strip()
         or (director_note or "").strip()
         or (image_gen_directive or "").strip()
         or style_preset_post_text.strip()
     )
     current_msg = await build_user_message_from_blocks(
-        current_user_blocks,
-        world_recall=world_recall_text,
+        effective_current_blocks,
+        world_recall=effective_world_recall,
         director_note=director_note,
         current_state=current_state_text or None,
         image_gen_directive=image_gen_directive,
@@ -1888,7 +2056,7 @@ async def assemble_main_context(
         system_prompt=frozen_prompt,
         compactions=compactions,
         active_turns=active_turns,
-        current_user_text=f"{world_recall_text}\n{current_state_text}\n{director_note or ''}\n{image_gen_directive or ''}\n{current_user_text}\n{style_preset_post_text}",
+        current_user_text=f"{effective_world_recall}\n{current_state_text}\n{director_note or ''}\n{image_gen_directive or ''}\n{current_user_text}\n{style_preset_post_text}",
         retain_director_notes=retain,
         current_user_blocks=current_user_blocks,
         summary_token_budget=effective_summary_budget,

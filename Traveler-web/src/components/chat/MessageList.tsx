@@ -76,6 +76,8 @@ export interface MessageListProps {
   isRegenerating: boolean;
   /** 是否正处于单独重跑状态师结算中 */
   isRegeneratingState?: boolean;
+  /** 是否正处于切换候选版本中 */
+  isSelectingVariant?: boolean;
   /** 正在原地重生成的目标轮次 ID */
   regeneratingTurnId?: string | null;
   /** 当前卡是否忙碌（发送/重生成/回退中） */
@@ -89,6 +91,8 @@ export interface MessageListProps {
     mode: RegenerateMode,
     hint?: string | null,
   ) => Promise<void>;
+  /** 切换最新轮候选版本回调 */
+  onSelectVariant?: (turnId: string, variantIndex: number) => Promise<void>;
   /** 回退回调 */
   onRewind: (turnIndex: number) => Promise<void>;
   /** 回退到本轮之前并将用户原文回填至输入框重新编辑 */
@@ -127,12 +131,14 @@ interface TurnRowProps {
   isBusy: boolean;
   stateEnabled: boolean;
   isRegeneratingState: boolean;
+  isSelectingVariant: boolean;
   fallbackContextWindow?: number | null;
   virtualize?: boolean;
   onRegenerate: (
     mode: RegenerateMode,
     hint?: string | null,
   ) => Promise<void>;
+  onSelectVariant?: (turnId: string, variantIndex: number) => Promise<void>;
   onRequestFullRegenerate: (turn: TurnRecord) => void;
   onRequestRewind: (turn: TurnRecord) => void;
   onRequestEditTurn: (turn: TurnRecord, currentText: string) => void;
@@ -153,9 +159,11 @@ const TurnRow = memo(function TurnRow({
   isBusy,
   stateEnabled,
   isRegeneratingState,
+  isSelectingVariant,
   fallbackContextWindow = null,
   virtualize = false,
   onRegenerate,
+  onSelectVariant,
   onRequestFullRegenerate,
   onRequestRewind,
   onRequestEditTurn,
@@ -176,7 +184,7 @@ const TurnRow = memo(function TurnRow({
         virtualize && 'chat-turn-virtual-item',
       )}
     >
-      {/* 主动消息（proactive）不展示用户气泡 */}
+      {/* 主动消息（proactive）不展示用户气泡；免输入继续剧情轮次展示轻量过渡标识 */}
       {turn.origin !== 'proactive' && turn.user_content.length > 0 && (
         <UserBubble
           content={turn.user_content}
@@ -186,6 +194,13 @@ const TurnRow = memo(function TurnRow({
             onRequestRewindAndEdit ? handleUserRewindAndEdit : undefined
           }
         />
+      )}
+      {turn.origin === 'user' && turn.user_content.length === 0 && (
+        <div className="flex justify-end pr-1">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
+            静观其变 · 继续推进
+          </span>
+        </div>
       )}
 
       <AssistantTurn
@@ -198,8 +213,10 @@ const TurnRow = memo(function TurnRow({
         isBusy={isBusy}
         stateEnabled={stateEnabled}
         isRegeneratingState={isRegeneratingState}
+        isSelectingVariant={isSelectingVariant}
         fallbackContextWindow={fallbackContextWindow}
         onRegenerate={onRegenerate}
+        onSelectVariant={onSelectVariant}
         onRequestFullRegenerate={onRequestFullRegenerate}
         onRequestRewind={onRequestRewind}
         onRequestEditTurn={onRequestEditTurn}
@@ -221,11 +238,13 @@ export function MessageList({
   isSubmitting,
   isRegenerating,
   isRegeneratingState = false,
+  isSelectingVariant = false,
   regeneratingTurnId = null,
   isBusy,
   rewindVersion,
   scrollTrigger,
   onRegenerate,
+  onSelectVariant,
   onRewind,
   onRewindAndEdit,
   className,
@@ -283,6 +302,7 @@ export function MessageList({
   } | null>(null);
   const [editTurnTarget, setEditTurnTarget] = useState<TurnRecord | null>(null);
   const [editTurnDraft, setEditTurnDraft] = useState('');
+  const [recalcStateAfterEdit, setRecalcStateAfterEdit] = useState(true);
   const [isConfirmingRewind, setIsConfirmingRewind] = useState(false);
 
   const initialScrolledCardRef = useRef<string | null>(null);
@@ -628,14 +648,21 @@ export function MessageList({
     (turn: TurnRecord, currentText: string) => {
       setEditTurnTarget(turn);
       setEditTurnDraft(currentText);
+      setRecalcStateAfterEdit(true);
     },
     [],
   );
 
   const editTurnMutation = useMutation({
-    mutationFn: ({ turnId, text }: { turnId: string; text: string }) =>
-      editTurnAssistantText(card.id, turnId, text, directorDebugMode),
-    onSuccess: (updated) => {
+    mutationFn: ({
+      turnId,
+      text,
+    }: {
+      turnId: string;
+      text: string;
+      shouldRecalcState?: boolean;
+    }) => editTurnAssistantText(card.id, turnId, text, directorDebugMode),
+    onSuccess: (updated, variables) => {
       queryClient.setQueryData<TurnRecord[]>(
         queryKeys.turns(card.id, directorDebugMode),
         (prev) =>
@@ -650,6 +677,9 @@ export function MessageList({
       setEditTurnTarget(null);
       setEditTurnDraft('');
       toast.success(`已保存第 #${updated.turn_index} 轮回复修改`);
+      if (variables.shouldRecalcState) {
+        void onRegenerate('state_only', null);
+      }
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : '编辑回复失败');
@@ -923,9 +953,11 @@ export function MessageList({
                     isBusy={effectiveBusy}
                     stateEnabled={card.state_config?.enabled !== false}
                     isRegeneratingState={isLatest && isRegeneratingState}
+                    isSelectingVariant={isLatest && isSelectingVariant}
                     fallbackContextWindow={fallbackContextWindow}
                     virtualize={shouldVirtualize}
                     onRegenerate={onRegenerate}
+                    onSelectVariant={onSelectVariant}
                     onRequestFullRegenerate={handleRequestFullRegenerate}
                     onRequestRewind={handleRequestRewind}
                     onRequestEditTurn={handleRequestEditTurn}
@@ -1008,13 +1040,21 @@ export function MessageList({
               {/* 尾部乐观用户消息 + 实时流式响应（尚未落库进入列表时） */}
               {(shouldRenderTailOptimistic || shouldRenderTailLiveAssistant) && (
                 <div className="flex flex-col gap-3.5">
-                  {shouldRenderTailOptimistic && optimisticMessage && (
-                    <UserBubble
-                      content={optimisticMessage.content}
-                      createdAt={optimisticMessage.createdAt}
-                      isOptimistic
-                    />
-                  )}
+                  {shouldRenderTailOptimistic &&
+                    optimisticMessage &&
+                    (optimisticMessage.content.length > 0 ? (
+                      <UserBubble
+                        content={optimisticMessage.content}
+                        createdAt={optimisticMessage.createdAt}
+                        isOptimistic
+                      />
+                    ) : (
+                      <div className="flex justify-end pr-1">
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                          静观其变 · 继续推进
+                        </span>
+                      </div>
+                    ))}
 
                   {shouldRenderTailLiveAssistant && tailStreamForRender && (
                     <AssistantTurn
@@ -1170,6 +1210,25 @@ export function MessageList({
               />
             </div>
 
+            {editTurnTarget &&
+              editTurnTarget.id === latestPersistedTurnId &&
+              card.state_config?.enabled !== false &&
+              !(
+                editTurnTarget.origin === 'proactive' &&
+                editTurnTarget.turn_index === 1 &&
+                !editTurnTarget.model_used_main
+              ) && (
+                <label className="mt-3 flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/70 px-3 py-2 text-xs text-[var(--text-primary)]">
+                  <input
+                    type="checkbox"
+                    checked={recalcStateAfterEdit}
+                    onChange={(e) => setRecalcStateAfterEdit(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
+                  />
+                  <span>保存后让状态师按修改后的新正文同步重新核算本轮状态</span>
+                </label>
+              )}
+
             <div className="mt-5 flex items-center justify-end gap-2.5">
               <Dialog.Close asChild>
                 <button
@@ -1189,9 +1248,18 @@ export function MessageList({
                 }
                 onClick={() => {
                   if (editTurnTarget) {
+                    const isLatestEditable =
+                      editTurnTarget.id === latestPersistedTurnId &&
+                      card.state_config?.enabled !== false &&
+                      !(
+                        editTurnTarget.origin === 'proactive' &&
+                        editTurnTarget.turn_index === 1 &&
+                        !editTurnTarget.model_used_main
+                      );
                     editTurnMutation.mutate({
                       turnId: editTurnTarget.id,
                       text: editTurnDraft,
+                      shouldRecalcState: isLatestEditable && recalcStateAfterEdit,
                     });
                   }
                 }}

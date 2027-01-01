@@ -9,6 +9,7 @@ import {
   AlertCircle,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Clock,
   Copy,
@@ -393,12 +394,19 @@ export interface AssistantTurnProps {
   stateEnabled?: boolean;
   /** 是否正在单独重跑状态师 */
   isRegeneratingState?: boolean;
+  /** 是否正在切换重生成候选版本 */
+  isSelectingVariant?: boolean;
   /** 模型上下文总长度兜底值（供未持久化 context_window 的旧轮次补全 /总长度） */
   fallbackContextWindow?: number | null;
   /** 直接触发重生成回调（支持 main_only / full_turn / state_only） */
   onRegenerate?: (
     mode: RegenerateMode,
     hint?: string | null,
+  ) => Promise<void> | void;
+  /** 切换最新轮重生成候选版本回调 */
+  onSelectVariant?: (
+    turnId: string,
+    variantIndex: number,
   ) => Promise<void> | void;
   /** 请求父级打开单例「连同导演重生成」弹窗 */
   onRequestFullRegenerate?: (turn: TurnRecord) => void;
@@ -431,8 +439,10 @@ export const AssistantTurn = memo(function AssistantTurn({
   isBusy = false,
   stateEnabled = true,
   isRegeneratingState = false,
+  isSelectingVariant = false,
   fallbackContextWindow = null,
   onRegenerate,
+  onSelectVariant,
   onRequestFullRegenerate,
   onRewind,
   onRequestRewind,
@@ -847,6 +857,13 @@ export const AssistantTurn = memo(function AssistantTurn({
       };
     }
 
+    if (stream.phase === 'narrative_polishing') {
+      return {
+        icon: 'sparkles' as const,
+        text: '正在润色叙事视角…',
+      };
+    }
+
     if (stream.phase === 'tool_running') {
       const runningNames = stream.tools
         .filter((t) => t.status === 'running')
@@ -961,6 +978,16 @@ export const AssistantTurn = memo(function AssistantTurn({
       !isBusy &&
       !isOpeningGreeting &&
       (onRegenerate || onRequestFullRegenerate),
+  );
+  const variantCount = turn?.variants?.length ?? 0;
+  const activeVariantIndex =
+    turn?.active_variant_index ?? (variantCount > 0 ? variantCount - 1 : 0);
+  const showVariantSwitcher = Boolean(
+    isLatestTurn &&
+      !isOpeningGreeting &&
+      variantCount > 1 &&
+      turn &&
+      onSelectVariant,
   );
   const canRewind = Boolean(onRequestRewind || onRewind);
 
@@ -1183,6 +1210,44 @@ export const AssistantTurn = memo(function AssistantTurn({
         {showActionBar && turn && (
           <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)]/70 pt-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
+              {/* 最新轮重生成多版本切换器 < 1 / N > */}
+              {showVariantSwitcher && (
+                <div
+                  title="切换本轮候选版本（同步还原对应工作区与状态快照）"
+                  className="inline-flex items-center overflow-hidden rounded-full border border-[var(--accent)]/30 bg-[var(--accent-soft)]/50 text-xs font-medium text-[var(--accent)]"
+                >
+                  <button
+                    type="button"
+                    disabled={isBusy || activeVariantIndex <= 0}
+                    onClick={() =>
+                      void onSelectVariant?.(turn.id, activeVariantIndex - 1)
+                    }
+                    aria-label="上一个回复版本"
+                    className="inline-flex h-6 w-6 items-center justify-center transition-colors hover:bg-[var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="inline-flex min-w-[38px] items-center justify-center px-1 font-mono text-[11px] font-semibold tabular-nums">
+                    {isSelectingVariant ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      `${activeVariantIndex + 1}/${variantCount}`
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isBusy || activeVariantIndex >= variantCount - 1}
+                    onClick={() =>
+                      void onSelectVariant?.(turn.id, activeVariantIndex + 1)
+                    }
+                    aria-label="下一个回复版本"
+                    className="inline-flex h-6 w-6 items-center justify-center transition-colors hover:bg-[var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
               {/* 复制正文 */}
               <button
                 type="button"
